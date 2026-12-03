@@ -159,6 +159,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var isNostrRelayConnected: Bool { nostrRelayConnected }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
+    func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { $0.id == messageID && $0.senderPeerID == myPeerID }
+        }
+    }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
@@ -217,10 +222,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         meshReadReceipts.append((receipt.originalMessageID, peerID))
         return routeReadReceiptResult
-    }
-
-    func sendMeshReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
-        meshReadReceipts.append((receipt.originalMessageID, peerID))
     }
 
     var geoDMConfirmDecision: Bool = true
@@ -681,7 +682,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(isRead(context.privateChats[convKey]?.last?.deliveryStatus, by: "alice#1234"))
 
-        // Unknown message id: no state change, no UI notification.
+        // Unknown message id: no state change.
         coordinator.handleDelivered(
             NoisePayload(type: .delivered, data: Data("missing".utf8)),
             senderPubkey: senderPubkey,
@@ -2125,5 +2126,94 @@ struct ChatPrivateConversationCoordinatorContextTests {
         if case .failed = finalStatus {} else {
             Issue.record("Expected terminal failure after 8 rejected GeoDM attempts")
         }
+    }
+
+    @Test @MainActor
+    func handlePrivateMessage_formatsValidActionMessagesAsSystemAcrossBLEAndNostr() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let blePeerID = PeerID(str: "1122334455667788")
+        context.nicknamesByPeerID[blePeerID] = "jack"
+
+        // 1. BLE inbound screenshot notice becomes a system line while notifications keep the peer's display name.
+        let bleScreenshot = BitchatMessage(
+            id: "ble-ss-1",
+            sender: "jack",
+            content: "* jack took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(bleScreenshot)
+
+        let storedBLE = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-1" }))
+        #expect(storedBLE.sender == "system")
+        #expect(storedBLE.content == "jack took a screenshot")
+        #expect(storedBLE.senderPeerID == blePeerID)
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 2. Spoofed actor name over BLE stays a regular peer message.
+        let spoofedBLE = BitchatMessage(
+            id: "ble-ss-spoof",
+            sender: "jack",
+            content: "* alice took a screenshot *",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: context.nickname,
+            senderPeerID: blePeerID
+        )
+        coordinator.handlePrivateMessage(spoofedBLE)
+
+        let storedSpoof = try #require(context.privateChats[blePeerID]?.first(where: { $0.id == "ble-ss-spoof" }))
+        #expect(storedSpoof.sender == "jack")
+        #expect(storedSpoof.content == "* alice took a screenshot *")
+
+        // 3. Nostr BitChat embedded DM action notice formats as system too.
+        let nostrPubkey = String(repeating: "a", count: 64)
+        let nostrNoiseKey = Data(repeating: 0x33, count: 32)
+        let nostrConvKey = PeerID(hexData: nostrNoiseKey)
+        context.favoriteRelationshipsByNoiseKey[nostrNoiseKey] = makeFavoriteRelationship(
+            noiseKey: nostrNoiseKey,
+            nostrPublicKey: nostrPubkey,
+            nickname: "jack"
+        )
+        let pmPacket = PrivateMessagePacket(messageID: "nostr-ss-1", content: "* jack took a screenshot *")
+        let encodedPM = try #require(pmPacket.encode())
+        let payload = NoisePayload(type: .privateMessage, data: encodedPM)
+
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        let storedNostr = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nostr-ss-1" }))
+        #expect(storedNostr.sender == "system")
+        #expect(storedNostr.content == "jack took a screenshot")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
+
+        // 4. Standard NIP-17 plaintext DM emote formats as system.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-hug-1",
+            content: "* 🫂 jack hugs you *",
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+
+        let storedNIP17 = try #require(context.privateChats[nostrConvKey]?.first(where: { $0.id == "nip17-hug-1" }))
+        #expect(storedNIP17.sender == "system")
+        #expect(storedNIP17.content == "🫂 jack hugs you")
+        #expect(context.privateMessageNotifications.last?.senderName == "jack")
+        #expect(context.privateMessageNotifications.last?.message == "🫂 jack hugs you")
     }
 }

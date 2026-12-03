@@ -67,6 +67,13 @@ struct GeohashPickerView: View {
         return (center.lat, center.lon, min(max(focus.count, 1), GlobeMath.maxPrecision))
     }
 
+    /// Modal sheet minimum frame on macOS; embedded split-layout panes must
+    /// yield to the split column width/height instead of overflowing or clamping
+    /// window resizing.
+    static func macOSModalMinimumSize(isEmbedded: Bool) -> CGSize? {
+        isEmbedded ? nil : CGSize(width: 560, height: 640)
+    }
+
     var body: some View {
         ZStack {
             palette.background
@@ -91,7 +98,7 @@ struct GeohashPickerView: View {
             .padding(.bottom, 6)
         }
         #if os(macOS)
-        .frame(minWidth: 560, minHeight: 640)
+        .modifier(GeohashPickerMacOSFrameModifier(isEmbedded: isEmbedded))
         #endif
         .task {
             guard world == nil else { return }
@@ -259,3 +266,18 @@ struct GeohashPickerView: View {
         }
     }
 }
+
+#if os(macOS)
+private struct GeohashPickerMacOSFrameModifier: ViewModifier {
+    let isEmbedded: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let minimum = GeohashPickerView.macOSModalMinimumSize(isEmbedded: isEmbedded) {
+            content.frame(minWidth: minimum.width, minHeight: minimum.height)
+        } else {
+            content
+        }
+    }
+}
+#endif

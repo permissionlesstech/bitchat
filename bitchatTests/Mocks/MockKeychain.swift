@@ -34,7 +34,6 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         get { lock.withLock { _simulatedReadErrorKeys } }
         set { lock.withLock { _simulatedReadErrorKeys = newValue } }
     }
-    // periphery:ignore - test double fault-injection API
     var simulatedSaveError: KeychainSaveResult? {
         get { lock.withLock { _simulatedSaveError } }
         set { lock.withLock { _simulatedSaveError = newValue } }

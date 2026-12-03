@@ -35,7 +35,7 @@ struct PrivateMediaReconnectRetryLimits: Equatable {
 /// testable (see `ChatMediaTransferCoordinatorContextTests`) and makes its
 /// true dependencies explicit.
 @MainActor
-protocol ChatMediaTransferContext: ChatIdentityContext {
+protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
     // MARK: Composition state
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
@@ -69,7 +69,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext {
     func authenticatedPrivateMediaReceiptSessionGeneration(to peerID: PeerID) -> UUID?
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     )
     func requestLegacyPrivateMediaConsent(
         for peerID: PeerID,
@@ -118,7 +118,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     // `myPeerID`, `activeChannel`, `nicknameForPeer(_:)`,
     // `currentPublicSender()`,
     // `appendPublicMessage(_:to:)`, `removeMessage(withID:cleanupFile:)`,
-    // `addSystemMessage(_:)`, `notifyUIChanged()`,
+    // `addSystemMessage(_:)`,
     // `updateMessageDeliveryStatus(_:status:)`, `normalizedContentKey(_:)`,
     // and `recordContentKey(_:timestamp:)` are shared requirements with the
     // other contexts or satisfied by existing `ChatViewModel` members. The
@@ -143,7 +143,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func resolvePrivateMediaSendPolicy(
         to peerID: PeerID,
-        completion: @escaping @MainActor (PrivateMediaSendPolicy) -> Void
+        completion: @escaping @MainActor @Sendable (PrivateMediaSendPolicy) -> Void
     ) {
         guard let fileTransport else {
             Task { @MainActor in completion(.blockedDowngrade) }

@@ -159,13 +159,25 @@ struct ProductPolishTests {
         let dmPeer = PeerID(str: "0102030405060708")
         let groupPeer = PeerID(str: "group_0102030405060708")
         let geoChatPeer = PeerID(str: "nostr:9q8yy")
+        let geoDMPeer = PeerID(nostr_: String(repeating: "a", count: 64))
 
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: nil))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: dmPeer))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: nil))
-        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoChatPeer))
-        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer))
-        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: groupPeer))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: publicMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: publicMsg, privatePeer: dmPeer))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: nil))
+        #expect(!EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: geoChatPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: dmPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: groupPeer))
+        #expect(EncryptedRemoteMedia.allowsRendering(message: privateMsg, privatePeer: geoDMPeer))
+
+        // Automatic fetch requires explicit trust (or own outgoing message) and non-Stealth mode;
+        // unsolicited/unverified DMs and GeoDMs require tap-to-load.
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: publicMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoChatPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: false, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: geoDMPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: groupPeer, isTrustedPeer: true, isStealthMode: false))
+        #expect(!EncryptedRemoteMedia.allowsAutomaticFetch(message: privateMsg, privatePeer: dmPeer, isTrustedPeer: true, isStealthMode: true))
     }
 
     @Test @MainActor func panicWipeInvalidatesInFlightEncryptedMediaWrites() async throws {
@@ -182,12 +194,12 @@ struct ProductPolishTests {
             s: plaintext.count
         )
 
-        BlossomMediaService.clearEncryptedRemoteMediaCache()
+        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         let suite = "ProductPolishTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer {
             defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         }
 
         // Trigger panic wipe while performRequest is suspended on download.
@@ -203,19 +215,21 @@ struct ProductPolishTests {
                     }
                     return (sealed.ciphertext, 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         serviceRef = service
 
-        await #expect(throws: CancellationError.self) {
-            _ = try await service.downloadAndDecryptBlob(descriptor)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            await #expect(throws: CancellationError.self) {
+                _ = try await service.downloadAndDecryptBlob(descriptor)
+            }
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
         }
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
     }
 
     @Test @MainActor func clearInvalidatesInFlightEncryptedMediaDownload() async throws {
-        let plaintext = Data("secret-photo-bytes-during-clear".utf8)
+        let plaintext = Data("secret-photo-bytes-during-clear-\(UUID().uuidString)".utf8)
         let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
         let descriptor = EncryptedRemoteMediaDescriptor(
             v: EncryptedRemoteMediaDescriptor.currentVersion,
@@ -228,12 +242,12 @@ struct ProductPolishTests {
             s: plaintext.count
         )
 
-        BlossomMediaService.clearEncryptedRemoteMediaCache()
+        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         let suite = "ProductPolishTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer {
             defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
         }
 
         var serviceRef: BlossomMediaService?
@@ -248,7 +262,7 @@ struct ProductPolishTests {
                     }
                     return (sealed.ciphertext, 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         serviceRef = service
@@ -317,10 +331,19 @@ struct ProductPolishTests {
             n: "clear-test.jpg",
             s: plaintext.count
         )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+        let suite = "ProductPolishTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+        }
 
         let cachedURL = try #require(
-            BlossomMediaService.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor)
+            BlossomMediaService.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults
+            )
         )
         #expect(FileManager.default.fileExists(atPath: cachedURL.path))
         #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) != nil)

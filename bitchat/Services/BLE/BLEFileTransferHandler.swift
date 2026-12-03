@@ -7,7 +7,7 @@ import Foundation
 /// All queue hops (collections registry reads/writes, main-actor UI
 /// notification) live inside the closures supplied by `BLEService`, keeping
 /// the handler queue-agnostic and synchronously testable.
-struct BLEFileTransferHandlerEnvironment {
+struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     /// Local peer identity at the time the transfer is handled.
     let localPeerID: () -> PeerID
     /// Local nickname used for sender resolution and collision checks.
@@ -58,9 +58,9 @@ struct BLEFileTransferHandlerEnvironment {
     /// from quota eviction cannot leak indefinitely.
     let deliverMessage: (
         _ message: BitchatMessage,
-        _ shouldDeliver: @escaping () -> Bool,
-        _ completion: @escaping () -> Void,
-        _ finalization: @escaping (TransportEventDeliveryOutcome) -> Void
+        _ shouldDeliver: @escaping @Sendable () -> Bool,
+        _ completion: @escaping @Sendable () -> Void,
+        _ finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) -> Void
 }
 

@@ -51,9 +51,10 @@ enum NostrRelaySettings {
         builtIn: Set<String>,
         in defaults: UserDefaults = .standard
     ) -> Result<String, AddFailure> {
-        // Bare hostnames are the common way people quote a relay, and wss is
-        // the only sensible assumption for one.
-        guard let normalized = NostrRelayURL.normalized(rawValue, defaultScheme: "wss") else {
+        // Bare hostnames are the common way people quote a relay: default to
+        // `ws` for Tor `.onion` hidden services (end-to-end encrypted by v3
+        // onion circuits without WebPKI CA certs) and `wss` for clearnet hosts.
+        guard let normalized = NostrRelayURL.normalized(rawValue, defaultScheme: defaultScheme(for: rawValue)) else {
             return .failure(.malformed)
         }
 
@@ -73,9 +74,20 @@ enum NostrRelaySettings {
     static func remove(_ url: String, in defaults: UserDefaults = .standard) {
         // Same default scheme as `add`, so a relay entered as a bare hostname
         // can be removed the way it was typed.
-        guard let normalized = NostrRelayURL.normalized(url, defaultScheme: "wss") else { return }
+        guard let normalized = NostrRelayURL.normalized(url, defaultScheme: defaultScheme(for: url)) else { return }
         let remaining = customRelays(in: defaults).filter { $0 != normalized }
         write(remaining, in: defaults)
+    }
+
+    private static func defaultScheme(for rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains("://"),
+              let components = URLComponents(string: "ws://\(trimmed)"),
+              let host = components.host?.lowercased(),
+              host.hasSuffix(".onion") else {
+            return "wss"
+        }
+        return "ws"
     }
 
     /// Panic-wipe hook: an added relay names somewhere someone chose to route

@@ -13,10 +13,12 @@
 import Foundation
 import os
 import Security
-import UserNotifications
+@preconcurrency import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
+    #if DEBUG
     private static let log = Logger(subsystem: "chat.bitchat.NotificationServiceExtension", category: "PushExt")
+    #endif
 
     private struct DeliveryState {
         var contentHandler: ((UNNotificationContent) -> Void)?
@@ -24,7 +26,8 @@ final class NotificationService: UNNotificationServiceExtension {
         var delivered = false
     }
 
-    private let deliveryLock = OSAllocatedUnfairLock(initialState: DeliveryState())
+    private let deliveryLock = NSLock()
+    private var deliveryState = DeliveryState()
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -36,11 +39,11 @@ final class NotificationService: UNNotificationServiceExtension {
         let fallback = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         NotificationServiceProcessor.sanitizeUntrustedContent(fallback)
 
-        deliveryLock.withLock { state in
-            state.contentHandler = contentHandler
-            state.fallbackContent = fallback
-            state.delivered = false
-        }
+        deliveryLock.lock()
+        deliveryState.contentHandler = contentHandler
+        deliveryState.fallbackContent = fallback
+        deliveryState.delivered = false
+        deliveryLock.unlock()
 
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
 
@@ -67,40 +70,48 @@ final class NotificationService: UNNotificationServiceExtension {
             sharedDefaults: sharedDefaults,
             recipientPrivateKey: recipientPrivateKey
         )
+        #if DEBUG
         if let decrypted {
             Self.log.info("Decrypted push DM on-device (silentControl=\(decrypted.isSilentControl))")
         }
+        #else
+        _ = decrypted
+        #endif
 
-        deliverOnce(mutable)
+        deliverOnce(NotificationServiceProcessor.deliveryContent(for: mutable))
     }
 
     override func serviceExtensionTimeWillExpire() {
-        let pending: (((UNNotificationContent) -> Void), UNMutableNotificationContent)? = deliveryLock.withLock { state in
-            guard !state.delivered,
-                  let handler = state.contentHandler,
-                  let fallback = state.fallbackContent else {
-                return nil
-            }
-            state.delivered = true
-            state.contentHandler = nil
-            state.fallbackContent = nil
-            return (handler, fallback)
+        deliveryLock.lock()
+        let pending: (((UNNotificationContent) -> Void), UNMutableNotificationContent)?
+        if !deliveryState.delivered,
+           let handler = deliveryState.contentHandler,
+           let fallback = deliveryState.fallbackContent {
+            deliveryState.delivered = true
+            deliveryState.contentHandler = nil
+            deliveryState.fallbackContent = nil
+            pending = (handler, fallback)
+        } else {
+            pending = nil
         }
+        deliveryLock.unlock()
         if let (handler, fallback) = pending {
             handler(fallback)
         }
     }
 
     private func deliverOnce(_ content: UNNotificationContent) {
-        let handler: ((UNNotificationContent) -> Void)? = deliveryLock.withLock { state in
-            guard !state.delivered, let handler = state.contentHandler else {
-                return nil
-            }
-            state.delivered = true
-            state.contentHandler = nil
-            state.fallbackContent = nil
-            return handler
+        deliveryLock.lock()
+        let handler: ((UNNotificationContent) -> Void)?
+        if !deliveryState.delivered, let current = deliveryState.contentHandler {
+            deliveryState.delivered = true
+            deliveryState.contentHandler = nil
+            deliveryState.fallbackContent = nil
+            handler = current
+        } else {
+            handler = nil
         }
+        deliveryLock.unlock()
         handler?(content)
     }
 

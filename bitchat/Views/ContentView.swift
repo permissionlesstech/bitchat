@@ -19,6 +19,7 @@ import BitFoundation
 private struct NotificationRoutingObserversModifier: ViewModifier {
     let appChromeModel: AppChromeModel
     @Binding var selectedTab: AppRootTab
+    let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
     let activePlaceChannel: GeohashChannel?
     let activePlaceMode: PlaceRoomMode
@@ -41,7 +42,18 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: activePlaceChannel) { _, _ in
                 onSyncViewingState()
             }
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: .bitchatSelectRootTab)) { note in
+                guard let raw = note.object as? String,
+                      let tab = AppRootTab(rawValue: raw) else { return }
+                onSelectRootTab(tab)
+            }
+            #endif
     }
+}
+
+extension Notification.Name {
+    static let bitchatSelectRootTab = Notification.Name("chat.bitchat.selectRootTab")
 }
 
 struct ContentView: View {
@@ -364,6 +376,7 @@ struct ContentView: View {
         .modifier(NotificationRoutingObserversModifier(
             appChromeModel: appChromeModel,
             selectedTab: $selectedTab,
+            onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
             activePlaceChannel: activePlaceChannel,
             activePlaceMode: activePlaceMode,
@@ -534,7 +547,11 @@ struct ContentView: View {
             String(localized: "share_import.review.title", comment: "Title for reviewing content received from the share extension"),
             isPresented: Binding(
                 get: { sharedContentImportModel.offer != nil },
-                set: { _ in }
+                set: { isPresented in
+                    if !isPresented, sharedContentImportModel.offer != nil {
+                        sharedContentImportModel.cancel(destination: sharedContentDestination)
+                    }
+                }
             ),
             presenting: sharedContentImportModel.offer
         ) { _ in
@@ -576,19 +593,17 @@ struct ContentView: View {
             appChromeModel.setPanicPreparation(nil, id: draftModel.id)
         }
         // Hosted at the root so Stealth Mode triple-tap panic wipe works from
-        // every root tab (Chats, Nearby, Places, Settings).
-        .confirmationDialog(
-            Text(
-                String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "wipe all data?", comment: "Title of the confirmation dialog before a panic wipe")
-            ),
-            isPresented: $chrome.showPanicConfirmation,
-            titleVisibility: .visible
+        // every root tab (Chats, Nearby, Places, Settings). Use `.alert` instead
+        // of `.confirmationDialog` so regular-width displays always show Cancel.
+        .alert(
+            String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "Wipe all data?", comment: "Title of the confirmation dialog before a panic wipe"),
+            isPresented: $chrome.showPanicConfirmation
         ) {
             Button(role: .destructive) {
                 appChromeModel.panicClearAllData()
             } label: {
                 Text(
-                    String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "wipe everything", comment: "Destructive confirmation button that performs the panic wipe")
+                    String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "Wipe Everything", comment: "Destructive confirmation button that performs the panic wipe")
                 )
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
@@ -664,7 +679,6 @@ struct ContentView: View {
         appChromeModel.visibleGeohashChat = isViewingPlaceChat ? activePlaceChannel?.geohash.lowercased() : nil
     }
 
-    #if os(iOS)
     private func handleSplitLayoutChange(to newSplit: Bool) {
         guard isSplitLayout != newSplit else { return }
         isSplitLayout = newSplit
@@ -680,7 +694,6 @@ struct ContentView: View {
         }
         syncNearbyViewingState()
     }
-    #endif
 
     @ViewBuilder
     private var adaptiveRootContainer: some View {
@@ -721,7 +734,27 @@ struct ContentView: View {
             }
         }
         #else
-        tabRootView(splitLayout: nil, flexLayout: nil, cornerClearance: .zero)
+        GeometryReader { proxy in
+            let splitLayout = ContentSplitLayout.resolveDesktop(
+                width: proxy.size.width,
+                height: proxy.size.height
+            )
+            tabRootView(
+                splitLayout: splitLayout,
+                flexLayout: nil,
+                cornerClearance: .zero
+            )
+            .environment(\.isSplitLayout, splitLayout != nil)
+            .environment(\.usesWideNavStrip, splitLayout != nil)
+            .environment(\.contentFlexLayout, nil)
+            .environment(\.topCornerClearance, .zero)
+            .onAppear {
+                handleSplitLayoutChange(to: splitLayout != nil)
+            }
+            .onChange(of: splitLayout != nil) { _, newSplit in
+                handleSplitLayoutChange(to: newSplit)
+            }
+        }
         #endif
     }
 
@@ -890,12 +923,11 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Matrix: classic opaque bars with dividers. Glass on iOS 17+/macOS 14+:
-    /// full-bleed message list scrolling underneath floating chrome overlays
-    /// with explicit scroll content margins, avoiding SwiftUI `.safeAreaInset`
-    /// double top-insetting on iOS while preserving full-bleed translucency.
-    /// Older OS versions without `.contentMargins` keep single-level
-    /// `.safeAreaInset` so programmatic `scrollTo` targets still clear the bar.
+    /// Matrix: opaque header and composer stacked above and below the list.
+    /// Glass: full-bleed message list scrolling underneath floating chrome
+    /// overlays with explicit scroll content margins, avoiding SwiftUI
+    /// `.safeAreaInset` double top-insetting on iOS while preserving
+    /// full-bleed translucency.
     @ViewBuilder
     private func mainContent(
         onBack: (() -> Void)?,
@@ -1065,13 +1097,17 @@ struct ContentView: View {
                         showWalkieTalkieSheet = true
                     }
                 },
-                onPeopleTap: isBookSplit && selectedTab == .nearby
-                    ? {
-                        if selectedPrivatePeerID != nil {
-                            privateConversationModel.endConversation()
+                onPeopleTap: isBookSplit
+                    ? (selectedTab == .nearby
+                        ? {
+                            if selectedPrivatePeerID != nil {
+                                privateConversationModel.endConversation()
+                            }
+                            nearbyCockpitMode = .peers
                         }
-                        nearbyCockpitMode = .peers
-                    }
+                        : (selectedTab == .places
+                            ? { showPlacePeopleSheet = true }
+                            : nil))
                     : nil
             )
 
@@ -1133,18 +1169,13 @@ struct ContentView: View {
         }
     }
 
-    private var usesOverlayChrome: Bool {
-        usesGlassLayout
-    }
-
     private var glassTopContentInset: CGFloat {
-        guard usesOverlayChrome else { return 0 }
-        return topChromeHeight > 0 ? topChromeHeight : headerHeight + 4
+        usesGlassLayout ? topChromeHeight : 0
     }
 
     private var glassBottomContentInset: CGFloat {
-        guard usesOverlayChrome, selectedPrivatePeerID == nil else { return 0 }
-        return bottomChromeHeight > 0 ? bottomChromeHeight : 58
+        guard usesGlassLayout, selectedPrivatePeerID == nil else { return 0 }
+        return bottomChromeHeight
     }
 
     private var publicMessageList: some View {

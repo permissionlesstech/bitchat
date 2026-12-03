@@ -105,7 +105,7 @@ final class GroupOutboxStore {
     static let messageTTLSeconds: TimeInterval = 24 * 60 * 60
     static let maxSendAttempts = 8
 
-    private static let encryptionKeychainKey = "groupOutboxEncryptionKey"
+    private nonisolated static let encryptionKeychainKey = "groupOutboxEncryptionKey"
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
@@ -244,7 +244,9 @@ final class GroupOutboxStore {
     }
 
     /// Prunes entries for removed groups, removed members, or expired TTLs.
-    /// Returns dropped entries that had neither mesh delivery nor any Nostr confirmation.
+    /// Returns expired entries, and entries whose pending members all left the
+    /// roster, when they had neither mesh delivery nor any Nostr confirmation.
+    /// Entries of a removed group are dropped silently: their chat is removed too.
     @discardableResult
     func prune(now: Date, validMembersByGroupID: [Data: Set<String>]) -> [Entry] {
         var failedEntries: [Entry] = []
@@ -272,6 +274,9 @@ final class GroupOutboxStore {
             }
             if entry.pendingMemberFingerprints.isEmpty {
                 changed = true
+                if !entry.hadMeshDeliveryAtSend && !entry.hadAnyNostrConfirmation {
+                    failedEntries.append(entry)
+                }
                 continue
             }
             kept.append(entry)

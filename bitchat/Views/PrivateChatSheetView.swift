@@ -9,7 +9,6 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
@@ -23,6 +22,7 @@ struct ContentPrivateChatSheetView: View {
     @ThemedPalette private var palette
     @State private var showGroupInfoSheet = false
     @State private var showCrewRadarSheet = false
+    @State private var pendingOpenWalkieTalkieAfterCrewRadar = false
     @State private var isSearchPresented = false
     @State private var searchQuery = ""
     @State private var privateSearchMatches: [String] = []
@@ -36,6 +36,12 @@ struct ContentPrivateChatSheetView: View {
     /// True when hosted inline in the trailing pane of iPhone Duo's book split
     /// layout (matches adjacent floating top bar height and skips sheet chrome).
     var isInline: Bool = false
+
+    /// Inline panes share `ContentView`'s root `$showWalkieTalkieSheet` binding
+    /// and must not attach a second `.sheet` presenter to the same binding.
+    static func shouldAttachWalkieTalkieSheet(isInline: Bool) -> Bool {
+        !isInline
+    }
 
     private var activePrivateSearchMessageID: String? {
         guard isSearchPresented,
@@ -122,7 +128,15 @@ struct ContentPrivateChatSheetView: View {
                     .environment(peerListModel)
             }
         }
-        .sheet(isPresented: $showCrewRadarSheet) {
+        .sheet(
+            isPresented: $showCrewRadarSheet,
+            onDismiss: {
+                if pendingOpenWalkieTalkieAfterCrewRadar {
+                    pendingOpenWalkieTalkieAfterCrewRadar = false
+                    showWalkieTalkieSheet = true
+                }
+            }
+        ) {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
@@ -136,29 +150,48 @@ struct ContentPrivateChatSheetView: View {
                         privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
                     },
                     onOpenWalkieTalkie: {
-                        showWalkieTalkieSheet = true
+                        pendingOpenWalkieTalkieAfterCrewRadar = true
                     }
                 )
             }
         }
-        .sheet(isPresented: $showWalkieTalkieSheet) {
-            if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
-                WalkieTalkieSheetView(
-                    voiceRecordingVM: voiceRecordingVM,
-                    allowsChannelSwitching: false
-                )
-                .installAppEnvironment(models)
-                #if os(iOS)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                #endif
-            }
-        }
+        .modifier(
+            PrivateChatWalkieTalkieSheetModifier(
+                isInline: isInline,
+                isPresented: $showWalkieTalkieSheet,
+                voiceRecordingVM: voiceRecordingVM
+            )
+        )
         .onChange(of: privateConversationModel.selectedPeerID) {
+            pendingOpenWalkieTalkieAfterCrewRadar = false
+            searchTask?.cancel()
+            searchTask = nil
+            privateSearchMatches = []
             isSearchPresented = false
             searchQuery = ""
             searchMatchIndex = nil
         }
+        .onDisappear {
+            pendingOpenWalkieTalkieAfterCrewRadar = false
+            searchTask?.cancel()
+            searchTask = nil
+        }
+        #if os(macOS)
+        .onExitCommand {
+            if isSearchPresented {
+                searchTask?.cancel()
+                searchTask = nil
+                isSearchPresented = false
+                searchQuery = ""
+                privateSearchMatches = []
+                searchMatchIndex = nil
+            } else {
+                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                    privateConversationModel.endConversation()
+                }
+            }
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -173,8 +206,9 @@ struct ContentPrivateChatSheetView: View {
                     }) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.primary)
-                            .frame(width: 28, height: ChromeMetrics.iconTapSize)
+                            .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -259,9 +293,11 @@ struct ContentPrivateChatSheetView: View {
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .accessibilityLabel(
                     String(localized: "chat.timer.label", defaultValue: "Disappearing messages", comment: "Accessibility label for disappearing messages menu")
                 )
+                .accessibilityValue(activeTimer.displayName)
             }
         }
     }
@@ -371,8 +407,9 @@ struct ContentPrivateChatSheetView: View {
             Text(verbatim: info.text)
                 .bitchatFont(size: 11, weight: .medium)
                 .foregroundColor(palette.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 12)
@@ -489,6 +526,34 @@ struct ContentPrivateChatSheetView: View {
     }
 }
 
+private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
+    let isInline: Bool
+    @Binding var isPresented: Bool
+    let voiceRecordingVM: VoiceRecordingViewModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if ContentPrivateChatSheetView.shouldAttachWalkieTalkieSheet(isInline: isInline) {
+            content.sheet(isPresented: $isPresented) {
+                if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
+                    WalkieTalkieSheetView(
+                        voiceRecordingVM: voiceRecordingVM,
+                        allowsChannelSwitching: false
+                    )
+                    .installAppEnvironment(models)
+                    #if os(iOS)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    #endif
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct ContentPrivateHeaderInfoButton: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @ThemedPalette private var palette
@@ -592,19 +657,60 @@ private struct ContentPrivateHeaderInfoButton: View {
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(
-            String(
-                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
-                locale: .current,
-                headerState.displayName
-            )
-        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(headerAccessibilityLabel)
         .accessibilityHint(
             headerState.isGroupConversation
-            ? ""
+            ? String(localized: "content.accessibility.group_info_hint", defaultValue: "Double-tap to view group info and members", comment: "Accessibility hint for opening group info sheet")
             : String(localized: "content.accessibility.view_fingerprint_hint", comment: "Accessibility hint for viewing encryption fingerprint")
         )
         .frame(minHeight: headerHeight)
+    }
+
+    private var headerAccessibilityLabel: String {
+        var parts: [String] = []
+        if headerState.isGroupConversation {
+            parts.append(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
+            parts.append(headerState.displayName)
+            parts.append(String(
+                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                locale: .current,
+                EncryptionStatus.noiseSecured.accessibilityDescription
+            ))
+        } else {
+            parts.append(String(
+                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
+                locale: .current,
+                headerState.displayName
+            ))
+            switch headerState.availability {
+            case .bluetoothConnected:
+                parts.append(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
+            case .meshReachable:
+                parts.append(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
+            case .nostrAvailable:
+                parts.append(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+            case .nostrQueued:
+                parts.append(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
+            case .offline:
+                parts.append(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
+            }
+            if let encryptionStatus = headerState.encryptionStatus {
+                parts.append(String(
+                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                    locale: .current,
+                    encryptionStatus.accessibilityDescription
+                ))
+            } else if headerState.isVerified {
+                parts.append(String(
+                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
+                    locale: .current,
+                    EncryptionStatus.noiseVerified.accessibilityDescription
+                ))
+            }
+        }
+        return parts.joined(separator: ", ")
     }
 }
 

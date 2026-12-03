@@ -102,7 +102,7 @@ extension ChatTransportEventContext {
 
 extension ChatViewModel: ChatTransportEventContext {
     // `isConnected`, `nickname`, `myPeerID`, `privateMessages(for:)`,
-    // `unreadPrivateMessages`, `selectedPrivateChatPeer`, `notifyUIChanged()`,
+    // `unreadPrivateMessages`, `selectedPrivateChatPeer`,
     // the inbound message handlers, `isPeerBlocked(_:)`,
     // `parseMentions(from:)`, `resolveNickname(for:)`,
     // `cacheStablePeerID(_:for:)`, and `cachedStablePeerID(for:)` are shared

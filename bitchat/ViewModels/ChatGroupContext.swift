@@ -127,7 +127,7 @@ extension ChatViewModel: ChatGroupContext {
     // `appendPrivateMessage(_:to:)`, `markPrivateChatUnread(_:)`,
     // `removePrivateChat(_:)`, `startPrivateChat(with:)`,
     // `addSystemMessage(_:)`, `addLocalPrivateSystemMessage(_:to:)`,
-    // `notifyUIChanged()`, and `notifyPrivateMessage(from:message:peerID:)`
+    // and `notifyPrivateMessage(from:message:peerID:)`
     // are shared requirements with the other contexts or satisfied by
     // existing `ChatViewModel` members. The members below flatten nested
     // service accesses into intent-named calls.

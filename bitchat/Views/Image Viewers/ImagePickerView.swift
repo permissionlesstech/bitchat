@@ -15,9 +15,10 @@ struct ImagePickerView: UIViewControllerRepresentable {
     let sourceType: UIImagePickerController.SourceType
     let completion: (UIImage?) -> Void
 
+    @MainActor
     static func resolvedSourceType(
         for requested: UIImagePickerController.SourceType,
-        isAvailable: (UIImagePickerController.SourceType) -> Bool = UIImagePickerController.isSourceTypeAvailable
+        isAvailable: @MainActor (UIImagePickerController.SourceType) -> Bool = UIImagePickerController.isSourceTypeAvailable
     ) -> UIImagePickerController.SourceType {
         if isAvailable(requested) {
             return requested

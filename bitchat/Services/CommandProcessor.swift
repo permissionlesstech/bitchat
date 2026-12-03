@@ -8,6 +8,7 @@
 
 import Foundation
 import BitFoundation
+import BitLogger
 
 /// Result of command processing
 enum CommandResult {
@@ -40,6 +41,7 @@ protocol CommandContextProvider: AnyObject {
     // MARK: - State Properties
     var nickname: String { get }
     var activeChannel: ChannelID { get }
+    var isTeleported: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
     var blockedUsers: Set<String> { get }
     var idBridge: NostrIdentityBridge { get }
@@ -51,20 +53,39 @@ protocol CommandContextProvider: AnyObject {
     /// A /block or /unblock by name changed which geohash participants are
     /// hidden; the roster re-filters instead of waiting for its timer.
     func geohashBlockListDidChange()
+    func resolvePeerFingerprint(for peerID: PeerID) -> String?
+    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)?
+    func blockedPeerNicknames() -> [String]
+    @discardableResult
+    func blockUser(_ peerID: PeerID, nickname: String) -> String?
+    @discardableResult
+    func unblockUser(_ peerID: PeerID, fingerprint: String) -> Bool
 
     // MARK: - Chat Actions
     func startPrivateChat(with peerID: PeerID)
     func sendPrivateMessage(_ content: String, to peerID: PeerID)
+    func sendPrivateEmote(
+        wireContent: String,
+        localEcho: String,
+        to peerID: PeerID,
+        fallbackMeshService: Transport?,
+        fallbackNickname: String
+    )
+    func privateChatMatchesNickname(_ nickname: String, for peerID: PeerID) -> Bool
+    func resolveGroupMemberNickname(_ nickname: String, in groupPeerID: PeerID) -> String?
     func clearCurrentPublicTimeline()
     /// Empties the peer's chat (single-writer store intent for `/clear`).
     func clearPrivateChat(_ peerID: PeerID)
     func sendPublicRaw(_ content: String)
     /// Sends a normal public message (with local echo) to the active channel.
     func sendPublicMessage(_ content: String)
+    /// Sends a normal public message (with local echo) to a specific captured channel.
+    func sendPublicMessage(_ content: String, to channel: ChannelID, teleported: Bool)
 
     // MARK: - System Messages
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
     func addPublicSystemMessage(_ content: String)
+    func addPublicSystemMessage(_ content: String, to channel: ChannelID)
     /// The conversation the user is typing into right now. Commands that
     /// finish asynchronously capture this BEFORE starting async work, so a
     /// chat switch cannot misroute their deferred output.
@@ -83,6 +104,68 @@ protocol CommandContextProvider: AnyObject {
     func groupList() -> CommandResult
 }
 
+extension CommandContextProvider {
+    var isTeleported: Bool { false }
+
+    func sendPublicMessage(_ content: String, to _: ChannelID, teleported _: Bool) {
+        sendPublicMessage(content)
+    }
+
+    func addPublicSystemMessage(_ content: String, to _: ChannelID) {
+        addPublicSystemMessage(content)
+    }
+
+    func sendPrivateEmote(
+        wireContent: String,
+        localEcho: String,
+        to peerID: PeerID,
+        fallbackMeshService: Transport?,
+        fallbackNickname: String
+    ) {
+        if peerID.isGroup {
+            sendPrivateMessage(wireContent, to: peerID)
+            return
+        }
+        if let mesh = fallbackMeshService {
+            let recipientNickname = mesh.peerNickname(peerID: peerID) ?? fallbackNickname
+            mesh.sendPrivateMessage(
+                wireContent,
+                to: peerID,
+                recipientNickname: recipientNickname,
+                messageID: UUID().uuidString
+            )
+            addLocalPrivateSystemMessage(localEcho, to: peerID)
+        } else {
+            sendPrivateMessage(wireContent, to: peerID)
+            addLocalPrivateSystemMessage(localEcho, to: peerID)
+        }
+    }
+
+    func privateChatMatchesNickname(_ nickname: String, for peerID: PeerID) -> Bool {
+        guard let resolved = getPeerIDForNickname(nickname) else { return false }
+        return resolved == peerID || resolved.toShort() == peerID.toShort()
+    }
+
+    func resolveGroupMemberNickname(_ nickname: String, in _: PeerID) -> String? {
+        getPeerIDForNickname(nickname) != nil ? nickname : nil
+    }
+
+    func resolvePeerFingerprint(for peerID: PeerID) -> String? {
+        guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup else { return nil }
+        return peerID.noiseKey?.sha256Fingerprint()
+    }
+
+    func resolvePeerForBlockCommand(nickname _: String, includeBlocked _: Bool) -> (peerID: PeerID, fingerprint: String)? {
+        nil
+    }
+
+    func blockedPeerNicknames() -> [String] { [] }
+
+    func blockUser(_: PeerID, nickname _: String) -> String? { nil }
+
+    func unblockUser(_: PeerID, fingerprint _: String) -> Bool { false }
+}
+
 /// Processes chat commands in a focused, efficient way
 @MainActor
 final class CommandProcessor {
@@ -92,6 +175,21 @@ final class CommandProcessor {
     private var meshDiagnostics: MeshDiagnosing? { meshService as? MeshDiagnosing }
     private var meshArchive: MeshPublicArchiving? { meshService as? MeshPublicArchiving }
     private let identityManager: SecureIdentityStateManagerProtocol
+    /// Remembers peers blocked via `/block` in this session so `/unblock` still
+    /// resolves offline contacts whose favorite/route entries were removed on block.
+    private var recentlyBlockedPeersByNickname: [String: (peerID: PeerID, fingerprint: String)] = [:]
+    var cashuSpendableBalance: (String) -> Int = { unit in
+        CashuWalletStore.shared.spendableBalance(unit: unit)
+    }
+    var prepareCashuSendToken: (Int, String, String?, Bool, Int?) async throws -> String = { amount, unit, memo, allowOnlineSplit, maxEncodedUTF8Bytes in
+        try await CashuWalletStore.shared.prepareSendToken(
+            amount: amount,
+            unit: unit,
+            memo: memo,
+            allowOnlineSplit: allowOnlineSplit,
+            maxEncodedUTF8Bytes: maxEncodedUTF8Bytes
+        )
+    }
 
     init(contextProvider: CommandContextProvider? = nil, meshService: Transport? = nil, identityManager: SecureIdentityStateManagerProtocol) {
         self.contextProvider = contextProvider
@@ -250,56 +348,104 @@ final class CommandProcessor {
         guard !targetName.isEmpty else {
             return .error(message: String(format: String(localized: "command.action.usage", defaultValue: "usage: /%@ <nickname>", comment: "Usage hint for a command that takes a nickname; placeholder is the command name"), locale: .current, command))
         }
-        
+
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
-        
-        guard let targetPeerID = contextProvider?.getPeerIDForNickname(nickname),
-              let myNickname = contextProvider?.nickname else {
+        guard let myNickname = contextProvider?.nickname else {
             return .error(message: String(format: String(localized: "command.action.not_found", defaultValue: "cannot %1$@ %2$@: not found", comment: "Error when an action command can't resolve its target; placeholders are the command and the nickname"), locale: .current, command, nickname))
         }
-        
-        let emoteContent = "* \(emoji) \(myNickname) \(action) \(nickname)\(suffix) *"
-        
-        if contextProvider?.selectedPrivateChatPeer != nil {
-            // In private chat
-            if let peerNickname = meshService?.peerNickname(peerID: targetPeerID) {
-                let personalMessage = "* \(emoji) \(myNickname) \(action) you\(suffix) *"
-                meshService?.sendPrivateMessage(personalMessage, to: targetPeerID,
-                                               recipientNickname: peerNickname,
-                                               messageID: UUID().uuidString)
-                // Also add a local system message so the sender sees a natural-language confirmation
-                let pastAction: String = {
-                    switch action {
-                    case "hugs": return "hugged"
-                    case "slaps": return "slapped"
-                    default: return action.hasSuffix("e") ? action + "d" : action + "ed"
-                    }
-                }()
-                let localText = "\(emoji) you \(pastAction) \(nickname)\(suffix)"
-                contextProvider?.addLocalPrivateSystemMessage(localText, to: targetPeerID)
+
+        if let selectedPeer = contextProvider?.selectedPrivateChatPeer {
+            if selectedPeer.isGroup {
+                let resolvedMemberName = contextProvider?.resolveGroupMemberNickname(nickname, in: selectedPeer)
+                    ?? (contextProvider?.getPeerIDForNickname(nickname) != nil ? nickname : nil)
+                guard let groupTarget = resolvedMemberName else {
+                    return .error(message: String(format: String(localized: "command.action.not_found", defaultValue: "cannot %1$@ %2$@: not found", comment: "Error when an action command can't resolve its target; placeholders are the command and the nickname"), locale: .current, command, nickname))
+                }
+                let groupEmote = "* \(emoji) \(myNickname) \(action) \(groupTarget)\(suffix) *"
+                contextProvider?.sendPrivateEmote(
+                    wireContent: groupEmote,
+                    localEcho: "",
+                    to: selectedPeer,
+                    fallbackMeshService: meshService,
+                    fallbackNickname: groupTarget
+                )
+                return .handled
             }
-        } else {
-            // In public chat: send to active public channel (mesh or geohash)
-            contextProvider?.sendPublicRaw(emoteContent)
-            let publicEcho = "\(emoji) \(myNickname) \(action) \(nickname)\(suffix)"
-            contextProvider?.addPublicSystemMessage(publicEcho)
+
+            let matchesSelectedPeer = contextProvider?.privateChatMatchesNickname(nickname, for: selectedPeer) == true
+            let resolvedOtherPeer = contextProvider?.getPeerIDForNickname(nickname)
+            guard matchesSelectedPeer || resolvedOtherPeer != nil else {
+                return .error(message: String(format: String(localized: "command.action.not_found", defaultValue: "cannot %1$@ %2$@: not found", comment: "Error when an action command can't resolve its target; placeholders are the command and the nickname"), locale: .current, command, nickname))
+            }
+
+            let isAddressingSelectedPeer = matchesSelectedPeer || {
+                guard let resolvedOtherPeer else { return false }
+                return resolvedOtherPeer == selectedPeer || (!selectedPeer.isGeoDM && !resolvedOtherPeer.isGeoDM && resolvedOtherPeer.toShort() == selectedPeer.toShort())
+            }()
+
+            let wireMessage = isAddressingSelectedPeer
+                ? "* \(emoji) \(myNickname) \(action) you\(suffix) *"
+                : "* \(emoji) \(myNickname) \(action) \(nickname)\(suffix) *"
+            let pastAction: String = {
+                switch action {
+                case "hugs": return "hugged"
+                case "slaps": return "slapped"
+                default: return action.hasSuffix("e") ? action + "d" : action + "ed"
+                }
+            }()
+            let localText = "\(emoji) you \(pastAction) \(nickname)\(suffix)"
+            contextProvider?.sendPrivateEmote(
+                wireContent: wireMessage,
+                localEcho: localText,
+                to: selectedPeer,
+                fallbackMeshService: meshService,
+                fallbackNickname: nickname
+            )
+            return .handled
         }
-        
+
+        guard contextProvider?.getPeerIDForNickname(nickname) != nil else {
+            return .error(message: String(format: String(localized: "command.action.not_found", defaultValue: "cannot %1$@ %2$@: not found", comment: "Error when an action command can't resolve its target; placeholders are the command and the nickname"), locale: .current, command, nickname))
+        }
+
+        let emoteContent = "* \(emoji) \(myNickname) \(action) \(nickname)\(suffix) *"
+        // In public chat: send to active public channel (mesh or geohash)
+        contextProvider?.sendPublicRaw(emoteContent)
+        let publicEcho = "\(emoji) \(myNickname) \(action) \(nickname)\(suffix)"
+        contextProvider?.addPublicSystemMessage(publicEcho)
+
         return .handled
     }
-    
+
+    private func resolveBlockTarget(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
+        if let resolved = contextProvider?.resolvePeerForBlockCommand(nickname: nickname, includeBlocked: includeBlocked) {
+            return resolved
+        }
+        if let peerID = contextProvider?.getPeerIDForNickname(nickname),
+           !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
+           let fingerprint = contextProvider?.resolvePeerFingerprint(for: peerID)
+            ?? meshService?.getFingerprint(for: peerID)
+            ?? peerID.noiseKey?.sha256Fingerprint() {
+            return (peerID, fingerprint)
+        }
+        if includeBlocked, let remembered = recentlyBlockedPeersByNickname[nickname.normalizedNickname.lowercased()] {
+            return remembered
+        }
+        return nil
+    }
+
     private func handleBlock(_ args: String) -> CommandResult {
         let targetName = args.trimmed
-        
+
         if targetName.isEmpty {
-            // List blocked users (mesh) and geohash (Nostr) blocks
+            // List blocked users (mesh/Noise contacts) and geohash (Nostr) blocks
             let meshBlocked = contextProvider?.blockedUsers ?? []
-            var blockedNicknames: [String] = []
+            var blockedNicknames = Set<String>(contextProvider?.blockedPeerNicknames() ?? [])
             if let peers = meshService?.getPeerNicknames() {
                 for (peerID, nickname) in peers {
-                    if let fingerprint = meshService?.getFingerprint(for: peerID),
-                       meshBlocked.contains(fingerprint) {
-                        blockedNicknames.append(nickname)
+                    if let fingerprint = meshService?.getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint(),
+                       meshBlocked.contains(fingerprint) || identityManager.isBlocked(fingerprint: fingerprint) {
+                        blockedNicknames.insert(nickname)
                     }
                 }
             }
@@ -324,46 +470,43 @@ final class CommandProcessor {
             let geoList = geoNames.isEmpty ? "none" : geoNames.sorted().joined(separator: ", ")
             return .success(message: String(format: String(localized: "command.block.list", defaultValue: "blocked peers: %1$@ | geohash blocks: %2$@", comment: "Reply to /block with no argument; placeholders are the mesh and geohash block lists"), locale: .current, meshList, geoList))
         }
-        
+
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
-        
-        if let peerID = contextProvider?.getPeerIDForNickname(nickname),
-           let fingerprint = meshService?.getFingerprint(for: peerID) {
+
+        if let (peerID, fingerprint) = resolveBlockTarget(nickname: nickname, includeBlocked: true) {
             if identityManager.isBlocked(fingerprint: fingerprint) {
                 return .success(message: String(format: String(localized: "command.block.already", defaultValue: "%@ is already blocked", comment: "Reply when /block targets an already-blocked nickname"), locale: .current, nickname))
             }
-            // Block the user (mesh/noise identity)
-            if var identity = identityManager.getSocialIdentity(for: fingerprint) {
-                identity.isBlocked = true
-                identity.isFavorite = false
-                identityManager.updateSocialIdentity(identity)
-            } else {
-                let blockedIdentity = SocialIdentity(
-                    fingerprint: fingerprint,
-                    localPetname: nil,
-                    claimedNickname: nickname,
-                    trustLevel: .unknown,
-                    isFavorite: false,
-                    isBlocked: true,
-                    notes: nil
-                )
-                identityManager.updateSocialIdentity(blockedIdentity)
-            }
-            // Remove from favorites and persist the linked Nostr block under
-            // the peer's fingerprint so unblocking a one-sided favorite (whose
-            // favorites entry is deleted) still clears both blocklists.
-            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
-            where noiseKey.sha256Fingerprint() == fingerprint {
-                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
-                    identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+            recentlyBlockedPeersByNickname[nickname.normalizedNickname.lowercased()] = (peerID, fingerprint)
+            if contextProvider?.blockUser(peerID, nickname: nickname) == nil {
+                // Fallback for lightweight test contexts without UnifiedPeerService.
+                if var identity = identityManager.getSocialIdentity(for: fingerprint) {
+                    identity.isBlocked = true
+                    identity.isFavorite = false
+                    identityManager.updateSocialIdentity(identity)
+                } else {
+                    let blockedIdentity = SocialIdentity(
+                        fingerprint: fingerprint,
+                        localPetname: nil,
+                        claimedNickname: nickname,
+                        trustLevel: .unknown,
+                        isFavorite: false,
+                        isBlocked: true,
+                        notes: nil
+                    )
+                    identityManager.updateSocialIdentity(blockedIdentity)
                 }
-                if rel.isFavorite {
-                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+                where noiseKey.sha256Fingerprint() == fingerprint {
+                    if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                        identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+                    }
+                    if rel.isFavorite {
+                        FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                    }
                 }
+                meshArchive?.purgeArchivedPublicMessages(from: peerID)
             }
-            // Scrub their carried public messages now, while the peerID is
-            // resolvable, so they can't resurface as archived echoes.
-            meshArchive?.purgeArchivedPublicMessages(from: peerID)
             return .success(message: String(format: String(localized: "command.block.done", defaultValue: "blocked %@. you will no longer see their messages", comment: "Confirmation after blocking a mesh peer"), locale: .current, nickname))
         }
         // Mesh lookup failed; try geohash (Nostr) participant by display name
@@ -375,28 +518,30 @@ final class CommandProcessor {
             contextProvider?.geohashBlockListDidChange()
             return .success(message: String(format: String(localized: "command.block.done_geo", defaultValue: "blocked %@ in geohash chats", comment: "Confirmation after blocking a geohash participant"), locale: .current, nickname))
         }
-        
+
         return .error(message: String(format: String(localized: "command.block.failed", defaultValue: "cannot block %@: not found or unable to verify identity", comment: "Error when /block can't resolve or verify the target"), locale: .current, nickname))
     }
-    
+
     private func handleUnblock(_ args: String) -> CommandResult {
         let targetName = args.trimmed
         guard !targetName.isEmpty else {
             return .error(message: String(localized: "command.unblock.usage", defaultValue: "usage: /unblock <nickname>", comment: "Usage hint for /unblock"))
         }
-        
+
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
-        
-        if let peerID = contextProvider?.getPeerIDForNickname(nickname),
-           let fingerprint = meshService?.getFingerprint(for: peerID) {
+
+        if let (peerID, fingerprint) = resolveBlockTarget(nickname: nickname, includeBlocked: true) {
             if !identityManager.isBlocked(fingerprint: fingerprint) {
                 return .success(message: String(format: String(localized: "command.unblock.not_blocked", defaultValue: "%@ is not blocked", comment: "Reply when /unblock targets a nickname that isn't blocked"), locale: .current, nickname))
             }
-            identityManager.setBlocked(fingerprint, isBlocked: false)
-            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
-            where noiseKey.sha256Fingerprint() == fingerprint {
-                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
-                    identityManager.setNostrBlocked(nostrHex, isBlocked: false)
+            recentlyBlockedPeersByNickname.removeValue(forKey: nickname.normalizedNickname.lowercased())
+            if contextProvider?.unblockUser(peerID, fingerprint: fingerprint) != true {
+                identityManager.setBlocked(fingerprint, isBlocked: false)
+                for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+                where noiseKey.sha256Fingerprint() == fingerprint {
+                    if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                        identityManager.setNostrBlocked(nostrHex, isBlocked: false)
+                    }
                 }
             }
             return .success(message: String(format: String(localized: "command.unblock.done", defaultValue: "unblocked %@", comment: "Confirmation after unblocking a mesh peer"), locale: .current, nickname))
@@ -531,36 +676,44 @@ final class CommandProcessor {
         if let amount = Int(parts[0]), amount > 0 {
             let memo = parts.count > 1 ? parts.dropFirst().joined(separator: " ") : nil
             let targetPeerID = contextProvider?.selectedPrivateChatPeer
+            // Snapshot the origin channel and teleport flag synchronously BEFORE
+            // awaiting the pocket wallet (which may perform an online mint split
+            // over Tor), so switching chats mid-flight never misroutes the bearer token.
+            let originChannel = contextProvider?.activeChannel ?? .mesh
+            let originTeleported = contextProvider?.isTeleported ?? false
             if targetPeerID == nil && !confirmedPublic {
                 return .error(message: String(localized: "command.pay.public_confirm", defaultValue: "this is a public channel — anyone reading it can redeem the token. send anyway: /pay <token> public", comment: "Confirmation gate before sending a cashu token to a public channel"))
             }
-            let wallet = CashuWalletStore.shared
-            let available = wallet.spendableBalance(unit: "sat")
+            let available = cashuSpendableBalance("sat")
             guard available >= amount else {
                 return .error(message: CashuWalletError.insufficientBalance(available: available, requested: amount).localizedDescription)
             }
             let maxWireBytes: Int? = (targetPeerID != nil && targetPeerID?.isGroup != true)
                 ? PrivateMessagePacket.maxContentUTF8Bytes
                 : nil
-            Task { @MainActor in
+            let currentProvider = contextProvider
+            let prepareToken = prepareCashuSendToken
+            Task { @MainActor [weak currentProvider] in
                 do {
-                    let encodedToken = try await wallet.prepareSendToken(
-                        amount: amount,
-                        unit: "sat",
-                        memo: memo,
-                        allowOnlineSplit: true,
-                        maxEncodedUTF8Bytes: maxWireBytes
+                    let encodedToken = try await prepareToken(
+                        amount,
+                        "sat",
+                        memo,
+                        true,
+                        maxWireBytes
                     )
+                    guard let provider = currentProvider else { return }
                     if let targetPeerID {
-                        contextProvider?.sendPrivateMessage(encodedToken, to: targetPeerID)
+                        provider.sendPrivateMessage(encodedToken, to: targetPeerID)
                     } else {
-                        contextProvider?.sendPublicMessage(encodedToken)
+                        provider.sendPublicMessage(encodedToken, to: originChannel, teleported: originTeleported)
                     }
                 } catch {
+                    guard let provider = currentProvider else { return }
                     if let targetPeerID {
-                        contextProvider?.addLocalPrivateSystemMessage(error.localizedDescription, to: targetPeerID)
+                        provider.addLocalPrivateSystemMessage(error.localizedDescription, to: targetPeerID)
                     } else {
-                        contextProvider?.addPublicSystemMessage(error.localizedDescription)
+                        provider.addPublicSystemMessage(error.localizedDescription, to: originChannel)
                     }
                 }
             }
@@ -594,5 +747,328 @@ final class CommandProcessor {
 
         contextProvider?.sendPublicMessage(token)
         return .success(message: String(format: String(localized: "command.pay.sent_public", defaultValue: "sent %@ to the public channel — anyone here can redeem it", comment: "Confirmation after sending a cashu token to a public channel; placeholder is the amount summary"), locale: .current, summary))
+    }
+}
+
+@MainActor
+extension ChatViewModel {
+    func sendPublicMessage(_ content: String, to channel: ChannelID, teleported: Bool) {
+        guard !isPanicResetting, let trimmed = content.trimmedOrNilIfEmpty else { return }
+        let mentions = parseMentions(from: content)
+        switch channel {
+        case .mesh:
+            let timestamp = Date()
+            let messageID: String
+            if MessageInteractionCodec.parseReaction(from: trimmed) == nil {
+                messageID = MeshMessageIdentity.stableID(
+                    senderIDHex: myPeerID.toShort().id,
+                    timestampMs: MeshMessageIdentity.millisecondTimestamp(timestamp),
+                    content: trimmed
+                )
+            } else {
+                messageID = UUID().uuidString
+            }
+            let message = BitchatMessage(
+                id: messageID,
+                sender: nickname,
+                content: trimmed,
+                timestamp: timestamp,
+                isRelay: false,
+                senderPeerID: myPeerID,
+                mentions: mentions.isEmpty ? nil : mentions
+            )
+            appendPublicMessage(message, to: .mesh)
+            let contentKey = normalizedContentKey(message.content)
+            recordContentKey(contentKey, timestamp: message.timestamp)
+            sendMeshMessage(content, mentions: mentions, messageID: message.id, timestamp: message.timestamp)
+            bridgeOutgoingPublicMessage(trimmed, senderPeerID: myPeerID, timestamp: message.timestamp)
+
+        case .location(let geoChannel):
+            do {
+                let identity = try deriveNostrIdentity(forGeohash: geoChannel.geohash)
+                let event = try NostrProtocol.createEphemeralGeohashEvent(
+                    content: trimmed,
+                    geohash: geoChannel.geohash,
+                    senderIdentity: identity,
+                    nickname: nickname,
+                    teleported: teleported
+                )
+                let displaySender = nickname + "#" + String(identity.publicKeyHex.suffix(4))
+                let senderPeerID = PeerID(nostr: identity.publicKeyHex)
+                let message = BitchatMessage(
+                    id: event.id,
+                    sender: displaySender,
+                    content: trimmed,
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(event.created_at)),
+                    isRelay: false,
+                    senderPeerID: senderPeerID,
+                    mentions: mentions.isEmpty ? nil : mentions
+                )
+                appendPublicMessage(message, to: ConversationID(channelID: .location(geoChannel)))
+                let contentKey = normalizedContentKey(message.content)
+                recordContentKey(contentKey, timestamp: message.timestamp)
+                sendGeohash(context: (
+                    channel: geoChannel,
+                    event: event,
+                    identity: identity,
+                    teleported: teleported
+                ))
+            } catch {
+                SecureLogger.error("❌ Failed to prepare geohash message: \(error)", category: .session)
+                addPublicSystemMessage(
+                    String(localized: "system.location.send_failed", comment: "System message when a location channel send fails"),
+                    to: .location(geoChannel)
+                )
+            }
+        }
+    }
+
+    func addPublicSystemMessage(_ content: String, to channel: ChannelID) {
+        guard !isPanicResetting else { return }
+        let conversationID = ConversationID(channelID: channel)
+        publicConversationCoordinator.addSystemMessage(content, to: conversationID)
+        let contentKey = normalizedContentKey(content)
+        recordContentKey(contentKey, timestamp: Date())
+    }
+
+    func sendPrivateEmote(
+        wireContent: String,
+        localEcho: String,
+        to peerID: PeerID,
+        fallbackMeshService _: Transport?,
+        fallbackNickname _: String
+    ) {
+        if peerID.isGroup {
+            groupCoordinator.sendGroupMessage(wireContent, to: peerID)
+            return
+        }
+        privateConversationCoordinator.sendPrivateEmote(wireContent, localEcho: localEcho, to: peerID)
+    }
+
+    func privateChatMatchesNickname(_ nickname: String, for peerID: PeerID) -> Bool {
+        let query = nickname.normalizedNickname
+        guard !query.isEmpty else { return false }
+        let queryLower = query.lowercased()
+        let hasExplicitSuffix = queryLower.contains("#")
+
+        if let resolved = getPeerIDForNickname(nickname) {
+            if resolved == peerID {
+                return true
+            }
+            if !peerID.isGeoDM, !resolved.isGeoDM, resolved.toShort() == peerID.toShort() {
+                return true
+            }
+        }
+
+        var candidates: [String] = []
+        let resolvedName = nicknameForPeer(peerID)
+        if !resolvedName.isEmpty {
+            candidates.append(resolvedName)
+        }
+        if let peer = unifiedPeerService.getPeer(by: peerID) {
+            candidates.append(peer.nickname)
+            candidates.append(peer.displayName)
+        }
+        if let noiseKey = peerID.noiseKey ?? noisePublicKey(for: peerID),
+           let favNick = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNickname,
+           !favNick.isEmpty {
+            candidates.append(favNick)
+        }
+        if let mappedHex = nostrKeyMapping[peerID] {
+            candidates.append(displayNameForNostrPubkey(mappedHex))
+        }
+        for message in privateMessages(for: peerID) where message.senderPeerID != myPeerID && message.sender != "system" {
+            candidates.append(message.sender)
+        }
+
+        for raw in candidates where !raw.isEmpty {
+            let normalized = raw.normalizedNickname.lowercased()
+            if normalized == queryLower {
+                return true
+            }
+            if !hasExplicitSuffix {
+                let base = normalized.split(separator: "#", maxSplits: 1).first.map(String.init) ?? normalized
+                if base == queryLower {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func resolveGroupMemberNickname(_ nickname: String, in groupPeerID: PeerID) -> String? {
+        guard let group = groupStore.group(for: groupPeerID) else { return nil }
+        let entries: [(id: String, nickname: String, displayName: String)] = group.members.map { member in
+            let petname = identityManager.getSocialIdentity(for: member.fingerprint)?.localPetname
+            let display = (petname?.isEmpty == false) ? petname! : member.nickname
+            return (id: member.fingerprint, nickname: member.nickname, displayName: display)
+        }
+        guard let matchedFP = NicknameLookup.uniquePeerIDString(for: nickname, peers: entries),
+              let matched = group.members.first(where: { $0.fingerprint == matchedFP }) else {
+            return nil
+        }
+        return matched.nickname
+    }
+
+    func resolvePeerFingerprint(for peerID: PeerID) -> String? {
+        guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup else { return nil }
+        return unifiedPeerService.getFingerprint(for: peerID)
+            ?? getFingerprint(for: peerID)
+            ?? peerID.noiseKey?.sha256Fingerprint()
+    }
+
+    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
+        if let peerID = getPeerIDForNickname(nickname),
+           !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
+           let fingerprint = resolvePeerFingerprint(for: peerID) {
+            return (peerID, fingerprint)
+        }
+
+        // Include offline one-sided favorites, Nostr route contacts, and Noise-keyed
+        // direct conversations (even after block removed them from unifiedPeerService.peers).
+        var candidatesByFingerprint: [String: (peerID: PeerID, nickname: String, displayName: String)] = [:]
+
+        func recordCandidate(peerID: PeerID, fingerprint: String, rawNickname: String) {
+            guard !fingerprint.isEmpty,
+                  includeBlocked || !identityManager.isBlocked(fingerprint: fingerprint) else {
+                return
+            }
+            let social = identityManager.getSocialIdentity(for: fingerprint)
+            let petname = social?.localPetname?.trimmedOrNilIfEmpty
+            let claimed = social?.claimedNickname.trimmedOrNilIfEmpty
+            let effectiveNick = rawNickname.trimmedOrNilIfEmpty
+                ?? (claimed != "Unknown" ? claimed : nil)
+                ?? ""
+            guard !effectiveNick.isEmpty || petname != nil else { return }
+            let display = petname ?? effectiveNick
+            let nick = effectiveNick.isEmpty ? display : effectiveNick
+            if let existing = candidatesByFingerprint[fingerprint] {
+                // Prefer a connected/short mesh ID when available, otherwise keep 64-hex stable ID.
+                if meshService.isPeerConnected(peerID) && !meshService.isPeerConnected(existing.peerID) {
+                    candidatesByFingerprint[fingerprint] = (peerID, nick, display)
+                }
+            } else {
+                candidatesByFingerprint[fingerprint] = (peerID, nick, display)
+            }
+        }
+
+        for peer in unifiedPeerService.peers {
+            if let fp = resolvePeerFingerprint(for: peer.peerID) {
+                recordCandidate(peerID: peer.peerID, fingerprint: fp, rawNickname: peer.nickname)
+            }
+        }
+        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            recordCandidate(
+                peerID: PeerID(hexData: noiseKey),
+                fingerprint: noiseKey.sha256Fingerprint(),
+                rawNickname: rel.peerNickname
+            )
+        }
+        for (noiseKey, route) in nostrPeerRouteStore.routes
+        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            recordCandidate(
+                peerID: PeerID(hexData: noiseKey),
+                fingerprint: noiseKey.sha256Fingerprint(),
+                rawNickname: route.peerNickname
+            )
+        }
+        for (convID, conversation) in conversations.conversationsByID {
+            guard case .direct(let handle) = convID else { continue }
+            let peerID = handle.routingPeerID
+            guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
+                  let fp = resolvePeerFingerprint(for: peerID) else { continue }
+            let senderNick = conversation.messages.last(where: {
+                $0.senderPeerID != myPeerID && $0.sender != "system"
+            })?.sender ?? nicknameForPeer(peerID)
+            recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: senderNick)
+        }
+
+        let lookupRows: [(id: String, nickname: String, displayName: String)] = candidatesByFingerprint.map { _, entry in
+            (id: entry.peerID.id, nickname: entry.nickname, displayName: entry.displayName)
+        }
+        guard let matchedID = NicknameLookup.uniquePeerIDString(for: nickname, peers: lookupRows),
+              let match = candidatesByFingerprint.first(where: { $0.value.peerID.id == matchedID }) else {
+            return nil
+        }
+        return (match.value.peerID, match.key)
+    }
+
+    func blockedPeerNicknames() -> [String] {
+        var names = Set<String>()
+        for peer in unifiedPeerService.peers {
+            if let fp = resolvePeerFingerprint(for: peer.peerID), identityManager.isBlocked(fingerprint: fp) {
+                names.insert(peer.displayName)
+            }
+        }
+        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let fp = noiseKey.sha256Fingerprint()
+            if identityManager.isBlocked(fingerprint: fp), !rel.peerNickname.isEmpty {
+                names.insert(rel.peerNickname)
+            }
+        }
+        for (noiseKey, route) in nostrPeerRouteStore.routes
+        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let fp = noiseKey.sha256Fingerprint()
+            if identityManager.isBlocked(fingerprint: fp), !route.peerNickname.isEmpty {
+                names.insert(route.peerNickname)
+            }
+        }
+        return Array(names)
+    }
+
+    @discardableResult
+    func blockUser(_ peerID: PeerID, nickname: String) -> String? {
+        guard let fingerprint = resolvePeerFingerprint(for: peerID) else { return nil }
+        if var identity = identityManager.getSocialIdentity(for: fingerprint) {
+            if identity.claimedNickname == "Unknown" && !nickname.isEmpty {
+                identity.claimedNickname = nickname
+            }
+            identity.isBlocked = true
+            identity.isFavorite = false
+            identityManager.updateSocialIdentity(identity)
+        } else {
+            let blockedIdentity = SocialIdentity(
+                fingerprint: fingerprint,
+                localPetname: nil,
+                claimedNickname: nickname,
+                trustLevel: .unknown,
+                isFavorite: false,
+                isBlocked: true,
+                notes: nil
+            )
+            identityManager.updateSocialIdentity(blockedIdentity)
+        }
+        _ = unifiedPeerService.setBlocked(peerID, blocked: true)
+        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+        where noiseKey.sha256Fingerprint() == fingerprint {
+            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+            }
+            if rel.isFavorite {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+        }
+        (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
+        nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+        syncDirectNostrRoutes()
+        unifiedPeerService.refreshPeers()
+        return fingerprint
+    }
+
+    @discardableResult
+    func unblockUser(_ peerID: PeerID, fingerprint: String) -> Bool {
+        _ = unifiedPeerService.setBlocked(peerID, blocked: false)
+        identityManager.setBlocked(fingerprint, isBlocked: false)
+        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+        where noiseKey.sha256Fingerprint() == fingerprint {
+            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                identityManager.setNostrBlocked(nostrHex, isBlocked: false)
+            }
+        }
+        syncDirectNostrRoutes()
+        unifiedPeerService.refreshPeers()
+        return true
     }
 }

@@ -10,6 +10,7 @@ on:
       - "plans/**"
       - "LICENSE"
   pull_request: {}
+  merge_group: {}
 
 permissions:
   contents: read

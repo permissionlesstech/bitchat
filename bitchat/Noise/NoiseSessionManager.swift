@@ -45,7 +45,7 @@ enum NoiseSessionRestoreReason: Equatable, Sendable {
     case pendingConvergence
 }
 
-final class NoiseSessionManager {
+final class NoiseSessionManager: @unchecked Sendable {
     private struct QuarantinedTransport {
         let session: NoiseSession
         let generation: UUID
@@ -153,7 +153,7 @@ final class NoiseSessionManager {
     var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
     var onSessionRestored: ((PeerID, UUID, NoiseSessionRestoreReason) -> Void)?
     var onSessionFailed: ((PeerID, Error) -> Void)?
-    var onHandshakeRecoveryRequired: ((NoiseHandshakeRecoveryRequest) -> Void)?
+    var onHandshakeRecoveryRequired: (@Sendable (NoiseHandshakeRecoveryRequest) -> Void)?
 
     init(
         localStaticKey: Curve25519.KeyAgreement.PrivateKey,
@@ -403,7 +403,7 @@ final class NoiseSessionManager {
                     slot.cancelOrdinaryInitiatorTimeout()
                 }
                 session.reset()
-                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: error.localizedDescription))
+                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: String(describing: error)))
                 throw error
             }
         }
@@ -451,7 +451,7 @@ final class NoiseSessionManager {
                 SecureLogger.error(
                     .handshakeFailed(
                         peerID: peerID.id,
-                        error: error.localizedDescription
+                        error: String(describing: error)
                     )
                 )
                 throw error
@@ -484,7 +484,7 @@ final class NoiseSessionManager {
                 SecureLogger.error(
                     .handshakeFailed(
                         peerID: peerID.id,
-                        error: error.localizedDescription
+                        error: String(describing: error)
                     )
                 )
                 throw error
@@ -581,11 +581,6 @@ final class NoiseSessionManager {
             let isFreshInitiation =
                 message.count == NoiseSecurityConstants.xxInitialMessageSize
                 || existingAtIngress == nil
-                || (
-                    existingAtIngress?.isEstablished() == true
-                    && message.count
-                        > NoiseSecurityConstants.xxInitialMessageSize
-                )
 
             if isFreshInitiation {
                 if let cooldownUntil = slots[peerID]?.quarantineRollbackCooldownUntil {
@@ -863,7 +858,9 @@ final class NoiseSessionManager {
                     )
                 }
 
-                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: error.localizedDescription))
+                // Not `localizedDescription`: its first call loads Foundation's
+                // strings, which held this barrier and the BLE engine for seconds on CI.
+                SecureLogger.error(.handshakeFailed(peerID: peerID.id, error: String(describing: error)))
                 if shouldSuppressImmediateHandlerRestart, !isIdentityMismatch {
                     throw NoiseManagedHandshakeFailure(underlying: error)
                 }

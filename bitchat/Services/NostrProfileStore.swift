@@ -40,6 +40,7 @@ struct NostrProfileStoreDependencies {
         Empty().eraseToAnyPublisher()
     }
 
+    @MainActor
     static let live = NostrProfileStoreDependencies(
         subscribe: { filter, id, handler, onEOSE in
             NostrRelayManager.shared.subscribe(
@@ -106,15 +107,15 @@ final class NostrProfileStore {
     private(set) var profiles: [String: CachedProfile] = [:]
 
     @ObservationIgnored private let keychain: KeychainManagerProtocol
-    @ObservationIgnored private let dependencies: NostrProfileStoreDependencies
+    @ObservationIgnored private nonisolated(unsafe) let dependencies: NostrProfileStoreDependencies
     @ObservationIgnored private var fetchOrder: [String] = []
     @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
     @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
     @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
-    @ObservationIgnored private var connectivityCancellable: AnyCancellable?
+    @ObservationIgnored private nonisolated(unsafe) var connectivityCancellable: AnyCancellable?
     @ObservationIgnored private var loadUnavailable = false
     #if os(iOS)
-    @ObservationIgnored private var unlockObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
 
     init(

@@ -212,7 +212,7 @@ struct ChatComposerCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func completeNickname_appliesSuggestionResetsStateAndReturnsCursor() {
+    func completeNickname_appliesSuggestionResetsStateAndReturnsCursor() throws {
         let context = MockChatComposerContext()
         let coordinator = ChatComposerCoordinator(context: context)
 
@@ -222,12 +222,14 @@ struct ChatComposerCoordinatorContextTests {
         #expect(context.appliedSuggestions.isEmpty)
 
         // With a range the suggestion is applied and state cleared.
-        context.autocompleteRange = NSRange(location: 6, length: 3)
+        text = "👋 hi @al and bob"
+        let mentionRange = try #require(text.range(of: "@al"))
+        context.autocompleteRange = NSRange(mentionRange, in: text)
         context.autocompleteSuggestions = ["@alice"]
         context.showAutocomplete = true
         let cursor = coordinator.completeNickname("@alice", in: &text)
-        #expect(text == "hello @alice")
-        #expect(cursor == 6 + "@alice".count + 1)
+        #expect(text == "👋 hi @alice and bob")
+        #expect(cursor == "👋 hi @alice".count)
         #expect(!context.showAutocomplete)
         #expect(context.autocompleteSuggestions.isEmpty)
         #expect(context.autocompleteRange == nil)
@@ -244,6 +246,18 @@ struct ChatComposerCoordinatorContextTests {
             from: "hi @alice and @me and @me#0011 but not @stranger"
         )
         #expect(Set(mentions) == ["alice", "me", "me#0011"])
+    }
+
+    @Test @MainActor
+    func parseMentions_matchesUnicodeEquivalentNicknames() {
+        let context = MockChatComposerContext()
+        let coordinator = ChatComposerCoordinator(context: context)
+        let precomposed = "caf\u{00E9}"
+        let decomposed = "cafe\u{0301}"
+        context.meshNicknamesByPeerID = [PeerID(str: "1111111111111111"): precomposed]
+
+        let mentions = coordinator.parseMentions(from: "hi @\(decomposed)")
+        #expect(mentions == [precomposed])
     }
 
     @Test @MainActor

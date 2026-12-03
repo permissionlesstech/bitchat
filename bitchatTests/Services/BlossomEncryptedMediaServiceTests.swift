@@ -12,7 +12,7 @@ import Foundation
 import Testing
 @testable import bitchat
 
-@Suite("Blossom Encrypted Media Service Tests")
+@Suite("Blossom Encrypted Media Service Tests", .serialized)
 @MainActor
 struct BlossomEncryptedMediaServiceTests {
 
@@ -71,7 +71,7 @@ struct BlossomEncryptedMediaServiceTests {
                         return (cipher, 200)
                     }
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
 
@@ -88,14 +88,16 @@ struct BlossomEncryptedMediaServiceTests {
         #expect(descriptor.u.hasPrefix("https://cdn.example.com/"))
 
         // First download hits network, verifies hashes, decrypts, and caches locally.
-        let localURL = try await service.downloadAndDecryptBlob(descriptor)
-        #expect(try Data(contentsOf: localURL) == plaintext)
-        #expect(requestCount.withLock { $0 } == 2)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let localURL = try await service.downloadAndDecryptBlob(descriptor)
+            #expect(try Data(contentsOf: localURL) == plaintext)
+            #expect(requestCount.withLock { $0 } == 2)
 
-        // Second download hits disk cache without a network request.
-        let cachedURL = try await service.downloadAndDecryptBlob(descriptor)
-        #expect(cachedURL == localURL)
-        #expect(requestCount.withLock { $0 } == 2)
+            // Second download hits disk cache without a network request.
+            let cachedURL = try await service.downloadAndDecryptBlob(descriptor)
+            #expect(cachedURL == localURL)
+            #expect(requestCount.withLock { $0 } == 2)
+        }
     }
 
     @Test("uploadEncryptedBlob enforces size bounds, network/Tor gates, response validation, and panic cancellation")
@@ -108,7 +110,7 @@ struct BlossomEncryptedMediaServiceTests {
             awaitTorReady: { true },
             isNetworkActivationAllowed: { true },
             performRequest: { _, _ in (Data(), 200) },
-            now: Date.init
+            now: { Date() }
         )
 
         // Empty payload -> .payloadTooLarge
@@ -174,15 +176,19 @@ struct BlossomEncryptedMediaServiceTests {
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
                     return (Data(#"{"url":"https://cdn.example.com/x","sha256":"\#(hash)"}"#.utf8), 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         panicServiceRef = panicService
-        do {
-            _ = try await panicService.uploadEncryptedBlob(plaintext: Data("panic".utf8), mimeType: "audio/mp4", fileName: "p.m4a", senderIdentity: sender)
-            Issue.record("Expected CancellationError after resetForPanic during upload")
-        } catch is CancellationError {
-            // Expected
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            do {
+                _ = try await panicService.uploadEncryptedBlob(plaintext: Data("panic".utf8), mimeType: "audio/mp4", fileName: "p.m4a", senderIdentity: sender)
+                Issue.record("Expected CancellationError after resetForPanic during upload")
+            } catch is CancellationError {
+                // Expected
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
         }
     }
 
@@ -212,10 +218,12 @@ struct BlossomEncryptedMediaServiceTests {
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
                 performRequest: { _, _ in (sealedPNG.ciphertext, 200) },
-                now: Date.init
+                now: { Date() }
             )
         )
-        let pngURL = try await okService.downloadAndDecryptBlob(pngDesc)
+        let pngURL = try await SharedStateTestGate.shared.withSharedAccess {
+            try await okService.downloadAndDecryptBlob(pngDesc)
+        }
         #expect(try Data(contentsOf: pngURL) == png)
 
         // 2. Non-image bytes disguised as image/png -> .invalidImage.
@@ -239,7 +247,7 @@ struct BlossomEncryptedMediaServiceTests {
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
                 performRequest: { _, _ in (sealedBogus.ciphertext, 200) },
-                now: Date.init
+                now: { Date() }
             )
         )
         await #expect(throws: BlossomMediaError.invalidImage) {
@@ -271,7 +279,7 @@ struct BlossomEncryptedMediaServiceTests {
                     await MainActor.run { cancelServiceRef?.invalidateEncryptedMediaCache(for: audioDesc) }
                     return (sealedAudio.ciphertext, 200)
                 },
-                now: Date.init
+                now: { Date() }
             )
         )
         cancelServiceRef = cancelService
@@ -281,6 +289,120 @@ struct BlossomEncryptedMediaServiceTests {
         } catch is CancellationError {
             // Expected
         }
+    }
+
+    @Test("uploadEncryptedBlob uses octet-stream-capable defaults, fails over on HTTP 415, and respects explicit custom server overrides")
+    func encryptedUploadDefaultServerFailoverAndCustomServerIsolation() async throws {
+        let sender = try NostrIdentity.generate()
+        let plaintext = Data("voice-note-failover-\(UUID().uuidString)".utf8)
+
+        // 1. No custom server configured: never hits blossom.primal.net, fails over past HTTP 415.
+        let defaultSuite = "blossom-enc-defaults-\(UUID().uuidString)"
+        let defaultDefaults = UserDefaults(suiteName: defaultSuite)!
+        defer { defaultDefaults.removePersistentDomain(forName: defaultSuite) }
+
+        let attemptedURLs = Box<[String]>([])
+        let failoverService = BlossomMediaService(
+            defaults: defaultDefaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { request, _ in
+                    let urlString = request.url?.absoluteString ?? ""
+                    let attempt = attemptedURLs.withLock { list -> Int in
+                        list.append(urlString)
+                        return list.count
+                    }
+                    if attempt == 1 {
+                        return (Data("unsupported media type application/octet-stream".utf8), 415)
+                    }
+                    let body = try #require(request.httpBody)
+                    let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                    let host = request.url?.host ?? "blossom.example.com"
+                    let resp = #"{"url":"https://\#(host)/\#(hash).bin","sha256":"\#(hash)"}"#
+                    return (Data(resp.utf8), 201)
+                },
+                now: { Date() }
+            )
+        )
+
+        let descriptor = try await failoverService.uploadEncryptedBlob(
+            plaintext: plaintext,
+            mimeType: "audio/mp4",
+            fileName: "voice.m4a",
+            senderIdentity: sender
+        )
+        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+
+        let urls = attemptedURLs.withLock { $0 }
+        #expect(urls.count == 2)
+        #expect(urls.allSatisfy { !$0.contains("blossom.primal.net") })
+        #expect(urls[0] == "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[0])/upload")
+        #expect(urls[1] == "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1])/upload")
+        #expect(descriptor.u.hasPrefix(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1]))
+
+        // 2. Explicit custom server configured: never leaks to third-party defaults on HTTP 415.
+        let customSuite = "blossom-enc-custom-\(UUID().uuidString)"
+        let customDefaults = UserDefaults(suiteName: customSuite)!
+        defer { customDefaults.removePersistentDomain(forName: customSuite) }
+        customDefaults.set("https://selfhosted.example.com", forKey: BlossomMediaService.serverURLKey)
+
+        let customAttempts = Box<[String]>([])
+        let customService = BlossomMediaService(
+            defaults: customDefaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { request, _ in
+                    customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
+                    return (Data(), 415)
+                },
+                now: { Date() }
+            )
+        )
+        await #expect(throws: BlossomMediaError.uploadFailed(415)) {
+            _ = try await customService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice.m4a",
+                senderIdentity: sender
+            )
+        }
+        #expect(customAttempts.withLock { $0 } == ["https://selfhosted.example.com/upload"])
+
+        // 3. Panic wipe mid-failover aborts immediately without trying remaining fallback servers.
+        let panicAttempts = Box<Int>(0)
+        var panicServiceRef: BlossomMediaService?
+        let panicService = BlossomMediaService(
+            defaults: defaultDefaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    panicAttempts.withLock { $0 += 1 }
+                    await MainActor.run { panicServiceRef?.resetForPanic() }
+                    return (Data(), 503)
+                },
+                now: { Date() }
+            )
+        )
+        panicServiceRef = panicService
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            do {
+                _ = try await panicService.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "voice.m4a",
+                    senderIdentity: sender
+                )
+                Issue.record("Expected CancellationError after resetForPanic during failover")
+            } catch is CancellationError {
+                // Expected
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+        #expect(panicAttempts.withLock { $0 } == 1)
     }
 }
 

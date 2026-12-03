@@ -78,7 +78,7 @@ struct AppRuntimeDependencies {
         await CashuWalletStore.shared.syncPendingWithMints()
     }
     #if os(iOS)
-    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in
+    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping @MainActor @Sendable () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in
         await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
     }
     #endif
@@ -160,7 +160,6 @@ final class AppRuntime {
     private var didHandleInitialNostrConnection = false
 
     #if os(iOS)
-    private var didHandleInitialActive = false
     private var didEnterBackground = false
     #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
@@ -406,17 +405,35 @@ final class AppRuntime {
         let disconnectRelays = dependencies.disconnectNostrRelays
         return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
             guard let self else { return 0 }
+            // Ensure background relay connections are permitted while Tor wakes
+            // cleanly during a silent-push / BGAppRefresh window, then restore
+            // background dormancy on exit if the user has not foregrounded the app.
+            let wasBackgrounded = !self.chatViewModel.isAppActive
+            var temporarilyEnabledTorForeground = false
+            if wasBackgrounded && self.dependencies.torEnforced() && self.dependencies.torIsAutoStartAllowed() {
+                temporarilyEnabledTorForeground = true
+                self.dependencies.setTorAppForeground(true)
+                self.dependencies.torEnsureRunningOnForeground()
+                _ = await self.dependencies.torAwaitReady(6.0)
+            }
+            defer {
+                if !self.chatViewModel.isAppActive {
+                    disconnectRelays()
+                    if temporarilyEnabledTorForeground {
+                        self.dependencies.setTorAppForeground(false)
+                        self.dependencies.torGoDormantOnBackground()
+                    }
+                }
+            }
+
             await self.chatViewModel.deduplicationService.waitForPersistedNostrEventsLoaded()
-            let beforeUnread = self.chatViewModel.unreadPrivateMessages.count
+            let beforeMessageCount = self.chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
             connectRelays()
             self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
             try? await Task.sleep(for: .seconds(6))
             self.chatViewModel.flushPersistedPrivateHistorySynchronously()
-            if !self.chatViewModel.isAppActive {
-                disconnectRelays()
-            }
-            let afterUnread = self.chatViewModel.unreadPrivateMessages.count
-            return max(0, afterUnread - beforeUnread)
+            let afterMessageCount = self.chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
+            return max(0, afterMessageCount - beforeMessageCount)
         }
     }
 
@@ -444,6 +461,9 @@ final class AppRuntime {
             foregroundTorReconnectTask?.cancel()
             foregroundTorReconnectTask = nil
             chatViewModel.flushPersistedPrivateHistorySynchronously()
+            if !PrivacyModeSettings.persistPrivateHistory {
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
@@ -462,7 +482,6 @@ final class AppRuntime {
             dependencies.setTorAppForeground(true)
             chatViewModel.meshService.startServices()
             let wasInBackground = didEnterBackground
-            didHandleInitialActive = true
             didEnterBackground = false
             guard chatViewModel.networkActivationAllowed else { return }
 

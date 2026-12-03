@@ -48,10 +48,6 @@ protocol NetworkReachabilityMonitoring: AnyObject {
 }
 
 extension NetworkReachabilityMonitoring {
-    var pathDidChangePublisher: AnyPublisher<Void, Never> {
-        Empty().eraseToAnyPublisher()
-    }
-
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
         pathDidChangePublisher.map { _ in NetworkPathChangeEvent.shortBlipRecovery }.eraseToAnyPublisher()
     }
