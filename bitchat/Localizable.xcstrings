@@ -63081,7 +63081,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በbitchat ላይ የ#%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከ%2$@ ያግኙት እና በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
+            "value": "በbitchat ላይ የ#%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከዚህ ያግኙት: %2$@ ከዚያም በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
           }
         },
         "ar": {
