@@ -19695,7 +19695,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "انقر ثلاث مرات على الشعار لمسح جميع البيانات (مع تأكيد)"
+            "value": "امسح جميع البيانات المحلية فورًا من الإعدادات (مع تأكيد)"
           }
         },
         "az": {
@@ -19719,7 +19719,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "সব ডেটা মুছতে লোগোতে তিনবার ট্যাপ করুন (নিশ্চিতকরণসহ)"
+            "value": "সেটিংস থেকে সব স্থানীয় ডেটা সঙ্গে সঙ্গে মুছুন (নিশ্চিতকরণসহ)"
           }
         },
         "ckb": {
@@ -19743,7 +19743,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dreimal aufs logo tippen, um alle daten zu löschen (mit bestätigung)"
+            "value": "alle lokalen daten sofort in den einstellungen löschen (mit bestätigung)"
           }
         },
         "el": {
@@ -19761,7 +19761,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "toca tres veces el logo para borrar todos los datos (con confirmación)"
+            "value": "borra todos los datos locales al instante desde ajustes (con confirmación)"
           }
         },
         "es-419": {
@@ -19773,7 +19773,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "برای پاک کردن همه داده‌ها سه بار روی لوگو بزنید (با تأیید)"
+            "value": "همه داده‌های محلی را فوراً از تنظیمات پاک کنید (با تأیید)"
           }
         },
         "fi": {
@@ -19785,13 +19785,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "i-tap nang tatlong beses ang logo para burahin ang lahat ng data (may kumpirmasyon)"
+            "value": "burahin agad ang lahat ng lokal na data mula sa mga setting (may kumpirmasyon)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "touchez trois fois le logo pour effacer toutes les données (avec confirmation)"
+            "value": "effacez instantanément toutes les données locales depuis les réglages (avec confirmation)"
           }
         },
         "gu": {
@@ -19809,13 +19809,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הקישו שלוש פעמים על הלוגו כדי למחוק את כל הנתונים (עם אישור)"
+            "value": "מחקו מיד את כל הנתונים המקומיים מההגדרות (עם אישור)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सारा डेटा मिटाने के लिए लोगो पर तीन बार टैप करें (पुष्टि के साथ)"
+            "value": "सेटिंग्स से सारा स्थानीय डेटा तुरंत मिटाएँ (पुष्टि के साथ)"
           }
         },
         "hr": {
@@ -19833,19 +19833,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "ketuk logo tiga kali untuk menghapus semua data (dengan konfirmasi)"
+            "value": "hapus semua data lokal seketika dari pengaturan (dengan konfirmasi)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "tocca tre volte il logo per cancellare tutti i dati (con conferma)"
+            "value": "cancella subito tutti i dati locali dalle impostazioni (con conferma)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ロゴを3回タップですべてのデータを消去（確認あり）"
+            "value": "設定からすべてのローカルデータを即座に消去（確認あり）"
           }
         },
         "ka": {
@@ -19875,7 +19875,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "로고를 세 번 탭하면 모든 데이터 삭제 (확인 후 진행)"
+            "value": "설정에서 모든 로컬 데이터를 즉시 삭제 (확인 후 진행)"
           }
         },
         "ml": {
@@ -19893,7 +19893,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "ketik logo tiga kali untuk memadamkan semua data (dengan pengesahan)"
+            "value": "padam semua data tempatan serta-merta dalam tetapan (dengan pengesahan)"
           }
         },
         "my": {
@@ -19911,13 +19911,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "सबै डेटा मेटाउन लोगोमा तीन पटक ट्याप गर्नुहोस् (पुष्टिसहित)"
+            "value": "सेटिङबाट सबै स्थानीय डेटा तुरुन्तै मेटाउनुहोस् (पुष्टिसहित)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "tik drie keer op het logo om alle gegevens te wissen (met bevestiging)"
+            "value": "wis direct alle lokale gegevens via instellingen (met bevestiging)"
           }
         },
         "pa": {
@@ -19929,7 +19929,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "stuknij logo trzy razy, aby wymazać wszystkie dane (z potwierdzeniem)"
+            "value": "natychmiast wymaż wszystkie dane lokalne w ustawieniach (z potwierdzeniem)"
           }
         },
         "ps": {
@@ -19941,13 +19941,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "toque três vezes no logo para apagar todos os dados (com confirmação)"
+            "value": "apague imediatamente todos os dados locais nos ajustes (com confirmação)"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "toque três vezes no logótipo para apagar todos os dados (com confirmação)"
+            "value": "apague imediatamente todos os dados locais nas definições (com confirmação)"
           }
         },
         "ro": {
@@ -19959,7 +19959,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "трижды коснитесь логотипа, чтобы стереть все данные (с подтверждением)"
+            "value": "мгновенно сотрите все локальные данные в настройках (с подтверждением)"
           }
         },
         "si": {
@@ -19977,7 +19977,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "trippeltryck på loggan för att radera all data (med bekräftelse)"
+            "value": "radera all lokal data direkt i inställningar (med bekräftelse)"
           }
         },
         "sw": {
@@ -19989,7 +19989,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "எல்லா தரவையும் அழிக்க லோகோவை மூன்று முறை தட்டவும் (உறுதிப்படுத்தலுடன்)"
+            "value": "அமைப்புகளிலிருந்து எல்லா உள்ளூர் தரவையும் உடனே அழிக்கவும் (உறுதிப்படுத்தலுடன்)"
           }
         },
         "te": {
@@ -20001,25 +20001,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "แตะโลโก้สามครั้งเพื่อล้างข้อมูลทั้งหมด (มีการยืนยัน)"
+            "value": "ล้างข้อมูลในเครื่องทั้งหมดทันทีจากหน้าตั้งค่า (มีการยืนยัน)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tüm verileri silmek için logoya üç kez dokunun (onaylı)"
+            "value": "tüm yerel verileri ayarlardan anında silin (onaylı)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "тричі торкніться логотипа, щоб стерти всі дані (з підтвердженням)"
+            "value": "миттєво зітріть усі локальні дані в налаштуваннях (з підтвердженням)"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "تمام ڈیٹا مٹانے کے لیے لوگو پر تین بار ٹیپ کریں (تصدیق کے ساتھ)"
+            "value": "سیٹنگز سے تمام مقامی ڈیٹا فوراً مٹائیں (تصدیق کے ساتھ)"
           }
         },
         "uz": {
@@ -20031,7 +20031,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "chạm ba lần vào logo để xoá toàn bộ dữ liệu (có xác nhận)"
+            "value": "xóa ngay toàn bộ dữ liệu cục bộ trong cài đặt (có xác nhận)"
           }
         },
         "zh-HK": {
@@ -20043,13 +20043,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连点三次标志以清除所有数据（需确认）"
+            "value": "在「设置」中立即清除所有本地数据（需确认）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "連點三次標誌以清除所有資料（需確認）"
+            "value": "在「設定」中立即清除所有本機資料（需確認）"
           }
         }
       }
