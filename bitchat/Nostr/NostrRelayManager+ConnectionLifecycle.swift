@@ -87,10 +87,10 @@ extension NostrRelayManager {
         }
     }
 
-    func parkEOSECallbackUntilTorReady(id: String, callback: @escaping () -> Void) {
+    func parkEOSECallbackUntilTorReady(id: String, allowsEOSEGrace: Bool, callback: @escaping () -> Void) {
         eoseTrackerEpoch += 1
         let epoch = eoseTrackerEpoch
-        pendingEOSECallbacks[id] = ParkedEOSECallback(epoch: epoch, callback: callback)
+        pendingEOSECallbacks[id] = ParkedEOSECallback(epoch: epoch, allowsEOSEGrace: allowsEOSEGrace, callback: callback)
         let generation = connectionGeneration
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
             Task { @MainActor [weak self] in
@@ -162,10 +162,15 @@ extension NostrRelayManager {
         }
     }
 
-    func startEOSETracking(id: String, relayURLs: Set<String>, callback: @escaping () -> Void) {
+    func startEOSETracking(id: String, relayURLs: Set<String>, allowsEOSEGrace: Bool, callback: @escaping () -> Void) {
         eoseTrackerEpoch += 1
         let epoch = eoseTrackerEpoch
-        eoseTrackers[id] = NostrRelayEOSETracker(relayURLs: relayURLs, epoch: epoch, callback: callback)
+        eoseTrackers[id] = NostrRelayEOSETracker(
+            relayURLs: relayURLs,
+            epoch: epoch,
+            allowsGrace: allowsEOSEGrace,
+            callback: callback
+        )
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -194,7 +199,12 @@ extension NostrRelayManager {
         if requestState.relayURLs.isEmpty {
             parked.callback()
         } else {
-            startEOSETracking(id: id, relayURLs: requestState.relayURLs, callback: parked.callback)
+            startEOSETracking(
+                id: id,
+                relayURLs: requestState.relayURLs,
+                allowsEOSEGrace: parked.allowsEOSEGrace,
+                callback: parked.callback
+            )
         }
     }
 

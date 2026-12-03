@@ -39,10 +39,12 @@ struct HomeFeedDependencies {
         acquirePlaceManager: { LocationNotesPool.shared.acquire($0) },
         releasePlaceManager: { LocationNotesPool.shared.release($0) },
         subscribeDefaultRelays: { filter, id, handler, onEOSE in
+            // EOSE only ends the loading state and the subscription stays open.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
                 relayUrls: nil,
+                allowsEOSEGrace: true,
                 handler: handler,
                 onEOSE: onEOSE
             )
