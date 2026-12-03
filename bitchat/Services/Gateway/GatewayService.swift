@@ -364,7 +364,7 @@ final class GatewayService: ObservableObject {
     /// kind 20000 (ephemeral geohash chat), kind 1 (Place Feed posts & NIP-10
     /// replies), and kind 7 (NIP-25 reactions). All other kinds (DMs, profiles,
     /// courier drops) are rejected.
-    static let supportedCarriedKinds: Set<Int> = [
+    nonisolated static let supportedCarriedKinds: Set<Int> = [
         NostrProtocol.EventKind.ephemeralEvent.rawValue,
         NostrProtocol.EventKind.textNote.rawValue,
         NostrProtocol.EventKind.reaction.rawValue

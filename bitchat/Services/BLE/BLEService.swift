@@ -71,6 +71,8 @@ final class BLEService: NSObject, @unchecked Sendable {
 
     // BCH-01-004: Rate-limiting for subscription-triggered announces.
     var subscriptionAnnounceLimiter = BLESubscriptionAnnounceLimiter()
+    /// Engine-owned.
+    var carrierRelayGate = BLECarrierRelayGate()
     
     // 3. Peer Information (single source of truth). Lock-backed so the main
     // actor reads it directly instead of blocking on the engine queue.
