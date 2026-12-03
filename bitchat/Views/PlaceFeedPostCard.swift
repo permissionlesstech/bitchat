@@ -21,6 +21,7 @@ struct PlaceFeedPostCard: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
+    @State private var showBlockConfirm = false
 
     private var resolvedAuthorName: String {
         if let authorDisplayName {
@@ -114,9 +115,11 @@ struct PlaceFeedPostCard: View {
                     .buttonStyle(.plain)
                 }
 
-                if let onBlockAuthor, !isOwn {
+                if onBlockAuthor != nil, !isOwn {
                     Menu {
-                        Button(role: .destructive, action: onBlockAuthor) {
+                        Button(role: .destructive) {
+                            showBlockConfirm = true
+                        } label: {
                             Label(
                                 String(localized: "content.actions.block"),
                                 systemImage: "hand.raised.slash"
@@ -201,6 +204,24 @@ struct PlaceFeedPostCard: View {
             if item.nostrNote != nil, let onOpenThread {
                 onOpenThread()
             }
+        }
+        // Block adds this key to the shared Nostr blocklist, which also
+        // filters its chats and DMs, so ask first, as Contact Detail does.
+        .alert(
+            String(
+                format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
+                locale: .current,
+                resolvedAuthorName
+            ),
+            isPresented: $showBlockConfirm
+        ) {
+            Button(
+                String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block a peer"),
+                role: .destructive
+            ) {
+                onBlockAuthor?()
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {}
         }
     }
 
