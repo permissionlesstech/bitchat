@@ -31546,7 +31546,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma de la app"
+            "value": "Idioma de la app"
           }
         },
         "es-419": {
@@ -31570,13 +31570,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "wika ng app"
+            "value": "Wika ng app"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "langue de l'app"
+            "value": "Langue de l'app"
           }
         },
         "gu": {
@@ -31618,13 +31618,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "bahasa aplikasi"
+            "value": "Bahasa aplikasi"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "lingua dell'app"
+            "value": "Lingua dell'app"
           }
         },
         "ja": {
@@ -31678,7 +31678,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "bahasa aplikasi"
+            "value": "Bahasa aplikasi"
           }
         },
         "my": {
@@ -31702,7 +31702,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "app-taal"
+            "value": "App-taal"
           }
         },
         "pa": {
@@ -31714,7 +31714,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "język aplikacji"
+            "value": "Język aplikacji"
           }
         },
         "ps": {
@@ -31726,13 +31726,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma do app"
+            "value": "Idioma do app"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma da app"
+            "value": "Idioma da app"
           }
         },
         "ro": {
@@ -31744,7 +31744,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "язык приложения"
+            "value": "Язык приложения"
           }
         },
         "si": {
@@ -31762,7 +31762,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "appspråk"
+            "value": "Appspråk"
           }
         },
         "sw": {
@@ -31792,13 +31792,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "uygulama dili"
+            "value": "Uygulama dili"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "мова застосунку"
+            "value": "Мова застосунку"
           }
         },
         "ur": {
@@ -31816,7 +31816,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "ngôn ngữ ứng dụng"
+            "value": "Ngôn ngữ ứng dụng"
           }
         },
         "zh-HK": {
@@ -31918,7 +31918,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicia bitchat para aplicar el nuevo idioma"
+            "value": "Reinicia bitchat para aplicar el nuevo idioma"
           }
         },
         "es-419": {
@@ -31942,13 +31942,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "i-restart ang bitchat para mailapat ang bagong wika"
+            "value": "I-restart ang bitchat para mailapat ang bagong wika"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "redémarrez bitchat pour appliquer la nouvelle langue"
+            "value": "Redémarrez bitchat pour appliquer la nouvelle langue"
           }
         },
         "gu": {
@@ -31990,13 +31990,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "mulai ulang bitchat untuk menerapkan bahasa baru"
+            "value": "Mulai ulang bitchat untuk menerapkan bahasa baru"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "riavvia bitchat per applicare la nuova lingua"
+            "value": "Riavvia bitchat per applicare la nuova lingua"
           }
         },
         "ja": {
@@ -32050,7 +32050,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "mulakan semula bitchat untuk menggunakan bahasa baharu"
+            "value": "Mulakan semula bitchat untuk menggunakan bahasa baharu"
           }
         },
         "my": {
@@ -32074,7 +32074,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "herstart bitchat om de nieuwe taal toe te passen"
+            "value": "Herstart bitchat om de nieuwe taal toe te passen"
           }
         },
         "pa": {
@@ -32086,7 +32086,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "uruchom bitchat ponownie, aby zastosować nowy język"
+            "value": "Uruchom bitchat ponownie, aby zastosować nowy język"
           }
         },
         "ps": {
@@ -32098,13 +32098,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicie o bitchat para aplicar o novo idioma"
+            "value": "Reinicie o bitchat para aplicar o novo idioma"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicie o bitchat para aplicar o novo idioma"
+            "value": "Reinicie o bitchat para aplicar o novo idioma"
           }
         },
         "ro": {
@@ -32116,7 +32116,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "перезапустите bitchat, чтобы применить новый язык"
+            "value": "Перезапустите bitchat, чтобы применить новый язык"
           }
         },
         "si": {
@@ -32134,7 +32134,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "starta om bitchat för att använda det nya språket"
+            "value": "Starta om bitchat för att använda det nya språket"
           }
         },
         "sw": {
@@ -32164,13 +32164,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "yeni dili uygulamak için bitchat'i yeniden başlatın"
+            "value": "Yeni dili uygulamak için bitchat'i yeniden başlatın"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "перезапустіть bitchat, щоб застосувати нову мову"
+            "value": "Перезапустіть bitchat, щоб застосувати нову мову"
           }
         },
         "ur": {
@@ -32188,7 +32188,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "khởi động lại bitchat để áp dụng ngôn ngữ mới"
+            "value": "Khởi động lại bitchat để áp dụng ngôn ngữ mới"
           }
         },
         "zh-HK": {
@@ -32290,7 +32290,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "predeterminado del sistema"
+            "value": "Predeterminado del sistema"
           }
         },
         "es-419": {
@@ -32314,13 +32314,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "default ng system"
+            "value": "Default ng system"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "réglage système"
+            "value": "Réglage système"
           }
         },
         "gu": {
@@ -32362,13 +32362,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "bawaan sistem"
+            "value": "Bawaan sistem"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "predefinita di sistema"
+            "value": "Predefinita di sistema"
           }
         },
         "ja": {
@@ -32422,7 +32422,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "lalai sistem"
+            "value": "Lalai sistem"
           }
         },
         "my": {
@@ -32446,7 +32446,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "systeemstandaard"
+            "value": "Systeemstandaard"
           }
         },
         "pa": {
@@ -32458,7 +32458,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "domyślny systemowy"
+            "value": "Domyślny systemowy"
           }
         },
         "ps": {
@@ -32470,13 +32470,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "padrão do sistema"
+            "value": "Padrão do sistema"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "predefinição do sistema"
+            "value": "Predefinição do sistema"
           }
         },
         "ro": {
@@ -32488,7 +32488,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "системный по умолчанию"
+            "value": "Системный по умолчанию"
           }
         },
         "si": {
@@ -32506,7 +32506,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "systemstandard"
+            "value": "Systemstandard"
           }
         },
         "sw": {
@@ -32536,13 +32536,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "sistem varsayılanı"
+            "value": "Sistem varsayılanı"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "системна за замовчуванням"
+            "value": "Системна за замовчуванням"
           }
         },
         "ur": {
@@ -32560,7 +32560,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "mặc định hệ thống"
+            "value": "Mặc định hệ thống"
           }
         },
         "zh-HK": {
