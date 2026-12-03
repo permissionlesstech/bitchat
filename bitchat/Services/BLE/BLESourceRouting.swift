@@ -53,11 +53,23 @@ struct BLESourceRouteFailureCache {
         guard var state = states[recipient] else { return true }
 
         if let until = state.suppressedUntil {
-            guard now >= until else { return false }
-            state.suppressedUntil = nil
+            // A suppression is at most suppressionSeconds ahead of the clock
+            // that set it. A larger gap means that clock stepped backward.
+            if until.timeIntervalSince(now) > config.suppressionSeconds {
+                state.suppressedUntil = nil
+            } else if now < until {
+                states[recipient] = state
+                return false
+            } else {
+                state.suppressedUntil = nil
+            }
         }
 
-        if let pending = state.pendingSince,
+        if let pending = state.pendingSince, pending > now {
+            // Stamped in the future. The confirmation window never elapses
+            // on this clock, so a dead route never falls back to flooding.
+            state.pendingSince = nil
+        } else if let pending = state.pendingSince,
            now.timeIntervalSince(pending) > config.confirmationWindowSeconds {
             state.pendingSince = nil
             state.suppressedUntil = now.addingTimeInterval(config.suppressionSeconds)
@@ -90,7 +102,13 @@ struct BLESourceRouteFailureCache {
     mutating func prune(now: Date = Date()) {
         let pendingRetention = config.confirmationWindowSeconds + config.suppressionSeconds
         states = states.filter { _, state in
-            if let until = state.suppressedUntil, now < until { return true }
+            if let until = state.suppressedUntil, now < until,
+               until.timeIntervalSince(now) <= config.suppressionSeconds {
+                return true
+            }
+            // A snapshot from before this send was recorded is older than
+            // the pending stamp. That send is still inside its window.
+            if let pending = state.pendingSince, pending > now { return true }
             if let pending = state.pendingSince,
                now.timeIntervalSince(pending) <= pendingRetention {
                 return true

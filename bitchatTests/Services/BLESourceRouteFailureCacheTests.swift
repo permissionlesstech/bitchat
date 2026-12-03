@@ -22,6 +22,36 @@ struct BLESourceRouteFailureCacheTests {
         cache.shouldAttemptRoute(to: recipient, now: date)
     }
 
+    @Test func backwardClockStepDoesNotHoldAFutureSuppression() {
+        var cache = BLESourceRouteFailureCache(config: config)
+        let sent = Date(timeIntervalSince1970: 1_000)
+        cache.noteRoutedSend(to: recipient, now: sent)
+        let suppressed = attempts(&cache, at: sent.addingTimeInterval(11))
+        let afterStep = attempts(&cache, at: Date(timeIntervalSince1970: 1_000))
+        #expect(!suppressed)
+        #expect(afterStep)
+    }
+
+    @Test func futurePendingSendDoesNotBlockFloodFallback() {
+        var cache = BLESourceRouteFailureCache(config: config)
+        cache.noteRoutedSend(to: recipient, now: Date(timeIntervalSince1970: 10_000))
+        let duringStep = attempts(&cache, at: Date(timeIntervalSince1970: 9_000))
+        cache.noteRoutedSend(to: recipient, now: Date(timeIntervalSince1970: 9_000))
+        let stillConfirming = attempts(&cache, at: Date(timeIntervalSince1970: 9_005))
+        let fellBack = attempts(&cache, at: Date(timeIntervalSince1970: 9_011))
+        #expect(duringStep)
+        #expect(stillConfirming)
+        #expect(!fellBack)
+    }
+
+    @Test func pruneKeepsPendingSendsNewerThanTheSnapshot() {
+        var cache = BLESourceRouteFailureCache(config: config)
+        let snapshot = Date(timeIntervalSince1970: 1_000)
+        cache.noteRoutedSend(to: recipient, now: snapshot.addingTimeInterval(0.001))
+        cache.prune(now: snapshot)
+        #expect(!attempts(&cache, at: snapshot.addingTimeInterval(11)))
+    }
+
     @Test func allowsRoutingByDefault() {
         var cache = BLESourceRouteFailureCache(config: config)
         #expect(attempts(&cache, at: Date()))
