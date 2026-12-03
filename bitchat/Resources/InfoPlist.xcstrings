@@ -196,6 +196,12 @@
             "value": "bitchat은 주변 사람들과 채팅할 수 있는 안전한 메시 네트워크를 만들기 위해 Bluetooth를 사용합니다."
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat benotzt Bluetooth, fir e séchert Mesh-Netzwierk opzebauen, fir mat Leit an der Géigend ze chatten."
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -565,6 +571,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "bitchat은 주변의 다른 사람들을 찾고 연결하기 위해 Bluetooth를 사용합니다."
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat benotzt Bluetooth, fir aner Leit an der Géigend ze fannen a sech mat hinnen ze verbannen."
           }
         },
         "ml": {
@@ -938,6 +950,12 @@
             "value": "bitchat은 피어 인증이나 친구 추가를 위해 QR 코드를 스캔하고 메시 채팅에 공유할 사진을 촬영하는 데 카메라를 사용합니다."
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat benotzt d'Kamera, fir QR-Coden ze scannen, fir Peers ze verifizéieren oder Frënn bäizesetzen, a fir Fotoen ze maachen, déi s du a Mesh-Chats deele kanns."
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -1307,6 +1325,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "bitchat은 선택적 지오해시 채널, 브리지 셀, 주변 장소 레이블 및 직접 선택해 활성화하는 종단간 암호화된 Crew Radar 핀을 계산하기 위해 사용자의 위치를 사용합니다."
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat benotzt däi Standuert fir optional Geohash-Kanäl, Bridge-Zellen, Nimm vu Plazen an der Géigend an Enn-zu-Enn-verschlësselt Crew-Radar-Pins, déi s du selwer aschalts."
           }
         },
         "ml": {
@@ -1680,6 +1704,12 @@
             "value": "bitchat은 음성 메모를 녹음하거나 실시간 푸시 투 토크를 길게 누르는 동안 마이크를 사용하며, 해당 오디오를 선택한 메시 대화로 전송합니다."
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat benotzt de Mikro, wärend s du Sproochnoriichten ophëls oder Live-Push-to-Talk gedréckt häls, a schéckt deen Toun dann un dat Mesh-Gespréich, dat s du gewielt hues."
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -2049,6 +2079,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "bitchat에서는 사진 보관함에서 이미지를 선택해 주변 피어와 공유할 수 있습니다."
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mat bitchat kanns du Biller aus denger Fotobibliothéik eraussichen, fir se mat Peers an der Géigend ze deelen."
           }
         },
         "ml": {

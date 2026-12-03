@@ -943,6 +943,34 @@
             }
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rendezvous-Zell: %1$@ · %2$#@people@"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun iwwert d'Bréck"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit iwwert d'Bréck"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -2709,6 +2737,34 @@
                     "stringUnit": {
                       "state": "translated",
                       "value": "%d명"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@people@"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit"
                     }
                   }
                 }
@@ -4496,6 +4552,34 @@
             }
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "gebiergt vu(n) %#@people@, déi s du verifizéiert hues"
+          },
+          "substitutions": {
+            "people": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -6262,6 +6346,34 @@
                     "stringUnit": {
                       "state": "translated",
                       "value": "%d명"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ [%2$#@people_count@]"
+          },
+          "substitutions": {
+            "people_count": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Persoun"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%d Leit"
                     }
                   }
                 }

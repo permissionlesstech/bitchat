@@ -206,6 +206,12 @@
             "value": "공유된 링크"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gedeelte Link"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -582,6 +588,12 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "bitchat에 저장할 수 없습니다"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Konnt net a bitchat gespäichert ginn"
           }
         },
         "ml": {
@@ -963,6 +975,12 @@
             "comment": "Shown when provided content cannot be shared",
             "state": "translated",
             "value": "공유할 수 있는 내용이 없습니다"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "keen deelbaren Inhalt"
           }
         },
         "ml": {
@@ -1352,6 +1370,12 @@
             "value": "공유할 내용이 없습니다"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "näischt fir ze deelen"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -1728,6 +1752,12 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "✓ bitchat에 저장됨 — 앱을 열어 검토하세요"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "✓ A bitchat gespäichert — maach d'App op, fir et ze kontrolléieren"
           }
         },
         "ml": {
