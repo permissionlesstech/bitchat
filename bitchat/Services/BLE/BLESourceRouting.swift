@@ -38,8 +38,8 @@ struct BLESourceRouteFailureCache {
     }
 
     private struct State {
-        var pendingSince: Date?
-        var suppressedUntil: Date?
+        var pendingSince: ContinuousClock.Instant?
+        var suppressedUntil: ContinuousClock.Instant?
     }
 
     private let config: Config
@@ -49,7 +49,7 @@ struct BLESourceRouteFailureCache {
         self.config = config
     }
 
-    mutating func shouldAttemptRoute(to recipient: PeerID, now: Date = Date()) -> Bool {
+    mutating func shouldAttemptRoute(to recipient: PeerID, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
         guard var state = states[recipient] else { return true }
 
         if let until = state.suppressedUntil {
@@ -58,9 +58,9 @@ struct BLESourceRouteFailureCache {
         }
 
         if let pending = state.pendingSince,
-           now.timeIntervalSince(pending) > config.confirmationWindowSeconds {
+           pending.duration(to: now) > .seconds(config.confirmationWindowSeconds) {
             state.pendingSince = nil
-            state.suppressedUntil = now.addingTimeInterval(config.suppressionSeconds)
+            state.suppressedUntil = now.advanced(by: .seconds(config.suppressionSeconds))
             states[recipient] = state
             return false
         }
@@ -69,7 +69,7 @@ struct BLESourceRouteFailureCache {
         return true
     }
 
-    mutating func noteRoutedSend(to recipient: PeerID, now: Date = Date()) {
+    mutating func noteRoutedSend(to recipient: PeerID, now: ContinuousClock.Instant = ContinuousClock.now) {
         var state = states[recipient] ?? State()
         if state.pendingSince == nil {
             state.pendingSince = now
@@ -87,12 +87,12 @@ struct BLESourceRouteFailureCache {
         }
     }
 
-    mutating func prune(now: Date = Date()) {
+    mutating func prune(now: ContinuousClock.Instant = ContinuousClock.now) {
         let pendingRetention = config.confirmationWindowSeconds + config.suppressionSeconds
         states = states.filter { _, state in
             if let until = state.suppressedUntil, now < until { return true }
             if let pending = state.pendingSince,
-               now.timeIntervalSince(pending) <= pendingRetention {
+               pending.duration(to: now) <= .seconds(pendingRetention) {
                 return true
             }
             return false

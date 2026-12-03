@@ -105,6 +105,21 @@ extension NostrRelayManager {
         }
     }
 
+    /// Re-arm parked EOSE fallback timers after `disconnect()` advances
+    /// `connectionGeneration` during a Tor restart so callers keep their
+    /// 10s fallback if the restarted bootstrap stalls.
+    func rearmPendingEOSECallbacks() {
+        guard !pendingEOSECallbacks.isEmpty else { return }
+        let parked = pendingEOSECallbacks
+        for id in parked.keys.sorted() {
+            guard let entry = parked[id] else { continue }
+            parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: entry.allowsEOSEGrace, callback: entry.callback)
+        }
+    }
+
+    /// Fire and clear all EOSE callbacks that are parked waiting for Tor.
+    /// Callers treat EOSE as "initial fetch finished"; firing with no data is
+    /// safe and prevents indefinite hangs when Tor cannot bootstrap.
     func unblockPendingEOSECallbacks(reason: String) {
         guard !pendingEOSECallbacks.isEmpty else { return }
         let callbacks = pendingEOSECallbacks

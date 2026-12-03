@@ -140,9 +140,11 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.reachability.stopCallCount, 1)
         XCTAssertEqual(context.torController.autoStartAllowedValues.last, false)
         // Must remain fail-closed (true) when userTorEnabled is true so no
-        // in-flight request can leak over clearnet during panic teardown.
+        // in-flight request can leak over clearnet during panic teardown, and
+        // must still rebuild TorURLSession to cancel active sessions and rotate epoch.
         XCTAssertEqual(context.proxyController.proxyModes.last, true)
         XCTAssertFalse(context.proxyController.proxyModes.contains(false))
+        XCTAssertEqual(context.proxyController.rebuildCallCount, 1)
         XCTAssertGreaterThanOrEqual(
             context.torController.shutdownCompletelyCallCount,
             1
@@ -301,6 +303,34 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.userTorEnabled)
     }
 
+    func test_applyModeStealth_removesDeliveredNearbyNotifications() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+        var removedIDs: [[String]] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { removedIDs.append($0) }
+        let notifications = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { false }
+        )
+
+        PrivacyModeSettings.applyMode(
+            .everyday,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertTrue(removedIDs.isEmpty)
+
+        PrivacyModeSettings.applyMode(
+            .stealth,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,
@@ -450,8 +480,13 @@ private final class MockNetworkActivationRelayController: NetworkActivationRelay
 
 private final class MockNetworkActivationProxyController: NetworkActivationProxyControlling {
     private(set) var proxyModes: [Bool] = []
+    private(set) var rebuildCallCount = 0
 
     func setProxyMode(useTor: Bool) {
         proxyModes.append(useTor)
+    }
+
+    func rebuild() {
+        rebuildCallCount += 1
     }
 }

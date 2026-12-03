@@ -270,9 +270,10 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
-    // Invalidate existing sessions and rotate the SOCKS5 isolation epoch nonce so
-    // new clients bind cleanly to fresh Tor circuits after a Tor restart, proxy
-    // mode transition, or panic wipe.
+    // Invalidate and cancel existing sessions and rotate the SOCKS5 isolation
+    // epoch nonce so new clients bind cleanly to fresh Tor circuits (and drop
+    // in-flight SOCKS sockets immediately) after a Tor restart, proxy mode
+    // transition, or panic wipe.
     public func rebuild() {
         lock.lock()
         let oldDefault = defaultSession

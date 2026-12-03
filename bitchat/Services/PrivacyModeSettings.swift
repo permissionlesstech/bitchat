@@ -226,6 +226,7 @@ enum PrivacyModeSettings {
         _ newMode: PrivacyMode,
         in defaults: UserDefaults = .standard,
         networkActivation: NetworkActivationService? = nil,
+        notificationService: NotificationService = .shared,
         systemPTT: SystemPTTChannelManager? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
@@ -240,6 +241,7 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
+            notificationService.clearNearbyNotificationsForStealth()
             ptt.leaveCurrentChannel()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)

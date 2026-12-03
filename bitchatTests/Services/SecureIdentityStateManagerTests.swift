@@ -535,6 +535,83 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertEqual(reloaded.getSocialIdentity(for: fingerprint)?.claimedNickname, "Bob")
     }
 
+    func test_updateSocialIdentity_retriesFailedKeychainWriteOnIdenticalUpdate() {
+        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
+        let manager = SecureIdentityStateManager(keychain)
+        let fingerprint = String(repeating: "a1", count: 32)
+        let identity = SocialIdentity(
+            fingerprint: fingerprint,
+            localPetname: "Dan",
+            claimedNickname: "dan",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: false,
+            notes: nil
+        )
+
+        manager.updateSocialIdentity(identity)
+        XCTAssertEqual(keychain.cacheSaveCount, 1)
+
+        keychain.setShouldFailCacheSave(false)
+        manager.updateSocialIdentity(identity)
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(reloaded.getSocialIdentity(for: fingerprint)?.localPetname, "Dan")
+    }
+
+    func test_setVerified_retriesFailedKeychainWriteOnRepeatedVerify() {
+        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
+        let manager = SecureIdentityStateManager(keychain)
+        let fingerprint = String(repeating: "b2", count: 32)
+
+        manager.setVerified(fingerprint: fingerprint, verified: true)
+        XCTAssertEqual(keychain.cacheSaveCount, 1)
+
+        keychain.setShouldFailCacheSave(false)
+        manager.setVerified(fingerprint: fingerprint, verified: true)
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertTrue(reloaded.isVerified(fingerprint: fingerprint))
+    }
+
+    func test_recordVouch_retriesFailedKeychainWriteOnRepeatedVouch() {
+        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
+        let manager = SecureIdentityStateManager(keychain)
+        let voucher = String(repeating: "c3", count: 32)
+        let vouchee = String(repeating: "d4", count: 32)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        manager.setVerified(fingerprint: voucher, verified: true)
+        XCTAssertTrue(manager.recordVouch(voucheeFingerprint: vouchee, voucherFingerprint: voucher, timestamp: now, now: now))
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
+
+        keychain.setShouldFailCacheSave(false)
+        XCTAssertTrue(manager.recordVouch(voucheeFingerprint: vouchee, voucherFingerprint: voucher, timestamp: now, now: now))
+        XCTAssertEqual(keychain.cacheSaveCount, 3)
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(reloaded.validVouchers(for: vouchee, now: now).map(\.voucherFingerprint), [voucher])
+    }
+
+    func test_markVouchBatchSent_retriesFailedKeychainWriteOnSameDate() {
+        let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
+        let manager = SecureIdentityStateManager(keychain)
+        let fingerprint = String(repeating: "e5", count: 32)
+        let sentAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+        manager.markVouchBatchSent(to: fingerprint, at: sentAt)
+        XCTAssertEqual(keychain.cacheSaveCount, 1)
+
+        keychain.setShouldFailCacheSave(false)
+        manager.markVouchBatchSent(to: fingerprint, at: sentAt)
+        XCTAssertEqual(keychain.cacheSaveCount, 2)
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(reloaded.lastVouchBatchSent(to: fingerprint), sentAt)
+    }
+
     func test_clearAllIdentityData_clearsPendingSaveAfterFailedWrite() async {
         let keychain = FailingCacheSaveKeychain(shouldFailCacheSave: true)
         let manager = SecureIdentityStateManager(keychain)

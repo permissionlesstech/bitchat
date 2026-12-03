@@ -52,6 +52,7 @@ final class NotificationService: @unchecked Sendable {
         var removeAllDelivered: () -> Void
         var removeAllPending: () -> Void
         var removeDeliveredForThreads: (Set<String>) -> Void
+        var removeNotificationsByIDs: ([String]) -> Void
 
         static let noop = Dependencies(
             requestAuthorization: { _, completion in completion(false, nil) },
@@ -59,12 +60,14 @@ final class NotificationService: @unchecked Sendable {
             setCategories: { _ in },
             removeAllDelivered: {},
             removeAllPending: {},
-            removeDeliveredForThreads: { _ in }
+            removeDeliveredForThreads: { _ in },
+            removeNotificationsByIDs: { _ in }
         )
 
         static func system(
             center: UNUserNotificationCenter = .current(),
-            generation: NotificationPostGeneration = NotificationPostGeneration()
+            generation: NotificationPostGeneration = NotificationPostGeneration(),
+            nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration()
         ) -> Dependencies {
             Dependencies(
                 requestAuthorization: { options, completion in
@@ -72,12 +75,16 @@ final class NotificationService: @unchecked Sendable {
                 },
                 deliver: { request in
                     let postedIn = generation.current
+                    let isNearby = request.identifier == NotificationService.nearbyNotificationID
+                    let nearbyPostedIn = isNearby ? nearbyGeneration.current : nil
                     Task {
                         await NotificationService.deliver(
                             request,
                             postedIn: postedIn,
                             to: center,
-                            generation: generation
+                            generation: generation,
+                            nearbyPostedIn: nearbyPostedIn,
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil
                         )
                     }
                 },
@@ -101,23 +108,38 @@ final class NotificationService: @unchecked Sendable {
                             center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
                         }
                     }
+                },
+                removeNotificationsByIDs: { identifiers in
+                    guard !identifiers.isEmpty else { return }
+                    center.removePendingNotificationRequests(withIdentifiers: identifiers)
+                    center.removeDeliveredNotifications(withIdentifiers: identifiers)
                 }
             )
         }
     }
 
-    /// Delivers a notification request while fencing against concurrent panic wipes:
-    /// drops the post if a wipe occurred before `add`, and immediately removes it
-    /// from delivered/pending queues if a wipe occurred while `add` was in flight.
+    /// Delivers a notification request while fencing against concurrent panic wipes
+    /// (and, for nearby-peer alerts, concurrent Stealth Mode activation): drops
+    /// the post if invalidated before `add`, and immediately removes it from
+    /// delivered/pending queues if invalidated while `add` was in flight.
     static func deliver(
         _ request: UNNotificationRequest,
         postedIn: UInt,
         to center: NotificationCenterPosting,
-        generation: NotificationPostGeneration
+        generation: NotificationPostGeneration,
+        nearbyPostedIn: UInt? = nil,
+        nearbyGeneration: NotificationPostGeneration? = nil
     ) async {
-        guard generation.isCurrent(postedIn) else { return }
+        let isStillValid: () -> Bool = {
+            guard generation.isCurrent(postedIn) else { return false }
+            if let nearbyPostedIn, let nearbyGeneration {
+                return nearbyGeneration.isCurrent(nearbyPostedIn)
+            }
+            return true
+        }
+        guard isStillValid() else { return }
         try? await center.add(request)
-        guard !generation.isCurrent(postedIn) else { return }
+        guard !isStillValid() else { return }
         center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
         center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
     }
@@ -128,6 +150,7 @@ final class NotificationService: @unchecked Sendable {
     static let nearbyCategoryID = "chat.bitchat.category.nearby"
     static let waveActionID = "chat.bitchat.action.wave"
     static let nearbyTargetValue = "nearby"
+    static let nearbyNotificationID = "network-available"
 
     /// Canonical thread identifiers so iOS/macOS groups notifications per
     /// conversation and opening a chat/channel can clear its delivered alerts.
@@ -181,9 +204,18 @@ final class NotificationService: @unchecked Sendable {
         hidePreviewsProvider()
     }
 
+    /// Whether unsolicited nearby-peer alerts should be suppressed because
+    /// Stealth Mode is active. Injected for test isolation alongside `hidePreviewsProvider`.
+    private let isStealthModeProvider: () -> Bool
+
+    private var isStealthMode: Bool {
+        isStealthModeProvider()
+    }
+
     private let isRunningTestsProvider: () -> Bool
     private let dependencies: Dependencies
     private let postGeneration: NotificationPostGeneration
+    private let nearbyGeneration: NotificationPostGeneration
     private let nowProvider: () -> Date
     private let soundThrottleSeconds: TimeInterval
     private let soundLock = NSLock()
@@ -196,12 +228,15 @@ final class NotificationService: @unchecked Sendable {
 
     private init() {
         let postGeneration = NotificationPostGeneration()
+        let nearbyGeneration = NotificationPostGeneration()
         self.postGeneration = postGeneration
+        self.nearbyGeneration = nearbyGeneration
         self.hidePreviewsProvider = { NotificationPrivacySettings.hideMessagePreviews }
+        self.isStealthModeProvider = { PrivacyModeSettings.currentMode() == .stealth }
         self.isRunningTestsProvider = { TestEnvironment.isRunningTests }
         self.dependencies = TestEnvironment.isRunningTests
             ? .noop
-            : .system(generation: postGeneration)
+            : .system(generation: postGeneration, nearbyGeneration: nearbyGeneration)
         self.nowProvider = Date.init
         self.soundThrottleSeconds = Self.defaultSoundThrottleSeconds
     }
@@ -210,14 +245,18 @@ final class NotificationService: @unchecked Sendable {
         isRunningTestsProvider: @escaping () -> Bool = { TestEnvironment.isRunningTests },
         dependencies: Dependencies = .noop,
         postGeneration: NotificationPostGeneration = NotificationPostGeneration(),
+        nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration(),
         hidePreviewsProvider: @escaping () -> Bool = { NotificationPrivacySettings.hideMessagePreviews },
+        isStealthModeProvider: @escaping () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
         nowProvider: @escaping () -> Date = Date.init,
         soundThrottleSeconds: TimeInterval = NotificationService.defaultSoundThrottleSeconds
     ) {
         self.isRunningTestsProvider = isRunningTestsProvider
         self.dependencies = dependencies
         self.postGeneration = postGeneration
+        self.nearbyGeneration = nearbyGeneration
         self.hidePreviewsProvider = hidePreviewsProvider
+        self.isStealthModeProvider = isStealthModeProvider
         self.nowProvider = nowProvider
         self.soundThrottleSeconds = soundThrottleSeconds
     }
@@ -230,9 +269,20 @@ final class NotificationService: @unchecked Sendable {
         guard !isRunningTests else { return }
         // Invalidate first so a post finishing concurrently takes itself back out.
         postGeneration.invalidate()
+        nearbyGeneration.invalidate()
         soundLock.withLock { lastSoundAtByThread.removeAll(keepingCapacity: false) }
         dependencies.removeAllPending()
         dependencies.removeAllDelivered()
+    }
+
+    /// Stealth-mode hook: fences any in-flight `"network-available"` post and
+    /// removes pending/delivered alerts by fixed identifier (also covering legacy
+    /// 1.x nearby alerts that predated `nearbyThreadID`).
+    func clearNearbyNotificationsForStealth() {
+        guard !isRunningTests else { return }
+        // Invalidate first so an in-flight nearby post removes itself after `add`.
+        nearbyGeneration.invalidate()
+        dependencies.removeNotificationsByIDs([Self.nearbyNotificationID])
     }
 
     func removeDeliveredNotifications(forThreadIdentifiers threadIdentifiers: Set<String>) {
@@ -487,12 +537,17 @@ final class NotificationService: @unchecked Sendable {
     }
 
     func sendNetworkAvailableNotification(peerCount: Int) {
+        // Suppress unsolicited proximity alerts in Stealth Mode so a nearby BLE
+        // advertiser cannot light up a locked screen with "bitchat" without
+        // sending a message.
+        guard !isStealthMode else { return }
+
         let title = String(localized: "notification.nearby.title", defaultValue: "👥 bitchatters nearby!", comment: "Title of the local notification when mesh peers come into range")
         let body = peerCount == 1
             ? String(localized: "notification.nearby.body_one", defaultValue: "1 person around", comment: "Body of the nearby notification for exactly one peer")
             : String(format: String(localized: "notification.nearby.body_many", defaultValue: "%lld people around", comment: "Body of the nearby notification; placeholder is the peer count"), locale: .current, peerCount)
         // Fixed identifier so iOS updates the existing notification instead of creating new ones
-        let identifier = "network-available"
+        let identifier = Self.nearbyNotificationID
 
         sendLocalNotification(
             title: title,

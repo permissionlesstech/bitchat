@@ -392,6 +392,7 @@ private final class GateMockRelayController: NetworkActivationRelayControlling {
 private final class GateMockProxyController: NetworkActivationProxyControlling {
     private(set) var proxyModes: [Bool] = []
     func setProxyMode(useTor: Bool) { proxyModes.append(useTor) }
+    func rebuild() {}
 }
 
 /// Controllable clock, so debounce arithmetic is deterministic even where the

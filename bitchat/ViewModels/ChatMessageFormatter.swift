@@ -108,8 +108,9 @@ final class ChatMessageFormatter {
                 suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
                 result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
             }
-            // Verification for 1:1 DMs lives in the chat header rather than
-            // repeating a seal on every private message row.
+            // Private rows never get the inline ✓: a 1:1 DM shows verification
+            // in its header, and a group row shows a seal before the name
+            // (`MessageLeadingBadges`).
             if isVerifiedSender, !message.isPrivate {
                 appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
             }
@@ -117,7 +118,13 @@ final class ChatMessageFormatter {
 
             let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
 
-            if content.isOversizedForRichFormatting() {
+            if let action = message.publicActionBody {
+                let actionStyle = AttributeContainer.chatStyle(
+                    foregroundColor: baseColor,
+                    font: .bitchatSystem(size: 14, design: design).italic()
+                )
+                result.append(AttributedString(action).mergingAttributes(actionStyle))
+            } else if content.isOversizedForRichFormatting() {
                 let plainStyle = AttributeContainer.chatStyle(
                     foregroundColor: baseColor,
                     font: isSelf
@@ -452,7 +459,13 @@ final class ChatMessageFormatter {
         let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
         var result = AttributedString()
 
-        if content.isOversizedForRichFormatting() {
+        if let action = message.publicActionBody {
+            let actionStyle = AttributeContainer.chatStyle(
+                foregroundColor: bodyColor,
+                font: .bitchatSystem(size: 15, design: design).italic()
+            )
+            result.append(AttributedString(action).mergingAttributes(actionStyle))
+        } else if content.isOversizedForRichFormatting() {
             let plainStyle = AttributeContainer.chatStyle(
                 foregroundColor: bodyColor,
                 font: .bitchatSystem(size: 15, design: design)

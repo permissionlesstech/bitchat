@@ -19695,7 +19695,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "انقر ثلاث مرات على الشعار لمسح جميع البيانات (مع تأكيد)"
+            "value": "امسح جميع البيانات المحلية فورًا من الإعدادات (مع تأكيد)"
           }
         },
         "az": {
@@ -19719,7 +19719,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "সব ডেটা মুছতে লোগোতে তিনবার ট্যাপ করুন (নিশ্চিতকরণসহ)"
+            "value": "সেটিংস থেকে সব স্থানীয় ডেটা সঙ্গে সঙ্গে মুছুন (নিশ্চিতকরণসহ)"
           }
         },
         "ckb": {
@@ -19743,7 +19743,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dreimal aufs logo tippen, um alle daten zu löschen (mit bestätigung)"
+            "value": "alle lokalen daten sofort in den einstellungen löschen (mit bestätigung)"
           }
         },
         "el": {
@@ -19761,7 +19761,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "toca tres veces el logo para borrar todos los datos (con confirmación)"
+            "value": "borra todos los datos locales al instante desde ajustes (con confirmación)"
           }
         },
         "es-419": {
@@ -19773,7 +19773,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "برای پاک کردن همه داده‌ها سه بار روی لوگو بزنید (با تأیید)"
+            "value": "همه داده‌های محلی را فوراً از تنظیمات پاک کنید (با تأیید)"
           }
         },
         "fi": {
@@ -19785,13 +19785,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "i-tap nang tatlong beses ang logo para burahin ang lahat ng data (may kumpirmasyon)"
+            "value": "burahin agad ang lahat ng lokal na data mula sa mga setting (may kumpirmasyon)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "touchez trois fois le logo pour effacer toutes les données (avec confirmation)"
+            "value": "effacez instantanément toutes les données locales depuis les réglages (avec confirmation)"
           }
         },
         "gu": {
@@ -19809,13 +19809,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "הקישו שלוש פעמים על הלוגו כדי למחוק את כל הנתונים (עם אישור)"
+            "value": "מחקו מיד את כל הנתונים המקומיים מההגדרות (עם אישור)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सारा डेटा मिटाने के लिए लोगो पर तीन बार टैप करें (पुष्टि के साथ)"
+            "value": "सेटिंग्स से सारा स्थानीय डेटा तुरंत मिटाएँ (पुष्टि के साथ)"
           }
         },
         "hr": {
@@ -19833,19 +19833,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "ketuk logo tiga kali untuk menghapus semua data (dengan konfirmasi)"
+            "value": "hapus semua data lokal seketika dari pengaturan (dengan konfirmasi)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "tocca tre volte il logo per cancellare tutti i dati (con conferma)"
+            "value": "cancella subito tutti i dati locali dalle impostazioni (con conferma)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ロゴを3回タップですべてのデータを消去（確認あり）"
+            "value": "設定からすべてのローカルデータを即座に消去（確認あり）"
           }
         },
         "ka": {
@@ -19875,7 +19875,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "로고를 세 번 탭하면 모든 데이터 삭제 (확인 후 진행)"
+            "value": "설정에서 모든 로컬 데이터를 즉시 삭제 (확인 후 진행)"
           }
         },
         "ml": {
@@ -19893,7 +19893,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "ketik logo tiga kali untuk memadamkan semua data (dengan pengesahan)"
+            "value": "padam semua data tempatan serta-merta dalam tetapan (dengan pengesahan)"
           }
         },
         "my": {
@@ -19911,13 +19911,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "सबै डेटा मेटाउन लोगोमा तीन पटक ट्याप गर्नुहोस् (पुष्टिसहित)"
+            "value": "सेटिङबाट सबै स्थानीय डेटा तुरुन्तै मेटाउनुहोस् (पुष्टिसहित)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "tik drie keer op het logo om alle gegevens te wissen (met bevestiging)"
+            "value": "wis direct alle lokale gegevens via instellingen (met bevestiging)"
           }
         },
         "pa": {
@@ -19929,7 +19929,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "stuknij logo trzy razy, aby wymazać wszystkie dane (z potwierdzeniem)"
+            "value": "natychmiast wymaż wszystkie dane lokalne w ustawieniach (z potwierdzeniem)"
           }
         },
         "ps": {
@@ -19941,13 +19941,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "toque três vezes no logo para apagar todos os dados (com confirmação)"
+            "value": "apague imediatamente todos os dados locais nos ajustes (com confirmação)"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "toque três vezes no logótipo para apagar todos os dados (com confirmação)"
+            "value": "apague imediatamente todos os dados locais nas definições (com confirmação)"
           }
         },
         "ro": {
@@ -19959,7 +19959,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "трижды коснитесь логотипа, чтобы стереть все данные (с подтверждением)"
+            "value": "мгновенно сотрите все локальные данные в настройках (с подтверждением)"
           }
         },
         "si": {
@@ -19977,7 +19977,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "trippeltryck på loggan för att radera all data (med bekräftelse)"
+            "value": "radera all lokal data direkt i inställningar (med bekräftelse)"
           }
         },
         "sw": {
@@ -19989,7 +19989,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "எல்லா தரவையும் அழிக்க லோகோவை மூன்று முறை தட்டவும் (உறுதிப்படுத்தலுடன்)"
+            "value": "அமைப்புகளிலிருந்து எல்லா உள்ளூர் தரவையும் உடனே அழிக்கவும் (உறுதிப்படுத்தலுடன்)"
           }
         },
         "te": {
@@ -20001,25 +20001,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "แตะโลโก้สามครั้งเพื่อล้างข้อมูลทั้งหมด (มีการยืนยัน)"
+            "value": "ล้างข้อมูลในเครื่องทั้งหมดทันทีจากหน้าตั้งค่า (มีการยืนยัน)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tüm verileri silmek için logoya üç kez dokunun (onaylı)"
+            "value": "tüm yerel verileri ayarlardan anında silin (onaylı)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "тричі торкніться логотипа, щоб стерти всі дані (з підтвердженням)"
+            "value": "миттєво зітріть усі локальні дані в налаштуваннях (з підтвердженням)"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "تمام ڈیٹا مٹانے کے لیے لوگو پر تین بار ٹیپ کریں (تصدیق کے ساتھ)"
+            "value": "سیٹنگز سے تمام مقامی ڈیٹا فوراً مٹائیں (تصدیق کے ساتھ)"
           }
         },
         "uz": {
@@ -20031,7 +20031,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "chạm ba lần vào logo để xoá toàn bộ dữ liệu (có xác nhận)"
+            "value": "xóa ngay toàn bộ dữ liệu cục bộ trong cài đặt (có xác nhận)"
           }
         },
         "zh-HK": {
@@ -20043,13 +20043,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连点三次标志以清除所有数据（需确认）"
+            "value": "在「设置」中立即清除所有本地数据（需确认）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "連點三次標誌以清除所有資料（需確認）"
+            "value": "在「設定」中立即清除所有本機資料（需確認）"
           }
         }
       }
@@ -27764,7 +27764,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يمسح جميع الرسائل والمفاتيح والهوية. النقر ثلاث مرات على شعار bitchat/ يفعل الشيء نفسه."
+            "value": "يمسح جميع الرسائل والمفاتيح والهوية."
           }
         },
         "az": {
@@ -27788,7 +27788,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "সব বার্তা, কী এবং পরিচয় মুছে ফেলে। bitchat/ লোগোতে তিনবার ট্যাপ করলেও একই কাজ হয়।"
+            "value": "সব বার্তা, কী এবং পরিচয় মুছে ফেলে।"
           }
         },
         "ckb": {
@@ -27812,7 +27812,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löscht alle nachrichten, schlüssel und die identität. dreimaliges tippen aufs bitchat/-logo macht dasselbe."
+            "value": "löscht alle nachrichten, schlüssel und die identität."
           }
         },
         "el": {
@@ -27830,7 +27830,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "borra todos los mensajes, claves e identidad. tocar tres veces el logo de bitchat/ hace lo mismo."
+            "value": "borra todos los mensajes, claves e identidad."
           }
         },
         "es-419": {
@@ -27842,7 +27842,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "همه پیام‌ها، کلیدها و هویت را پاک می‌کند. سه بار زدن روی لوگوی bitchat/ همین کار را می‌کند."
+            "value": "همه پیام‌ها، کلیدها و هویت را پاک می‌کند."
           }
         },
         "fi": {
@@ -27854,13 +27854,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan. ganoon din ang mangyayari kapag na-tap nang tatlong beses ang bitchat/ logo."
+            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "efface tous les messages, les clés et l'identité. toucher trois fois le logo bitchat/ fait la même chose."
+            "value": "efface tous les messages, les clés et l'identité."
           }
         },
         "gu": {
@@ -27878,13 +27878,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מוחק את כל ההודעות, המפתחות והזהות. הקשה משולשת על הלוגו של bitchat/ עושה את אותו הדבר."
+            "value": "מוחק את כל ההודעות, המפתחות והזהות."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सभी संदेश, कुंजियाँ और पहचान मिटा देता है। bitchat/ लोगो पर तीन बार टैप करने से भी यही होता है।"
+            "value": "सभी संदेश, कुंजियाँ और पहचान मिटा देता है।"
           }
         },
         "hr": {
@@ -27902,19 +27902,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "menghapus semua pesan, kunci, dan identitas. mengetuk logo bitchat/ tiga kali melakukan hal yang sama."
+            "value": "menghapus semua pesan, kunci, dan identitas."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "cancella tutti i messaggi, le chiavi e l'identità. toccare tre volte il logo bitchat/ fa lo stesso."
+            "value": "cancella tutti i messaggi, le chiavi e l'identità."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのメッセージ・鍵・アイデンティティを消去します。bitchat/ ロゴの3回タップでも同じことができます。"
+            "value": "すべてのメッセージ・鍵・アイデンティティを消去します。"
           }
         },
         "ka": {
@@ -27944,7 +27944,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 메시지, 키, 신원을 지웁니다. bitchat/ 로고를 세 번 탭해도 동일합니다."
+            "value": "모든 메시지, 키, 신원을 지웁니다."
           }
         },
         "ml": {
@@ -27962,7 +27962,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "memadamkan semua mesej, kunci dan identiti. mengetik logo bitchat/ tiga kali melakukan perkara yang sama."
+            "value": "memadamkan semua mesej, kunci dan identiti."
           }
         },
         "my": {
@@ -27980,13 +27980,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "सबै सन्देश, कुञ्जी र परिचय मेटाउँछ। bitchat/ लोगोमा तीन पटक ट्याप गर्दा पनि त्यही हुन्छ।"
+            "value": "सबै सन्देश, कुञ्जी र परिचय मेटाउँछ।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wist alle berichten, sleutels en identiteit. drie keer tikken op het bitchat/-logo doet hetzelfde."
+            "value": "wist alle berichten, sleutels en identiteit."
           }
         },
         "pa": {
@@ -27998,7 +27998,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość. trzykrotne stuknięcie logo bitchat/ robi to samo."
+            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość."
           }
         },
         "ps": {
@@ -28010,13 +28010,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade. tocar três vezes no logo bitchat/ faz o mesmo."
+            "value": "apaga todas as mensagens, chaves e identidade."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade. tocar três vezes no logótipo bitchat/ faz o mesmo."
+            "value": "apaga todas as mensagens, chaves e identidade."
           }
         },
         "ro": {
@@ -28028,7 +28028,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирает все сообщения, ключи и идентичность. тройное касание логотипа bitchat/ делает то же самое."
+            "value": "стирает все сообщения, ключи и идентичность."
           }
         },
         "si": {
@@ -28046,7 +28046,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "raderar alla meddelanden, nycklar och identitet. att trippeltrycka på bitchat/-loggan gör samma sak."
+            "value": "raderar alla meddelanden, nycklar och identitet."
           }
         },
         "sw": {
@@ -28058,7 +28058,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது. bitchat/ லோகோவை மூன்று முறை தட்டினாலும் இதுவே நடக்கும்."
+            "value": "எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது."
           }
         },
         "te": {
@@ -28070,25 +28070,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมด การแตะโลโก้ bitchat/ สามครั้งให้ผลเหมือนกัน"
+            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมด"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tüm mesajları, anahtarları ve kimliği siler. bitchat/ logosuna üç kez dokunmak da aynısını yapar."
+            "value": "tüm mesajları, anahtarları ve kimliği siler."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирає всі повідомлення, ключі та ідентичність. потрійне торкання логотипа bitchat/ робить те саме."
+            "value": "стирає всі повідомлення, ключі та ідентичність."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔ bitchat/ لوگو پر تین بار ٹیپ کرنے سے بھی یہی ہوتا ہے۔"
+            "value": "تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔"
           }
         },
         "uz": {
@@ -28100,7 +28100,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "xoá toàn bộ tin nhắn, khoá và danh tính. chạm ba lần vào logo bitchat/ cũng làm điều tương tự."
+            "value": "xoá toàn bộ tin nhắn, khoá và danh tính."
           }
         },
         "zh-HK": {
@@ -28112,13 +28112,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有消息、密钥和身份。连点三次 bitchat/ 标志效果相同。"
+            "value": "清除所有消息、密钥和身份。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有訊息、金鑰和身分。連點三次 bitchat/ 標誌效果相同。"
+            "value": "清除所有訊息、金鑰和身分。"
           }
         }
       }
@@ -31546,7 +31546,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma de la app"
+            "value": "Idioma de la app"
           }
         },
         "es-419": {
@@ -31570,13 +31570,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "wika ng app"
+            "value": "Wika ng app"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "langue de l'app"
+            "value": "Langue de l'app"
           }
         },
         "gu": {
@@ -31618,13 +31618,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "bahasa aplikasi"
+            "value": "Bahasa aplikasi"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "lingua dell'app"
+            "value": "Lingua dell'app"
           }
         },
         "ja": {
@@ -31678,7 +31678,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "bahasa aplikasi"
+            "value": "Bahasa aplikasi"
           }
         },
         "my": {
@@ -31702,7 +31702,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "app-taal"
+            "value": "App-taal"
           }
         },
         "pa": {
@@ -31714,7 +31714,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "język aplikacji"
+            "value": "Język aplikacji"
           }
         },
         "ps": {
@@ -31726,13 +31726,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma do app"
+            "value": "Idioma do app"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "idioma da app"
+            "value": "Idioma da app"
           }
         },
         "ro": {
@@ -31744,7 +31744,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "язык приложения"
+            "value": "Язык приложения"
           }
         },
         "si": {
@@ -31762,7 +31762,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "appspråk"
+            "value": "Appspråk"
           }
         },
         "sw": {
@@ -31792,13 +31792,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "uygulama dili"
+            "value": "Uygulama dili"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "мова застосунку"
+            "value": "Мова застосунку"
           }
         },
         "ur": {
@@ -31816,7 +31816,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "ngôn ngữ ứng dụng"
+            "value": "Ngôn ngữ ứng dụng"
           }
         },
         "zh-HK": {
@@ -31918,7 +31918,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicia bitchat para aplicar el nuevo idioma"
+            "value": "Reinicia bitchat para aplicar el nuevo idioma"
           }
         },
         "es-419": {
@@ -31942,13 +31942,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "i-restart ang bitchat para mailapat ang bagong wika"
+            "value": "I-restart ang bitchat para mailapat ang bagong wika"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "redémarrez bitchat pour appliquer la nouvelle langue"
+            "value": "Redémarrez bitchat pour appliquer la nouvelle langue"
           }
         },
         "gu": {
@@ -31990,13 +31990,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "mulai ulang bitchat untuk menerapkan bahasa baru"
+            "value": "Mulai ulang bitchat untuk menerapkan bahasa baru"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "riavvia bitchat per applicare la nuova lingua"
+            "value": "Riavvia bitchat per applicare la nuova lingua"
           }
         },
         "ja": {
@@ -32050,7 +32050,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "mulakan semula bitchat untuk menggunakan bahasa baharu"
+            "value": "Mulakan semula bitchat untuk menggunakan bahasa baharu"
           }
         },
         "my": {
@@ -32074,7 +32074,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "herstart bitchat om de nieuwe taal toe te passen"
+            "value": "Herstart bitchat om de nieuwe taal toe te passen"
           }
         },
         "pa": {
@@ -32086,7 +32086,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "uruchom bitchat ponownie, aby zastosować nowy język"
+            "value": "Uruchom bitchat ponownie, aby zastosować nowy język"
           }
         },
         "ps": {
@@ -32098,13 +32098,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicie o bitchat para aplicar o novo idioma"
+            "value": "Reinicie o bitchat para aplicar o novo idioma"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "reinicie o bitchat para aplicar o novo idioma"
+            "value": "Reinicie o bitchat para aplicar o novo idioma"
           }
         },
         "ro": {
@@ -32116,7 +32116,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "перезапустите bitchat, чтобы применить новый язык"
+            "value": "Перезапустите bitchat, чтобы применить новый язык"
           }
         },
         "si": {
@@ -32134,7 +32134,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "starta om bitchat för att använda det nya språket"
+            "value": "Starta om bitchat för att använda det nya språket"
           }
         },
         "sw": {
@@ -32164,13 +32164,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "yeni dili uygulamak için bitchat'i yeniden başlatın"
+            "value": "Yeni dili uygulamak için bitchat'i yeniden başlatın"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "перезапустіть bitchat, щоб застосувати нову мову"
+            "value": "Перезапустіть bitchat, щоб застосувати нову мову"
           }
         },
         "ur": {
@@ -32188,7 +32188,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "khởi động lại bitchat để áp dụng ngôn ngữ mới"
+            "value": "Khởi động lại bitchat để áp dụng ngôn ngữ mới"
           }
         },
         "zh-HK": {
@@ -32290,7 +32290,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "predeterminado del sistema"
+            "value": "Predeterminado del sistema"
           }
         },
         "es-419": {
@@ -32314,13 +32314,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "default ng system"
+            "value": "Default ng system"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "réglage système"
+            "value": "Réglage système"
           }
         },
         "gu": {
@@ -32362,13 +32362,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "bawaan sistem"
+            "value": "Bawaan sistem"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "predefinita di sistema"
+            "value": "Predefinita di sistema"
           }
         },
         "ja": {
@@ -32422,7 +32422,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "lalai sistem"
+            "value": "Lalai sistem"
           }
         },
         "my": {
@@ -32446,7 +32446,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "systeemstandaard"
+            "value": "Systeemstandaard"
           }
         },
         "pa": {
@@ -32458,7 +32458,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "domyślny systemowy"
+            "value": "Domyślny systemowy"
           }
         },
         "ps": {
@@ -32470,13 +32470,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "padrão do sistema"
+            "value": "Padrão do sistema"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "predefinição do sistema"
+            "value": "Predefinição do sistema"
           }
         },
         "ro": {
@@ -32488,7 +32488,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "системный по умолчанию"
+            "value": "Системный по умолчанию"
           }
         },
         "si": {
@@ -32506,7 +32506,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "systemstandard"
+            "value": "Systemstandard"
           }
         },
         "sw": {
@@ -32536,13 +32536,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "sistem varsayılanı"
+            "value": "Sistem varsayılanı"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "системна за замовчуванням"
+            "value": "Системна за замовчуванням"
           }
         },
         "ur": {
@@ -32560,7 +32560,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "mặc định hệ thống"
+            "value": "Mặc định hệ thống"
           }
         },
         "zh-HK": {

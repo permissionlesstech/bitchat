@@ -129,7 +129,7 @@ struct EncryptedRemoteMediaMessageView: View {
 
                     VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
                         if metadataVisibility.showsHeader {
-                            MessageSenderHeaderView(message: message)
+                            MessageSenderHeaderView(message: message, privatePeer: privatePeer)
                         }
 
                         attachmentBody(isFromMe: isFromMe)
@@ -151,6 +151,9 @@ struct EncryptedRemoteMediaMessageView: View {
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .center, spacing: 4) {
+                        if conversationUIModel.showsVerifiedSeal(for: message, in: privatePeer) {
+                            MessageLeadingBadges(showsVerifiedSeal: true)
+                        }
                         Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)

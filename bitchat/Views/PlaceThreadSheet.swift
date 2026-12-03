@@ -27,6 +27,9 @@ struct PlaceThreadSheet: View {
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
+    /// Reply whose author waits for the Block confirmation.
+    @State private var replyPendingBlock: LocationNotesManager.Note?
+    @State private var showReplyBlockConfirm = false
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
@@ -141,10 +144,37 @@ struct PlaceThreadSheet: View {
         .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
             blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
         }
+        .alert(
+            replyBlockConfirmTitle,
+            isPresented: $showReplyBlockConfirm,
+            presenting: replyPendingBlock
+        ) { reply in
+            Button(
+                String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block a peer"),
+                role: .destructive
+            ) {
+                let hex = reply.pubkey
+                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                NostrFollowsStore.shared.unfollow(hex)
+                blockedPubkeys.insert(hex.lowercased())
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {}
+        }
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 460, minHeight: 560, idealHeight: 660)
         #endif
         .themedSheetBackground()
+    }
+
+    private var replyBlockConfirmTitle: String {
+        let name = replyPendingBlock.map {
+            NostrProfileStore.shared.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+        } ?? ""
+        return String(
+            format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
+            locale: .current,
+            name
+        )
     }
 
     private func replyRow(_ reply: LocationNotesManager.Note) -> some View {
@@ -210,10 +240,8 @@ struct PlaceThreadSheet: View {
                     } else {
                         Menu {
                             Button(role: .destructive) {
-                                let hex = reply.pubkey
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                                NostrFollowsStore.shared.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
+                                replyPendingBlock = reply
+                                showReplyBlockConfirm = true
                             } label: {
                                 Label(
                                     String(localized: "content.actions.block"),

@@ -592,6 +592,7 @@ struct WalkieTalkieTests {
         }
         final class NoopProxy: NetworkActivationProxyControlling {
             func setProxyMode(useTor: Bool) {}
+            func rebuild() {}
         }
         return NetworkActivationService(
             storage: storage,

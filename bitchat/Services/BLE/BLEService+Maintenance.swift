@@ -180,7 +180,7 @@ extension BLEService {
                 }
             }
 
-            self.sourceRouteFailures.prune(now: now)
+            self.sourceRouteFailures.prune()
             self.scheduledRelays.removeAllIfOverCapacity(512)
 
             if !self.ingressLinks.isEmpty {

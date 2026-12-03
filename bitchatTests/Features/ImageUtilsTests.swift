@@ -1,3 +1,4 @@
+import BitFoundation
 import Testing
 import Foundation
 import ImageIO
@@ -408,4 +409,117 @@ struct ImageUtilsTests {
         let matches = outputURL.lastPathComponent.range(of: pattern, options: .regularExpression) != nil
         #expect(matches)
     }
+
+    @Test
+    func outgoingMediaFilename_usesUTCGregorianCalendarWithPOSIXLocale() async throws {
+        let winterDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let summerDate = Date(timeIntervalSince1970: 1_782_950_399) // 2026-07-01T23:59:59Z
+
+        #expect(OutgoingMediaFilename.utcCalendar.identifier == .gregorian)
+        #expect(OutgoingMediaFilename.utcCalendar.locale?.identifier == "en_US_POSIX")
+        #expect(OutgoingMediaFilename.utcCalendar.timeZone.secondsFromGMT(for: winterDate) == 0)
+        #expect(OutgoingMediaFilename.utcCalendar.timeZone.secondsFromGMT(for: summerDate) == 0)
+
+        let vectors: [(TimeInterval, String)] = [
+            (1_709_251_199, "20240229_235959"),
+            (1_782_950_399, "20260701_235959"),
+            (1_796_256_309, "20261203_000509"),
+            (1_798_761_599, "20261231_235959"),
+            (1_798_761_600, "20270101_000000")
+        ]
+        for (epoch, expectedStamp) in vectors {
+            let date = Date(timeIntervalSince1970: epoch)
+            #expect(OutgoingMediaFilename.utcTimestampString(from: date) == expectedStamp)
+        }
+
+        let fixedUUID = try #require(UUID(uuidString: "1CC2760D-76AA-40C3-8013-C7FAA6C2EF99"))
+        #expect(
+            OutgoingMediaFilename.imageFileName(date: winterDate, uuid: fixedUUID)
+                == "img_20261203_000509_1CC2760D-76AA-40C3-8013-C7FAA6C2EF99.jpg"
+        )
+        #expect(
+            OutgoingMediaFilename.voiceNoteFileName(date: winterDate, uuid: fixedUUID)
+                == "voice_20261203_000509_1CC2760D-76AA-40C3-8013-C7FAA6C2EF99.m4a"
+        )
+
+        let concurrentResults = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    OutgoingMediaFilename.utcTimestampString(from: winterDate)
+                }
+            }
+            var collected: [String] = []
+            for await result in group {
+                collected.append(result)
+            }
+            return collected
+        }
+        #expect(concurrentResults == Array(repeating: "20261203_000509", count: 16))
+    }
+
+    @Test
+    func processImage_usesUTCTimestampAndPreservesWireIdentity() throws {
+        let sourceDir = makeTemporaryDirectoryURL("image-utc-src-\(UUID().uuidString)")
+        let outputDir = makeTemporaryDirectoryURL("image-utc-out-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: outputDir)
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let sourceURL = try writeSourcePNG(size: CGSize(width: 64, height: 64), to: sourceDir)
+        let outputURL = try ImageUtils.processImage(
+            at: sourceURL,
+            maxDimension: 64,
+            outputDirectory: outputDir,
+            now: fixedDate
+        )
+        let fileName = outputURL.lastPathComponent
+
+        let pattern = #"^img_20261203_000509_[0-9A-Fa-f-]+\.jpg$"#
+        #expect(fileName.range(of: pattern, options: .regularExpression) != nil)
+        let uuidToken = String(fileName.dropFirst("img_20261203_000509_".count).dropLast(".jpg".count))
+        #expect(UUID(uuidString: uuidToken) != nil)
+        #expect(BitchatMessage.isSafeMediaFilename(fileName))
+
+        let prepared = try ChatMediaPreparation.prepareProcessedImagePacket(at: outputURL)
+        let encoded = try #require(prepared.packet.encode())
+        let decoded = try #require(BitchatFilePacket.decode(encoded))
+        #expect(decoded.fileName == fileName)
+
+        let stableID = PrivateMediaMessageIdentity.stableID(
+            for: decoded,
+            senderPeerID: PeerID(str: "0011223344556677"),
+            recipientPeerID: PeerID(str: "8899aabbccddeeff")
+        )
+        #expect(stableID != nil)
+    }
+
+    #if os(iOS)
+    @Test
+    func processUIImage_usesUTCTimestampInOutgoingFilename() throws {
+        let outputDir = makeTemporaryDirectoryURL("image-uiimage-utc-out-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format)
+        let image = renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(origin: .zero, size: CGSize(width: 64, height: 64)))
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_796_256_309) // 2026-12-03T00:05:09Z
+        let outputURL = try ImageUtils.processImage(
+            image,
+            maxDimension: 64,
+            outputDirectory: outputDir,
+            now: fixedDate
+        )
+
+        let pattern = #"^img_20261203_000509_[0-9A-Fa-f-]+\.jpg$"#
+        #expect(outputURL.lastPathComponent.range(of: pattern, options: .regularExpression) != nil)
+    }
+    #endif
 }

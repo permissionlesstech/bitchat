@@ -140,6 +140,97 @@ struct PeerListModelTests {
         #expect(renamed)
     }
 
+    /// A mesh row's Nostr route also comes from verified group bindings, so a
+    /// group change must rebuild the mesh rows too.
+    @Test func groupBindingRefreshesOfflineMeshRow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: SecureIdentityStateManager(keychain),
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let peerID = PeerID(str: String(fingerprint.prefix(16)))
+            viewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                claimedNickname: "bob"
+            )
+            let member = GroupMember(fingerprint: fingerprint, signingKey: signingKey, nickname: "bob")
+            let group = try #require(viewModel.groupStore.createGroup(named: "crew", creator: member))
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { [:] }
+            )
+            transport.updatePeerSnapshots([TransportPeerSnapshot(
+                peerID: peerID,
+                nickname: "bob",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )])
+            let listed = await TestHelpers.waitUntil({
+                model.meshRows.contains { $0.peerID == peerID }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(listed)
+            let before = try #require(model.meshRows.first { $0.peerID == peerID })
+            #expect(!before.isNostrAvailable)
+
+            let nostr = try NostrIdentity.generate()
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: group.groupID,
+                memberFingerprint: fingerprint,
+                signingKey: signingKey,
+                nostrPubkeyHex: nostr.publicKeyHex
+            ))
+            await drainMainQueue()
+
+            let after = try #require(model.meshRows.first { $0.peerID == peerID })
+            #expect(after.isNostrAvailable)
+        }
+    }
+
+    /// Places rows show counts for geohashes other than the active one, so a
+    /// join there must invalidate `participantCount(for:)` too.
+    @Test func sampledGeohashJoinInvalidatesParticipantCount() async {
+        let viewModel = makeViewModel()
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+        )
+        await drainMainQueue()
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = model.participantCount(for: "u4pru")
+        } onChange: {
+            invalidations.increment()
+        }
+
+        let joined = viewModel.participantTracker.recordParticipant(
+            pubkeyHex: String(repeating: "ab", count: 32),
+            geohash: "u4pru"
+        )
+        await drainMainQueue()
+
+        #expect(joined)
+        #expect(model.participantCount(for: "u4pru") == 1)
+        #expect(invalidations.value == 1)
+    }
+
     @Test func inboxPreviewsFormatMediaAndReactionsCleanly() async throws {
         let viewModel = makeViewModel()
         let model = PeerListModel(

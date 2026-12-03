@@ -303,13 +303,35 @@ final class NostrRelayManager: ObservableObject {
                 self.applyDefaultRelayPolicy(force: true)
             }
             .store(in: &cancellables)
+        // Tear down sockets routed through the restarting Tor instance so relays
+        // neither hold half-open SOCKS tasks across arti_stop() nor accrue
+        // false reconnect-attempt penalties when those sockets close. Handle
+        // synchronously when already on the main thread so `disconnect()` runs
+        // before CFNetwork's async `invalidateAndCancel()` error callbacks.
+        dependencies.notificationCenter
+            .publisher(for: .TorWillRestart)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleTorWillRestart()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleTorWillRestart()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+        // Recover if Tor later finishes bootstrapping after earlier readiness
+        // wait attempts were exhausted (e.g. network recovered in foreground).
         dependencies.notificationCenter
             .publisher(for: .TorDidBecomeReady)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self,
                       self.shouldUseTor,
-                      self.dependencies.activationAllowed() else { return }
+                      self.dependencies.activationAllowed(),
+                      !self.shouldWaitForTorBeforeConnecting else { return }
                 self.torReadyWaitAttempts = 0
                 self.promoteAllPendingEOSECallbacks()
                 let pending = Array(self.pendingTorConnectionKeys)
@@ -317,7 +339,8 @@ final class NostrRelayManager: ObservableObject {
                 self.awaitingTorForConnections = false
                 if !pending.isEmpty {
                     self.connectToRelayPools(pending, shouldLog: true)
-                } else if !self.isConnected {
+                }
+                if !self.isConnected {
                     self.resetForNetworkRecovery()
                 }
             }
@@ -558,6 +581,35 @@ final class NostrRelayManager: ObservableObject {
             return false
         }
         return !state.relayURLs.isEmpty
+    }
+
+    /// Tear down active Tor-routed sockets when Arti begins restarting so
+    /// relays neither hold SOCKS tasks across `arti_stop()` nor accrue false
+    /// reconnect-attempt penalties when those sockets close. Unconditionally
+    /// defers reconnection until `.TorDidBecomeReady` so sockets are never
+    /// recreated against a dying Arti instance even if `torIsReady()` has not
+    /// cleared yet when `.TorWillRestart` posts synchronously.
+    func handleTorWillRestart() {
+        guard shouldUseTor else { return }
+        disconnect()
+        for index in relayStates.indices {
+            relayStates[index].reconnectAttempts = 0
+            relayStates[index].nextReconnectTime = nil
+            relayStates[index].lastError = nil
+        }
+        guard dependencies.activationAllowed() else {
+            unblockPendingEOSECallbacks(reason: "tor-restart-inactive")
+            return
+        }
+        rearmPendingEOSECallbacks()
+        guard dependencies.torIsForeground() else {
+            return
+        }
+        let keys = relayStates.map { RelayPoolKey(url: $0.url, context: $0.isolationContext) }
+        let targets = deduplicatedAllowedPoolKeys(from: keys)
+        if !targets.isEmpty {
+            pendingTorConnectionKeys.formUnion(targets)
+        }
     }
 
     /// Disconnect from all relays across all isolation pools.

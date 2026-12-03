@@ -62,7 +62,9 @@ final class LocationChannelsModel {
     }
 
     func isBookmarked(_ geohash: String) -> Bool {
-        manager.isBookmarked(geohash)
+        // The manager is not tracked; reading the mirror refreshes the view.
+        _ = bookmarks
+        return manager.isBookmarked(geohash)
     }
 
     func enableLocationChannels() {

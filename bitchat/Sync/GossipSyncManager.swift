@@ -525,14 +525,13 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     private func _handleRequestSync(from peerID: PeerID, request: RequestSyncPacket) {
-        let now = Date()
         // A response can replay the whole store, so bound how often one peer
         // can trigger a diff pass regardless of how fast it asks.
-        guard responseRateLimiter.shouldRespond(to: peerID, now: now) else {
+        guard responseRateLimiter.shouldRespond(to: peerID, now: ContinuousClock.now) else {
             SecureLogger.warning("Rate-limited REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .sync)
             return
         }
-        let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let requestedTypes = (request.types ?? .publicMessages)
         // The requester's filter only covers packets at or after this cursor;
         // older packets are outside the filter but not missing, and without
@@ -859,7 +858,7 @@ final class GossipSyncManager: @unchecked Sendable {
         cleanupStaleAnnouncementsIfNeeded(now: now)
         persistArchiveIfDirty()
         requestSyncManager.cleanup() // Cleanup expired sync requests
-        responseRateLimiter.prune(now: now)
+        responseRateLimiter.prune(now: ContinuousClock.now)
 
         // Skip sync filter construction and signing when no peer links exist.
         guard delegate?.hasSyncTargets() == true else { return }

@@ -72,6 +72,17 @@ struct Phase2ProtocolTests {
         #expect(event.isValidSignature())
         #expect(!event.tags.contains(where: { $0.first == "g" }))
     }
+
+    @Test
+    func parseExpirationDate_rejectsNonFiniteAndAcceptsValidEpochs() {
+        for invalid in ["nan", "NaN", "-nan", "nan(0x1)", "inf", "+inf", "infinity", "-inf", "-Infinity", "1e500", "-1e500", "", "soon"] {
+            #expect(NostrProtocol.parseExpirationDate(from: invalid) == nil)
+        }
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600") == Date(timeIntervalSince1970: 1_700_003_600))
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600.5") == Date(timeIntervalSince1970: 1_700_003_600.5))
+        #expect(NostrProtocol.parseExpirationDate(from: "0") == Date(timeIntervalSince1970: 0))
+        #expect(NostrProtocol.parseExpirationDate(from: "-60") == Date(timeIntervalSince1970: -60))
+    }
 }
 
 @MainActor
