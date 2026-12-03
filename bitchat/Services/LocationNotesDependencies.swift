@@ -57,10 +57,13 @@ struct LocationNotesDependencies: @unchecked Sendable {
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
         },
         subscribe: { filter, id, relays, handler, onEOSE in
+            // EOSE only ends the loading state and the subscription stays
+            // open, so one slow geo relay must not hold the spinner for 10 s.
             NostrRelayManager.shared.subscribe(
                 filter: filter,
                 id: id,
                 relayUrls: relays,
+                allowsEOSEGrace: true,
                 handler: handler,
                 onEOSE: onEOSE
             )

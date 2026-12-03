@@ -1452,7 +1452,7 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
-    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() {
+    func sendPrivate_staleBLERetentionStillDeliversOverLiveNostr() async {
         let peerID = PeerID(str: "00000000000000f2")
         let ble = MockTransport()
         ble.reachablePeers.insert(peerID) // in 60s retention window, NOT connected
@@ -1460,11 +1460,71 @@ struct MessageRouterTests {
         nostr.reachablePeers.insert(peerID)
         nostr.promptDelivery = true // DM relay connected
 
-        let router = MessageRouter(transports: [ble, nostr])
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
         router.sendPrivate("Crossing boundary", to: peerID, recipientNickname: "Alice", messageID: "edge-1")
 
+        // Mesh first: relays get the DM only when no delivery ack arrives in time.
         #expect(ble.sentPrivateMessages.map(\.messageID) == ["edge-1"])
-        #expect(nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["edge-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
+    }
+
+    @Test @MainActor
+    func sendPrivate_reachableMeshPeerAckedInTimeNeverReachesNostr() async throws {
+        let peerID = PeerID(str: "00000000000000f9")
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID) // live multi-hop peer, NOT directly connected
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(peerID)
+        nostr.promptDelivery = true // DM relay connected
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        router.sendPrivate("Over the mesh", to: peerID, recipientNickname: "Alice", messageID: "mesh-acked-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["mesh-acked-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        router.markDelivered("mesh-acked-1", from: [peerID])
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func flushOutbox_reachableMeshPeerSendsMeshFirstThenFailsOverWithoutAck() async {
+        let peerID = PeerID(str: "00000000000000fa")
+        let ble = MockTransport()
+        let nostr = MockTransport()
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.05
+        )
+        // Queued while no transport could reach the peer.
+        router.sendPrivate("Queued", to: peerID, recipientNickname: "Alice", messageID: "queued-mesh-1")
+        #expect(ble.sentPrivateMessages.isEmpty)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+
+        ble.reachablePeers.insert(peerID)
+        nostr.reachablePeers.insert(peerID)
+        router.flushOutbox(for: peerID)
+
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["queued-mesh-1"])
+        #expect(nostr.sentPrivateMessages.isEmpty)
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["queued-mesh-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+        #expect(ble.sentPrivateMessages.count == 1)
     }
 
     @Test @MainActor
@@ -1609,9 +1669,6 @@ struct MessageRouterTests {
         let router = MessageRouter(transports: [nostr])
         var sentMessageIDs: [String] = []
         router.onMessageSent = { id, _ in sentMessageIDs.append(id) }
-        nostr.onPrivateMessageSendResult = { id, peer, accepted in
-            router.handleNostrPrivateMessageSendResult(messageID: id, peerID: peer, accepted: accepted)
-        }
 
         // First send: relay rejects -> does NOT fire onMessageSent.
         router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "nostr-confirm-1")
@@ -1630,6 +1687,258 @@ struct MessageRouterTests {
         router.retryUnconfirmedNostrMessages()
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(sendAttempts == 2)
+    }
+
+    @Test(arguments: [NostrPeerWireMode.bitchatNIP44v2, .standardNIP17Plaintext])
+    @MainActor
+    func relayHandoffKeepsOnePublicationAndResumesMeshAfterRestart(wireMode: NostrPeerWireMode) async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let stableID = PeerID(hexData: Data(repeating: 0xA7, count: 32))
+        let shortID = stableID.toShort()
+        let keychain = MockKeychain()
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = MessageOutboxStore(keychain: keychain, fileURL: fileURL)
+        let interop = NostrPeerInteropStore()
+        interop.recordMode(wireMode, forPubkeyHex: recipient.publicKeyHex)
+        var events: [NostrEvent] = []
+        var accept: (@MainActor (Bool) -> Void)?
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: .init(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    events.append(event)
+                    accept = completion
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interop
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([stableID: recipient.publicKeyHex])
+        nostr.senderPeerID = PeerID(str: "1122334455667788")
+        let mesh = MockTransport()
+        mesh.connectedPeers.insert(stableID)
+        mesh.securePeers = [stableID]
+        let composedAt = Date().addingTimeInterval(-600)
+        let router = MessageRouter(transports: [mesh, nostr], now: { composedAt }, outboxStore: store)
+        var dropped: [String] = []
+        router.onMessageDropped = { id, _ in dropped.append(id) }
+        let messageID = "mesh-nostr-mesh"
+        router.sendPrivate("Hello", to: stableID, recipientNickname: "Peer", messageID: messageID)
+        #expect(mesh.sentPrivateMessages.map(\.messageID) == [messageID])
+
+        // Relay churn alone must leave the live mesh send its ACK window.
+        for _ in 0..<10 { router.retryUnconfirmedNostrMessages(onRelayReconnect: true) }
+        #expect(store.load()[stableID]?.first?.sendAttempts == 1)
+
+        mesh.connectedPeers.remove(stableID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        try #require(await TestHelpers.waitUntil({ accept != nil }, timeout: TestConstants.settleTimeout))
+        let envelope = try NostrProtocol.decryptPrivateMessageDetailed(giftWrap: events[0], recipientIdentity: recipient)
+        #expect(envelope.format == .nip44v2)
+        #expect(envelope.timestamp == Int(composedAt.timeIntervalSince1970))
+        if wireMode == .standardNIP17Plaintext {
+            #expect(envelope.content == "Hello")
+            #expect(envelope.originalMessageID == messageID)
+        } else {
+            #expect(envelope.content.hasPrefix("bitchat1:"))
+        }
+
+        // These are independent real entry points, all racing one relay OK.
+        for _ in 0..<10 {
+            router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            router.flushOutbox(for: shortID)
+            router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        }
+        #expect(store.load()[stableID]?.first?.sendAttempts == 2)
+        #expect(dropped.isEmpty)
+        accept?(true)
+
+        let reopened = MessageOutboxStore(keychain: keychain, fileURL: fileURL)
+        let restarted = MessageRouter(transports: [nostr, mesh], outboxStore: reopened)
+        restarted.flushAllOutbox()
+        restarted.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        if wireMode == .standardNIP17Plaintext {
+            #expect(reopened.load()[stableID] == nil)
+        } else {
+            #expect(reopened.load()[stableID]?.first?.acceptedNostrRecipientNpub == recipient.npub)
+            #expect(reopened.load()[stableID]?.first?.sendAttempts == 2)
+            // A relay-first transport list still finds the returning multi-hop
+            // mesh route, even though the relay copy was already accepted.
+            mesh.reachablePeers.insert(shortID)
+            restarted.flushOutbox(for: shortID)
+            #expect(mesh.sentPrivateMessages.map(\.messageID) == [messageID, messageID])
+            restarted.markDelivered(messageID, from: [shortID, stableID])
+            #expect(reopened.load()[stableID] == nil)
+        }
+        #expect(events.count == 1)
+    }
+
+    @Test @MainActor
+    func retiringAcceptedRelayCopyPreservesSentStatus() {
+        let clock = MutableTestClock()
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = MessageOutboxStore(keychain: MockKeychain(), fileURL: fileURL)
+        let peer = PeerID(str: "0011223344556677")
+        var message = MessageRouter.QueuedMessage(content: "Hello", nickname: "Peer", messageID: "published", timestamp: clock.now)
+        message.acceptedNostrRecipientNpub = "published-recipient"
+        store.save([peer: [message]])
+        let router = MessageRouter(transports: [], now: { clock.now }, outboxStore: store)
+        var failures: [String] = []
+        router.onMessageDropped = { id, _ in failures.append(id) }
+        clock.now = clock.now.addingTimeInterval(25 * 3600)
+        router.cleanupExpiredMessages()
+        #expect(store.load()[peer] == nil)
+        #expect(failures.isEmpty)
+    }
+
+    @Test @MainActor
+    func acceptedRelayCopyChecksResolvedAliasAndIgnoresMissingNpub() async throws {
+        let sender = try NostrIdentity.generate()
+        let firstRecipient = try NostrIdentity.generate()
+        let rotatedRecipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xB4, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        let keychain = MockKeychain()
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = MessageOutboxStore(keychain: keychain, fileURL: fileURL)
+        var queued = MessageRouter.QueuedMessage(
+            content: "already on relay",
+            nickname: "Peer",
+            messageID: "alias-accepted-1",
+            timestamp: Date(),
+            sendAttempts: 1
+        )
+        queued.acceptedNostrRecipientNpub = firstRecipient.npub
+        store.save([shortID: [queued]])
+
+        var currentNpub: String? = firstRecipient.npub
+        let makeFavorite: @Sendable (String) -> FavoritesPersistenceService.FavoriteRelationship = { npub in
+            FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: npub,
+                peerNickname: "Peer",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        }
+        var events: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: .init(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: makeFavorite(firstRecipient.npub)] },
+                favoriteStatusForNoiseKey: { key in
+                    guard key == noiseKey, let npub = currentNpub else { return nil }
+                    return makeFavorite(npub)
+                },
+                favoriteStatusForPeerID: { id in
+                    guard id == shortID, let npub = currentNpub else { return nil }
+                    return makeFavorite(npub)
+                },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    events.append(event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        nostr.senderPeerID = PeerID(str: "1122334455667788")
+        let mesh = MockTransport()
+        let router = MessageRouter(transports: [mesh, nostr], outboxStore: store)
+
+        // Matching accepted npub must not republish or burn send attempts.
+        router.flushOutbox(for: stableID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(events.isEmpty)
+        #expect(store.load()[shortID]?.first?.sendAttempts == 1)
+
+        // When the recipient npub becomes temporarily unresolvable (`nil`),
+        // `canTransmit` must NOT treat `nil != acceptedNpub` as a route rotation.
+        currentNpub = nil
+        router.flushOutbox(for: stableID)
+        router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(events.isEmpty)
+        #expect(store.load()[shortID]?.first?.sendAttempts == 1)
+
+        // When the peer's Nostr npub actually rotates, flushing against `stableID` publishes once.
+        currentNpub = rotatedRecipient.npub
+        router.flushOutbox(for: stableID)
+        try #require(await TestHelpers.waitUntil({ events.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(store.load()[shortID]?.first?.acceptedNostrRecipientNpub == rotatedRecipient.npub)
+    }
+
+    @Test @MainActor
+    func flushOverNostr_cancelsEarlierMeshFailoverTimer() async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var sendAttempts = 0
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    sendAttempts += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let ble = MockTransport()
+        ble.reachablePeers.insert(peerID)
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0
+        )
+
+        // Relays down: mesh first, and the failover timer is armed.
+        router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "mesh-then-nostr-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["mesh-then-nostr-1"])
+
+        // The BLE entry expires and a relay connects before the timer fires:
+        // the flush sends over Nostr, so the old timer must not send again.
+        ble.reachablePeers.remove(peerID)
+        relaySubject.send(true)
+        router.flushOutbox(for: peerID)
+
+        #expect(await TestHelpers.waitUntil({ sendAttempts >= 1 }, timeout: TestConstants.settleTimeout))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sendAttempts == 1)
     }
 
     @Test @MainActor
@@ -1664,9 +1973,6 @@ struct MessageRouterTests {
         let router = MessageRouter(transports: [nostr])
         var sentMessageIDs: [String] = []
         router.onMessageSent = { id, _ in sentMessageIDs.append(id) }
-        nostr.onPrivateMessageSendResult = { id, peer, accepted in
-            router.handleNostrPrivateMessageSendResult(messageID: id, peerID: peer, accepted: accepted)
-        }
 
         router.sendPrivate("hey there", to: peerID, recipientNickname: "Bob", messageID: "nostr-in-flight-1")
         #expect(await TestHelpers.waitUntil({ sendAttempts == 1 }, timeout: TestConstants.settleTimeout))

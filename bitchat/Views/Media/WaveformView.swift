@@ -8,6 +8,29 @@ struct WaveformView: View {
     let isInteractive: Bool
     @ThemedPalette private var palette
 
+    static let accessibilityStep: Double = 0.1
+
+    static func adjustedProgress(
+        current: Double,
+        direction: AccessibilityAdjustmentDirection,
+        step: Double = accessibilityStep
+    ) -> Double {
+        let clamped = max(0, min(1, current))
+        switch direction {
+        case .increment:
+            return min(1, clamped + step)
+        case .decrement:
+            return max(0, clamped - step)
+        @unknown default:
+            return clamped
+        }
+    }
+
+    static func accessibilityPercentageText(for progress: Double) -> String {
+        let percent = Int((max(0, min(1, progress)) * 100).rounded())
+        return "\(percent)%"
+    }
+
     private var clampedPlayback: Double {
         max(0, min(1, playbackProgress))
     }
@@ -67,6 +90,7 @@ struct WaveformView: View {
                     }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
+                .accessibilityHidden(true)
 
                 if isInteractive, let onSeek = onSeek {
                     Color.clear
@@ -75,6 +99,13 @@ struct WaveformView: View {
                             guard geometry.size.width > 0 else { return }
                             let fraction = max(0, min(1, location.x / geometry.size.width))
                             onSeek(fraction)
+                        }
+                        .accessibilityElement()
+                        .accessibilityLabel(Text(verbatim: "Voice note playback position"))
+                        .accessibilityValue(Text(verbatim: Self.accessibilityPercentageText(for: clampedPlayback)))
+                        .accessibilityAdjustableAction { direction in
+                            let target = Self.adjustedProgress(current: clampedPlayback, direction: direction)
+                            onSeek(target)
                         }
                 }
             }

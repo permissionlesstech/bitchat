@@ -427,11 +427,11 @@ private struct MessageListContentView: View {
             .onAppear {
                 // Runs before the rows' onAppear: lands the list (and sets the
                 // mark the row callbacks are checked against) before any row
-                // reports in. Expansion waits until the scroll below has
-                // brought the newest row on screen.
-                bottomRowID = nil
-                bottomSettledContextKey = nil
-                scrollToBottom(on: proxy, privatePeer: privatePeer)
+                // reports in. `.id(contextKey)` rebuilds this subtree on a
+                // channel or DM switch, so a switch lands here too. Expansion
+                // waits until the scroll below has brought the newest row on
+                // screen.
+                land(on: proxy, privatePeer: privatePeer)
             }
             .onGeometryChange(for: CGFloat.self) { geo in
                 geo.size.width
@@ -445,9 +445,9 @@ private struct MessageListContentView: View {
                     scrollToBottom(on: proxy, privatePeer: privatePeer)
                 }
             }
-            // The one change handler: a channel or DM switch changes the
-            // signature too, so landing in the new timeline happens here,
-            // ahead of that update's row callbacks.
+            // The one change handler for a shown timeline. A channel or DM
+            // switch does not reach it: the rebuilt subtree's onChange starts
+            // from the new signature.
             .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
@@ -621,8 +621,8 @@ private extension MessageListContentView {
     }
 
     /// Whether a row belongs to the timeline the list has landed in (the
-    /// mark's context: the change handler lands a switch before the rows of
-    /// that update report in).
+    /// mark's context: on a switch, the rebuilt subtree's onAppear lands the
+    /// list before its rows report in).
     func isLandedRow(_ rowID: String) -> Bool {
         guard let landedContextKey = timelineMark?.contextKey else { return false }
         return MessageListScrollPolicy.isRow(rowID, inContext: landedContextKey)
@@ -836,8 +836,9 @@ private extension MessageListContentView {
     }
 
     /// Handles any change to the shown timeline: an append, a late message
-    /// inserted mid-timeline, an eviction at the cap, a removal, or a
-    /// different timeline altogether (a channel or DM switch).
+    /// inserted mid-timeline, an eviction at the cap, or a removal. A channel
+    /// or DM switch does not arrive here: `.id(contextKey)` rebuilds the list,
+    /// and its onAppear lands it.
     func onTimelineChange(_ signature: TimelineSignature, proxy: ScrollViewProxy) {
         // The deprecated onChange runs the previous render's closure, so the
         // timeline comes from the new value rather than `self.privatePeer`.

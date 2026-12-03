@@ -1276,6 +1276,21 @@ struct GossipSyncManagerTests {
             ttl: 0
         )
         manager.onPublicPacketSeen(requestSyncFragment)
+
+        var nestedFragmentPayload = Data([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10])
+        nestedFragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        nestedFragmentPayload.append(MessageType.fragment.rawValue)
+        nestedFragmentPayload.append(contentsOf: [0xCC, 0xDD])
+        let nestedFragment = BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: myPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: nestedFragmentPayload,
+            signature: nil,
+            ttl: 0
+        )
+        manager.onPublicPacketSeen(nestedFragment)
         manager._performMaintenanceSynchronously(now: Date())
 
         let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])

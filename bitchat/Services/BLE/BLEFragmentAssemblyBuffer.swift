@@ -15,6 +15,7 @@ struct BLEFragmentHeader: Equatable {
     let isBroadcastFragment: Bool
     let isRSR: Bool
     let rsrResponder: PeerID?
+    let rsrResponders: [PeerID]
 
     var idLogString: String {
         String(format: "%016llx", key.id)
@@ -33,7 +34,8 @@ struct BLEFragmentHeader: Equatable {
         fragmentData: Data,
         isBroadcastFragment: Bool,
         isRSR: Bool = false,
-        rsrResponder: PeerID? = nil
+        rsrResponder: PeerID? = nil,
+        rsrResponders: [PeerID]? = nil
     ) {
         self.key = key
         self.index = index
@@ -42,7 +44,18 @@ struct BLEFragmentHeader: Equatable {
         self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = isRSR
-        self.rsrResponder = isRSR ? rsrResponder : nil
+        if isRSR {
+            if let rsrResponders {
+                self.rsrResponders = rsrResponders
+                self.rsrResponder = rsrResponders.first
+            } else {
+                self.rsrResponder = rsrResponder
+                self.rsrResponders = rsrResponder.map { [$0] } ?? []
+            }
+        } else {
+            self.rsrResponder = nil
+            self.rsrResponders = []
+        }
     }
 
     init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
@@ -86,7 +99,9 @@ struct BLEFragmentHeader: Equatable {
         self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = packet.isRSR
-        self.rsrResponder = packet.isRSR ? rsrResponder : nil
+        let boundResponder = packet.isRSR ? rsrResponder : nil
+        self.rsrResponder = boundResponder
+        self.rsrResponders = boundResponder.map { [$0] } ?? []
     }
 }
 
@@ -102,6 +117,12 @@ struct BLEFragmentAssemblyBuffer {
     /// so many simultaneous media assemblies cannot exhaust iOS background jetsam limits.
     static let defaultMaxTotalBufferedBytes = 16 * 1024 * 1024
 
+    private struct Chunk {
+        let data: Data
+        var isRSR: Bool
+        var rsrResponder: PeerID?
+    }
+
     private struct Assembly {
         let total: Int
         let originalType: UInt8
@@ -110,11 +131,9 @@ struct BLEFragmentAssemblyBuffer {
         var lastFragmentAt: Date
         var lastResyncRequestAt: Date?
         var totalBytes: Int = 0
-        var hasRSRFragment: Bool = false
-        var rsrResponder: PeerID? = nil
         /// Sparse chunk storage prevents a single forged fragment with `total = 10_000`
         /// from pre-allocating a 160 KiB array on arrival.
-        var chunks: [Int: Data]
+        var chunks: [Int: Chunk]
         var receivedCount: Int = 0
     }
 
@@ -154,7 +173,8 @@ struct BLEFragmentAssemblyBuffer {
     ) -> AppendResult {
         var started = false
         var assembly: Assembly
-        if let existing = assembliesByKey.removeValue(forKey: header.key) {
+        let existingAssembly = assembliesByKey.removeValue(forKey: header.key)
+        if let existing = existingAssembly {
             totalBufferedBytes = max(0, totalBufferedBytes - existing.totalBytes)
             guard header.total == existing.total,
                   header.originalType == existing.originalType,
@@ -194,8 +214,6 @@ struct BLEFragmentAssemblyBuffer {
                 timestamp: now,
                 isBroadcast: header.isBroadcastFragment,
                 lastFragmentAt: now,
-                hasRSRFragment: header.isRSR,
-                rsrResponder: header.rsrResponder,
                 chunks: [:],
                 receivedCount: 0
             )
@@ -203,26 +221,57 @@ struct BLEFragmentAssemblyBuffer {
         }
 
         let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
-        let existingChunk = assembly.chunks[header.index]
-        let replacedSize = existingChunk?.count ?? 0
-        let projectedSize = assembly.totalBytes - replacedSize + header.fragmentData.count
 
+        // True first-wins chunk storage: never overwrite already-received
+        // bytes, preserve `existingAssembly` if a duplicate frame exceeds the
+        // type's frame limit, and only compare bytes when an RSR redelivery
+        // can actually upgrade this chunk's RSR state.
+        if var existingChunk = assembly.chunks[header.index] {
+            if header.fragmentData.count > limit {
+                if let existing = existingAssembly {
+                    assembliesByKey[header.key] = existing
+                    totalBufferedBytes += existing.totalBytes
+                }
+                return .oversized(
+                    header: header,
+                    projectedSize: header.fragmentData.count,
+                    limit: limit,
+                    started: false
+                )
+            }
+            let canUpgradeRSR = header.isRSR && (
+                !existingChunk.isRSR
+                    || (existingChunk.rsrResponder == nil && header.rsrResponder != nil)
+            )
+            if canUpgradeRSR, existingChunk.data == header.fragmentData {
+                existingChunk.isRSR = true
+                if let responder = header.rsrResponder {
+                    existingChunk.rsrResponder = responder
+                }
+                assembly.chunks[header.index] = existingChunk
+            }
+            assembliesByKey[header.key] = assembly
+            totalBufferedBytes += assembly.totalBytes
+            return .stored(header: header, started: false)
+        }
+
+        let projectedSize = assembly.totalBytes + header.fragmentData.count
         guard projectedSize <= limit else {
+            if let existing = existingAssembly {
+                assembliesByKey[header.key] = existing
+                totalBufferedBytes += existing.totalBytes
+            }
             return .oversized(header: header, projectedSize: projectedSize, limit: limit, started: started)
         }
 
-        if existingChunk == nil {
-            assembly.receivedCount &+= 1
-            assembly.lastFragmentAt = now
-        }
-        assembly.chunks[header.index] = header.fragmentData
+        assembly.receivedCount &+= 1
+        assembly.lastFragmentAt = now
+        assembly.chunks[header.index] = Chunk(
+            data: header.fragmentData,
+            isRSR: header.isRSR,
+            rsrResponder: header.rsrResponder
+        )
         assembly.totalBytes = projectedSize
-        if header.isRSR {
-            assembly.hasRSRFragment = true
-            if let responder = header.rsrResponder {
-                assembly.rsrResponder = responder
-            }
-        }
 
         guard assembly.receivedCount == assembly.total else {
             // Enforce global byte cap by evicting oldest assemblies before storing.
@@ -236,17 +285,38 @@ struct BLEFragmentAssemblyBuffer {
             return .stored(header: header, started: started)
         }
 
+        // Require every chunk in the completed assembly to carry outer `isRSR`
+        // before marking the reassembled packet as RSR, and require every chunk
+        // to carry a bound responder before attributing the assembly to bound
+        // sync responders. Mixing an unbound or non-RSR chunk (at chunk 0 or at
+        // a later index, including after a 1-byte bound-RSR chunk 0) therefore
+        // cannot borrow a bound responder.
         var reassembled = Data()
-        reassembled.reserveCapacity(projectedSize)
+        reassembled.reserveCapacity(assembly.totalBytes)
+        var allChunksRSR = true
+        var allChunksBoundRSR = true
+        var boundRSRResponders: [PeerID] = []
+        var seenBoundResponders: Set<PeerID> = []
         for index in 0..<assembly.total {
-            guard let fragment = assembly.chunks[index] else {
+            guard let chunk = assembly.chunks[index] else {
                 assembliesByKey[header.key] = assembly
                 totalBufferedBytes += assembly.totalBytes
                 return .stored(header: header, started: started)
             }
-            reassembled.append(fragment)
+            reassembled.append(chunk.data)
+            if !chunk.isRSR {
+                allChunksRSR = false
+                allChunksBoundRSR = false
+            } else if let responder = chunk.rsrResponder {
+                if seenBoundResponders.insert(responder).inserted {
+                    boundRSRResponders.append(responder)
+                }
+            } else {
+                allChunksBoundRSR = false
+            }
         }
 
+        let completedResponders = (allChunksRSR && allChunksBoundRSR) ? boundRSRResponders : []
         let completedHeader = BLEFragmentHeader(
             key: header.key,
             index: header.index,
@@ -254,8 +324,9 @@ struct BLEFragmentAssemblyBuffer {
             originalType: header.originalType,
             fragmentData: header.fragmentData,
             isBroadcastFragment: header.isBroadcastFragment,
-            isRSR: assembly.hasRSRFragment || header.isRSR,
-            rsrResponder: header.rsrResponder ?? assembly.rsrResponder
+            isRSR: allChunksRSR,
+            rsrResponder: completedResponders.first,
+            rsrResponders: completedResponders
         )
 
         return .complete(header: completedHeader, reassembledData: reassembled, started: started)

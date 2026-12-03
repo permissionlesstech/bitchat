@@ -105,105 +105,111 @@ struct UnifiedPeerServiceTests {
     /// longer matches the one stored with the favorite.
     @Test @MainActor
     func updatePeers_mutualFavoriteOnMeshYieldsSingleRow() async {
-        let favoritesService = FavoritesPersistenceService.shared
+        await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
 
-        let transport = MockTransport()
-        let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
+            let transport = MockTransport()
+            let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
 
-        let noiseKey = Data(repeating: 0xAB, count: 32)
-        favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "alice")
-        favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
-        defer {
-            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
-            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "alice")
+            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            let meshID = PeerID(publicKey: noiseKey)
+            let snapshots = [TransportPeerSnapshot(
+                peerID: meshID,
+                nickname: "alice-renamed",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            let rows = service.peers.filter { $0.noisePublicKey == noiseKey }
+            #expect(rows.count == 1)
+            #expect(rows.first?.peerID == meshID)
+            #expect(rows.first?.isMutualFavorite == true)
+            #expect(service.favorites.filter { $0.noisePublicKey == noiseKey }.count == 1)
         }
-
-        let meshID = PeerID(publicKey: noiseKey)
-        let snapshots = [TransportPeerSnapshot(
-            peerID: meshID,
-            nickname: "alice-renamed",
-            isConnected: true,
-            noisePublicKey: noiseKey,
-            lastSeen: Date()
-        )]
-        transport.updatePeerSnapshots(snapshots)
-        service.didUpdatePeerSnapshots(snapshots)
-
-        let rows = service.peers.filter { $0.noisePublicKey == noiseKey }
-        #expect(rows.count == 1)
-        #expect(rows.first?.peerID == meshID)
-        #expect(rows.first?.isMutualFavorite == true)
-        #expect(service.favorites.filter { $0.noisePublicKey == noiseKey }.count == 1)
     }
 
     /// Same collapse must hold for a reachable-but-not-connected favorite
     /// (relayed peers linger as "reachable" after their link drops).
     @Test @MainActor
     func updatePeers_reachableMutualFavoriteYieldsSingleRow() async {
-        let favoritesService = FavoritesPersistenceService.shared
+        await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
 
-        let transport = MockTransport()
-        let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
+            let transport = MockTransport()
+            let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
 
-        let noiseKey = Data(repeating: 0xCD, count: 32)
-        favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "bob")
-        favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
-        defer {
-            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
-            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "bob")
+            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            let otherKey = TestHelpers.generateRandomData(length: 32)
+            let snapshots = [
+                // A live link is required for anyone to count as reachable.
+                TransportPeerSnapshot(
+                    peerID: PeerID(publicKey: otherKey),
+                    nickname: "carol",
+                    isConnected: true,
+                    noisePublicKey: otherKey,
+                    lastSeen: Date()
+                ),
+                TransportPeerSnapshot(
+                    peerID: PeerID(publicKey: noiseKey),
+                    nickname: "bob",
+                    isConnected: false,
+                    noisePublicKey: noiseKey,
+                    lastSeen: Date()
+                )
+            ]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            let bobRows = service.peers.filter { $0.noisePublicKey == noiseKey }
+            #expect(bobRows.count == 1)
+            #expect(bobRows.first?.peerID == PeerID(publicKey: noiseKey))
+            #expect(bobRows.first?.isReachable == true)
         }
-
-        let otherKey = Data(repeating: 0x11, count: 32)
-        let snapshots = [
-            // A live link is required for anyone to count as reachable.
-            TransportPeerSnapshot(
-                peerID: PeerID(publicKey: otherKey),
-                nickname: "carol",
-                isConnected: true,
-                noisePublicKey: otherKey,
-                lastSeen: Date()
-            ),
-            TransportPeerSnapshot(
-                peerID: PeerID(publicKey: noiseKey),
-                nickname: "bob",
-                isConnected: false,
-                noisePublicKey: noiseKey,
-                lastSeen: Date()
-            )
-        ]
-        transport.updatePeerSnapshots(snapshots)
-        service.didUpdatePeerSnapshots(snapshots)
-
-        let bobRows = service.peers.filter { $0.noisePublicKey == noiseKey }
-        #expect(bobRows.count == 1)
-        #expect(bobRows.first?.peerID == PeerID(publicKey: noiseKey))
-        #expect(bobRows.first?.isReachable == true)
     }
 
     /// A mutual favorite with no mesh presence still gets its offline row,
     /// keyed by the full noise-key PeerID.
     @Test @MainActor
     func updatePeers_offlineMutualFavoriteGetsOfflineRow() async {
-        let favoritesService = FavoritesPersistenceService.shared
+        await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
 
-        let transport = MockTransport()
-        let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
+            let transport = MockTransport()
+            let service = UnifiedPeerService(meshService: transport, identityManager: TestIdentityManager())
 
-        let noiseKey = Data(repeating: 0xEF, count: 32)
-        favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "dave")
-        favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
-        defer {
-            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
-            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "dave")
+            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: true)
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            transport.updatePeerSnapshots([])
+            service.didUpdatePeerSnapshots([])
+
+            let rows = service.peers.filter { $0.noisePublicKey == noiseKey }
+            #expect(rows.count == 1)
+            #expect(rows.first?.peerID == PeerID(hexData: noiseKey))
+            #expect(rows.first?.isMutualFavorite == true)
         }
-
-        transport.updatePeerSnapshots([])
-        service.didUpdatePeerSnapshots([])
-
-        let rows = service.peers.filter { $0.noisePublicKey == noiseKey }
-        #expect(rows.count == 1)
-        #expect(rows.first?.peerID == PeerID(hexData: noiseKey))
-        #expect(rows.first?.isMutualFavorite == true)
     }
 
     @Test @MainActor
@@ -293,33 +299,35 @@ struct UnifiedPeerServiceTests {
 
     @Test @MainActor
     func setBlocked_removesFavoriteAndBlocksAssociatedNostrKey() async throws {
-        let favoritesService = FavoritesPersistenceService.shared
-        let transport = MockTransport()
-        let identity = TestIdentityManager()
-        let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
 
-        let noiseKey = Data(repeating: 0x7A, count: 32)
-        let peerID = PeerID(hexData: noiseKey)
-        let nostrIdentity = try NostrIdentity.generate()
-        favoritesService.establishMutualFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: nostrIdentity.npub,
-            peerNickname: "blocked-fav"
-        )
-        defer {
-            favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
-            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peerID = PeerID(hexData: noiseKey)
+            let nostrIdentity = try NostrIdentity.generate()
+            favoritesService.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: "blocked-fav"
+            )
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+            service.didUpdatePeerSnapshots([])
+
+            let fp = service.setBlocked(peerID, blocked: true)
+            #expect(fp == noiseKey.sha256Fingerprint())
+            #expect(!favoritesService.isFavorite(noiseKey))
+            #expect(!favoritesService.isMutualFavorite(noiseKey))
+            #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrIdentity.publicKeyHex.lowercased()))
+
+            _ = service.setBlocked(peerID, blocked: false)
+            #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrIdentity.publicKeyHex.lowercased()))
         }
-        service.didUpdatePeerSnapshots([])
-
-        let fp = service.setBlocked(peerID, blocked: true)
-        #expect(fp == noiseKey.sha256Fingerprint())
-        #expect(!favoritesService.isFavorite(noiseKey))
-        #expect(!favoritesService.isMutualFavorite(noiseKey))
-        #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrIdentity.publicKeyHex.lowercased()))
-
-        _ = service.setBlocked(peerID, blocked: false)
-        #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrIdentity.publicKeyHex.lowercased()))
     }
 
     /// Blocking a one-sided favorite deletes the favorites record completely;
@@ -327,43 +335,45 @@ struct UnifiedPeerServiceTests {
     /// favorites entry is gone.
     @Test @MainActor
     func setBlocked_unblockingOneSidedFavoriteStillClearsNostrBlock() async throws {
-        let favoritesService = FavoritesPersistenceService.shared
-        let transport = MockTransport()
-        let identity = TestIdentityManager()
-        let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
 
-        let noiseKey = Data(repeating: 0x7B, count: 32)
-        let shortPeerID = PeerID(publicKey: noiseKey)
-        let nostrIdentity = try NostrIdentity.generate()
-        let nostrHex = nostrIdentity.publicKeyHex.lowercased()
-        favoritesService.addFavorite(
-            peerNoisePublicKey: noiseKey,
-            peerNostrPublicKey: nostrIdentity.npub,
-            peerNickname: "one-sided-fav"
-        )
-        defer {
-            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let nostrIdentity = try NostrIdentity.generate()
+            let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+            favoritesService.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: "one-sided-fav"
+            )
+            defer {
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+            let snapshots = [TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: "one-sided-fav",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            let fp = service.setBlocked(shortPeerID, blocked: true)
+            #expect(fp == noiseKey.sha256Fingerprint())
+            // One-sided favorite record was deleted completely.
+            #expect(favoritesService.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+            // Unblocking clears BOTH Noise and Nostr blocks even with no favorites record.
+            _ = service.setBlocked(shortPeerID, blocked: false)
+            #expect(!identity.isBlocked(fingerprint: noiseKey.sha256Fingerprint()))
+            #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
         }
-        let snapshots = [TransportPeerSnapshot(
-            peerID: shortPeerID,
-            nickname: "one-sided-fav",
-            isConnected: true,
-            noisePublicKey: noiseKey,
-            lastSeen: Date()
-        )]
-        transport.updatePeerSnapshots(snapshots)
-        service.didUpdatePeerSnapshots(snapshots)
-
-        let fp = service.setBlocked(shortPeerID, blocked: true)
-        #expect(fp == noiseKey.sha256Fingerprint())
-        // One-sided favorite record was deleted completely.
-        #expect(favoritesService.getFavoriteStatus(for: noiseKey) == nil)
-        #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
-
-        // Unblocking clears BOTH Noise and Nostr blocks even with no favorites record.
-        _ = service.setBlocked(shortPeerID, blocked: false)
-        #expect(!identity.isBlocked(fingerprint: noiseKey.sha256Fingerprint()))
-        #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
     }
 }
 

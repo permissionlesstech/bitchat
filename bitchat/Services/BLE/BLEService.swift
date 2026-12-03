@@ -8,8 +8,8 @@ import UIKit
 #endif
 
 /// BLEService — Bluetooth Mesh Transport
-/// - Emits events exclusively via `BitchatDelegate` for UI.
-/// - ChatViewModel must consume delegate callbacks (`didReceivePublicMessage`, `didReceiveNoisePayload`).
+/// - Emits typed `TransportEvent`s to `eventDelegate` for UI.
+/// - ChatViewModel consumes them in `didReceiveTransportEvent(_:)`.
 final class BLEService: NSObject, @unchecked Sendable {
     
     // MARK: - Constants
@@ -197,8 +197,9 @@ final class BLEService: NSObject, @unchecked Sendable {
         get { serviceRefsLock.withLock { _noiseService } }
         set { serviceRefsLock.withLock { _noiseService = newValue } }
     }
-    /// Injected so tests can compress the quarantine/rollback window;
-    /// production always passes the security-constant default.
+    /// Injected so tests can make handshake timers unlosable and drive expiry
+    /// deterministically; production always passes the security-constant defaults.
+    let noiseHandshakeTimeout: TimeInterval
     let noiseResponderHandshakeTimeout: TimeInterval
     let identityManager: SecureIdentityStateManagerProtocol
     let keychain: KeychainManagerProtocol
@@ -370,6 +371,8 @@ final class BLEService: NSObject, @unchecked Sendable {
         initializeBluetoothManagers: Bool = true,
         incomingFileStore: BLEIncomingFileStore = .shared,
         startSuspendedForPanicRecovery: Bool = false,
+        noiseHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryHandshakeTimeout,
         noiseResponderHandshakeTimeout: TimeInterval =
             NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
         engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
@@ -380,9 +383,11 @@ final class BLEService: NSObject, @unchecked Sendable {
         self.incomingFileStore = incomingFileStore
         self.shouldInitializeBluetoothManagers = initializeBluetoothManagers
         self._isPanicSuspended = startSuspendedForPanicRecovery
+        self.noiseHandshakeTimeout = noiseHandshakeTimeout
         self.noiseResponderHandshakeTimeout = noiseResponderHandshakeTimeout
         self._noiseService = NoiseEncryptionService(
             keychain: keychain,
+            ordinaryHandshakeTimeout: noiseHandshakeTimeout,
             ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
         )
         self.identityManager = identityManager
@@ -620,9 +625,15 @@ final class BLEService: NSObject, @unchecked Sendable {
         onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            ingressLinks.removeAll()
+            verifiedDirectAnnounceOwners.removeAll()
+            linkAuth.removeAll()
+            privateMediaSessions.panicReset()
+            lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
             let reloaded = NoiseEncryptionService(
                 keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
             noiseService = reloaded
@@ -631,7 +642,22 @@ final class BLEService: NSObject, @unchecked Sendable {
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
         }
+        if !isPanicSuspended {
+            restartGossipManager()
+        }
         requestPeerDataPublish()
+        if !isPanicSuspended {
+            sendAnnounce(forceSend: true)
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                BridgeCourierService.shared.refresh()
+            }
+        } else {
+            Task { @MainActor in
+                BridgeCourierService.shared.refresh()
+            }
+        }
     }
 
     func resetIdentityForPanic(
@@ -705,6 +731,7 @@ final class BLEService: NSObject, @unchecked Sendable {
 
             let newNoise = NoiseEncryptionService(
                 keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
             noiseService = newNoise

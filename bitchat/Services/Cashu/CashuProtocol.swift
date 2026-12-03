@@ -118,6 +118,43 @@ enum CashuProtocol {
     static let hashToCurveDomain = Data("Secp256k1_HashToCurve_Cashu_".utf8)
     static let maxProofsPerToken = 256
 
+    /// Canonicalizes a Cashu mint base URL by trimming surrounding whitespace,
+    /// lowercasing scheme and host, stripping default HTTP/HTTPS ports, and
+    /// removing trailing slashes while preserving path case.
+    static func canonicalMintURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return "" }
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme, !scheme.isEmpty,
+              let host = components.host, !host.isEmpty else {
+            return trimmed
+        }
+        let lowerScheme = scheme.lowercased()
+        components.scheme = lowerScheme
+        if let peHost = components.percentEncodedHost, !peHost.isEmpty {
+            components.percentEncodedHost = peHost.lowercased()
+        } else {
+            components.host = host.lowercased()
+        }
+        if (lowerScheme == "https" && components.port == 443)
+            || (lowerScheme == "http" && components.port == 80) {
+            components.port = nil
+        }
+        var normalizedPath = components.percentEncodedPath
+        while normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        components.percentEncodedPath = normalizedPath
+        var canonical = components.string ?? trimmed
+        while canonical.hasSuffix("/") {
+            canonical.removeLast()
+        }
+        return canonical
+    }
+
     // MARK: - NUT-00 BDHKE
 
     /// Spec-exact NUT-00 `hash_to_curve(x)`:
@@ -356,7 +393,8 @@ enum CashuProtocol {
 
     /// Encodes a `CashuToken` into compact **V4 (`cashuB...`)** CBOR format.
     static func encodeV4Token(_ token: CashuToken) throws -> String {
-        guard !token.proofs.isEmpty, token.proofs.count <= maxProofsPerToken else {
+        let canonicalMint = canonicalMintURL(token.mintURL)
+        guard !canonicalMint.isEmpty, !token.proofs.isEmpty, token.proofs.count <= maxProofsPerToken else {
             throw CashuProtocolError.invalidToken
         }
         var groupedByKeyset: [String: [CashuProof]] = [:]
@@ -368,20 +406,21 @@ enum CashuProtocol {
             groupedByKeyset[proof.id, default: []].append(proof)
         }
 
+        let nonEmptyMemo = token.memo.flatMap { $0.isEmpty ? nil : $0 }
         var cbor = CBORWriter()
-        let pairCount = 3 + (token.memo != nil ? 1 : 0)
+        let pairCount = 3 + (nonEmptyMemo != nil ? 1 : 0)
         cbor.writeMapHeader(count: pairCount)
 
         // "m": mint URL
         cbor.writeText("m")
-        cbor.writeText(token.mintURL)
+        cbor.writeText(canonicalMint)
 
         // "u": unit
         cbor.writeText("u")
         cbor.writeText(token.unit)
 
         // "d": optional memo
-        if let memo = token.memo, !memo.isEmpty {
+        if let memo = nonEmptyMemo {
             cbor.writeText("d")
             cbor.writeText(memo)
         }
@@ -404,25 +443,35 @@ enum CashuProtocol {
                       let cBytes = Data(hexString: proof.C), cBytes.count == 33 else {
                     throw CashuProtocolError.invalidProofData
                 }
-                let hasDLEQ = proof.dleq != nil
-                cbor.writeMapHeader(count: hasDLEQ ? 4 : 3)
+                // Pre-decode optional DLEQ hex bytes BEFORE emitting the proof/DLEQ CBOR
+                // map headers so declared pair counts always match emitted key-value pairs.
+                let encodedDLEQ: (e: Data, s: Data, r: Data?)? = proof.dleq.flatMap { dleq in
+                    guard let eBytes = Data(hexString: dleq.e), !eBytes.isEmpty,
+                          let sBytes = Data(hexString: dleq.s), !sBytes.isEmpty else {
+                        return nil
+                    }
+                    let rBytes = dleq.r.flatMap { rHex -> Data? in
+                        guard let decoded = Data(hexString: rHex), !decoded.isEmpty else { return nil }
+                        return decoded
+                    }
+                    return (eBytes, sBytes, rBytes)
+                }
+                cbor.writeMapHeader(count: encodedDLEQ != nil ? 4 : 3)
                 cbor.writeText("a")
                 cbor.writeUInt(UInt64(proof.amount))
                 cbor.writeText("s")
                 cbor.writeText(proof.secret)
                 cbor.writeText("c")
                 cbor.writeBytes(cBytes)
-                if let dleq = proof.dleq,
-                   let eBytes = Data(hexString: dleq.e),
-                   let sBytes = Data(hexString: dleq.s) {
+                if let encodedDLEQ {
                     cbor.writeText("d")
-                    let dleqFields = dleq.r != nil ? 3 : 2
+                    let dleqFields = encodedDLEQ.r != nil ? 3 : 2
                     cbor.writeMapHeader(count: dleqFields)
                     cbor.writeText("e")
-                    cbor.writeBytes(eBytes)
+                    cbor.writeBytes(encodedDLEQ.e)
                     cbor.writeText("s")
-                    cbor.writeBytes(sBytes)
-                    if let rHex = dleq.r, let rBytes = Data(hexString: rHex) {
+                    cbor.writeBytes(encodedDLEQ.s)
+                    if let rBytes = encodedDLEQ.r {
                         cbor.writeText("r")
                         cbor.writeBytes(rBytes)
                     }
@@ -435,12 +484,13 @@ enum CashuProtocol {
 
     /// Encodes a `CashuToken` into **V3 (`cashuA...`)** JSON format for broad external-wallet compatibility.
     static func encodeV3Token(_ token: CashuToken) throws -> String {
-        guard !token.proofs.isEmpty, token.proofs.count <= maxProofsPerToken else {
+        let canonicalMint = canonicalMintURL(token.mintURL)
+        guard !canonicalMint.isEmpty, !token.proofs.isEmpty, token.proofs.count <= maxProofsPerToken else {
             throw CashuProtocolError.invalidToken
         }
         var root: [String: Any] = [
             "token": [[
-                "mint": token.mintURL,
+                "mint": canonicalMint,
                 "proofs": token.proofs.map { proof -> [String: Any] in
                     var dict: [String: Any] = [
                         "id": proof.id,
@@ -448,9 +498,16 @@ enum CashuProtocol {
                         "secret": proof.secret,
                         "C": proof.C
                     ]
-                    if let dleq = proof.dleq {
-                        var dleqDict: [String: Any] = ["e": dleq.e, "s": dleq.s]
-                        if let r = dleq.r { dleqDict["r"] = r }
+                    if let dleq = proof.dleq,
+                       let eBytes = Data(hexString: dleq.e), !eBytes.isEmpty,
+                       let sBytes = Data(hexString: dleq.s), !sBytes.isEmpty {
+                        var dleqDict: [String: Any] = [
+                            "e": eBytes.hexEncodedString(),
+                            "s": sBytes.hexEncodedString()
+                        ]
+                        if let r = dleq.r, let rBytes = Data(hexString: r), !rBytes.isEmpty {
+                            dleqDict["r"] = rBytes.hexEncodedString()
+                        }
                         dict["dleq"] = dleqDict
                     }
                     return dict
@@ -481,7 +538,11 @@ enum CashuProtocol {
         var aggregateAmount = 0
 
         for entry in entries {
-            guard let mintURL = (entry["mint"] as? String)?.trimmedOrNilIfEmpty,
+            guard let rawMint = (entry["mint"] as? String)?.trimmedOrNilIfEmpty else {
+                throw CashuProtocolError.invalidToken
+            }
+            let mintURL = canonicalMintURL(rawMint)
+            guard !mintURL.isEmpty,
                   let rawProofs = entry["proofs"] as? [[String: Any]], !rawProofs.isEmpty else {
                 throw CashuProtocolError.invalidToken
             }
@@ -504,9 +565,13 @@ enum CashuProtocol {
                 aggregateAmount = nextTotal
                 var dleq: CashuDLEQ?
                 if let dleqDict = raw["dleq"] as? [String: Any],
-                   let e = dleqDict["e"] as? String,
-                   let s = dleqDict["s"] as? String {
-                    dleq = CashuDLEQ(e: e, s: s, r: dleqDict["r"] as? String)
+                   let e = dleqDict["e"] as? String, let eData = Data(hexString: e), !eData.isEmpty,
+                   let s = dleqDict["s"] as? String, let sData = Data(hexString: s), !sData.isEmpty {
+                    let rHex = (dleqDict["r"] as? String).flatMap { rawR -> String? in
+                        guard let rData = Data(hexString: rawR), !rData.isEmpty else { return nil }
+                        return rData.hexEncodedString()
+                    }
+                    dleq = CashuDLEQ(e: eData.hexEncodedString(), s: sData.hexEncodedString(), r: rHex)
                 }
                 proofs.append(CashuProof(id: id, amount: amount, secret: secret, C: cHex.lowercased(), dleq: dleq))
             }
@@ -531,7 +596,10 @@ enum CashuProtocol {
             guard case .text(let key, _) = k else { continue }
             switch key {
             case "m":
-                if case .text(let m, _) = v { mintURL = m.trimmedOrNilIfEmpty }
+                if case .text(let m, _) = v {
+                    let canonical = canonicalMintURL(m)
+                    mintURL = canonical.isEmpty ? nil : canonical
+                }
             case "u":
                 if case .text(let u, _) = v, let cleaned = u.trimmedOrNilIfEmpty { unit = cleaned }
             case "d":
@@ -578,9 +646,16 @@ enum CashuProtocol {
                                         guard case .text(let dKey, _) = dk else { continue }
                                         let hexVal: String?
                                         switch dv {
-                                        case .bytes(let b): hexVal = b.hexEncodedString()
-                                        case .text(let t, _): hexVal = t
-                                        default: hexVal = nil
+                                        case .bytes(let b) where !b.isEmpty:
+                                            hexVal = b.hexEncodedString()
+                                        case .text(let t, _):
+                                            if let b = Data(hexString: t), !b.isEmpty {
+                                                hexVal = b.hexEncodedString()
+                                            } else {
+                                                hexVal = nil
+                                            }
+                                        default:
+                                            hexVal = nil
                                         }
                                         if dKey == "e" { eHex = hexVal }
                                         else if dKey == "s" { sHex = hexVal }

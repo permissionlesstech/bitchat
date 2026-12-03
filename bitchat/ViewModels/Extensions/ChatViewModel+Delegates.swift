@@ -213,10 +213,28 @@ extension ChatViewModel {
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()
-        meshService.addPeerAuthenticatedObserver { [weak self] peerID, _ in
+        meshService.addPeerAuthenticatedObserver { [weak self] peerID, fingerprint in
             Task { @MainActor [weak self] in
-                self?.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                guard let self else { return }
+                self.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                self.groupCoordinator.replayPendingGroupKeyUpdates(forFingerprint: fingerprint, peerID: peerID)
             }
+        }
+    }
+
+    @MainActor
+    private func replayOrHandshakePendingGroupKeyUpdates(for peerID: PeerID) {
+        if let fingerprint = getFingerprint(for: peerID) ?? meshFingerprint(for: peerID) {
+            if groupStore.hasPendingKeyDeliveries(forMemberFingerprint: fingerprint)
+                || groupCoordinator.hasBufferedGroupMessagesAwaitingAdmin(fingerprint: fingerprint) {
+                groupCoordinator.replayPendingGroupKeyUpdates(forFingerprint: fingerprint, peerID: peerID)
+            }
+            return
+        }
+        let matchingPending = groupStore.pendingKeyDeliveryFingerprints(matchingShortPeerID: peerID)
+        let matchingAdmins = groupCoordinator.adminFingerprintsAwaitingKeySync(matchingShortPeerID: peerID)
+        if !matchingPending.isEmpty || !matchingAdmins.isEmpty {
+            meshService.triggerHandshake(with: peerID)
         }
     }
 
@@ -226,8 +244,6 @@ extension ChatViewModel {
     func isVouchedFingerprint(_ fingerprint: String) -> Bool {
         identityManager.isVouched(fingerprint: fingerprint)
     }
-
-    // MARK: - BitchatDelegate Methods
 
     // MARK: - Command Handling
 
@@ -344,6 +360,8 @@ extension ChatViewModel {
         case .peerConnected(let peerID):
             transportEventCoordinator.didConnectToPeerSynchronously(peerID)
             mediaTransferCoordinator.peerDidReconnect(peerID)
+            replayOrHandshakePendingGroupKeyUpdates(for: peerID)
+            groupCoordinator.flushPendingMeshDeliveries()
 
         case .peerDisconnected(let peerID):
             transportEventCoordinator.didDisconnectFromPeerSynchronously(peerID)
@@ -354,6 +372,10 @@ extension ChatViewModel {
             // A peer-list update follows every verified announce, which is
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)
+            for peerID in peers {
+                replayOrHandshakePendingGroupKeyUpdates(for: peerID)
+            }
+            groupCoordinator.flushPendingMeshDeliveries()
 
         case let .messageDeliveryStatusUpdated(messageID, status):
             deliveryCoordinator.didUpdateMessageDeliveryStatus(

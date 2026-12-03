@@ -32,11 +32,7 @@ struct MeshDiagnosticsTests {
     /// Waits for the async ping completion (MainActor hop) to land.
     @MainActor
     private func waitForCommandOutput(_ context: DiagnosticsMockContext) async {
-        for _ in 0..<100 {
-            if !context.commandOutputs.isEmpty { return }
-            await Task.yield()
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        _ = await TestHelpers.waitUntil({ !context.commandOutputs.isEmpty })
     }
 
     // MARK: - /ping
@@ -232,7 +228,7 @@ struct MeshDiagnosticsTests {
         #expect(Set([MeshTopologyEdge(a, b), MeshTopologyEdge(b, a)]).count == 1)
     }
 
-    @Test func topologyLayoutPlacesSelfInCenter() {
+    @Test @MainActor func topologyLayoutPlacesSelfInCenter() {
         let nodes: [MeshTopologyDisplayModel.Node] = [
             .init(id: "self", label: "me", isSelf: true),
             .init(id: "a", label: "alice", isSelf: false),

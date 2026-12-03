@@ -180,60 +180,62 @@ struct AppFlowSmokeTests {
 
     @Test("End-to-end panic wipe clears timelines, DM selection, modal chrome state, and runs preparation hooks")
     func endToEndPanicWipeClearsRuntimeAndModalState() async {
-        let (runtime, _, suiteName) = makeIsolatedRuntime()
-        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (runtime, _, suiteName) = makeIsolatedRuntime()
+            defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
 
-        let peerID = PeerID(str: "fedcba9876543210")
-        let groupID = PeerID(groupID: Data(repeating: 0xAA, count: 16))
+            let peerID = PeerID(str: "fedcba9876543210")
+            let groupID = PeerID(groupID: Data(repeating: 0xAA, count: 16))
 
-        runtime.conversations.append(
-            BitchatMessage(id: "wipe-mesh-1", sender: "alice", content: "public secret", timestamp: Date(), isRelay: false),
-            to: .mesh
-        )
-        runtime.conversations.append(
-            BitchatMessage(id: "wipe-dm-1", sender: "bob", content: "dm secret", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peerID),
-            to: .directPeer(peerID)
-        )
-        runtime.conversations.markUnread(.directPeer(peerID))
-        runtime.conversations.append(
-            BitchatMessage(id: "wipe-group-1", sender: "carol", content: "group secret", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: groupID),
-            to: .directPeer(groupID)
-        )
-        runtime.privateConversationModel.openConversation(for: peerID)
+            runtime.conversations.append(
+                BitchatMessage(id: "wipe-mesh-1", sender: "alice", content: "public secret", timestamp: Date(), isRelay: false),
+                to: .mesh
+            )
+            runtime.conversations.append(
+                BitchatMessage(id: "wipe-dm-1", sender: "bob", content: "dm secret", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peerID),
+                to: .directPeer(peerID)
+            )
+            runtime.conversations.markUnread(.directPeer(peerID))
+            runtime.conversations.append(
+                BitchatMessage(id: "wipe-group-1", sender: "carol", content: "group secret", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: groupID),
+                to: .directPeer(groupID)
+            )
+            runtime.privateConversationModel.openConversation(for: peerID)
 
-        // Open chrome sheets and verify ContentRootModalPresentationState observes them.
-        runtime.appChromeModel.presentAppInfo()
-        runtime.appChromeModel.presentNotices(geoTab: true)
-        runtime.appChromeModel.showFingerprint(for: peerID)
-        let beforeWipeModal = ContentRootModalPresentationState(appChromeModel: runtime.appChromeModel)
-        #expect(beforeWipeModal.hasPresentation == true)
-        #expect(beforeWipeModal.isAppInfoPresented == true)
-        #expect(beforeWipeModal.isNoticesSheetPresented == true)
-        #expect(beforeWipeModal.isFingerprintPresented == true)
+            // Open chrome sheets and verify ContentRootModalPresentationState observes them.
+            runtime.appChromeModel.presentAppInfo()
+            runtime.appChromeModel.presentNotices(geoTab: true)
+            runtime.appChromeModel.showFingerprint(for: peerID)
+            let beforeWipeModal = ContentRootModalPresentationState(appChromeModel: runtime.appChromeModel)
+            #expect(beforeWipeModal.hasPresentation == true)
+            #expect(beforeWipeModal.isAppInfoPresented == true)
+            #expect(beforeWipeModal.isNoticesSheetPresented == true)
+            #expect(beforeWipeModal.isFingerprintPresented == true)
 
-        var preparationRan = false
-        let hookID = UUID()
-        runtime.appChromeModel.setPanicPreparation({ preparationRan = true }, id: hookID)
+            var preparationRan = false
+            let hookID = UUID()
+            runtime.appChromeModel.setPanicPreparation({ preparationRan = true }, id: hookID)
 
-        // Trigger panic wipe via AppChromeModel.
-        runtime.appChromeModel.panicClearAllData()
+            // Trigger panic wipe via AppChromeModel.
+            runtime.appChromeModel.panicClearAllData()
 
-        #expect(preparationRan == true)
-        #expect(runtime.conversations.selectedPrivatePeerID == nil)
-        #expect(await TestHelpers.waitUntil(
-            { runtime.privateConversationModel.selectedPeerID == nil },
-            timeout: TestConstants.settleTimeout
-        ))
-        #expect(runtime.conversations.conversationsByID[.directPeer(peerID)]?.messages.isEmpty ?? true)
-        #expect(runtime.conversations.conversationsByID[.directPeer(groupID)]?.messages.isEmpty ?? true)
-        #expect(runtime.appChromeModel.isAppInfoPresented == false)
-        #expect(runtime.appChromeModel.isNoticesSheetPresented == false)
-        #expect(runtime.appChromeModel.showingFingerprintFor == nil)
+            #expect(preparationRan == true)
+            #expect(runtime.conversations.selectedPrivatePeerID == nil)
+            #expect(await TestHelpers.waitUntil(
+                { runtime.privateConversationModel.selectedPeerID == nil },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(runtime.conversations.conversationsByID[.directPeer(peerID)]?.messages.isEmpty ?? true)
+            #expect(runtime.conversations.conversationsByID[.directPeer(groupID)]?.messages.isEmpty ?? true)
+            #expect(runtime.appChromeModel.isAppInfoPresented == false)
+            #expect(runtime.appChromeModel.isNoticesSheetPresented == false)
+            #expect(runtime.appChromeModel.showingFingerprintFor == nil)
 
-        let afterWipeModal = ContentRootModalPresentationState(appChromeModel: runtime.appChromeModel)
-        #expect(afterWipeModal.isAppInfoPresented == false)
-        #expect(afterWipeModal.isNoticesSheetPresented == false)
-        #expect(afterWipeModal.isFingerprintPresented == false)
+            let afterWipeModal = ContentRootModalPresentationState(appChromeModel: runtime.appChromeModel)
+            #expect(afterWipeModal.isAppInfoPresented == false)
+            #expect(afterWipeModal.isNoticesSheetPresented == false)
+            #expect(afterWipeModal.isFingerprintPresented == false)
+        }
     }
 
     @Test("MessageReactionSummaryCache handles incremental tail appends, evictions, and MessageListExternalURLPolicy filters schemes")

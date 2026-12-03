@@ -632,7 +632,7 @@ final class SecureIdentityStateManagerTests: XCTestCase {
     }
 }
 
-private final class FailingCacheSaveKeychain: KeychainManagerProtocol {
+private final class FailingCacheSaveKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _shouldFailCacheSave: Bool
     private var _cacheSaveCount = 0

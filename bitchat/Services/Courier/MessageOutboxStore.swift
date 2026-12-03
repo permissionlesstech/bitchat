@@ -29,6 +29,9 @@ final class MessageOutboxStore: @unchecked Sendable {
         let messageID: String
         let timestamp: Date
         var sendAttempts: Int
+        /// A relay already holds this DM. Keep the copy for mesh handoff and
+        /// recipient receipts without republishing it on each relay reconnect.
+        var acceptedNostrRecipientNpub: String?
         /// Noise keys of couriers already carrying this message, so deposit
         /// retries add couriers instead of re-burning the same ones.
         var depositedCourierKeys: Set<Data>
@@ -56,6 +59,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             messageID = try container.decode(String.self, forKey: .messageID)
             timestamp = try container.decode(Date.self, forKey: .timestamp)
             sendAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts) ?? 0
+            acceptedNostrRecipientNpub = try container.decodeIfPresent(String.self, forKey: .acceptedNostrRecipientNpub)
             depositedCourierKeys = try container.decodeIfPresent(Set<Data>.self, forKey: .depositedCourierKeys) ?? []
         }
     }
@@ -697,6 +701,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             for var candidate in pendingQueue {
                 if let index = queue.firstIndex(where: { $0.messageID == candidate.messageID }) {
                     candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
+                    candidate.acceptedNostrRecipientNpub = candidate.acceptedNostrRecipientNpub ?? queue[index].acceptedNostrRecipientNpub
                     candidate.depositedCourierKeys.formUnion(queue[index].depositedCourierKeys)
                     queue[index] = candidate
                 } else {

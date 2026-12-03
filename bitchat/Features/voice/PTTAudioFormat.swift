@@ -58,13 +58,21 @@ enum PTTAudioFormat {
 /// stream is playable at any prefix — a partially received burst is still a
 /// replayable voice note.
 enum ADTSFramer {
-    private static let headerSize = 7
+    static let headerSize = 7
+    /// Maximum total ADTS frame byte count representable in the 13-bit `aac_frame_length` header field (`0x1FFF` = 8,191).
+    static let maxADTSFrameBytes = 0x1FFF
+    /// Maximum raw AAC-LC frame payload byte count (`8,191 - 7 = 8,184`) that fits in a 7-byte ADTS header without 13-bit wraparound.
+    static let maxAACFramePayloadBytes = maxADTSFrameBytes - headerSize
     /// MPEG-4 sampling frequency index for 16 kHz.
     private static let samplingFrequencyIndex: UInt8 = 8
     private static let channelConfiguration: UInt8 = 1
 
-    /// Wraps one raw AAC-LC frame in an ADTS header.
+    /// Wraps one raw AAC-LC frame in an ADTS header, or returns empty `Data` if `aacFrame`
+    /// is empty or exceeds the 13-bit ADTS length bound (`aacFrame.count + 7 > 8191`).
     static func frame(_ aacFrame: Data) -> Data {
+        guard !aacFrame.isEmpty, aacFrame.count <= maxAACFramePayloadBytes else {
+            return Data()
+        }
         var data = Data(capacity: aacFrame.count + headerSize)
         appendFrame(aacFrame, to: &data)
         return data
@@ -72,8 +80,13 @@ enum ADTSFramer {
 
     /// Appends a 7-byte ADTS header and raw AAC-LC payload directly into an
     /// existing batch buffer with zero intermediate `Data` allocations.
-    static func appendFrame(_ aacFrame: Data, to data: inout Data) {
-        let frameLength = aacFrame.count + headerSize
+    /// Rejects/skips empty frames or frames where `aacFrame.count + 7 > 8191` (`0x1FFF`)
+    /// instead of wrapping the 13-bit ADTS header length modulo 8,192.
+    @discardableResult
+    static func appendFrame(_ aacFrame: Data, to data: inout Data) -> Bool {
+        guard !aacFrame.isEmpty else { return false }
+        let (frameLength, overflow) = aacFrame.count.addingReportingOverflow(headerSize)
+        guard !overflow, frameLength <= maxADTSFrameBytes else { return false }
         var header: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
             // Syncword 0xFFF, MPEG-4, layer 00, no CRC.
             0xFF,
@@ -89,5 +102,6 @@ enum ADTSFramer {
         )
         withUnsafeBytes(of: &header) { data.append(contentsOf: $0) }
         data.append(aacFrame)
+        return true
     }
 }

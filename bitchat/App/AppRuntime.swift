@@ -160,7 +160,6 @@ final class AppRuntime {
     private var didHandleInitialNostrConnection = false
 
     #if os(iOS)
-    private var didHandleInitialActive = false
     private var didEnterBackground = false
     #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
@@ -480,7 +479,6 @@ final class AppRuntime {
             dependencies.setTorAppForeground(true)
             chatViewModel.meshService.startServices()
             let wasInBackground = didEnterBackground
-            didHandleInitialActive = true
             didEnterBackground = false
             guard chatViewModel.networkActivationAllowed else { return }
 
@@ -575,7 +573,9 @@ final class AppRuntime {
                    currentIdentity.privateKey
                ) {
                 let senderHex = handoff.senderPubkeyHex.lowercased()
-                let targetPeerID = PeerID(str: handoff.peerID) ?? PeerID(nostr_: senderHex)
+                let targetPeerID = chatViewModel.accountDMConversationKey(
+                    for: senderHex, fallback: PeerID(str: handoff.peerID)
+                )
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
                 chatViewModel.startPrivateChat(with: targetPeerID)
                 if let content = handoff.decryptedContent, !content.isEmpty {

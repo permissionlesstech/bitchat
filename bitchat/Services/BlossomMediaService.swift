@@ -33,6 +33,7 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
     case downloadFailed(Int)
     case invalidResponse
     case hashMismatch
+    case diskCacheDisabled
 
     var errorDescription: String? {
         switch self {
@@ -54,6 +55,8 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
             return "Invalid Blossom server response"
         case .hashMismatch:
             return "Downloaded media failed SHA-256 integrity check"
+        case .diskCacheDisabled:
+            return "Local media disk cache is disabled in Stealth/RAM-only mode"
         }
     }
 }
@@ -483,6 +486,88 @@ final class BlossomMediaService {
     nonisolated static let maxEncryptedMediaBytes = 2 * 1024 * 1024
     nonisolated static let maxEncryptedMediaCacheTotalBytes = 50 * 1024 * 1024
 
+    /// Bounded RAM-only cache for decrypted media in Stealth Mode and
+    /// `DisappearingTimer.ephemeral` (`duration == 0`) conversations so
+    /// plaintext bytes never touch `Library/Caches/bitchat-encrypted-media/`.
+    private final class EphemeralDecryptedMediaCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (data: Data, insertedAt: Date)] = [:]
+        private var totalBytes = 0
+        private let maxEntries = 16
+        private let maxTotalBytes = 16 * 1024 * 1024
+
+        func lookup(_ key: String) -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]?.data
+        }
+
+        func store(_ data: Data, for key: String) {
+            guard !data.isEmpty, data.count <= maxTotalBytes else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if let prior = entries.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - prior.data.count)
+            }
+            while (!entries.isEmpty && entries.count >= maxEntries)
+                    || (totalBytes + data.count > maxTotalBytes && !entries.isEmpty) {
+                guard let oldestKey = entries.min(by: { $0.value.insertedAt < $1.value.insertedAt })?.key,
+                      let evicted = entries.removeValue(forKey: oldestKey) else {
+                    break
+                }
+                totalBytes = max(0, totalBytes - evicted.data.count)
+            }
+            entries[key] = (data, Date())
+            totalBytes += data.count
+        }
+
+        func remove(_ key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let removed = entries.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - removed.data.count)
+            }
+        }
+
+        func reset() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll()
+            totalBytes = 0
+        }
+    }
+
+    private nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
+
+    nonisolated static func cachedEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) -> Data? {
+        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
+        guard safeHash.count == 64 else { return nil }
+        return ephemeralPlaintextCache.lookup(safeHash)
+    }
+
+    nonisolated static func clearEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) {
+        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
+        guard safeHash.count == 64 else { return }
+        ephemeralPlaintextCache.remove(safeHash)
+    }
+
+    nonisolated static func decodeInMemoryImage(
+        from data: Data,
+        maxPixelSize: Int = ImageDownsampler.inlineMaxPixelSize
+    ) -> ImageDownsampler.PlatformImage? {
+        guard let decoded = decodeDownsampledCGImage(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        #if os(iOS)
+        return UIImage(cgImage: decoded.cgImage)
+        #else
+        return NSImage(
+            cgImage: decoded.cgImage,
+            size: NSSize(width: decoded.cgImage.width, height: decoded.cgImage.height)
+        )
+        #endif
+    }
+
     nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
         let base = try FileManager.default.url(
             for: .cachesDirectory,
@@ -508,13 +593,33 @@ final class BlossomMediaService {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    @discardableResult
+    func precacheDecryptedFile(
+        plaintext: Data,
+        descriptor: EncryptedRemoteMediaDescriptor,
+        allowDiskCache: Bool = true
+    ) -> URL? {
+        Self.precacheDecryptedFile(
+            plaintext: plaintext,
+            descriptor: descriptor,
+            defaults: defaults,
+            allowDiskCache: allowDiskCache
+        )
+    }
+
     nonisolated static func precacheDecryptedFile(
         plaintext: Data,
-        descriptor: EncryptedRemoteMediaDescriptor
+        descriptor: EncryptedRemoteMediaDescriptor,
+        defaults: UserDefaults = .standard,
+        allowDiskCache: Bool = true
     ) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory(create: true) else { return nil }
         let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
         guard safeHash.count == 64 else { return nil }
+        guard allowDiskCache, PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            ephemeralPlaintextCache.store(plaintext, for: safeHash)
+            return nil
+        }
+        guard let dir = try? encryptedMediaCacheDirectory(create: true) else { return nil }
         let target = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
         do {
             #if os(iOS)
@@ -557,13 +662,14 @@ final class BlossomMediaService {
     }
 
     nonisolated static func clearEncryptedRemoteMediaCache() {
+        ephemeralPlaintextCache.reset()
         guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
         try? FileManager.default.removeItem(at: dir)
     }
 
     /// Invalidates any in-flight download for `descriptor`'s plaintext hash
     /// (so a pending `/clear` or message deletion cannot write stale plaintext
-    /// after removal) and deletes any file already cached on disk.
+    /// after removal) and deletes any file already cached on disk or in RAM.
     func invalidateEncryptedMediaCache(for descriptor: EncryptedRemoteMediaDescriptor) {
         let hashKey = descriptor.p.lowercased()
         cacheInvalidationGenerationByHash[hashKey, default: 0] &+= 1
@@ -576,9 +682,10 @@ final class BlossomMediaService {
             && (cacheInvalidationGenerationByHash[hashKey] ?? 0) == hashGen
     }
 
-    /// Removes the decrypted local cache file for a single encrypted remote
-    /// media attachment and purges decoded image/waveform caches.
+    /// Removes the decrypted local cache file and ephemeral RAM buffer for a
+    /// single encrypted remote media attachment and purges decoded image/waveform caches.
     static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
+        clearEphemeralPlaintext(for: descriptor)
         guard let url = cachedDecryptedFileURL(for: descriptor) else { return }
         ImageDownsampler.purge(url: url)
         WaveformCache.shared.purge(url: url)
@@ -655,17 +762,37 @@ final class BlossomMediaService {
     }
 
     /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
-    /// decrypts locally with AES-256-GCM, verifies its plaintext SHA-256, and
-    /// caches the decrypted file for instant image preview or audio playback.
-    func downloadAndDecryptBlob(
-        _ descriptor: EncryptedRemoteMediaDescriptor
-    ) async throws -> URL {
+    /// decrypts locally with AES-256-GCM, and verifies its plaintext SHA-256.
+    /// When `allowDiskCache` is false OR Stealth/RAM-only history mode is active
+    /// (`!PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)`), keeps
+    /// the decrypted bytes strictly in memory (`cachedFileURL == nil`).
+    func downloadAndDecryptData(
+        _ descriptor: EncryptedRemoteMediaDescriptor,
+        allowDiskCache: Bool = true
+    ) async throws -> (plaintext: Data, cachedFileURL: URL?) {
         let generation = panicGeneration
         let hashKey = descriptor.p.lowercased()
         let hashGeneration = cacheInvalidationGenerationByHash[hashKey] ?? 0
-        if let cached = Self.cachedDecryptedFileURL(for: descriptor) {
-            return cached
+        let effectiveAllowDiskCache = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+
+        if effectiveAllowDiskCache,
+           let cached = Self.cachedDecryptedFileURL(for: descriptor),
+           let data = try? Data(contentsOf: cached) {
+            return (data, cached)
         }
+        if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
+            if effectiveAllowDiskCache {
+                let localURL = Self.precacheDecryptedFile(
+                    plaintext: ramCached,
+                    descriptor: descriptor,
+                    defaults: defaults,
+                    allowDiskCache: true
+                )
+                return (ramCached, localURL)
+            }
+            return (ramCached, nil)
+        }
+
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
@@ -717,8 +844,41 @@ final class BlossomMediaService {
             }
         }
 
-        guard let localURL = Self.precacheDecryptedFile(plaintext: plaintext, descriptor: descriptor) else {
-            throw BlossomMediaError.invalidResponse
+        // Re-evaluate persistence policy after async work so switching into Stealth
+        // Mode mid-download never writes decrypted plaintext to disk.
+        let canWriteDiskNow = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        if canWriteDiskNow {
+            guard let localURL = Self.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults,
+                allowDiskCache: true
+            ) else {
+                throw BlossomMediaError.invalidResponse
+            }
+            return (plaintext, localURL)
+        } else {
+            _ = Self.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults,
+                allowDiskCache: false
+            )
+            return (plaintext, nil)
+        }
+    }
+
+    /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
+    /// decrypts locally with AES-256-GCM, verifies its plaintext SHA-256, and
+    /// caches the decrypted file when disk persistence is permitted.
+    /// Throws `BlossomMediaError.diskCacheDisabled` without writing to disk
+    /// when Stealth Mode / RAM-only history is active.
+    func downloadAndDecryptBlob(
+        _ descriptor: EncryptedRemoteMediaDescriptor
+    ) async throws -> URL {
+        let (_, localURL) = try await downloadAndDecryptData(descriptor, allowDiskCache: true)
+        guard let localURL else {
+            throw BlossomMediaError.diskCacheDisabled
         }
         return localURL
     }

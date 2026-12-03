@@ -395,10 +395,11 @@ struct PTTBurstPlayerTests {
         #expect(weakPlayer() == nil)
     }
 
-    /// Backstop: if every owner drops the player before it stopped, `deinit`
-    /// must hand the registered session token back — the coordinator retains
-    /// tokens strongly, so a leaked one would keep the session active (and
-    /// pin any escalated category) for the app's lifetime.
+    /// Backstop: if every owner drops the player before it stopped, the
+    /// registered session token must still go back. The coordinator holds
+    /// tokens weakly and `Token.deinit` releases a dropped one; a leaked
+    /// token would keep the session active (and pin any escalated category)
+    /// for the app's lifetime.
     @Test func ownerlessPlayerDeinitReleasesSessionToken() async throws {
         let session = GatedAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)

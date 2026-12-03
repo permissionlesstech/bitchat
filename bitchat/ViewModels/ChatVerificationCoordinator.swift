@@ -84,7 +84,7 @@ extension ChatVerificationContext {
 extension ChatViewModel: ChatVerificationContext {
     // `getFingerprint(for:)`, `verifiedFingerprints`, `saveIdentityState()`,
     // `updateEncryptionStatus(for:)`, `invalidateEncryptionCache(for:)`,
-    // `notifyUIChanged()`, `unifiedPeer(for:)`, `unifiedFingerprint(for:)`,
+    // `unifiedPeer(for:)`, `unifiedFingerprint(for:)`,
     // `isVerifiedFingerprint(_:)`, `setEncryptionStatus(_:for:)`,
     // `resolveNickname(for:)`, `cachedStablePeerID(for:)`,
     // `cacheStablePeerID(_:for:)`, `noiseSessionPublicKeyData(for:)`,
@@ -173,28 +173,72 @@ extension ChatVerificationContext {
 
 @MainActor
 final class ChatVerificationCoordinator {
+    nonisolated static let defaultPendingVerificationTimeout: TimeInterval = 20.0
+
     struct PendingVerification {
+        let id: UUID
         let noiseKeyHex: String
         let signKeyHex: String
         let nonceA: Data
+        let createdAt: Date
         var sent: Bool
     }
 
     private unowned let context: any ChatVerificationContext
+    private let now: () -> Date
+    private let pendingVerificationTimeout: TimeInterval
     private var pendingQRVerifications: [PeerID: PendingVerification] = [:]
+    private var pendingTimeoutTasks: [PeerID: Task<Void, Never>] = [:]
     private var lastVerifyNonceByPeer: [PeerID: Data] = [:]
     private var lastInboundVerifyChallengeAt: [String: Date] = [:]
     private var lastMutualToastAt: [String: Date] = [:]
 
-    init(context: any ChatVerificationContext) {
+    init(
+        context: any ChatVerificationContext,
+        now: @escaping () -> Date = Date.init,
+        pendingVerificationTimeout: TimeInterval = ChatVerificationCoordinator.defaultPendingVerificationTimeout
+    ) {
         self.context = context
+        self.now = now
+        self.pendingVerificationTimeout = max(1.0, pendingVerificationTimeout)
+    }
+
+    deinit {
+        for task in pendingTimeoutTasks.values {
+            task.cancel()
+        }
     }
 
     func resetForPanic() {
+        for task in pendingTimeoutTasks.values {
+            task.cancel()
+        }
+        pendingTimeoutTasks.removeAll(keepingCapacity: false)
         pendingQRVerifications.removeAll(keepingCapacity: false)
         lastVerifyNonceByPeer.removeAll(keepingCapacity: false)
         lastInboundVerifyChallengeAt.removeAll(keepingCapacity: false)
         lastMutualToastAt.removeAll(keepingCapacity: false)
+    }
+
+    /// Clears any stale pending QR verification state for a peer that disconnected
+    /// so a lost challenge/response packet on the dropped link cannot wedge re-scans.
+    func handlePeerDisconnected(_ peerID: PeerID) {
+        let short = peerID.toShort()
+        let matching = pendingQRVerifications.keys.filter { $0 == peerID || $0.toShort() == short }
+        for key in matching {
+            pendingQRVerifications.removeValue(forKey: key)
+            pendingTimeoutTasks.removeValue(forKey: key)?.cancel()
+        }
+    }
+
+    private func pruneExpiredPendingVerifications(at currentDate: Date) {
+        let expired = pendingQRVerifications.compactMap { peerID, pending in
+            currentDate.timeIntervalSince(pending.createdAt) >= pendingVerificationTimeout ? peerID : nil
+        }
+        for peerID in expired {
+            pendingQRVerifications.removeValue(forKey: peerID)
+            pendingTimeoutTasks.removeValue(forKey: peerID)?.cancel()
+        }
     }
 
     func verifyFingerprint(for peerID: PeerID) {
@@ -287,6 +331,8 @@ final class ChatVerificationCoordinator {
                     self.context.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
                     self.context.retryPendingReadReceiptsIfViewing(peerIDAliases: peerIDAliases)
 
+                    let currentDate = self.now()
+                    self.pruneExpiredPendingVerifications(at: currentDate)
                     if var pending = self.pendingQRVerifications[peerID], pending.sent == false {
                         self.context.sendVerifyChallenge(
                             to: peerID,
@@ -302,6 +348,11 @@ final class ChatVerificationCoordinator {
             onHandshakeRequired: { [weak self] peerID in
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    self.pruneExpiredPendingVerifications(at: self.now())
+                    if var pending = self.pendingQRVerifications[peerID], pending.sent {
+                        pending.sent = false
+                        self.pendingQRVerifications[peerID] = pending
+                    }
                     self.context.setEncryptionStatus(.noiseHandshaking, for: peerID)
                     self.context.invalidateEncryptionCache(for: peerID)
                 }
@@ -310,6 +361,9 @@ final class ChatVerificationCoordinator {
     }
 
     func beginQRVerification(with qr: VerificationService.VerificationQR) -> Bool {
+        let currentDate = now()
+        pruneExpiredPendingVerifications(at: currentDate)
+
         let targetNoise = qr.noiseKeyHex.lowercased()
         guard let peer = context.unifiedPeers.first(where: {
             $0.noisePublicKey.hexEncodedString().lowercased() == targetNoise
@@ -318,27 +372,53 @@ final class ChatVerificationCoordinator {
         }
 
         let peerID = peer.peerID
-        if pendingQRVerifications[peerID] != nil {
-            return true
+        let hasSession = context.hasEstablishedNoiseSession(with: peerID)
+        if let existing = pendingQRVerifications[peerID] {
+            // Keep an already-queued pre-handshake verification intact while
+            // its handshake is still fresh and in progress; replace and resend
+            // whenever a challenge was already sent (e.g. lost BLE packet),
+            // when a session is now established, or when the scanned key changed.
+            if !existing.sent,
+               !hasSession,
+               existing.noiseKeyHex.lowercased() == targetNoise,
+               existing.signKeyHex.lowercased() == qr.signKeyHex.lowercased() {
+                return true
+            }
+            pendingTimeoutTasks.removeValue(forKey: peerID)?.cancel()
+            pendingQRVerifications.removeValue(forKey: peerID)
         }
 
         var nonce = Data(count: 16)
         let status = nonce.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
         guard status == errSecSuccess else { return false }
+        let pendingID = UUID()
         var pending = PendingVerification(
+            id: pendingID,
             noiseKeyHex: qr.noiseKeyHex,
             signKeyHex: qr.signKeyHex,
             nonceA: nonce,
+            createdAt: currentDate,
             sent: false
         )
         pendingQRVerifications[peerID] = pending
 
-        if context.hasEstablishedNoiseSession(with: peerID) {
+        if hasSession {
             context.sendVerifyChallenge(to: peerID, noiseKeyHex: qr.noiseKeyHex, nonceA: nonce)
             pending.sent = true
             pendingQRVerifications[peerID] = pending
         } else {
             context.triggerHandshake(with: peerID)
+        }
+
+        let timeoutNs = UInt64(pendingVerificationTimeout * 1_000_000_000)
+        pendingTimeoutTasks[peerID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled,
+                  let self,
+                  self.pendingQRVerifications[peerID]?.id == pendingID else { return }
+            self.pendingQRVerifications.removeValue(forKey: peerID)
+            self.pendingTimeoutTasks.removeValue(forKey: peerID)
+            SecureLogger.debug("⏱️ Expired pending QR verification for \(peerID)", category: .security)
         }
 
         return true
@@ -382,6 +462,9 @@ final class ChatVerificationCoordinator {
     }
 
     func handleVerifyResponsePayload(from peerID: PeerID, payload: Data) {
+        let currentDate = now()
+        pruneExpiredPendingVerifications(at: currentDate)
+
         guard let response = VerificationService.shared.parseVerifyResponse(payload),
               let pending = pendingQRVerifications[peerID],
               response.noiseKeyHex.lowercased() == pending.noiseKeyHex.lowercased(),
@@ -396,8 +479,17 @@ final class ChatVerificationCoordinator {
         guard isValid else { return }
 
         pendingQRVerifications.removeValue(forKey: peerID)
+        pendingTimeoutTasks.removeValue(forKey: peerID)?.cancel()
 
-        guard let fingerprint = context.getFingerprint(for: peerID) else { return }
+        guard let fingerprint = context.getFingerprint(for: peerID),
+              let expectedFingerprint = Data(hexString: pending.noiseKeyHex)?.sha256Fingerprint(),
+              expectedFingerprint.lowercased() == fingerprint.lowercased() else {
+            SecureLogger.warning(
+                "🔐 Rejecting verify response from \(peerID): session fingerprint does not match scanned QR Noise key",
+                category: .security
+            )
+            return
+        }
 
         let shortFingerprint = fingerprint.prefix(8)
         SecureLogger.info("🔐 Marking verified fingerprint: \(shortFingerprint)", category: .security)

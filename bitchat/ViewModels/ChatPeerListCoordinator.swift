@@ -166,11 +166,11 @@ private extension ChatPeerListCoordinator {
         var idsToRemove: [PeerID] = []
 
         for staleID in staleIDs {
-            if staleID.isGeoDM, !context.privateMessages(for: staleID).isEmpty {
+            if staleID.isGroup {
                 continue
             }
 
-            if staleID.isNoiseKeyHex, !context.privateMessages(for: staleID).isEmpty {
+            if !context.privateMessages(for: staleID).isEmpty {
                 continue
             }
 

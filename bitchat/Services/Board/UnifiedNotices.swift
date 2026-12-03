@@ -114,6 +114,21 @@ enum UnifiedNotices {
             && abs(Date(timeIntervalSince1970: TimeInterval(post.createdAt) / 1000).timeIntervalSince(note.createdAt)) <= bridgeDedupeWindow
     }
 
+    /// The note in `notes` that is the bridged copy of `post`, for a delete
+    /// when the copy's event id is not known. Pass only our own notes. The
+    /// bridge sets the copy's NIP-40 `expiration` from the post's own
+    /// `expiresAt`, in whole seconds. So this match does not depend on when
+    /// the copy was published, and a second post with the same text matches
+    /// only if it expires in the same second. Such copies cannot be told
+    /// apart; then the first one in `notes` is returned.
+    static func bridgedCopy(
+        of post: BoardPostPacket,
+        in notes: [LocationNotesManager.Note]
+    ) -> LocationNotesManager.Note? {
+        let expiry = Date(timeIntervalSince1970: TimeInterval(post.expiresAt / 1000))
+        return notes.first { $0.expiresAt == expiry && isBridgedCopy(post: post, note: $0) }
+    }
+
     /// Returns board posts and notes as one list, urgent posts first, then
     /// newest first. Notes that look like bridged copies of a board post are
     /// dropped — the board copy wins because it carries urgency and supports

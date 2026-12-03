@@ -166,6 +166,17 @@ struct NostrInboundPipelineTests {
         let inviteWrap = try NostrProtocol.createPrivateMessage(content: embeddedInvite, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
         let keyUpdateWrap = try NostrProtocol.createPrivateMessage(content: embeddedKeyUpdate, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
 
+        ctx.groupRosterReady = false
+        for event in [msgWrap, inviteWrap, keyUpdateWrap] {
+            await pipeline.processNostrMessage(event)
+            #expect(!ctx.processedEventIDs.contains(event.id))
+        }
+        #expect(ctx.groupMessages.isEmpty && ctx.groupInvites.isEmpty && ctx.groupKeyUpdates.isEmpty)
+        ctx.groupRosterReady = true
+        ctx.hasGroupMessageKey = false
+        await pipeline.processNostrMessage(msgWrap)
+        #expect(!ctx.processedEventIDs.contains(msgWrap.id))
+        ctx.hasGroupMessageKey = true
         await pipeline.processNostrMessage(msgWrap)
         await pipeline.processNostrMessage(inviteWrap)
         await pipeline.processNostrMessage(keyUpdateWrap)
@@ -186,6 +197,37 @@ struct NostrInboundPipelineTests {
         #expect(geoSettled)
         #expect(ctx.groupInvites.count == 1)
         #expect(ctx.groupKeyUpdates.count == 1)
+    }
+
+    @Test("Blocked Nostr sender's group message is marked processed without recording wire mode or buffering")
+    func blockedSenderGroupMessageIsDroppedAndMarkedProcessed() async throws {
+        let blocked = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        ctx.blockedPubkeys.insert(blocked.publicKeyHex.lowercased())
+        ctx.hasGroupMessageKey = false
+        let interop = NostrPeerInteropStore()
+        let pipeline = NostrInboundPipeline(
+            context: ctx,
+            presence: GeoPresenceTracker(context: ctx),
+            peerInteropStore: interop
+        )
+
+        let embedded = try #require(NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+            payload: Data("blocked-group-msg".utf8),
+            recipientPeerID: PeerID(nostr_: recipient.publicKeyHex),
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        ))
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: blocked
+        )
+
+        await pipeline.processNostrMessage(wrap)
+        #expect(ctx.processedEventIDs.contains(wrap.id))
+        #expect(ctx.groupMessages.isEmpty)
+        #expect(interop.mode(forPubkeyHex: blocked.publicKeyHex) == nil)
     }
 
     @Test("handleNostrMessage handles missing identity and panic-wipe generation fence")
@@ -351,6 +393,8 @@ private final class MockInboundPipelineContext: NostrInboundPipelineContext, Geo
     var privateMessages: [(payload: NoisePayload, senderPubkey: String, convKey: PeerID, isGeohashDM: Bool, giftWrapID: String?)] = []
     var deliveredAcks: [(NoisePayload, String, PeerID)] = []
     var readReceipts: [(NoisePayload, String, PeerID)] = []
+    var groupRosterReady = true
+    func waitForGroupRoster() async -> Bool { groupRosterReady }
     var groupInvites: [(Data, PeerID)] = []
     var groupKeyUpdates: [(Data, PeerID)] = []
     var groupMessages: [(Data, Date)] = []
@@ -438,8 +482,11 @@ private final class MockInboundPipelineContext: NostrInboundPipelineContext, Geo
         groupKeyUpdates.append((payload, senderPeerID))
     }
 
-    func handleNostrGroupMessage(_ payload: Data, timestamp: Date) {
+    var hasGroupMessageKey = true
+    func handleNostrGroupMessage(_ payload: Data, timestamp: Date) -> Bool {
+        guard hasGroupMessageKey else { return false }
         groupMessages.append((payload, timestamp))
+        return true
     }
 
     func handleStandardNIP17Message(messageID: String, content: String, senderPubkey: String, convKey: PeerID, id _: NostrIdentity, messageTimestamp _: Date, isSelfCopy: Bool, giftWrapID: String?) {

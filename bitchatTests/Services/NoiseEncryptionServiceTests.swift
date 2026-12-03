@@ -817,8 +817,8 @@ struct NoiseEncryptionServiceTests {
             try bob.decrypt(ciphertext, from: alicePeerID)
                 == Data("not repaused".utf8)
         )
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        #expect(recovery.timeoutCount == 1)
+        let timedOut = await TestHelpers.waitUntil({ recovery.timeoutCount == 1 })
+        #expect(timedOut)
     }
 
     @Test("Lost reconnect message three restores then retries once")
@@ -1102,8 +1102,8 @@ struct NoiseEncryptionServiceTests {
             from: lowerPeerID,
             message: retryMessage3
         )
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        #expect(recovery.timeoutCount == 1)
+        let timedOut = await TestHelpers.waitUntil({ recovery.timeoutCount == 1 })
+        #expect(timedOut)
         #expect(recovery.errorCount == 0)
         let ciphertext = try restartedHigher.encrypt(
             Data("restart converged".utf8),

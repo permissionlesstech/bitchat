@@ -246,7 +246,6 @@ struct LocalizationCoverageTests {
     /// catalog as `.lproj` tables, so bare keys resolve there.
     @Test func noSwiftUILiteralKeysBypassTheCompressedCatalog() throws {
         let offenders = try Self.swiftUILiteralKeyReferences(in: "bitchat")
-            .filter { !Self.swiftUILiteralKeyAllowlist.contains(Self.allowlistEntry(for: $0)) }
             .map { "\($0.location) \"\($0.key)\"" }
 
         #expect(
@@ -260,11 +259,246 @@ struct LocalizationCoverageTests {
         )
     }
 
-    /// Known literal keys exempt from the compressed-catalog check, as `path key`.
-    private static let swiftUILiteralKeyAllowlist: Set<String> = []
+    /// `CompressedLocalizations` shadows only two `StaticString` overloads on
+    /// `String`: `init(localized:comment:)` and `init(localized:defaultValue:comment:)`.
+    /// Any `String(localized:)` call using string interpolation in its key or
+    /// `defaultValue:`, or passing `table:`, `bundle:`, `locale:`, or `options:`,
+    /// silently dispatches to Foundation's overload against `Bundle.main`'s
+    /// removed `.lproj` table and ships untranslated English. `NSLocalizedString`
+    /// and `LocalizedStringResource` bypass `CompressedLocalizations` the same way.
+    @Test func noStringLocalizedCallsBypassTheCompressedCatalog() throws {
+        let rootURL = Self.repoRoot.appendingPathComponent("bitchat")
+        let enumerator = try #require(FileManager.default.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: nil
+        ))
 
-    private static func allowlistEntry(for reference: KeyReference) -> String {
-        "\(reference.location.prefix(while: { $0 != ":" })) \(reference.key)"
+        var offenders: [String] = []
+        var usedExemptions: Set<String> = []
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let relativePath = fileURL.path.replacingOccurrences(
+                of: Self.repoRoot.path + "/", with: ""
+            )
+            let exemptCalls = Self.compressedCatalogBypassExemptions[relativePath] ?? []
+            let hits = try Self.compressedCatalogStringLocalizedBypasses(
+                in: source,
+                relativePath: relativePath
+            )
+            for hit in hits {
+                if let call = exemptCalls.first(where: { hit.hasSuffix(" \($0)") }) {
+                    usedExemptions.insert("\(relativePath) \(call)")
+                } else {
+                    offenders.append(hit)
+                }
+            }
+        }
+
+        #expect(
+            offenders.isEmpty,
+            """
+            Localization calls under bitchat/ that bypass CompressedLocalizations' \
+            StaticString overloads and ship untranslated English — use literal \
+            String(localized:defaultValue:comment:) paired with String(format:..., locale: .current, ...):
+            \(offenders.sorted().joined(separator: "\n"))
+            """
+        )
+
+        let allExemptions = Set(Self.compressedCatalogBypassExemptions.flatMap { path, calls in
+            calls.map { "\(path) \($0)" }
+        })
+        #expect(
+            usedExemptions == allExemptions,
+            "Stale compressed-catalog exemptions: \(allExemptions.subtracting(usedExemptions).sorted())"
+        )
+    }
+
+    /// Calls that may bypass `CompressedLocalizations` on purpose, by file.
+    /// `NotificationServiceProcessor` also runs in the Notification Service
+    /// Extension, which ships its own `.lproj` tables, so it looks strings up
+    /// with `NSLocalizedString` in a given bundle (#2108). Every entry must
+    /// still match a call, so a stale exemption fails the test.
+    private static let compressedCatalogBypassExemptions: [String: Set<String>] = [
+        "bitchat/Services/Push/NotificationServiceProcessor.swift": ["NSLocalizedString"]
+    ]
+
+    @Test func compressedCatalogBypassScannerHandlesEdgeCases() throws {
+        let snippet = """
+        let a = String(localized: "k", defaultValue: "Registered on \\(host)")
+        let b = String(localized: "hello \\(name)")
+        let c = String(localized: "k", table: "Other")
+        let d = String(localized: "k", bundle: .main)
+        let e = String(localized: "k", locale: .current)
+        let f = String(localized: "k", options: .init())
+        let g = NSLocalizedString("k", comment: "")
+        let h = LocalizedStringResource("k")
+        let i = String (localized: "k", bundle: .main)
+        let j = String.init(localized: "k", bundle: .main)
+        let k = String(localized: #"hello \\#(name)"#)
+        let l = String(localized: ##"hello \\##(name)"##)
+        let ok1 = String(localized: "k", defaultValue: "Button (iOS) :)", comment: "mentions table: safely")
+        let ok2 = String(localized: flag ? "a" : "b", comment: "c")
+        let ok3 = String(localized: "k", defaultValue: #"literal \\(not interp) "quoted" \\#" table: safe"#)
+        let ok4 = String(localized: "k", defaultValue: ##"literal \\#(not interp) "# still inside"##)
+        // String(localized: "k", defaultValue: "x \\(y)")
+        #Preview {
+            Text(String(localized: "k", defaultValue: "x \\(y)"))
+        }
+        """
+
+        let hits = try Self.compressedCatalogStringLocalizedBypasses(
+            in: snippet,
+            relativePath: "Sample.swift"
+        )
+
+        let expected = [
+            "Sample.swift:1 String(localized:) uses string interpolation",
+            "Sample.swift:2 String(localized:) uses string interpolation",
+            "Sample.swift:3 String(localized:) passes table:",
+            "Sample.swift:4 String(localized:) passes bundle:",
+            "Sample.swift:5 String(localized:) passes locale:",
+            "Sample.swift:6 String(localized:) passes options:",
+            "Sample.swift:7 NSLocalizedString",
+            "Sample.swift:8 LocalizedStringResource",
+            "Sample.swift:9 String(localized:) passes bundle:",
+            "Sample.swift:10 String(localized:) passes bundle:",
+            "Sample.swift:11 String(localized:) uses string interpolation",
+            "Sample.swift:12 String(localized:) uses string interpolation"
+        ]
+        #expect(hits.count == expected.count)
+        #expect(Set(hits) == Set(expected))
+    }
+
+    private static func compressedCatalogStringLocalizedBypasses(
+        in rawSource: String,
+        relativePath: String
+    ) throws -> [String] {
+        enum ScanState: Equatable {
+            case code(Int)
+            case string(rawHashes: Int)
+        }
+
+        let source = Self.blankingCommentsAndPreviews(in: rawSource)
+        let fullRange = NSRange(source.startIndex..., in: source)
+        var findings: [String] = []
+
+        func matchHashes(from start: String.Index, count: Int) -> String.Index? {
+            var cursor = start
+            for _ in 0..<count {
+                guard cursor < source.endIndex, source[cursor] == "#" else { return nil }
+                cursor = source.index(after: cursor)
+            }
+            return cursor
+        }
+
+        let legacyPattern = try NSRegularExpression(
+            pattern: #"\b(NSLocalizedString|LocalizedStringResource)\s*\("#
+        )
+        legacyPattern.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+            guard let match,
+                  let nameRange = Range(match.range(at: 1), in: source),
+                  let matchStart = Range(match.range, in: source)?.lowerBound
+            else { return }
+            let line = source[source.startIndex..<matchStart].count(where: { $0 == "\n" }) + 1
+            findings.append("\(relativePath):\(line) \(source[nameRange])")
+        }
+
+        let localizedPattern = try NSRegularExpression(pattern: #"(?<![\w])String(?:\.init)?\s*\(\s*localized:"#)
+        let unshadowedLabels = ["table:", "bundle:", "locale:", "options:"]
+        localizedPattern.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+            guard let match,
+                  let matchRange = Range(match.range, in: source),
+                  let openParen = source[matchRange].firstIndex(of: "(")
+            else { return }
+
+            let line = source[source.startIndex..<matchRange.lowerBound].count(where: { $0 == "\n" }) + 1
+            var stack: [ScanState] = [.code(1)]
+            var index = source.index(after: openParen)
+            var hasInterpolation = false
+            var matchedLabels: [String] = []
+
+            while index < source.endIndex, let top = stack.last {
+                let character = source[index]
+                switch top {
+                case .code(let depth):
+                    if character == "\"" {
+                        stack.append(.string(rawHashes: 0))
+                    } else if character == "#" {
+                        var cursor = index
+                        var hashes = 0
+                        while cursor < source.endIndex, source[cursor] == "#" {
+                            hashes += 1
+                            cursor = source.index(after: cursor)
+                        }
+                        if cursor < source.endIndex, source[cursor] == "\"" {
+                            stack.append(.string(rawHashes: hashes))
+                            index = source.index(after: cursor)
+                            continue
+                        }
+                    } else if character == "(" {
+                        stack[stack.count - 1] = .code(depth + 1)
+                    } else if character == ")" {
+                        if depth == 1 {
+                            stack.removeLast()
+                        } else {
+                            stack[stack.count - 1] = .code(depth - 1)
+                        }
+                    } else if stack.count == 1 && depth == 1,
+                              character == "t" || character == "b" || character == "l" || character == "o" {
+                        let isWordBefore: Bool
+                        if index > source.startIndex {
+                            let previous = source[source.index(before: index)]
+                            isWordBefore = previous.isLetter || previous.isNumber || previous == "_"
+                        } else {
+                            isWordBefore = false
+                        }
+                        if !isWordBefore,
+                           let label = unshadowedLabels.first(where: { source[index...].hasPrefix($0) }),
+                           !matchedLabels.contains(label) {
+                            matchedLabels.append(label)
+                        }
+                    }
+                    index = source.index(after: index)
+
+                case .string(let rawHashes):
+                    if character == "\"" {
+                        let afterQuote = source.index(after: index)
+                        if let afterClose = matchHashes(from: afterQuote, count: rawHashes) {
+                            stack.removeLast()
+                            index = afterClose
+                        } else {
+                            index = afterQuote
+                        }
+                    } else if character == "\\" {
+                        let afterSlash = source.index(after: index)
+                        if let afterHashes = matchHashes(from: afterSlash, count: rawHashes) {
+                            if afterHashes < source.endIndex {
+                                if source[afterHashes] == "(" {
+                                    hasInterpolation = true
+                                    stack.append(.code(1))
+                                }
+                                index = source.index(after: afterHashes)
+                            } else {
+                                index = afterHashes
+                            }
+                        } else {
+                            index = afterSlash
+                        }
+                    } else {
+                        index = source.index(after: index)
+                    }
+                }
+            }
+
+            if hasInterpolation {
+                findings.append("\(relativePath):\(line) String(localized:) uses string interpolation")
+            }
+            for label in matchedLabels {
+                findings.append("\(relativePath):\(line) String(localized:) passes \(label)")
+            }
+        }
+
+        return findings
     }
 
     /// Every non-empty string literal handed to a SwiftUI initializer or
@@ -370,8 +604,15 @@ struct LocalizationCoverageTests {
 
     private static let mainCatalogPath = "bitchat/Localizable.xcstrings"
     private static let pluralsCatalogPath = "bitchat/Resources/LocalizablePlurals.xcstrings"
+    private static let infoPlistCatalogPath = "bitchat/Resources/InfoPlist.xcstrings"
     private static let shareExtensionCatalogPath =
         "bitchatShareExtension/Localization/Localizable.xcstrings"
+    private static let nonLatinLocales: Set<String> = [
+        "am", "ar", "be", "bg", "bn", "ckb", "el", "fa", "gu", "he",
+        "hi", "ja", "ka", "kk", "km", "kn", "ko", "ml", "mr", "my",
+        "ne", "pa", "ps", "ru", "si", "sr", "ta", "te", "th", "uk",
+        "ur", "zh-HK", "zh-Hans", "zh-Hant"
+    ]
 
     /// Ensures `LocalizablePlurals.xcstrings` stays strictly in sync with all
     /// plural/substitution entries in `bitchat/Localizable.xcstrings`.
@@ -451,10 +692,6 @@ struct LocalizationCoverageTests {
     /// non-English locales just to satisfy locale coverage checks.
     @Test func noUntranslatedEnglishPlaceholdersInMainCatalog() throws {
         let mainStrings = try Self.loadStrings(Self.mainCatalogPath)
-        let nonLatinLocales: Set<String> = [
-            "ar", "bn", "fa", "he", "hi", "ja", "ko", "ne",
-            "ru", "ta", "th", "uk", "ur", "zh-Hans", "zh-Hant"
-        ]
         let allowedVerbatimKeys: Set<String> = [
             "app_info.app_name",
             "app_info.settings.relays.placeholder",
@@ -495,7 +732,7 @@ struct LocalizationCoverageTests {
                 continue
             }
 
-            let matchingNonLatin = nonLatinLocales.sorted().filter { locale in
+            let matchingNonLatin = Self.nonLatinLocales.sorted().filter { locale in
                 guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
                       let value = unit["value"] as? String
                 else { return false }
@@ -512,6 +749,78 @@ struct LocalizationCoverageTests {
             """
             Untranslated English placeholders found in non-Latin locales:
             \(offenders.joined(separator: "\n"))
+            """
+        )
+    }
+
+    @Test func infoPlistCatalogCoversAllUsageDescriptionsAndLocales() throws {
+        let plistURL = Self.repoRoot.appendingPathComponent("bitchat/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try #require(
+            try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        )
+        let usageKeys = plist.keys.filter { $0.hasSuffix("UsageDescription") }.sorted()
+        #expect(!usageKeys.isEmpty)
+
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        let infoCatalog = try Self.loadCatalog(Self.infoPlistCatalogPath)
+        let infoStrings = try Self.loadStrings(Self.infoPlistCatalogPath)
+
+        #expect(
+            infoCatalog.allLocales == main.allLocales,
+            "InfoPlist.xcstrings locales drifted from Localizable.xcstrings"
+        )
+
+        for key in usageKeys {
+            let locales = infoCatalog.coverage[key] ?? []
+            let missing = main.allLocales.subtracting(locales).sorted()
+            #expect(missing.isEmpty, "InfoPlist key \(key) missing locales: \(missing.joined(separator: ", "))")
+
+            let plistEn = try #require(plist[key] as? String)
+            let locs = try #require((infoStrings[key] as? [String: Any])?["localizations"] as? [String: Any])
+            let catalogEn = try #require(
+                ((locs["en"] as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
+            )
+            #expect(catalogEn == plistEn, "InfoPlist.xcstrings 'en' value for \(key) drifted from Info.plist")
+
+            let enNormalized = plistEn.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let verbatimNonLatin = Self.nonLatinLocales.sorted().filter { locale in
+                guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
+                      let value = unit["value"] as? String
+                else { return false }
+                return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == enNormalized
+            }
+            #expect(
+                verbatimNonLatin.isEmpty,
+                "InfoPlist key \(key) has untranslated English in: \(verbatimNonLatin.joined(separator: ", "))"
+            )
+        }
+    }
+
+    @Test func projectKnownRegionsMatchMainCatalogLocales() throws {
+        let project = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        let start = try #require(project.range(of: "knownRegions = ("))
+        let end = try #require(project.range(of: ");", range: start.upperBound..<project.endIndex))
+        let regions = Set(
+            project[start.upperBound..<end.lowerBound]
+                .split(separator: ",")
+                .map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                }
+                .filter { !$0.isEmpty && $0 != "Base" }
+        )
+
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        #expect(
+            regions == main.allLocales,
+            """
+            project.pbxproj knownRegions drifted from Localizable.xcstrings — \
+            missing: \(main.allLocales.subtracting(regions).sorted()), \
+            extra: \(regions.subtracting(main.allLocales).sorted())
             """
         )
     }
@@ -580,10 +889,36 @@ struct LocalizationCoverageTests {
         #expect(AppLanguageSettings.endonym(for: "en") == "English")
         #expect(AppLanguageSettings.endonym(for: "de") == "Deutsch")
         #expect(AppLanguageSettings.endonym(for: "es") == "Español")
+        #expect(AppLanguageSettings.endonym(for: "es-419") == "Español (Latinoamérica)")
         #expect(AppLanguageSettings.endonym(for: "fr") == "Français")
         #expect(AppLanguageSettings.endonym(for: "pt-BR") == "Português (Brasil)")
+        #expect(AppLanguageSettings.endonym(for: "pt-PT") == "Português (Portugal)")
+        #expect(AppLanguageSettings.endonym(for: "pt") == "Português (Portugal)")
+        #expect(AppLanguageSettings.endonym(for: "ka") == "ქართული")
+        #expect(AppLanguageSettings.endonym(for: "sw") == "Kiswahili")
+        #expect(AppLanguageSettings.endonym(for: "my") == "မြန်မာ")
+        #expect(AppLanguageSettings.endonym(for: "am") == "አማርኛ")
+        #expect(AppLanguageSettings.endonym(for: "zh-HK") == "中文（香港）")
         #expect(AppLanguageSettings.endonym(for: "ru") == "Русский")
         #expect(AppLanguageSettings.endonym(for: "vi") == "Tiếng Việt")
+    }
+
+    @Test func portugueseUsesExplicitRegionalCodeAndMigratesLegacyOverride() throws {
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        #expect(main.allLocales.contains("pt-PT"))
+        #expect(main.allLocales.contains("pt-BR"))
+        #expect(!main.allLocales.contains("pt"))
+
+        let suiteName = "chat.bitchat.tests.language-migration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("pt", forKey: AppLanguageSettings.overrideKey)
+        defaults.set(["pt"], forKey: "AppleLanguages")
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults)
+
+        #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == "pt-PT")
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-PT"])
     }
 
     /// A literal `String(localized:)` key, with where it was written.

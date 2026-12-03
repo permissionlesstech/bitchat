@@ -17,12 +17,16 @@ struct NostrRelayEOSETracker {
     var receivedEOSE: Bool
     /// True once the post-first-EOSE grace timer has been scheduled for stragglers.
     var graceScheduled: Bool
+    /// Opt-in for the post-first-EOSE grace deadline; without it, completion
+    /// waits for every relay that got the REQ, or the fallback timer.
+    let allowsGrace: Bool
     var callback: () -> Void
     let epoch: Int
 
     init(
         relayURLs: Set<String>,
         epoch: Int,
+        allowsGrace: Bool,
         callback: @escaping () -> Void
     ) {
         self.awaitingSend = relayURLs
@@ -30,6 +34,7 @@ struct NostrRelayEOSETracker {
         self.didSend = false
         self.receivedEOSE = false
         self.graceScheduled = false
+        self.allowsGrace = allowsGrace
         self.callback = callback
         self.epoch = epoch
     }
@@ -68,9 +73,10 @@ struct NostrRelayEOSETracker {
 
     /// Returns `true` once when at least one relay answered with EOSE while
     /// straggler relays are still pending, so the caller can schedule a short
-    /// grace deadline instead of waiting the full fallback timeout.
+    /// grace deadline instead of waiting the full fallback timeout. Always
+    /// `false` unless the subscriber opted in (`allowsGrace`).
     mutating func consumeGraceSchedule() -> Bool {
-        guard receivedEOSE, !isComplete, !graceScheduled else { return false }
+        guard allowsGrace, receivedEOSE, !isComplete, !graceScheduled else { return false }
         graceScheduled = true
         return true
     }

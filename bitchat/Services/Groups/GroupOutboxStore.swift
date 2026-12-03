@@ -23,10 +23,12 @@ final class GroupOutboxStore {
         let messageID: String
         /// Already ChaCha20-Poly1305 sealed group message envelope (`MessageType.groupMessage`).
         let payload: Data
+        /// Read once from the wire envelope, including when restoring older outboxes.
+        let epoch: UInt32?
         /// Fingerprints of roster members still awaiting a confirmed Nostr relay `OK`.
         var pendingMemberFingerprints: Set<String>
-        /// True when at least one group member was connected on BLE mesh at send time.
-        let hadMeshDeliveryAtSend: Bool
+        /// True once the envelope was broadcast with a roster member reachable on mesh.
+        var hadMeshDelivery: Bool
         /// True once at least one Nostr relay confirmed `OK` for any member.
         var hadAnyNostrConfirmation: Bool
         let createdAt: Date
@@ -59,8 +61,9 @@ final class GroupOutboxStore {
             self.groupID = groupID
             self.messageID = messageID
             self.payload = payload
+            self.epoch = GroupMessageEnvelope.decode(payload)?.epoch
             self.pendingMemberFingerprints = pendingMemberFingerprints
-            self.hadMeshDeliveryAtSend = hadMeshDeliveryAtSend
+            self.hadMeshDelivery = hadMeshDeliveryAtSend
             self.hadAnyNostrConfirmation = hadAnyNostrConfirmation
             self.createdAt = createdAt
             self.attemptsByMember = attemptsByMember
@@ -71,8 +74,9 @@ final class GroupOutboxStore {
             groupID = try container.decode(Data.self, forKey: .groupID)
             messageID = try container.decode(String.self, forKey: .messageID)
             payload = try container.decode(Data.self, forKey: .payload)
+            epoch = GroupMessageEnvelope.decode(payload)?.epoch
             pendingMemberFingerprints = try container.decode(Set<String>.self, forKey: .pendingMemberFingerprints)
-            hadMeshDeliveryAtSend = try container.decode(Bool.self, forKey: .hadMeshDeliveryAtSend)
+            hadMeshDelivery = try container.decode(Bool.self, forKey: .hadMeshDeliveryAtSend)
             hadAnyNostrConfirmation = try container.decode(Bool.self, forKey: .hadAnyNostrConfirmation)
             createdAt = try container.decode(Date.self, forKey: .createdAt)
             if let perMember = try container.decodeIfPresent([String: Int].self, forKey: .attemptsByMember) {
@@ -93,7 +97,7 @@ final class GroupOutboxStore {
             try container.encode(messageID, forKey: .messageID)
             try container.encode(payload, forKey: .payload)
             try container.encode(pendingMemberFingerprints, forKey: .pendingMemberFingerprints)
-            try container.encode(hadMeshDeliveryAtSend, forKey: .hadMeshDeliveryAtSend)
+            try container.encode(hadMeshDelivery, forKey: .hadMeshDeliveryAtSend)
             try container.encode(hadAnyNostrConfirmation, forKey: .hadAnyNostrConfirmation)
             try container.encode(createdAt, forKey: .createdAt)
             try container.encode(attemptsByMember, forKey: .attemptsByMember)
@@ -181,6 +185,18 @@ final class GroupOutboxStore {
         return evicted
     }
 
+    /// Preserve relay fanout after a mesh handoff, while retaining the local
+    /// send status across restarts and later expiration of the relay copies.
+    func markMeshDeliveries(_ messageIDsByGroup: [Data: Set<String>]) {
+        guard !messageIDsByGroup.isEmpty else { return }
+        for index in entries.indices {
+            if messageIDsByGroup[entries[index].groupID]?.contains(entries[index].messageID) == true {
+                entries[index].hadMeshDelivery = true
+            }
+        }
+        persist()
+    }
+
     /// Marks `memberFingerprint` as confirmed for `messageID`. Returns the
     /// updated entry (or nil if the entry is now complete and removed) along
     /// with whether this was the first confirmation for the message.
@@ -244,9 +260,15 @@ final class GroupOutboxStore {
     }
 
     /// Prunes entries for removed groups, removed members, or expired TTLs.
-    /// Returns dropped entries that had neither mesh delivery nor any Nostr confirmation.
+    /// Returns expired entries, and entries whose pending members all left the
+    /// roster, when they had neither mesh delivery nor any Nostr confirmation.
+    /// Entries of a removed group are dropped silently: their chat is removed too.
     @discardableResult
-    func prune(now: Date, validMembersByGroupID: [Data: Set<String>]) -> [Entry] {
+    func prune(
+        now: Date,
+        validMembersByGroupID: [Data: Set<String>],
+        currentEpochs: [Data: UInt32] = [:]
+    ) -> [Entry] {
         var failedEntries: [Entry] = []
         var changed = false
         var kept: [Entry] = []
@@ -257,9 +279,12 @@ final class GroupOutboxStore {
                 changed = true
                 continue
             }
-            if now.timeIntervalSince(entry.createdAt) > Self.messageTTLSeconds {
+            let obsoleteEpoch = currentEpochs[entry.groupID].map { epoch in
+                entry.epoch != epoch
+            } ?? false
+            if obsoleteEpoch || now.timeIntervalSince(entry.createdAt) > Self.messageTTLSeconds {
                 changed = true
-                if !entry.hadMeshDeliveryAtSend && !entry.hadAnyNostrConfirmation {
+                if !entry.hadMeshDelivery && !entry.hadAnyNostrConfirmation {
                     failedEntries.append(entry)
                 }
                 continue
@@ -272,6 +297,9 @@ final class GroupOutboxStore {
             }
             if entry.pendingMemberFingerprints.isEmpty {
                 changed = true
+                if !entry.hadMeshDelivery && !entry.hadAnyNostrConfirmation {
+                    failedEntries.append(entry)
+                }
                 continue
             }
             kept.append(entry)

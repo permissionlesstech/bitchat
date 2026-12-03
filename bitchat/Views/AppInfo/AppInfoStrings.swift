@@ -121,13 +121,13 @@ extension AppInfoView {
                 ("point.3.filled.connected.trianglepath.dotted", nil, String(localized: "app_info.legend.mesh_relayed")),
                 ("globe", nil, String(localized: "app_info.legend.nostr")),
                 ("network", Color.cyan, String(localized: "app_info.legend.bridged", defaultValue: "message arrived across a mesh bridge", comment: "Symbols legend entry for the cyan network glyph shown on messages carried across a mesh bridge")),
-                ("person", nil, String(localized: "app_info.legend.offline")),
+                ("antenna.radiowaves.left.and.right.slash", nil, String(localized: "app_info.legend.offline")),
                 ("mappin.and.ellipse", nil, String(localized: "app_info.legend.location_nearby")),
                 ("face.dashed", nil, String(localized: "app_info.legend.teleported")),
                 ("lock.fill", nil, String(localized: "app_info.legend.encrypted")),
                 ("lock.slash", nil, String(localized: "app_info.legend.encryption_failed")),
                 ("checkmark.seal.fill", nil, String(localized: "app_info.legend.verified")),
-                ("envelope.fill", nil, String(localized: "app_info.legend.unread")),
+                ("circle.fill", Color.orange, String(localized: "app_info.legend.unread")),
                 ("nosign", nil, String(localized: "app_info.legend.blocked"))
             ]
         }

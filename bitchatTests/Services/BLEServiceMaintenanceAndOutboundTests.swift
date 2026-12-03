@@ -55,9 +55,10 @@ struct BLEServiceMaintenanceAndOutboundTests {
     }
 
     @Test("checkPeerConnectivityOnEngine disconnects unlinked peers, evicts expired peers, and keeps bound centrals")
+    @MainActor
     func checkPeerConnectivityReconcilesDirectLinksAndRemovesStalePeers() async {
         let ble = makeService()
-        let recorder = await MaintenanceEventRecorder()
+        let recorder = MaintenanceEventRecorder()
         ble.eventDelegate = recorder
 
         let linkedPeer = PeerID(str: "1111222233334444")
@@ -108,8 +109,8 @@ struct BLEServiceMaintenanceAndOutboundTests {
         #expect(linkedSnapshot?.isConnected == true)
         #expect(unlinkedSnapshot?.isConnected == false)
 
-        let disconnected = await recorder.disconnectedPeers()
-        let peerListUpdates = await recorder.peerListUpdateCount()
+        let disconnected = recorder.disconnectedPeers()
+        let peerListUpdates = recorder.peerListUpdateCount()
         #expect(disconnected.contains(unlinkedPeer))
         #expect(!disconnected.contains(linkedPeer))
         #expect(peerListUpdates >= 1)
