@@ -612,6 +612,16 @@ extension NostrProtocol {
         return nil
     }
 
+    /// Parses a NIP-40 `expiration` tag value (Unix seconds) into a finite `Date`.
+    /// Non-finite (`NaN`, `±Infinity`, overflow) and non-numeric strings return `nil`
+    /// so malformed tags are ignored cleanly without poisoning expiry checks or timers.
+    static func parseExpirationDate(from rawValue: String) -> Date? {
+        guard let seconds = TimeInterval(rawValue), seconds.isFinite else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
     /// Parse a NIP-25 kind-7 reaction event into its target event ID (first
     /// valid `e` tag, ignoring any additional appended `e` tags) and normalized
     /// display emoji.

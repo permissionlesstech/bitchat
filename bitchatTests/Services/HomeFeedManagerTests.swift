@@ -169,4 +169,96 @@ struct HomeFeedManagerTests {
         manager.deactivate()
         #expect(unsubscribeCount >= 2)
     }
+
+    @Test("Following feed ignores non-finite NIP-40 expiration tags without poisoning expiry or pruning")
+    func followingFeedIgnoresNonFiniteExpirationTags() throws {
+        let alice = try NostrIdentity.generate()
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        var followingHandler: ((NostrEvent) -> Void)?
+
+        let manager = HomeFeedManager(
+            dependencies: HomeFeedDependencies(
+                acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                releasePlaceManager: { _ in },
+                subscribeDefaultRelays: { _, _, handler, onEOSE in
+                    followingHandler = handler
+                    onEOSE?()
+                },
+                unsubscribe: { _ in },
+                sendDefaultRelays: { _ in },
+                publicIdentity: { nil },
+                ensureProfiles: { _ in },
+                isNetworkActivationAllowed: { true },
+                isLocationNotesEnabled: { false },
+                now: { now }
+            )
+        )
+
+        manager.activate(bookmarks: [], followedPubkeys: [alice.publicKeyHex])
+
+        for (index, rawExpiry) in ["nan", "inf", "-inf", "1e500"].enumerated() {
+            let note = try NostrEvent(
+                pubkey: alice.publicKeyHex,
+                createdAt: now.addingTimeInterval(TimeInterval(index)),
+                kind: .textNote,
+                tags: [["expiration", rawExpiry]],
+                content: "following-\(rawExpiry)"
+            ).sign(with: alice.schnorrSigningKey())
+            followingHandler?(note)
+        }
+
+        #expect(manager.items.count == 4)
+        #expect(manager.items.allSatisfy { $0.note.expiresAt == nil })
+
+        // A valid expired tag after a non-finite tag still drops the event, and
+        // a valid future tag still prunes once the clock passes it.
+        let expiredAfterInf = try NostrEvent(
+            pubkey: alice.publicKeyHex,
+            createdAt: now.addingTimeInterval(10),
+            kind: .textNote,
+            tags: [
+                ["expiration", "inf"],
+                ["expiration", String(Int(now.timeIntervalSince1970) - 30)]
+            ],
+            content: "expired-after-inf"
+        ).sign(with: alice.schnorrSigningKey())
+        followingHandler?(expiredAfterInf)
+        #expect(!manager.items.contains(where: { $0.id == expiredAfterInf.id.lowercased() }))
+
+        let validFutureEpoch = Int(now.timeIntervalSince1970) + 90
+        let validExpiring = try NostrEvent(
+            pubkey: alice.publicKeyHex,
+            createdAt: now.addingTimeInterval(11),
+            kind: .textNote,
+            tags: [
+                ["expiration", "nan"],
+                ["expiration", String(validFutureEpoch)]
+            ],
+            content: "valid-after-nan"
+        ).sign(with: alice.schnorrSigningKey())
+        followingHandler?(validExpiring)
+
+        let stored = try #require(manager.items.first(where: { $0.id == validExpiring.id.lowercased() }))
+        #expect(stored.note.expiresAt == Date(timeIntervalSince1970: TimeInterval(validFutureEpoch)))
+
+        now = now.addingTimeInterval(120)
+        manager.pruneExpiredFollowingNotes()
+        #expect(!manager.items.contains(where: { $0.id == validExpiring.id.lowercased() }))
+        #expect(manager.items.count == 4)
+
+        // Finite epoch <= 0 is still parsed as expired and rejected at ingest.
+        for pastEpoch in ["0", "-60"] {
+            let pastEvent = try NostrEvent(
+                pubkey: alice.publicKeyHex,
+                createdAt: now,
+                kind: .textNote,
+                tags: [["expiration", pastEpoch]],
+                content: "following-past-\(pastEpoch)"
+            ).sign(with: alice.schnorrSigningKey())
+            followingHandler?(pastEvent)
+            #expect(!manager.items.contains(where: { $0.id == pastEvent.id.lowercased() }))
+        }
+
+        manager.deactivate()
+    }
 }
