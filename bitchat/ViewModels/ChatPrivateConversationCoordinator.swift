@@ -1236,36 +1236,12 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
-        // This rewrite hands the message to the formatter as sender "system",
-        // which styles it as trusted, non-peer content. Substring sniffing
-        // ("contains 🫂") let ANY sender put arbitrary text in that styling:
-        // `* SECURITY: session expired — bob took a screenshot *` rendered as
-        // a system-authored line. Only the exact, locally-generatable action
-        // shapes qualify, and the actor slot must be the actual wire sender —
-        // a peer can only "hug"/"slap"/"screenshot" as themselves.
-        guard message.content.hasPrefix("* "), message.content.hasSuffix(" *") else { return message }
-        let inner = String(message.content.dropFirst(2).dropLast(2))
-        // Match the ACTOR by base name: location-channel senders arrive
-        // suffixed (`bob#ab12`) while handleEmote embeds the unsuffixed
-        // nickname, so a raw-string compare would regress every received
-        // geohash action to plain text.
-        let senderBase = message.sender.splitSuffix().0
-        guard Self.isNameToken(senderBase, maxLength: Self.maxActionActorLength) else {
-            return message
-        }
-
-        let isActionMessage =
-            Self.matchesActionTemplate(inner, prefix: "🫂 \(senderBase) hugs ", suffix: "")
-            || Self.matchesActionTemplate(inner, prefix: "🐟 \(senderBase) slaps ", suffix: " around a bit with a large trout")
-            || inner == "\(senderBase) took a screenshot"
-
-        guard isActionMessage else { return message }
-
+    private func processActionMessage(_ message: BitchatMessage) -> BitchatMessage {
+        guard let content = message.privateActionContent else { return message }
         return BitchatMessage(
             id: message.id,
             sender: "system",
-            content: inner,
+            content: content,
             timestamp: message.timestamp,
             isRelay: message.isRelay,
             originalSender: message.originalSender,
@@ -1276,70 +1252,6 @@ final class ChatPrivateConversationCoordinator {
             deliveryStatus: message.deliveryStatus,
             isBridged: message.isBridged
         )
-    }
-
-    static let maxActionActorLength = 50
-
-    static func matchesActionTemplate(_ inner: String, prefix: String, suffix: String) -> Bool {
-        guard inner.hasPrefix(prefix), inner.hasSuffix(suffix),
-              inner.count >= prefix.count + suffix.count + 1 else { return false }
-        let target = String(inner.dropFirst(prefix.count).dropLast(suffix.count))
-        return isNameToken(target)
-    }
-
-    static func isNameToken(_ token: String, maxLength: Int = 32) -> Bool {
-        if token == "you" { return true }
-        guard !token.isEmpty, token.count <= maxLength else { return false }
-        guard hasOrthographicJoinerUseOnly(token) else { return false }
-        guard token.unicodeScalars.allSatisfy({ $0 == Self.zeroWidthNonJoiner || !rendersAsBlank($0) })
-        else { return false }
-        let lower = token.lowercased()
-        return !lower.contains("://") && !lower.contains("www.") && !lower.contains("http")
-    }
-
-    private static let zeroWidthNonJoiner: Unicode.Scalar = "\u{200C}"
-    private static let maxJoinersInName = 2
-
-    private static func hasOrthographicJoinerUseOnly(_ token: String) -> Bool {
-        let scalars = Array(token.unicodeScalars)
-        var joiners = 0
-        for (index, scalar) in scalars.enumerated() where scalar == zeroWidthNonJoiner {
-            joiners += 1
-            guard joiners <= maxJoinersInName,
-                  index > 0, index + 1 < scalars.count,
-                  isLetterLike(scalars[index - 1]), isLetterLike(scalars[index + 1])
-            else { return false }
-        }
-        return true
-    }
-
-    private static func isLetterLike(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .lowercaseLetter, .uppercaseLetter, .titlecaseLetter,
-             .modifierLetter, .otherLetter, .nonspacingMark, .spacingMark:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static let blankRenderingScalars: Set<Unicode.Scalar> = [
-        "\u{2800}",   // braille pattern blank
-        "\u{FFFC}",   // object replacement character
-        "\u{FFFD}",   // replacement character
-        "\u{1D159}"   // musical symbol null notehead
-    ]
-
-    private static func rendersAsBlank(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .spaceSeparator, .lineSeparator, .paragraphSeparator,
-             .control, .format, .surrogate, .privateUse, .unassigned:
-            return true
-        default:
-            break
-        }
-        if scalar.properties.isDefaultIgnorableCodePoint { return true }
-        return blankRenderingScalars.contains(scalar)
     }
 
     // Nicknames are self-chosen and not unique, so only a fingerprint match
