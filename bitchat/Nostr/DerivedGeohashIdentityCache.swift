@@ -14,6 +14,12 @@ struct DerivedGeohashIdentityCache {
 
     var count: Int { geohashByPubkey.count }
 
+    mutating func removeAll() {
+        geohashByPubkey.removeAll()
+        order.removeAll()
+        head = 0
+    }
+
     mutating func record(pubkeyHex: String, geohash: String) {
         let pubkey = pubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let geohash = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

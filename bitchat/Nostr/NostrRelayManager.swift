@@ -690,8 +690,7 @@ final class NostrRelayManager: ObservableObject {
         torReadyWaitAttempts = 0
         inboundRouter.resetInboundTracking(clearReceivedCounts: true)
         inboundEventLogCount = 0
-        geohashByDerivedPubkeyHex.removeAll()
-        derivedPubkeyInsertionOrder.removeAll()
+        derivedGeohashIdentities.removeAll()
         Self.clearPendingGiftWraps()
         confirmedSends.removeAll()
 
