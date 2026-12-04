@@ -338,6 +338,35 @@ struct BLEInboundWriteBufferTests {
         }
     }
 
+    @Test
+    func appendDropsTheOldestPartialWhenTheCentralCapIsHit() throws {
+        var buffer = BLEInboundWriteBuffer()
+        let frame = try #require(makePacket().toBinaryData(padding: false))
+        let partial = frame.prefix(2)
+        for central in ["a", "b", "c"] {
+            let result = buffer.append(
+                chunks: [BLEInboundWriteChunk(offset: 0, data: partial)],
+                for: central,
+                capBytes: 1024,
+                maxTrackedCentrals: 2
+            )
+            guard case .waiting = result else {
+                Issue.record("Expected \(central) to wait")
+                return
+            }
+        }
+        let resumed = buffer.append(
+            chunks: [BLEInboundWriteChunk(offset: 2, data: frame.suffix(from: 2))],
+            for: "a",
+            capBytes: 1024,
+            maxTrackedCentrals: 2
+        )
+        guard case .waiting = resumed else {
+            Issue.record("The evicted central should have lost its first bytes")
+            return
+        }
+    }
+
     private func makePacket(timestamp: UInt64 = 0x0102030405) -> BitchatPacket {
         BitchatPacket(
             type: MessageType.message.rawValue,
