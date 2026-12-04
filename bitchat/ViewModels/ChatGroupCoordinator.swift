@@ -62,9 +62,11 @@ final class ChatGroupCoordinator {
     /// Bounded 60s buffer for newer-epoch or momentarily undecryptable group
     /// messages received before the rotated `groupKeyUpdate` arrives.
     private var bufferedMessagesByGroupID: [Data: [BufferedGroupMessage]] = [:]
+    private var bufferedMessageHead: [Data: Int] = [:]
     // Targeted gift wraps can arrive before the invite during relay catch-up.
     // Use one bounded queue for all unknown groups. Mesh floods never enter it.
     private var messagesAwaitingInvite: [(groupID: Data, message: BufferedGroupMessage)] = []
+    private var messagesAwaitingInviteHead = 0
     private var lastKeySyncRequestAt: [String: Date] = [:]
     private var isDrainingBufferedMessages = false
     /// Cached bidirectional Ed25519 + BIP-340 Schnorr proof binding our current
@@ -108,7 +110,9 @@ final class ChatGroupCoordinator {
         inFlightDeliveries.removeAll()
         didDisconnectNostrRelay()
         bufferedMessagesByGroupID.removeAll()
+        bufferedMessageHead.removeAll()
         messagesAwaitingInvite.removeAll()
+        messagesAwaitingInviteHead = 0
         lastKeySyncRequestAt.removeAll()
         isDrainingBufferedMessages = false
         cachedSignedNostrBinding = nil
@@ -1029,9 +1033,9 @@ final class ChatGroupCoordinator {
                   !context.groupStore.isRemoved(groupID: envelope.groupID, throughEpoch: envelope.epoch) else {
                 return true
             }
-            guard !messagesAwaitingInvite.contains(where: { $0.message.payload == payload }) else { return false }
-            if messagesAwaitingInvite.count >= Self.maxBufferedMessagesPerGroup {
-                messagesAwaitingInvite.removeFirst()
+            guard !messagesAwaitingInvite.dropFirst(messagesAwaitingInviteHead).contains(where: { $0.message.payload == payload }) else { return false }
+            if messagesAwaitingInvite.count &- messagesAwaitingInviteHead >= Self.maxBufferedMessagesPerGroup {
+                messagesAwaitingInviteHead += 1
             }
             messagesAwaitingInvite.append((envelope.groupID, BufferedGroupMessage(
                 payload: payload, messageTimestamp: messageTimestamp,
@@ -1484,9 +1488,11 @@ private extension ChatGroupCoordinator {
     ) {
         guard payload.count <= Self.maxBufferedPayloadBytes else { return }
         var queue = bufferedMessagesByGroupID[groupID] ?? []
-        guard !queue.contains(where: { $0.payload == payload }) else { return }
-        if queue.count >= Self.maxBufferedMessagesPerGroup {
-            queue.removeFirst(queue.count - Self.maxBufferedMessagesPerGroup + 1)
+        var head = bufferedMessageHead[groupID] ?? 0
+        guard !queue.dropFirst(head).contains(where: { $0.payload == payload }) else { return }
+        let live = queue.count &- head
+        if live >= Self.maxBufferedMessagesPerGroup {
+            head += live &- Self.maxBufferedMessagesPerGroup &+ 1
         }
         queue.append(BufferedGroupMessage(
             payload: payload,
@@ -1494,36 +1500,51 @@ private extension ChatGroupCoordinator {
             receivedAt: receivedAt,
             observedEpoch: observedEpoch
         ))
+        if head >= 32, head &* 2 >= queue.count {
+            queue.removeFirst(head)
+            head = 0
+        }
+        bufferedMessageHead[groupID] = head
         bufferedMessagesByGroupID[groupID] = queue
     }
 
     func drainMessagesAwaitingMembership() {
-        guard !messagesAwaitingInvite.isEmpty else { return }
+        guard messagesAwaitingInviteHead < messagesAwaitingInvite.count else { return }
         pruneExpiredBufferedMessages(at: now())
         let knownGroupIDs = Set(context.groupStore.groups.map(\.groupID))
-        let ready = messagesAwaitingInvite.filter { knownGroupIDs.contains($0.groupID) }
-        messagesAwaitingInvite.removeAll { knownGroupIDs.contains($0.groupID) }
+        let liveInvites = messagesAwaitingInvite.dropFirst(messagesAwaitingInviteHead)
+        let ready = liveInvites.filter { knownGroupIDs.contains($0.groupID) }
+        messagesAwaitingInvite = liveInvites.filter { !knownGroupIDs.contains($0.groupID) }
+        messagesAwaitingInviteHead = 0
         for item in ready {
             handleGroupMessagePayload(item.message.payload, timestamp: item.message.messageTimestamp)
         }
     }
 
     func pruneExpiredBufferedMessages(at currentNow: Date) {
-        messagesAwaitingInvite.removeAll { currentNow.timeIntervalSince($0.message.receivedAt) > Self.bufferedMessageTTLSeconds }
+        messagesAwaitingInvite = messagesAwaitingInvite.dropFirst(messagesAwaitingInviteHead).filter {
+            currentNow.timeIntervalSince($0.message.receivedAt) <= Self.bufferedMessageTTLSeconds
+        }
+        messagesAwaitingInviteHead = 0
         for groupID in Array(bufferedMessagesByGroupID.keys) {
             guard let queue = bufferedMessagesByGroupID[groupID] else { continue }
-            let kept = queue.filter { currentNow.timeIntervalSince($0.receivedAt) <= Self.bufferedMessageTTLSeconds }
+            let head = bufferedMessageHead[groupID] ?? 0
+            let kept = queue.dropFirst(head).filter { currentNow.timeIntervalSince($0.receivedAt) <= Self.bufferedMessageTTLSeconds }
             if kept.isEmpty {
                 bufferedMessagesByGroupID.removeValue(forKey: groupID)
-            } else if kept.count != queue.count {
-                bufferedMessagesByGroupID[groupID] = kept
+                bufferedMessageHead.removeValue(forKey: groupID)
+            } else {
+                bufferedMessagesByGroupID[groupID] = Array(kept)
+                bufferedMessageHead[groupID] = 0
             }
         }
     }
 
     func clearBufferedGroupMessages(forGroupID groupID: Data) {
         bufferedMessagesByGroupID.removeValue(forKey: groupID)
-        messagesAwaitingInvite.removeAll { $0.groupID == groupID }
+        bufferedMessageHead.removeValue(forKey: groupID)
+        messagesAwaitingInvite = messagesAwaitingInvite.dropFirst(messagesAwaitingInviteHead).filter { $0.groupID != groupID }
+        messagesAwaitingInviteHead = 0
         let prefix = "\(groupID.hexEncodedString()):"
         for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(prefix) {
             lastKeySyncRequestAt.removeValue(forKey: key)
@@ -1536,7 +1557,8 @@ private extension ChatGroupCoordinator {
         guard !isDrainingBufferedMessages else { return }
         let currentNow = now()
         pruneExpiredBufferedMessages(at: currentNow)
-        guard let queue = bufferedMessagesByGroupID[groupID],
+        let bufferedHead = bufferedMessageHead[groupID] ?? 0
+        guard let queue = bufferedMessagesByGroupID[groupID].map({ Array($0.dropFirst(bufferedHead)) }),
               !queue.isEmpty,
               let group = context.groupStore.group(withID: groupID) else {
             return
