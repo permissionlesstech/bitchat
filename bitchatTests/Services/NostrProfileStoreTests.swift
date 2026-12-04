@@ -200,4 +200,36 @@ struct NostrProfileStoreTests {
         #expect(!store.isPublicHandleEnabled)
         #expect(!unsubscribed.isEmpty)
     }
+
+    @Test func ingestDropsTheOldestProfilePastTheCap() throws {
+        let store = NostrProfileStore(
+            keychain: MockKeychain(),
+            dependencies: NostrProfileStoreDependencies(
+                subscribe: { _, _, _, _ in },
+                unsubscribe: { _ in },
+                sendEvent: { _ in },
+                currentIdentity: { nil },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+        for index in 0...500 {
+            let pubkey = String(format: "%064x", index)
+            let body = try JSONSerialization.data(withJSONObject: ["name": "n\(index)"])
+            let content = String(data: body, encoding: .utf8)!
+            let eventJSON = try JSONSerialization.data(withJSONObject: [
+                "id": String(repeating: "a", count: 64),
+                "pubkey": pubkey,
+                "created_at": 1_700_000_000,
+                "kind": 0,
+                "tags": [] as [[String]],
+                "content": content,
+                "sig": String(repeating: "b", count: 128)
+            ])
+            let event = try JSONDecoder().decode(NostrEvent.self, from: eventJSON)
+            store.ingestMetadataEvent(event)
+        }
+        #expect(store.profiles[String(format: "%064x", 0)] == nil)
+        #expect(store.displayName(for: String(format: "%064x", 500), fallbackNickname: nil) == "n500")
+        #expect(store.profiles.count == 500)
+    }
 }
