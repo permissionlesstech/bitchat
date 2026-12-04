@@ -540,6 +540,7 @@ struct BlossomEncryptedMediaServiceTests {
                         allowDiskCache: true
                     )
                 )
+                #expect(cachedURL.lastPathComponent.hasPrefix(BlossomMediaService.decryptedCacheFilenamePrefix))
                 #expect(!cachedURL.lastPathComponent.contains(genuine.k))
                 #expect(!cachedURL.lastPathComponent.contains(genuine.p))
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: genuine) == cachedURL)
@@ -558,6 +559,138 @@ struct BlossomEncryptedMediaServiceTests {
                 #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSameP) == nil)
                 #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSameHPWrongK) == nil)
                 #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSamePKWrongH) == nil)
+            }
+        }
+    }
+
+    @Test("removeCachedDecryptedFile deletes both v2-prefixed and legacy <p>.<ext> cache files")
+    func removeCachedDecryptedFileDeletesBothV2AndLegacyFiles() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-remove-legacy-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = Data("remove-both-v2-and-legacy".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice.m4a",
+                    s: plaintext.count
+                )
+
+                let suite = "blossom-remove-legacy-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                // Precache writes the v2- file and marks the one-time upgrade sweep done for this scope.
+                let v2URL = try #require(
+                    BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: descriptor,
+                        defaults: defaults,
+                        allowDiskCache: true
+                    )
+                )
+                #expect(v2URL.lastPathComponent.hasPrefix(BlossomMediaService.decryptedCacheFilenamePrefix))
+
+                // Plant a pre-upgrade legacy <p>.<ext> file alongside the v2- file.
+                let legacyURL = isolatedCache.appendingPathComponent("\(descriptor.p.lowercased()).\(descriptor.safeFileExtension)")
+                try plaintext.write(to: legacyURL)
+                #expect(FileManager.default.fileExists(atPath: v2URL.path))
+                #expect(FileManager.default.fileExists(atPath: legacyURL.path))
+
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+
+                #expect(!FileManager.default.fileExists(atPath: v2URL.path))
+                #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
+            }
+        }
+    }
+
+    @Test("upgrade sweep and pruneDecryptedCache purge pre-upgrade legacy files while keeping valid v2- files")
+    func upgradeSweepAndPrunePurgeLegacyFilesWhileKeepingValidV2Files() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-legacy-sweep-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+            try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let keepPlaintext = Data("keep-v2-attachment".utf8)
+                let dropPlaintext = Data("drop-v2-attachment".utf8)
+                let keepSealed = try EncryptedRemoteMedia.seal(plaintext: keepPlaintext)
+                let dropSealed = try EncryptedRemoteMedia.seal(plaintext: dropPlaintext)
+
+                let keepDesc = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(keepSealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(keepSealed.keyData),
+                    h: keepSealed.cipherSha256Hex,
+                    p: keepSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "keep.jpg",
+                    s: keepPlaintext.count
+                )
+                let dropDesc = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(dropSealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(dropSealed.keyData),
+                    h: dropSealed.cipherSha256Hex,
+                    p: dropSealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "drop.m4a",
+                    s: dropPlaintext.count
+                )
+                let keepKey = try #require(BlossomMediaService.decryptedCacheKey(for: keepDesc))
+                let dropKey = try #require(BlossomMediaService.decryptedCacheKey(for: dropDesc))
+
+                let legacyPhotoURL = isolatedCache.appendingPathComponent("\(keepDesc.p.lowercased()).jpg")
+                let legacyVoiceURL = isolatedCache.appendingPathComponent("\(dropDesc.p.lowercased()).m4a")
+                let keepV2URL = isolatedCache.appendingPathComponent("\(BlossomMediaService.decryptedCacheFilenamePrefix)\(keepKey).jpg")
+                let dropV2URL = isolatedCache.appendingPathComponent("\(BlossomMediaService.decryptedCacheFilenamePrefix)\(dropKey).m4a")
+
+                try keepPlaintext.write(to: legacyPhotoURL)
+                try dropPlaintext.write(to: legacyVoiceURL)
+                try keepPlaintext.write(to: keepV2URL)
+                try dropPlaintext.write(to: dropV2URL)
+
+                let suite = "blossom-legacy-sweep-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                // 1. Constructing BlossomMediaService runs the one-time upgrade sweep immediately,
+                //    deleting legacy <p>.<ext> files while keeping v2- files intact.
+                _ = BlossomMediaService(defaults: defaults)
+                #expect(!FileManager.default.fileExists(atPath: legacyPhotoURL.path))
+                #expect(!FileManager.default.fileExists(atPath: legacyVoiceURL.path))
+                #expect(FileManager.default.fileExists(atPath: keepV2URL.path))
+                #expect(FileManager.default.fileExists(atPath: dropV2URL.path))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) == keepV2URL)
+
+                // 2. pruneDecryptedCache(retaining:) also removes any stray non-v2- legacy file
+                //    and any unretained v2- file while retaining surviving v2- files.
+                let strayLegacyURL = isolatedCache.appendingPathComponent("\(String(repeating: "a", count: 64)).png")
+                try Data("stray".utf8).write(to: strayLegacyURL)
+                #expect(FileManager.default.fileExists(atPath: strayLegacyURL.path))
+
+                BlossomMediaService.pruneDecryptedCache(retaining: [keepKey])
+                #expect(!FileManager.default.fileExists(atPath: strayLegacyURL.path))
+                #expect(!FileManager.default.fileExists(atPath: dropV2URL.path))
+                #expect(FileManager.default.fileExists(atPath: keepV2URL.path))
             }
         }
     }
