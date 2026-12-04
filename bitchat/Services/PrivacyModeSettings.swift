@@ -227,9 +227,11 @@ enum PrivacyModeSettings {
         in defaults: UserDefaults = .standard,
         networkActivation: NetworkActivationService? = nil,
         notificationService: NotificationService = .shared,
+        systemPTT: SystemPTTChannelManager? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
+        let ptt = systemPTT ?? .shared
         setMode(newMode, in: defaults)
         switch newMode {
         case .everyday:
@@ -240,6 +242,7 @@ enum PrivacyModeSettings {
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
             notificationService.clearNearbyNotificationsForStealth()
+            ptt.leaveCurrentChannel()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             Task { await PushWakeupService.shared.handleStealthModeActivated() }
