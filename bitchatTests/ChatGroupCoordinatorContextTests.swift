@@ -119,6 +119,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     private(set) var unreadMarkedPeers: [PeerID] = []
     private(set) var notifiedMessages: [(from: String, message: String, peerID: PeerID)] = []
     private(set) var removedPrivateChats: [PeerID] = []
+    private(set) var cancelledOutgoingMediaPeers: [PeerID] = []
     private(set) var endPrivateChatCount = 0
     private(set) var systemMessages: [String] = []
 
@@ -136,6 +137,7 @@ private final class MockChatGroupContext: ChatGroupContext {
         deliveryStatusUpdates.append((messageID, status))
     }
     func markPrivateChatUnread(_ peerID: PeerID) { unreadMarkedPeers.append(peerID) }
+    func cancelOutgoingMediaSends(forPeerID peerID: PeerID) { cancelledOutgoingMediaPeers.append(peerID) }
     func removePrivateChat(_ peerID: PeerID) { removedPrivateChats.append(peerID) }
     func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
     func endPrivateChat() { endPrivateChatCount += 1 }
@@ -152,6 +154,7 @@ private final class MockChatGroupContext: ChatGroupContext {
         unreadMarkedPeers.removeAll()
         notifiedMessages.removeAll()
         removedPrivateChats.removeAll()
+        cancelledOutgoingMediaPeers.removeAll()
         endPrivateChatCount = 0
         systemMessages.removeAll()
     }
@@ -383,6 +386,7 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.groupStore.group(withID: groupID) == nil)
         #expect(context.groupStore.key(forGroupID: groupID) == nil)
         #expect(context.removedPrivateChats == [joined.peerID])
+        #expect(context.cancelledOutgoingMediaPeers == [joined.peerID])
         #expect(context.endPrivateChatCount == 1)
         #expect(context.systemMessages.count == 1) // "removed from group"
 
@@ -1537,6 +1541,7 @@ struct ChatGroupCoordinatorContextTests {
         // Leave group via slash command removes group and closes chat.
         if case .success = coord.leaveGroup() {
             #expect(ctx.groupStore.groups.isEmpty)
+            #expect(ctx.cancelledOutgoingMediaPeers == [group.peerID])
         } else {
             Issue.record("Expected leaveGroup() to succeed")
         }

@@ -1311,6 +1311,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
             conversations.append(message, to: .directPeer(peerID))
         }
         func markPrivateChatUnread(_ peerID: PeerID) { conversations.markUnread(.directPeer(peerID)) }
+        func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {}
         func removePrivateChat(_ peerID: PeerID) { conversations.removeConversation(.directPeer(peerID)) }
         func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
         func endPrivateChat() { selectedPrivateChatPeer = nil }

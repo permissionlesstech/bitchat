@@ -76,6 +76,12 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
     func removeOutgoingMediaMessage(withID messageID: String) {
         outgoingMediaRemovals.append(messageID)
         removedMessages.append((messageID, false))
+        for peerID in Array(privateChats.keys) {
+            privateChats[peerID]?.removeAll { $0.id == messageID }
+            if privateChats[peerID]?.isEmpty == true {
+                privateChats.removeValue(forKey: peerID)
+            }
+        }
     }
 
     func addSystemMessage(_ content: String) { systemMessages.append(content) }
@@ -259,9 +265,14 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
     }
 
     var bleMediaReachableOverride: Bool?
+    var activeGroupPeerIDs: Set<PeerID> = []
     var nostrIdentityForMedia: NostrIdentity?
     var allowsEncryptedMediaDiskCacheOverride: Bool?
     private(set) var sentRemoteEncryptedMediaMarkers: [(marker: String, peerID: PeerID)] = []
+
+    func isActiveGroup(_ peerID: PeerID) -> Bool {
+        activeGroupPeerIDs.contains(peerID)
+    }
 
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
         bleMediaReachableOverride ?? !peerID.isGroup
@@ -1951,6 +1962,7 @@ struct ChatMediaTransferCoordinatorContextTests {
         let context = MockChatMediaTransferContext()
         let coordinator = ChatMediaTransferCoordinator(context: context)
         let groupPeer = PeerID(str: "group_" + String(repeating: "a", count: 32))
+        context.activeGroupPeerIDs.insert(groupPeer)
         context.selectedPrivateChatPeer = groupPeer
 
         // 1. Offline group classic voice note (not live-streamed ptt_) fails honestly.
@@ -2408,6 +2420,649 @@ struct ChatMediaTransferCoordinatorContextTests {
             return false
         })
     }
+
+    @Test @MainActor
+    func sendVoiceNote_leftOrRemovedGroupDoesNotResurrectUploadOrPrecache() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let leftGroupPeer = PeerID(groupID: Data(repeating: 0x5E, count: BitchatGroup.groupIDLength))
+            let suiteName = "blossom-left-group-voice-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadCount = LockBox<Int>(0)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        uploadCount.set(uploadCount.get() + 1)
+                        let json = "{\"url\":\"https://blossom.primal.net/left-group-voice.bin\"}"
+                        return (Data(json.utf8), 200)
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let context = MockChatMediaTransferContext()
+            context.nostrIdentityForMedia = senderIdentity
+
+            let voiceBytes = Data("left-group-voice-\(UUID().uuidString)".utf8)
+            let probeDescriptor = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://blossom.primal.net/left-group-voice.bin",
+                k: Base64URLCoding.encode(Data(repeating: 0x01, count: 32)),
+                h: Data(repeating: 0x02, count: 32).hexEncodedString(),
+                p: voiceBytes.sha256Fingerprint(),
+                m: "audio/mp4",
+                n: "left_group_ptt.m4a",
+                s: voiceBytes.count
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: probeDescriptor) }
+
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { url in
+                    BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(voiceBytes.count),
+                        mimeType: "audio/mp4",
+                        content: voiceBytes
+                    )
+                },
+                blossomMediaService: blossom
+            )
+
+            let url = try makeCoordinatorVoiceURL(fileName: "left_group_ptt.m4a", bytes: voiceBytes)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+            coordinator.sendVoiceNote(at: url, target: .privateChat(leftGroupPeer))
+            _ = await TestHelpers.waitUntil(
+                { !FileManager.default.fileExists(atPath: url.path) || !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+                timeout: TestConstants.settleTimeout
+            )
+
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            #expect(context.privateChats[leftGroupPeer] == nil)
+            #expect(uploadCount.get() == 0)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: probeDescriptor) == nil)
+            #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+            #expect(coordinator.transferIdToMessageIDs.isEmpty)
+            #expect(coordinator.messageIDToTransferId.isEmpty)
+            #expect(!context.systemMessages.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func sendImage_staleLeftGroupSelectionDoesNotResurrectOrUpload() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let leftGroupPeer = PeerID(groupID: Data(repeating: 0x6F, count: BitchatGroup.groupIDLength))
+        let suiteName = "blossom-left-group-image-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let uploadCount = LockBox<Int>(0)
+        let blossom = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    uploadCount.set(uploadCount.get() + 1)
+                    let json = "{\"url\":\"https://blossom.primal.net/left-group-image.bin\"}"
+                    return (Data(json.utf8), 200)
+                },
+                now: { Date() }
+            )
+        )
+
+        let context = MockChatMediaTransferContext()
+        context.canSendMediaInCurrentContext = false
+        context.selectedPrivateChatPeer = leftGroupPeer
+        context.nostrIdentityForMedia = senderIdentity
+
+        let sourceURL = try makeCoordinatorTestImageURL()
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            blossomMediaService: blossom
+        )
+        let cleanupCalled = LockBox<Bool>(false)
+        coordinator.sendImage(from: sourceURL) {
+            cleanupCalled.set(true)
+        }
+
+        let expectedNotice = String(
+            localized: "system.group.unknown",
+            comment: "System message when sending into an unknown group"
+        )
+        #expect(await TestHelpers.waitUntil({ cleanupCalled.get() }, timeout: TestConstants.settleTimeout))
+        _ = await TestHelpers.waitUntil(
+            { !context.systemMessages.isEmpty || !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+
+        #expect(context.privateChats[leftGroupPeer] == nil)
+        #expect(uploadCount.get() == 0)
+        #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+        #expect(coordinator.transferIdToMessageIDs.isEmpty)
+        #expect(coordinator.messageIDToTransferId.isEmpty)
+        #expect(context.systemMessages == [expectedNotice])
+    }
+
+    @Test @MainActor
+    func sendVoiceNote_activeGroupUploadsToBlossomAndSendsMarker() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let activeGroupPeer = PeerID(groupID: Data(repeating: 0x7A, count: BitchatGroup.groupIDLength))
+            let suiteName = "blossom-active-group-voice-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadCount = LockBox<Int>(0)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        uploadCount.set(uploadCount.get() + 1)
+                        let json = "{\"url\":\"https://blossom.primal.net/active-group-voice.bin\"}"
+                        return (Data(json.utf8), 200)
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let context = MockChatMediaTransferContext()
+            context.activeGroupPeerIDs.insert(activeGroupPeer)
+            context.nostrIdentityForMedia = senderIdentity
+
+            let voiceBytes = Data("active-group-voice-\(UUID().uuidString)".utf8)
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { url in
+                    BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(voiceBytes.count),
+                        mimeType: "audio/mp4",
+                        content: voiceBytes
+                    )
+                },
+                blossomMediaService: blossom
+            )
+
+            let url = try makeCoordinatorVoiceURL(fileName: "active_group_ptt.m4a", bytes: voiceBytes)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+            coordinator.sendVoiceNote(at: url, target: .privateChat(activeGroupPeer))
+            #expect(await TestHelpers.waitUntil(
+                { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
+            #expect(sent.peerID == activeGroupPeer)
+            #expect(uploadCount.get() == 1)
+            let descriptor = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
+            defer { blossom.invalidateEncryptedMediaCache(for: descriptor) }
+            #expect(descriptor.u == "https://blossom.primal.net/active-group-voice.bin")
+            #expect(descriptor.m == "audio/mp4")
+            #expect(context.outgoingMediaRemovals.count == 1)
+        }
+    }
+
+    @Test @MainActor
+    func sendVoiceNote_groupRemovedDuringDetachedPreparationAbortsWithoutSending() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let groupPeer = PeerID(groupID: Data(repeating: 0x8B, count: BitchatGroup.groupIDLength))
+        let suiteName = "blossom-midprep-removed-group-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let uploadCount = LockBox<Int>(0)
+        let blossom = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    uploadCount.set(uploadCount.get() + 1)
+                    let json = "{\"url\":\"https://blossom.primal.net/midprep-removed.bin\"}"
+                    return (Data(json.utf8), 200)
+                },
+                now: { Date() }
+            )
+        )
+
+        let context = MockChatMediaTransferContext()
+        context.activeGroupPeerIDs.insert(groupPeer)
+        context.nostrIdentityForMedia = senderIdentity
+        let preparer = PausedVoiceNotePreparer()
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { try preparer.prepare($0) },
+            blossomMediaService: blossom
+        )
+
+        let url = try makeCoordinatorVoiceURL(fileName: "midprep_group_ptt.m4a")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        coordinator.sendVoiceNote(at: url, target: .privateChat(groupPeer))
+        #expect(await TestHelpers.waitUntil({ preparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+        // Membership ends before detached audio preparation finishes.
+        context.activeGroupPeerIDs.remove(groupPeer)
+        preparer.release()
+
+        #expect(await TestHelpers.waitUntil(
+            {
+                !FileManager.default.fileExists(atPath: url.path)
+                    && !context.outgoingMediaRemovals.isEmpty
+                    && coordinator.transferIdToMessageIDs.isEmpty
+            },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(uploadCount.get() == 0)
+        #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+        #expect(coordinator.messageIDToTransferId.isEmpty)
+        #expect(!context.systemMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func sendVoiceNote_groupRemovedDuringBlossomUploadAbortsWithoutPrecacheOrMarker() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let groupPeer = PeerID(groupID: Data(repeating: 0x9C, count: BitchatGroup.groupIDLength))
+            let suiteName = "blossom-midupload-removed-group-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadGate = UploadSuspensionGate()
+            let uploadCount = LockBox<Int>(0)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        uploadCount.set(uploadCount.get() + 1)
+                        await uploadGate.waitUntilReleased()
+                        let json = "{\"url\":\"https://blossom.primal.net/midupload-removed.bin\"}"
+                        return (Data(json.utf8), 200)
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let context = MockChatMediaTransferContext()
+            context.activeGroupPeerIDs.insert(groupPeer)
+            context.nostrIdentityForMedia = senderIdentity
+
+            let voiceBytes = Data("midupload-group-voice-\(UUID().uuidString)".utf8)
+            let fileName = "midupload_group_ptt_\(UUID().uuidString).m4a"
+            let probeDescriptor = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://blossom.primal.net/midupload-removed.bin",
+                k: Base64URLCoding.encode(Data(repeating: 0x03, count: 32)),
+                h: Data(repeating: 0x04, count: 32).hexEncodedString(),
+                p: voiceBytes.sha256Fingerprint(),
+                m: "audio/mp4",
+                n: fileName,
+                s: voiceBytes.count
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: probeDescriptor) }
+
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { url in
+                    BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(voiceBytes.count),
+                        mimeType: "audio/mp4",
+                        content: voiceBytes
+                    )
+                },
+                blossomMediaService: blossom
+            )
+
+            let url = try makeCoordinatorOutgoingVoiceURL(fileName: fileName, bytes: voiceBytes)
+            defer { try? FileManager.default.removeItem(at: url) }
+
+            coordinator.sendVoiceNote(at: url, target: .privateChat(groupPeer))
+            await uploadGate.waitUntilEntered()
+            #expect(context.privateChats[groupPeer]?.count == 1)
+
+            // Match `cleanupRemovedGroup` + `cancelOutgoingMediaSends` ordering while the HTTP upload is suspended:
+            // unregister transfer ownership, unlink the local outgoing `.m4a`, remove the thread, and drop group state.
+            for pendingMessage in context.privateChats[groupPeer] ?? [] {
+                coordinator.cancelMediaTransferForConversationClear(messageID: pendingMessage.id)
+                coordinator.cleanupOutgoingLocalFile(forMessage: pendingMessage)
+            }
+            context.privateChats.removeValue(forKey: groupPeer)
+            context.activeGroupPeerIDs.remove(groupPeer)
+            await uploadGate.release()
+
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            #expect(context.privateChats[groupPeer] == nil)
+            #expect(coordinator.transferIdToMessageIDs.isEmpty)
+            #expect(coordinator.messageIDToTransferId.isEmpty)
+            #expect(await TestHelpers.waitUntil(
+                { uploadCount.get() == 1 && coordinator.activeAsyncTransferTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: probeDescriptor) == nil)
+            #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+            #expect(context.privateChats[groupPeer] == nil)
+        }
+    }
+
+    @Test @MainActor
+    func sendVoiceNote_groupRemovedMidBlossomUploadWithoutPreCancelAbortsOnResume() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let senderIdentity = try NostrIdentity.generate()
+            let groupPeer = PeerID(groupID: Data(repeating: 0x9D, count: BitchatGroup.groupIDLength))
+            let suiteName = "blossom-midupload-direct-abort-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let uploadGate = UploadSuspensionGate()
+            let uploadCount = LockBox<Int>(0)
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        uploadCount.set(uploadCount.get() + 1)
+                        await uploadGate.waitUntilReleased()
+                        let json = "{\"url\":\"https://blossom.primal.net/midupload-direct-abort.bin\"}"
+                        return (Data(json.utf8), 200)
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let context = MockChatMediaTransferContext()
+            context.activeGroupPeerIDs.insert(groupPeer)
+            context.nostrIdentityForMedia = senderIdentity
+
+            let voiceBytes = Data("midupload-direct-abort-\(UUID().uuidString)".utf8)
+            let probeDescriptor = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://blossom.primal.net/midupload-direct-abort.bin",
+                k: Base64URLCoding.encode(Data(repeating: 0x05, count: 32)),
+                h: Data(repeating: 0x06, count: 32).hexEncodedString(),
+                p: voiceBytes.sha256Fingerprint(),
+                m: "audio/mp4",
+                n: "midupload_direct_abort.m4a",
+                s: voiceBytes.count
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: probeDescriptor) }
+
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { url in
+                    BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(voiceBytes.count),
+                        mimeType: "audio/mp4",
+                        content: voiceBytes
+                    )
+                },
+                blossomMediaService: blossom
+            )
+
+            let url = try makeCoordinatorVoiceURL(fileName: "midupload_direct_abort.m4a", bytes: voiceBytes)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+            coordinator.sendVoiceNote(at: url, target: .privateChat(groupPeer))
+            await uploadGate.waitUntilEntered()
+
+            // Membership ends directly during HTTP upload without prior `cancelMediaTransferForConversationClear`.
+            context.activeGroupPeerIDs.remove(groupPeer)
+            await uploadGate.release()
+
+            let expectedNotice = String(
+                localized: "system.group.unknown",
+                comment: "System message when sending into an unknown group"
+            )
+            #expect(await TestHelpers.waitUntil(
+                {
+                    !context.outgoingMediaRemovals.isEmpty
+                        && context.systemMessages.contains(expectedNotice)
+                        && coordinator.transferIdToMessageIDs.isEmpty
+                },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(uploadCount.get() == 1)
+            #expect(context.privateChats[groupPeer] == nil)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: probeDescriptor) == nil)
+            #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+            #expect(coordinator.messageIDToTransferId.isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func sendImage_groupRemovedDuringPreparationAbortsWithoutQueueingOrSurfacingErrorNotice() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let groupPeer = PeerID(groupID: Data(repeating: 0xAE, count: BitchatGroup.groupIDLength))
+        let context = MockChatMediaTransferContext()
+        context.nostrIdentityForMedia = senderIdentity
+
+        // 1. Group removed while prepared image finishes: deletes output file, never enqueues, posts system.group.unknown.
+        context.activeGroupPeerIDs.insert(groupPeer)
+        context.selectedPrivateChatPeer = groupPeer
+        let sourceURL = try makeCoordinatorTestImageURL()
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        let preparedOutputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prepared-group-race-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: preparedOutputURL) }
+
+        let preparer = PausedImagePreparer(outputURL: preparedOutputURL)
+        let purgedURLs = LockBox<[URL]>([])
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareImagePacket: { try preparer.prepare($0) },
+            purgeImageCache: { purgedURLs.set(purgedURLs.get() + [$0]) }
+        )
+
+        let cleanupCalled = LockBox<Bool>(false)
+        coordinator.sendImage(from: sourceURL) {
+            cleanupCalled.set(true)
+        }
+        #expect(await TestHelpers.waitUntil({ preparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+        context.activeGroupPeerIDs.remove(groupPeer)
+        preparer.release()
+
+        let expectedNotice = String(
+            localized: "system.group.unknown",
+            comment: "System message when sending into an unknown group"
+        )
+        #expect(await TestHelpers.waitUntil(
+            {
+                preparer.hasFinished
+                    && cleanupCalled.get()
+                    && !FileManager.default.fileExists(atPath: preparedOutputURL.path)
+                    && context.systemMessages.contains(expectedNotice)
+            },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(purgedURLs.get().contains(preparedOutputURL))
+        #expect(context.privateChats[groupPeer] == nil)
+        #expect(context.sentRemoteEncryptedMediaMarkers.isEmpty)
+        #expect(coordinator.transferIdToMessageIDs.isEmpty)
+        #expect(coordinator.messageIDToTransferId.isEmpty)
+
+        // 2. Group removed while image preparation throws (size limit or generic failure):
+        // must not post image-preparation error notices onto the public timeline.
+        let prepErrors: [any Error & Sendable] = [
+            ChatMediaPreparationError.imageTooLarge(bytes: 9_999_999),
+            CoordinatorImageTestError.encodingFailed
+        ]
+        for prepError in prepErrors {
+            let errContext = MockChatMediaTransferContext()
+            errContext.activeGroupPeerIDs.insert(groupPeer)
+            errContext.selectedPrivateChatPeer = groupPeer
+            let errPreparer = PausedImagePreparer(
+                outputURL: preparedOutputURL,
+                onOutputWritten: { url in
+                    try? FileManager.default.removeItem(at: url)
+                    throw prepError
+                }
+            )
+            let errCoordinator = ChatMediaTransferCoordinator(
+                context: errContext,
+                prepareImagePacket: { try errPreparer.prepare($0) }
+            )
+            let errCleanup = LockBox<Bool>(false)
+            errCoordinator.sendImage(from: sourceURL) {
+                errCleanup.set(true)
+            }
+            #expect(await TestHelpers.waitUntil({ errPreparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+            errContext.activeGroupPeerIDs.remove(groupPeer)
+            errPreparer.release()
+
+            #expect(await TestHelpers.waitUntil(
+                { errCleanup.get() && errCoordinator.activeAsyncTransferTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(errContext.systemMessages.isEmpty)
+            #expect(errContext.privateChats[groupPeer] == nil)
+        }
+    }
+
+    @Test @MainActor
+    func sendImage_cancelledPreparationBeforeRejoinDoesNotLeakOrPostDuplicateNotice() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let groupPeer = PeerID(groupID: Data(repeating: 0xAF, count: BitchatGroup.groupIDLength))
+        let sourceURL = try makeCoordinatorTestImageURL()
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        // 1. Leave/removal cancels in-flight preparation; re-joining before prep finishes
+        // must still drop the pre-removal image silently without leaking it to the rejoined group.
+        let rejoinContext = MockChatMediaTransferContext()
+        rejoinContext.nostrIdentityForMedia = senderIdentity
+        rejoinContext.activeGroupPeerIDs.insert(groupPeer)
+        rejoinContext.selectedPrivateChatPeer = groupPeer
+
+        let staleOutputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prepared-stale-rejoin-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: staleOutputURL) }
+
+        let stalePreparer = PausedImagePreparer(outputURL: staleOutputURL)
+        let purgedURLs = LockBox<[URL]>([])
+        let rejoinCoordinator = ChatMediaTransferCoordinator(
+            context: rejoinContext,
+            prepareImagePacket: { try stalePreparer.prepare($0) },
+            purgeImageCache: { purgedURLs.set(purgedURLs.get() + [$0]) }
+        )
+
+        let staleCleanup = LockBox<Bool>(false)
+        rejoinCoordinator.sendImage(from: sourceURL) {
+            staleCleanup.set(true)
+        }
+        #expect(await TestHelpers.waitUntil({ stalePreparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+        // Simulate cleanupRemovedGroup followed by an immediate re-invite (group is active again).
+        rejoinCoordinator.cancelPendingImagePreparations(forPeerID: groupPeer)
+        rejoinContext.activeGroupPeerIDs.insert(groupPeer)
+        stalePreparer.release()
+
+        #expect(await TestHelpers.waitUntil(
+            {
+                stalePreparer.hasFinished
+                    && staleCleanup.get()
+                    && rejoinCoordinator.activeAsyncTransferTaskCount == 0
+                    && !FileManager.default.fileExists(atPath: staleOutputURL.path)
+            },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(purgedURLs.get().filter { $0 == staleOutputURL }.count == 2)
+        #expect(rejoinContext.privateChats[groupPeer] == nil)
+        #expect(rejoinContext.sentRemoteEncryptedMediaMarkers.isEmpty)
+        #expect(rejoinContext.systemMessages.isEmpty)
+        #expect(rejoinCoordinator.transferIdToMessageIDs.isEmpty)
+        #expect(rejoinCoordinator.messageIDToTransferId.isEmpty)
+
+        // 2. Leave/removal without re-invite also cleans up silently without posting a
+        // duplicate system.group.unknown notice.
+        let leaveContext = MockChatMediaTransferContext()
+        leaveContext.nostrIdentityForMedia = senderIdentity
+        leaveContext.activeGroupPeerIDs.insert(groupPeer)
+        leaveContext.selectedPrivateChatPeer = groupPeer
+
+        let leftOutputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prepared-cancelled-leave-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: leftOutputURL) }
+
+        let leftPreparer = PausedImagePreparer(outputURL: leftOutputURL)
+        let leftCoordinator = ChatMediaTransferCoordinator(
+            context: leaveContext,
+            prepareImagePacket: { try leftPreparer.prepare($0) }
+        )
+
+        let leftCleanup = LockBox<Bool>(false)
+        leftCoordinator.sendImage(from: sourceURL) {
+            leftCleanup.set(true)
+        }
+        #expect(await TestHelpers.waitUntil({ leftPreparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+        leftCoordinator.cancelPendingImagePreparations(forPeerID: groupPeer)
+        leaveContext.activeGroupPeerIDs.remove(groupPeer)
+        leftPreparer.release()
+
+        #expect(await TestHelpers.waitUntil(
+            {
+                leftPreparer.hasFinished
+                    && leftCleanup.get()
+                    && leftCoordinator.activeAsyncTransferTaskCount == 0
+                    && !FileManager.default.fileExists(atPath: leftOutputURL.path)
+            },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(leaveContext.systemMessages.isEmpty)
+        #expect(leaveContext.privateChats[groupPeer] == nil)
+
+        // 3. Cancelled preparation that throws after re-invite must not surface stale error notices.
+        let errContext = MockChatMediaTransferContext()
+        errContext.activeGroupPeerIDs.insert(groupPeer)
+        errContext.selectedPrivateChatPeer = groupPeer
+        let errOutputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prepared-cancelled-err-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: errOutputURL) }
+
+        let errPreparer = PausedImagePreparer(
+            outputURL: errOutputURL,
+            onOutputWritten: { url in
+                try? FileManager.default.removeItem(at: url)
+                throw ChatMediaPreparationError.imageTooLarge(bytes: 9_999_999)
+            }
+        )
+        let errCoordinator = ChatMediaTransferCoordinator(
+            context: errContext,
+            prepareImagePacket: { try errPreparer.prepare($0) }
+        )
+        let errCleanup = LockBox<Bool>(false)
+        errCoordinator.sendImage(from: sourceURL) {
+            errCleanup.set(true)
+        }
+        #expect(await TestHelpers.waitUntil({ errPreparer.hasStarted }, timeout: TestConstants.settleTimeout))
+
+        errCoordinator.cancelPendingImagePreparations(forPeerID: groupPeer)
+        errPreparer.release()
+
+        #expect(await TestHelpers.waitUntil(
+            { errCleanup.get() && errCoordinator.activeAsyncTransferTaskCount == 0 },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(errContext.systemMessages.isEmpty)
+    }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {
@@ -2431,6 +3086,40 @@ private final class LockBox<Value>: @unchecked Sendable {
     }
 }
 
+private actor UploadSuspensionGate {
+    private var entered = false
+    private var released = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            enteredWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilReleased() async {
+        entered = true
+        for waiter in enteredWaiters {
+            waiter.resume()
+        }
+        enteredWaiters.removeAll()
+        if released { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        for waiter in releaseWaiters {
+            waiter.resume()
+        }
+        releaseWaiters.removeAll()
+    }
+}
+
 private func makeCoordinatorVoiceURL(
     fileName: String,
     bytes: Data = Data("voice".utf8)
@@ -2446,6 +3135,25 @@ private func makeCoordinatorVoiceURL(
     )
     let url = directory.appendingPathComponent(fileName)
     try bytes.write(to: url)
+    return url
+}
+
+private func makeCoordinatorOutgoingVoiceURL(
+    fileName: String,
+    bytes: Data = Data("voice".utf8)
+) throws -> URL {
+    let base = try FileManager.default.url(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+    ).appendingPathComponent("files/voicenotes/outgoing", isDirectory: true)
+    try FileManager.default.createDirectory(
+        at: base,
+        withIntermediateDirectories: true
+    )
+    let url = base.appendingPathComponent(fileName)
+    try bytes.write(to: url, options: .atomic)
     return url
 }
 
