@@ -430,7 +430,8 @@ struct CashuTokenDecoderTests {
         // Invalid forms: incomplete padding, excess padding, and embedded '='.
         let embeddedIdx = unpaddedMod0.index(unpaddedMod0.startIndex, offsetBy: 4)
         var embeddedBody = unpaddedMod0
-        embeddedBody.insert("=", at: embeddedIdx)
+        embeddedBody.replaceSubrange(embeddedIdx...embeddedIdx, with: "=")
+        #expect(embeddedBody.count % 4 == 0)
         for invalidBody in [
             unpaddedMod2 + "=",
             unpaddedMod2 + "===",

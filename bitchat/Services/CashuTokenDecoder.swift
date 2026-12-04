@@ -181,9 +181,14 @@ enum CashuTokenDecoder {
         if trailingPadding > 0 {
             guard trailingPadding <= 2, utf8.count % 4 == 0 else { return nil }
         }
-        let unpaddedCount = utf8.count - trailingPadding
-        guard unpaddedCount > 0 else { return nil }
-        let unpadded = String(decoding: utf8.prefix(unpaddedCount), as: UTF8.self)
+        guard let endIndex = utf8.index(
+            utf8.endIndex,
+            offsetBy: -trailingPadding,
+            limitedBy: utf8.startIndex
+        ), endIndex > utf8.startIndex else {
+            return nil
+        }
+        let unpadded = String(input[..<endIndex])
         guard let data = Base64URLCoding.decode(unpadded), !data.isEmpty else {
             return nil
         }
