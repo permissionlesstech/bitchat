@@ -12,6 +12,9 @@
 
 import BitFoundation
 import Foundation
+#if os(iOS)
+import SwiftUI
+#endif
 import Testing
 @testable import bitchat
 
@@ -382,6 +385,17 @@ struct WalkieTalkieTests {
         manager.leaveCurrentChannel()
         #expect(manager.status == .idle)
         #expect(manager.activeChannel == nil)
+    }
+
+    @Test("Walkie-Talkie modal sheet uses a tall detent and grabber clearance so chrome does not clip")
+    func test_walkieTalkieSheetDetentAndTopClearance() {
+        #expect(WalkieTalkieSheetView.iOSDefaultDetentHeight >= 580)
+        #expect(
+            WalkieTalkieSheetView.iOSPresentationDetents
+                == [.height(WalkieTalkieSheetView.iOSDefaultDetentHeight), .large]
+        )
+        #expect(!WalkieTalkieSheetView.iOSPresentationDetents.contains(.medium))
+        #expect(WalkieTalkieSheetView.iOSModalTopPadding > ChromeMetrics.sheetHeaderTopPadding)
     }
     #endif
 }

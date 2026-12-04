@@ -88,7 +88,7 @@ public enum NIP98Verifier {
             return false
         }
         let digest = Data(SHA256.hash(data: jsonBytes))
-        let computedID = digest.map { String(format: "%02x", $0) }.joined()
+        let computedID = lowercaseHex(digest)
         guard computedID == id.lowercased() else {
             return false
         }
@@ -254,7 +254,7 @@ public enum NIP98Verifier {
         let payloadTag = tags.first(where: { $0.count >= 2 && $0[0] == "payload" })?[1]
         let body = requestBody ?? Data()
         if let payloadTag {
-            let expectedHash = Data(SHA256.hash(data: body)).map { String(format: "%02x", $0) }.joined()
+            let expectedHash = lowercaseHex(Data(SHA256.hash(data: body)))
             guard payloadTag.lowercased() == expectedHash else {
                 throw NIP98Error.payloadMismatch
             }
@@ -276,6 +276,23 @@ public enum NIP98Verifier {
         }
 
         return VerifiedAuth(pubkey: pubkey.lowercased(), eventID: id.lowercased())
+    }
+
+    static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
+        let source = Array(bytes)
+        if source.isEmpty { return "" }
+        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
+            guard let dst = buffer.baseAddress else { return 0 }
+            var out = 0
+            for byte in source {
+                let hi = byte &>> 4
+                let lo = byte & 0x0F
+                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
+                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
+                out &+= 2
+            }
+            return out
+        }
     }
 
     public static func hexData(_ hex: String) -> Data? {

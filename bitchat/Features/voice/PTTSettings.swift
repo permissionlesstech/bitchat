@@ -111,6 +111,11 @@ enum PTTSettings {
     }
 
     static func setPublicAutoPlayEnabled(_ enabled: Bool, in defaults: UserDefaults) {
+        // Stealth Mode keeps public auto-play off, and a control that still
+        // shows "Off" there must not store On for the return to Everyday Mode.
+        if enabled && PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+            return
+        }
         defaults.set(enabled, forKey: publicAutoPlayEnabledKey)
         if defaults === UserDefaults.standard {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)

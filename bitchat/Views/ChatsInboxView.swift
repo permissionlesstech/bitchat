@@ -392,7 +392,7 @@ struct ChatsInboxView: View {
                     .tint(palette.accentBlue)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button(role: .destructive) {
+                    Button {
                         pendingDeleteRow = row
                     } label: {
                         Label(
@@ -402,6 +402,7 @@ struct ChatsInboxView: View {
                             systemImage: "trash.fill"
                         )
                     }
+                    .tint(.red)
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {

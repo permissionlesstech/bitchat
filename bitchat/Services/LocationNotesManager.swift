@@ -64,7 +64,7 @@ final class LocationNotesManager: ObservableObject {
             self.createdAt = createdAt
             self.nickname = nickname
             self.geohash = geohash
-            self.expiresAt = expiresAt
+            self.expiresAt = expiresAt.flatMap { $0.timeIntervalSince1970.isFinite ? $0 : nil }
             self.isUrgent = isUrgent
             self.rootEventID = rootEventID?.lowercased()
             let normalizedReply = replyToEventID?.lowercased()
@@ -435,8 +435,8 @@ final class LocationNotesManager: ObservableObject {
                     nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty
                 }
             case "expiration":
-                if expiresAt == nil, let seconds = TimeInterval(tag[1]) {
-                    expiresAt = Date(timeIntervalSince1970: seconds)
+                if expiresAt == nil {
+                    expiresAt = NostrProtocol.parseExpirationDate(from: tag[1])
                 }
             case "t":
                 let value = tag[1].lowercased()

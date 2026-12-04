@@ -465,6 +465,9 @@ private extension ChatViewModelBootstrapper {
         gateway.publishToRelays = { event, geohash in
             Self.publishToGeoRelays(event: event, geohash: geohash, logPrefix: "🌐 Gateway")
         }
+        gateway.publishToDefaultRelays = { event in
+            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
+        }
         gateway.broadcastToMesh = { [weak bleService] payload in
             bleService?.broadcastNostrCarrier(payload)
         }
@@ -475,6 +478,7 @@ private extension ChatViewModelBootstrapper {
             bleService?.reachableGatewayPeers() ?? []
         }
         gateway.relaysConnected = { NostrRelayManager.shared.isConnected }
+        gateway.networkActivationAllowed = { NetworkActivationService.shared.activationAllowed }
         gateway.currentGeohash = { [weak viewModel] in viewModel?.currentGeohash }
         // Carried events enter the same pipeline as relay-received events so
         // blocking, rate limits, dedup, and rendering behave identically.
@@ -517,6 +521,19 @@ private extension ChatViewModelBootstrapper {
                     BridgeService.shared.flushQueuedUplinks()
                     BridgeService.shared.publishPresence()
                 }
+            }
+            .store(in: &viewModel.cancellables)
+
+        // Own feed events that only a mesh gateway took while the network
+        // gate was closed go to the relay queue as soon as the gate opens.
+        // `@Published` emits before the value changes, so the main-queue hop
+        // is needed: without it the gate would still read as closed.
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
+            .filter { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                GatewayService.shared.publishHeldOwnUplinks()
             }
             .store(in: &viewModel.cancellables)
 

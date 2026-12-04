@@ -72,6 +72,17 @@ struct Phase2ProtocolTests {
         #expect(event.isValidSignature())
         #expect(!event.tags.contains(where: { $0.first == "g" }))
     }
+
+    @Test
+    func parseExpirationDate_rejectsNonFiniteAndAcceptsValidEpochs() {
+        for invalid in ["nan", "NaN", "-nan", "nan(0x1)", "inf", "+inf", "infinity", "-inf", "-Infinity", "1e500", "-1e500", "", "soon"] {
+            #expect(NostrProtocol.parseExpirationDate(from: invalid) == nil)
+        }
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600") == Date(timeIntervalSince1970: 1_700_003_600))
+        #expect(NostrProtocol.parseExpirationDate(from: "1700003600.5") == Date(timeIntervalSince1970: 1_700_003_600.5))
+        #expect(NostrProtocol.parseExpirationDate(from: "0") == Date(timeIntervalSince1970: 0))
+        #expect(NostrProtocol.parseExpirationDate(from: "-60") == Date(timeIntervalSince1970: -60))
+    }
 }
 
 @MainActor
@@ -114,6 +125,44 @@ struct Phase2StoresAndHomeFeedTests {
 
         let afterWipe = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
         #expect(afterWipe.explicitFollows.isEmpty)
+    }
+
+    @Test
+    func followsStore_persistsSourceGeohashesGroupsByGeohashAndDecodesLegacyEntries() throws {
+        let keychain = PreviewKeychainManager()
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+
+        let store = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(store.follow(alice.publicKeyHex, alias: "alice", sourceGeohash: "9Q8YY"))
+        #expect(store.followedPubkeysByGeohash == ["9q8yy": [alice.publicKeyHex.lowercased()]])
+
+        // Recording a second valid geohash on an already-followed author merges cleanly;
+        // recording on an unfollowed author is a no-op.
+        store.recordSourceGeohash("dr5ru", for: alice.publicKeyHex)
+        store.recordSourceGeohash("9q8yy", for: bob.publicKeyHex)
+        #expect(store.followedPubkeysByGeohash["9q8yy"] == [alice.publicKeyHex.lowercased()])
+        #expect(store.followedPubkeysByGeohash["dr5ru"] == [alice.publicKeyHex.lowercased()])
+        #expect(!store.isFollowing(bob.publicKeyHex))
+
+        // Reloading from Keychain preserves source geohashes.
+        let reloaded = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(reloaded.followedPubkeysByGeohash["9q8yy"] == [alice.publicKeyHex.lowercased()])
+        #expect(reloaded.followedPubkeysByGeohash["dr5ru"] == [alice.publicKeyHex.lowercased()])
+
+        // Legacy Keychain payload without `sourceGeohashes` still decodes cleanly.
+        let legacyJSON = #"[{"pubkeyHex":"\#(bob.publicKeyHex)","alias":"legacy-bob","followedAt":1700000000}]"#
+        keychain.save(
+            key: "followed-authors",
+            data: Data(legacyJSON.utf8),
+            service: "chat.bitchat.nostr.follows",
+            accessible: nil
+        )
+        let legacyLoaded = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+        #expect(legacyLoaded.isExplicitlyFollowing(bob.publicKeyHex))
+        #expect(legacyLoaded.followedPubkeysByGeohash.isEmpty)
+        legacyLoaded.resetForPanic()
+        #expect(legacyLoaded.followedPubkeysByGeohash.isEmpty)
     }
 
     @Test

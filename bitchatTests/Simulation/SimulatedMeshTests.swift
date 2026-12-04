@@ -1017,6 +1017,59 @@ struct SimulatedMeshTests {
             return alphabet[Int(state % UInt32(alphabet.count))]
         })
     }
+
+    /// Gossip sync never stores voice frames or gateway/bridge carriers, so
+    /// a cancelled relay would leave dave (whose only link is the hub)
+    /// without them for good. A distinct-peer duplicate must not cancel.
+    @Test(arguments: [MessageType.voiceFrame.rawValue, MessageType.nostrCarrier.rawValue])
+    func denseGraphDistinctDuplicateKeepsRelayForUnsyncedLiveTypes(packetType: UInt8) throws {
+        let payload = packetType == MessageType.nostrCarrier.rawValue
+            ? try BLECarrierRelayGateTests.payload(BLECarrierRelayGateTests.event())
+            : Data("live-keep".utf8)
+        #expect(hubRelayCount(type: packetType, payload: payload) == 1)
+    }
+
+    @Test
+    func junkBroadcastCarrierIsNotRelayed() {
+        let type = MessageType.nostrCarrier.rawValue
+        #expect(hubRelayCount(type: type, payload: Data("junk".utf8)) == 0)
+    }
+
+    /// The hub has three peers. It gets one broadcast from alice, then the
+    /// same packet from carol. Returns how often the hub relayed it.
+    private func hubRelayCount(type: UInt8, payload: Data) -> Int {
+        let mesh = SimulatedMesh()
+        let hub = mesh.addNode(nickname: "hub")
+        let alice = mesh.addNode(nickname: "alice")
+        mesh.addNode(nickname: "carol")
+        mesh.addNode(nickname: "dave")
+        mesh.connect(0, 1)
+        mesh.connect(0, 2)
+        mesh.connect(0, 3)
+
+        mesh.announceAll()
+        mesh.advanceTime(by: 2)
+        #expect(hub.service.getConnectedPeers().count == 3)
+
+        let packet = alice.service.signPacketForBroadcast(BitchatPacket(
+            type: type,
+            senderID: Data(hexString: alice.service.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: payload,
+            signature: nil,
+            ttl: 5
+        ))
+        hub.service._test_ingestFrame(packet, link: .central(mesh.linkUUID(from: 1, at: 0)))
+        mesh.pump()
+        hub.service._test_ingestFrame(packet, link: .central(mesh.linkUUID(from: 2, at: 0)))
+        mesh.pump()
+        mesh.advanceTime(by: 2)
+
+        return mesh.emittedPackets(from: 0).filter {
+            $0.type == type && $0.payload == packet.payload
+        }.count
+    }
 }
 
 /// Captures `.publicMessageReceived` transport events. Delivery crosses the main

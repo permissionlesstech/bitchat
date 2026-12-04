@@ -20,10 +20,14 @@ struct MessageSenderHeaderView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
 
     let message: BitchatMessage
+    let privatePeer: PeerID?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
-            MessageLeadingBadges(isBridged: message.isBridged)
+            MessageLeadingBadges(
+                isBridged: message.isBridged,
+                showsVerifiedSeal: conversationUIModel.showsVerifiedSeal(for: message, in: privatePeer)
+            )
             Text(conversationUIModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme))
                 .lineLimit(1)
             Text(verbatim: message.formattedTimestamp)

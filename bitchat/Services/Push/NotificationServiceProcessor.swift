@@ -11,6 +11,9 @@
 
 import BitSecp256k1
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 import UserNotifications
 
@@ -36,6 +39,7 @@ enum NotificationServiceProcessor {
     static let seenEventIDsKey = "pushExt.seenEventIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = "pushExt.sealedMetadata"
+    static let panicGenerationKey = "pushExt.panicGeneration"
 
     struct SealedExtensionMetadata: Codable, Equatable, Sendable {
         var peerNames: [String: String]
@@ -126,7 +130,187 @@ enum NotificationServiceProcessor {
         return extID
     }
 
-    private static let sharedDefaultsLock = NSLock()
+    private final class ScopedLockRegistry: @unchecked Sendable {
+        private let registryLock = NSLock()
+        private var locks: [String: NSLock] = [:]
+
+        func lock(forKey key: String) -> NSLock {
+            registryLock.withLock {
+                if let existing = locks[key] {
+                    return existing
+                }
+                let created = NSLock()
+                locks[key] = created
+                return created
+            }
+        }
+    }
+
+    private static let sharedLockRegistry = ScopedLockRegistry()
+    private static let isRunningTests: Bool = {
+        #if DEBUG
+        let env = ProcessInfo.processInfo.environment
+        return NSClassFromString("XCTestCase") != nil
+            || env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+            || Bundle.main.bundlePath.hasSuffix(".xctest")
+            || ProcessInfo.processInfo.processName.contains("swiftpm-testing-helper")
+            || env["GITHUB_ACTIONS"] != nil
+            || env["CI"] != nil
+        #else
+        return false
+        #endif
+    }()
+
+    static func defaultLockFileURL(appGroupID: String) -> URL? {
+        #if DEBUG
+        if isRunningTests { return nil }
+        #endif
+        return FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
+            .appendingPathComponent(".pushExt.lock", isDirectory: false)
+    }
+
+    private static func lockKey(defaults: UserDefaults?, lockFileURL: URL?) -> String {
+        if let lockFileURL {
+            return "file:\(lockFileURL.standardizedFileURL.path)"
+        }
+        if let defaults {
+            return "defaults:\(UInt(bitPattern: ObjectIdentifier(defaults)))"
+        }
+        return "default"
+    }
+
+    enum SharedStateLockResult<T> {
+        case acquired(T)
+        case lockFailed
+    }
+
+    /// Serializes shared App Group push state across both in-process threads
+    /// and separate OS processes (`bitchat` vs `bitchatNotificationServiceExtension`).
+    /// Fails closed (returns `.lockFailed`) when a configured `lockFileURL` cannot
+    /// be opened or locked with `flock`.
+    static func withSharedStateLock<T>(
+        defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil,
+        _ body: (Int32) throws -> T
+    ) rethrows -> SharedStateLockResult<T> {
+        try withSharedStateLockAllowingFailure(defaults: defaults, lockFileURL: lockFileURL) { lockFD in
+            guard let lockFD else {
+                return .lockFailed
+            }
+            return .acquired(try body(lockFD))
+        }
+    }
+
+    /// Variant for panic-wipe cleanup (`clearAll`) that still runs under the
+    /// in-process `NSLock` with `nil` descriptor when a lock file cannot be
+    /// opened or locked, so `UserDefaults` and Keychain wipes never stall.
+    static func withSharedStateLockAllowingFailure<T>(
+        defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil,
+        _ body: (Int32?) throws -> T
+    ) rethrows -> T {
+        let lock = sharedLockRegistry.lock(
+            forKey: lockKey(defaults: defaults, lockFileURL: lockFileURL)
+        )
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let lockFileURL else {
+            return try body(-1)
+        }
+        let fd = openSharedLockFile(at: lockFileURL)
+        guard fd >= 0 else {
+            return try body(nil)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR {
+                continue
+            }
+            close(fd)
+            return try body(nil)
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        return try body(fd)
+    }
+
+    private static func openSharedLockFile(at url: URL) -> Int32 {
+        let path = url.path
+        var exclusiveFD = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
+        if exclusiveFD < 0 && errno == ENOENT {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            exclusiveFD = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
+        }
+        if exclusiveFD >= 0 {
+            #if os(iOS)
+            // Keep the lock file accessible when the extension wakes while locked.
+            _ = try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: path
+            )
+            #endif
+            return exclusiveFD
+        }
+        return open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    }
+
+    private static func readLockFileGeneration(fd: Int32) -> UInt64 {
+        guard fd >= 0 else { return 0 }
+        var raw: UInt64 = 0
+        let bytesRead = withUnsafeMutableBytes(of: &raw) { buf in
+            pread(fd, buf.baseAddress, buf.count, 0)
+        }
+        guard bytesRead == MemoryLayout<UInt64>.size else { return 0 }
+        return UInt64(littleEndian: raw)
+    }
+
+    private static func writeLockFileGeneration(_ generation: UInt64, fd: Int32) {
+        guard fd >= 0 else { return }
+        var le = generation.littleEndian
+        _ = withUnsafeBytes(of: &le) { buf in
+            pwrite(fd, buf.baseAddress, buf.count, 0)
+        }
+    }
+
+    static func readPanicGenerationLocked(from sharedDefaults: UserDefaults?, lockFileFD: Int32) -> UInt64 {
+        let defaultsGen = (sharedDefaults?.object(forKey: panicGenerationKey) as? NSNumber)?.uint64Value ?? 0
+        let fileGen = readLockFileGeneration(fd: lockFileFD)
+        return max(defaultsGen, fileGen)
+    }
+
+    @discardableResult
+    static func advancePanicGenerationLocked(in sharedDefaults: UserDefaults?, lockFileFD: Int32) -> UInt64 {
+        let current = readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFileFD)
+        var next = current &+ 1
+        if next == 0 { next = 1 }
+        writeLockFileGeneration(next, fd: lockFileFD)
+        sharedDefaults?.set(NSNumber(value: next), forKey: panicGenerationKey)
+        return next
+    }
+
+    static func currentPanicGeneration(
+        in sharedDefaults: UserDefaults?,
+        lockFileURL: URL? = nil
+    ) -> UInt64 {
+        let result = withSharedStateLock(defaults: sharedDefaults, lockFileURL: lockFileURL) { lockFD in
+            _ = sharedDefaults?.synchronize()
+            return readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+        }
+        switch result {
+        case .acquired(let generation):
+            return generation
+        case .lockFailed:
+            return 0
+        }
+    }
 
     /// Strips untrusted gateway userInfo keys and resets alert text and thread grouping
     /// to safe generic fallbacks so rogue gateways cannot spoof banners or threads.
@@ -156,6 +340,57 @@ enum NotificationServiceProcessor {
         return processedContent
     }
 
+    private enum Phase1ReadOutcome {
+        case fenced
+        case ready(
+            baselineGeneration: UInt64,
+            metadata: SealedExtensionMetadata,
+            deliveredSet: Set<String>,
+            seenSet: Set<String>
+        )
+    }
+
+    private enum Phase3CommitOutcome {
+        case fenced
+        case suppressed
+        case committed(
+            hidePreviews: Bool,
+            metadata: SealedExtensionMetadata,
+            handoffID: String?
+        )
+    }
+
+    private static func applySuppressedContent(
+        to mutable: UNMutableNotificationContent,
+        baseInfo: [AnyHashable: Any]
+    ) {
+        var updatedInfo = baseInfo
+        mutable.title = ""
+        mutable.subtitle = ""
+        mutable.body = ""
+        mutable.sound = nil
+        mutable.badge = nil
+        mutable.interruptionLevel = .passive
+        mutable.relevanceScore = 0
+        updatedInfo["bitchat_silent_control"] = true
+        mutable.userInfo = updatedInfo
+    }
+
+    private static func shouldSuppressDelivery(
+        senderHex: String,
+        candidateIDs: [String],
+        metadata: SealedExtensionMetadata,
+        deliveredSet: Set<String>,
+        seenSet: Set<String>
+    ) -> Bool {
+        let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
+        let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
+        if blockedPubkeys.contains(senderHex) || mutedPubkeys.contains(senderHex) {
+            return true
+        }
+        return candidateIDs.contains { deliveredSet.contains($0) || seenSet.contains($0) }
+    }
+
     /// Processes an incoming APNs notification content in-place.
     /// Always strips untrusted internal userInfo keys and overwrites remote alert
     /// title/body with safe generic defaults first so a rogue gateway can never
@@ -165,7 +400,10 @@ enum NotificationServiceProcessor {
         content mutable: UNMutableNotificationContent,
         sharedDefaults: UserDefaults?,
         recipientPrivateKey: Data?,
-        now: Date = Date()
+        now: Date = Date(),
+        initialPanicGeneration: UInt64? = nil,
+        lockFileURL: URL? = nil,
+        beforeCommit: (() -> Void)? = nil
     ) -> DecryptedPushDM? {
         let incomingUserInfo = mutable.userInfo as? [String: Any]
         let incomingEventID = incomingUserInfo?["event_id"] as? String
@@ -178,10 +416,61 @@ enum NotificationServiceProcessor {
         sanitizeUntrustedContent(mutable)
         let sanitizedInfo = mutable.userInfo
 
-        // Fail closed: default to hiding previews whenever preference is unsynced.
-        let hidePreviews = (sharedDefaults?.object(forKey: hidePreviewsKey) as? Bool) ?? true
-        let persistPrivateHistory = (sharedDefaults?.object(forKey: persistHistoryKey) as? Bool) ?? false
+        // Read baseline panic generation and filter state under the
+        // cross-process lock before performing CPU decryption outside the lock.
+        let baselineGeneration: UInt64
+        let initialMetadata: SealedExtensionMetadata
+        let initialDeliveredSet: Set<String>
+        let initialSeenSet: Set<String>
+        if let sharedDefaults {
+            let phase1Result: SharedStateLockResult<Phase1ReadOutcome> = withSharedStateLock(
+                defaults: sharedDefaults,
+                lockFileURL: lockFileURL
+            ) { lockFD in
+                _ = sharedDefaults.synchronize()
+                let currentGen = readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+                if let expectedGen = initialPanicGeneration, currentGen != expectedGen {
+                    return .fenced
+                }
+                let baseline = initialPanicGeneration ?? currentGen
+                let metadata = recipientPrivateKey.map {
+                    loadMetadata(from: sharedDefaults, nostrPrivateKey: $0)
+                } ?? SealedExtensionMetadata()
+                let delivered = Set(sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? [])
+                let seen = Set(sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? [])
+                return .ready(
+                    baselineGeneration: baseline,
+                    metadata: metadata,
+                    deliveredSet: delivered,
+                    seenSet: seen
+                )
+            }
+            let phase1: Phase1ReadOutcome
+            switch phase1Result {
+            case .acquired(let outcome):
+                phase1 = outcome
+            case .lockFailed:
+                phase1 = .fenced
+            }
+            switch phase1 {
+            case .fenced:
+                applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return nil
+            case .ready(let baseline, let metadata, let deliveredSet, let seenSet):
+                baselineGeneration = baseline
+                initialMetadata = metadata
+                initialDeliveredSet = deliveredSet
+                initialSeenSet = seenSet
+            }
+        } else {
+            baselineGeneration = initialPanicGeneration ?? 0
+            initialMetadata = SealedExtensionMetadata()
+            initialDeliveredSet = []
+            initialSeenSet = []
+        }
 
+        // Decrypt and verify NIP-17 / BitChat envelope without holding
+        // the cross-process lock.
         guard let gw = incomingGiftWrap,
               let ephemeralPubHex = gw["p"] as? String,
               let ciphertext = gw["c"] as? String,
@@ -204,73 +493,134 @@ enum NotificationServiceProcessor {
         }
 
         let senderHex = decrypted.senderPubkeyHex.lowercased()
-        let metadata = loadMetadata(from: sharedDefaults, nostrPrivateKey: recipientPrivateKey)
-        let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
-        let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
-        let isBlockedSender = blockedPubkeys.contains(senderHex)
-        let isMutedSender = mutedPubkeys.contains(senderHex)
-        let deliveredSet = Set(sharedDefaults?.stringArray(forKey: deliveredEventIDsKey) ?? [])
-        let mainAppSeenSet = Set(sharedDefaults?.stringArray(forKey: seenEventIDsKey) ?? [])
         let candidateIDs = [incomingEventID, decrypted.rumorID, decrypted.embeddedMessageID]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
-        let isAlreadySeen = candidateIDs.contains { deliveredSet.contains($0) || mainAppSeenSet.contains($0) }
-
-        var updatedInfo = sanitizedInfo
-        if decrypted.isSilentControl || isBlockedSender || isMutedSender || isAlreadySeen {
-            mutable.title = ""
-            mutable.subtitle = ""
-            mutable.body = ""
-            mutable.sound = nil
-            mutable.badge = nil
-            mutable.interruptionLevel = .passive
-            mutable.relevanceScore = 0
-            updatedInfo["bitchat_silent_control"] = true
-            mutable.userInfo = updatedInfo
+        if decrypted.isSilentControl || shouldSuppressDelivery(
+            senderHex: senderHex,
+            candidateIDs: candidateIDs,
+            metadata: initialMetadata,
+            deliveredSet: initialDeliveredSet,
+            seenSet: initialSeenSet
+        ) {
+            applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
             return decrypted
         }
 
-        let peerNames = metadata.peerNames
-        let peerIDs = metadata.peerIDs
-        let mappedPeerID = peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
+        beforeCommit?()
 
-        // Only attach per-sender thread grouping when previews are enabled
-        // (using the main app's canonical `dm-<peerID>` format so opening the
-        // conversation clears delivered APNs banners); when previews are hidden,
-        // keep a single generic thread identifier to prevent sender correlation.
+        // Re-validate the monotonic panic generation and live preferences
+        // under the cross-process lock before writing handoffs or delivered IDs.
+        let hidePreviews: Bool
+        let commitMetadata: SealedExtensionMetadata
+        let handoffIDToAttach: String?
+        if let sharedDefaults {
+            let phase3Result: SharedStateLockResult<Phase3CommitOutcome> = withSharedStateLock(
+                defaults: sharedDefaults,
+                lockFileURL: lockFileURL
+            ) { lockFD in
+                _ = sharedDefaults.synchronize()
+                let commitGen = readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+                guard commitGen == baselineGeneration else {
+                    return .fenced
+                }
+                // Fail closed: default to hiding previews / non-persistent history whenever unsynced.
+                let liveHidePreviews = (sharedDefaults.object(forKey: hidePreviewsKey) as? Bool) ?? true
+                let livePersistHistory = (sharedDefaults.object(forKey: persistHistoryKey) as? Bool) ?? false
+                let liveMetadata = loadMetadata(from: sharedDefaults, nostrPrivateKey: recipientPrivateKey)
+                var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
+                let liveSeen = sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? []
+
+                if shouldSuppressDelivery(
+                    senderHex: senderHex,
+                    candidateIDs: candidateIDs,
+                    metadata: liveMetadata,
+                    deliveredSet: Set(delivered),
+                    seenSet: Set(liveSeen)
+                ) {
+                    return .suppressed
+                }
+
+                let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
+                let handoffID = UUID().uuidString
+                let handoff = PendingAuthenticatedHandoff(
+                    id: handoffID,
+                    recipientPubkeyHex: decrypted.recipientPubkeyHex,
+                    senderPubkeyHex: senderHex,
+                    peerID: mappedPeerID,
+                    rumorID: decrypted.rumorID ?? incomingEventID,
+                    rumorTimestamp: decrypted.createdAt,
+                    decryptedContent: livePersistHistory ? decrypted.fullContent : nil,
+                    storedAt: Int(now.timeIntervalSince1970)
+                )
+                let storedHandoff = storeAuthenticatedHandoffLocked(
+                    handoff,
+                    in: sharedDefaults,
+                    nostrPrivateKey: recipientPrivateKey
+                )
+
+                for id in candidateIDs where !delivered.contains(id) {
+                    delivered.append(id)
+                }
+                if delivered.count > maxDeliveredEventIDs {
+                    delivered.removeFirst(delivered.count - maxDeliveredEventIDs)
+                }
+                sharedDefaults.set(delivered, forKey: deliveredEventIDsKey)
+                _ = sharedDefaults.synchronize()
+
+                return .committed(
+                    hidePreviews: liveHidePreviews,
+                    metadata: liveMetadata,
+                    handoffID: storedHandoff ? handoffID : nil
+                )
+            }
+
+            let phase3: Phase3CommitOutcome
+            switch phase3Result {
+            case .acquired(let outcome):
+                phase3 = outcome
+            case .lockFailed:
+                phase3 = .fenced
+            }
+
+            switch phase3 {
+            case .fenced:
+                applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return nil
+            case .suppressed:
+                applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return decrypted
+            case .committed(let liveHidePreviews, let liveMetadata, let handoffID):
+                hidePreviews = liveHidePreviews
+                commitMetadata = liveMetadata
+                handoffIDToAttach = handoffID
+            }
+        } else {
+            hidePreviews = true
+            commitMetadata = initialMetadata
+            handoffIDToAttach = nil
+        }
+
+        var updatedInfo = sanitizedInfo
+        if let handoffIDToAttach {
+            updatedInfo["bitchat_handoff_id"] = handoffIDToAttach
+        }
+        mutable.userInfo = updatedInfo
+
+        // Only attach per-sender thread grouping and preview copy when previews
+        // are enabled (using the main app's canonical `dm-<peerID>` format so
+        // opening the conversation clears delivered APNs banners); when previews
+        // are hidden, keep a single generic thread identifier to prevent correlation.
         if !hidePreviews {
+            let mappedPeerID = commitMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
             if let mappedPeerID {
                 mutable.threadIdentifier = "dm-\(mappedPeerID)"
             } else {
                 mutable.threadIdentifier = "dm-nostr_\(senderHex.prefix(16))"
             }
-        }
 
-        if let sharedDefaults {
-            let handoffID = UUID().uuidString
-            let handoff = PendingAuthenticatedHandoff(
-                id: handoffID,
-                recipientPubkeyHex: decrypted.recipientPubkeyHex,
-                senderPubkeyHex: senderHex,
-                peerID: mappedPeerID,
-                rumorID: decrypted.rumorID ?? incomingEventID,
-                rumorTimestamp: decrypted.createdAt,
-                decryptedContent: persistPrivateHistory ? decrypted.fullContent : nil,
-                storedAt: Int(now.timeIntervalSince1970)
-            )
-            if storeAuthenticatedHandoff(
-                handoff,
-                in: sharedDefaults,
-                nostrPrivateKey: recipientPrivateKey
-            ) {
-                updatedInfo["bitchat_handoff_id"] = handoffID
-            }
-        }
-        mutable.userInfo = updatedInfo
-
-        if !hidePreviews {
             let displayName: String
-            if let known = peerNames[senderHex], !known.isEmpty {
+            if let known = commitMetadata.peerNames[senderHex], !known.isEmpty {
                 displayName = known
             } else {
                 displayName = shortNpub(forHex: senderHex)
@@ -279,25 +629,6 @@ enum NotificationServiceProcessor {
             if let preview = decrypted.previewText, !preview.isEmpty {
                 mutable.body = preview
             }
-        }
-
-        if let sharedDefaults {
-            sharedDefaultsLock.lock()
-            defer { sharedDefaultsLock.unlock() }
-            var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
-            if let eventID = incomingEventID, !eventID.isEmpty, !delivered.contains(eventID) {
-                delivered.append(eventID)
-            }
-            if let rumorID = decrypted.rumorID, !rumorID.isEmpty, !delivered.contains(rumorID) {
-                delivered.append(rumorID)
-            }
-            if let embeddedID = decrypted.embeddedMessageID, !embeddedID.isEmpty, !delivered.contains(embeddedID) {
-                delivered.append(embeddedID)
-            }
-            if delivered.count > maxDeliveredEventIDs {
-                delivered.removeFirst(delivered.count - maxDeliveredEventIDs)
-            }
-            sharedDefaults.set(delivered, forKey: deliveredEventIDsKey)
         }
 
         return decrypted
@@ -675,14 +1006,12 @@ enum NotificationServiceProcessor {
         )
     }
 
-    private static func storeAuthenticatedHandoff(
+    private static func storeAuthenticatedHandoffLocked(
         _ handoff: PendingAuthenticatedHandoff,
         in sharedDefaults: UserDefaults,
         nostrPrivateKey: Data
     ) -> Bool {
         guard nostrPrivateKey.count == 32 else { return false }
-        sharedDefaultsLock.lock()
-        defer { sharedDefaultsLock.unlock() }
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),

@@ -562,7 +562,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
         queue.sync(flags: .barrier) {
-            guard self.cache.socialIdentities[identity.fingerprint] != identity else { return }
+            guard self.cache.socialIdentities[identity.fingerprint] != identity || self.pendingSave else { return }
             self.cache.socialIdentities[identity.fingerprint] = identity
             self.saveIdentityCache()
         }
@@ -722,7 +722,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             let wasVerified = self.cache.verifiedFingerprints.contains(fingerprint)
             let desiredTrust: TrustLevel = verified ? .verified : .casual
             let socialNeedsUpdate = self.cache.socialIdentities[fingerprint].map { $0.trustLevel != desiredTrust } ?? false
-            guard wasVerified != verified || socialNeedsUpdate else { return }
+            guard wasVerified != verified || socialNeedsUpdate else {
+                // A no-op call still retries a save that failed earlier.
+                if self.pendingSave { self.saveIdentityCache() }
+                return
+            }
 
             SecureLogger.info("Fingerprint \(verified ? "verified" : "unverified"): \(fingerprint)", category: .security)
 
@@ -816,6 +820,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 vouches[voucheeFingerprint] = capped
                 self.cache.vouchesByVouchee = vouches
                 self.saveIdentityCache()
+            } else if self.pendingSave {
+                self.saveIdentityCache()
             }
             return true
         }
@@ -865,7 +871,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     func markVouchBatchSent(to fingerprint: String, at date: Date) {
         queue.sync(flags: .barrier) {
             var sentAt = self.cache.vouchBatchSentAt ?? [:]
-            guard sentAt[fingerprint] != date else { return }
+            guard sentAt[fingerprint] != date || self.pendingSave else { return }
             sentAt[fingerprint] = date
             self.cache.vouchBatchSentAt = sentAt
             self.saveIdentityCache()

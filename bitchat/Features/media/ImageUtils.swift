@@ -30,7 +30,12 @@ enum ImageUtils {
         [kCGImageSourceShouldCache: false] as CFDictionary
     }
 
-    static func processImage(at url: URL, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(
+        at url: URL,
+        maxDimension: CGFloat = 448,
+        outputDirectory: URL? = nil,
+        now: Date = Date()
+    ) throws -> URL {
         return try autoreleasepool {
             let source = try openValidatedImageSource(at: url)
             guard validateDimensions(
@@ -53,7 +58,7 @@ enum ImageUtils {
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
                 throw ImageUtilsError.invalidImage
             }
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory, now: now)
         }
     }
 
@@ -147,7 +152,12 @@ enum ImageUtils {
     }
 
     #if os(iOS)
-    static func processImage(_ image: UIImage, maxDimension: CGFloat = 448, outputDirectory: URL? = nil) throws -> URL {
+    static func processImage(
+        _ image: UIImage,
+        maxDimension: CGFloat = 448,
+        outputDirectory: URL? = nil,
+        now: Date = Date()
+    ) throws -> URL {
         return try autoreleasepool {
             let scaled = try scaledImage(image, maxDimension: maxDimension)
 
@@ -156,7 +166,7 @@ enum ImageUtils {
                 throw ImageUtilsError.encodingFailed
             }
 
-            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory)
+            return try encodeAndWriteJPEG(from: cgImage, outputDirectory: outputDirectory, now: now)
         }
     }
 
@@ -211,7 +221,7 @@ enum ImageUtils {
     }
     #endif
 
-    private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?) throws -> URL {
+    private static func encodeAndWriteJPEG(from cgImage: CGImage, outputDirectory: URL?, now: Date) throws -> URL {
         guard var jpegData = encodeJPEG(from: cgImage, quality: compressionQuality) else {
             throw ImageUtilsError.encodingFailed
         }
@@ -253,7 +263,7 @@ enum ImageUtils {
             }
         }
 
-        let outputURL = try makeOutputURL(outputDirectory: outputDirectory)
+        let outputURL = try makeOutputURL(outputDirectory: outputDirectory, now: now)
         #if os(iOS)
         try jpegData.write(to: outputURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
@@ -284,8 +294,8 @@ enum ImageUtils {
         return data as Data
     }
 
-    private static func makeOutputURL(outputDirectory: URL? = nil) throws -> URL {
-        let fileName = "img_\(timestampString(from: Date()))_\(UUID().uuidString).jpg"
+    private static func makeOutputURL(outputDirectory: URL? = nil, now: Date = Date()) throws -> URL {
+        let fileName = OutgoingMediaFilename.imageFileName(date: now)
 
         let directory: URL
         if let outputDirectory {
@@ -296,23 +306,6 @@ enum ImageUtils {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
         AppSupportFileStore.excludeFromBackup(directory)
         return directory.appendingPathComponent(fileName)
-    }
-
-    private static func timestampString(from date: Date) -> String {
-        let components = Calendar.current.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: date
-        )
-        return String(
-            format: "%04d%02d%02d_%02d%02d%02d",
-            locale: Locale(identifier: "en_US_POSIX"),
-            components.year ?? 0,
-            components.month ?? 0,
-            components.day ?? 0,
-            components.hour ?? 0,
-            components.minute ?? 0,
-            components.second ?? 0
-        )
     }
 
     private static func applicationFilesDirectory() throws -> URL {

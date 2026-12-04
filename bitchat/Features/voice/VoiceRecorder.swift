@@ -58,6 +58,7 @@ actor VoiceRecorder {
     private let maxRecordingDuration: TimeInterval
     private let outputDirectory: URL?
     private let testingHooks: TestingHooks
+    private let now: @Sendable () -> Date
 
     private var recorder: (any VoiceAudioRecording)?
     private var currentURL: URL?
@@ -74,7 +75,8 @@ actor VoiceRecorder {
         paddingInterval: TimeInterval = 0,
         maxRecordingDuration: TimeInterval = 120,
         outputDirectory: URL? = nil,
-        testingHooks: TestingHooks = TestingHooks()
+        testingHooks: TestingHooks = TestingHooks(),
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.sessionCoordinator = sessionCoordinator
         self.recorderFactory = recorderFactory
@@ -83,6 +85,7 @@ actor VoiceRecorder {
         self.maxRecordingDuration = maxRecordingDuration
         self.outputDirectory = outputDirectory
         self.testingHooks = testingHooks
+        self.now = now
     }
 
     // MARK: - Permissions
@@ -287,12 +290,6 @@ actor VoiceRecorder {
         #endif
     }
 
-    private static let fileNameDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        return formatter
-    }()
-
     nonisolated static func makeOutgoingVoiceNoteURL(
         fileName: String,
         outputDirectory: URL? = nil
@@ -321,7 +318,7 @@ actor VoiceRecorder {
     }
 
     private func makeOutputURL() throws -> URL {
-        let fileName = "voice_\(Self.fileNameDateFormatter.string(from: Date()))_\(UUID().uuidString).m4a"
+        let fileName = OutgoingMediaFilename.voiceNoteFileName(date: now())
         return try Self.makeOutgoingVoiceNoteURL(fileName: fileName, outputDirectory: outputDirectory)
     }
 

@@ -579,6 +579,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     @MainActor
+    func removeNostrKeyMapping(for peerID: PeerID) {
+        nostrKeyMapping.removeValue(forKey: peerID)
+    }
+
+    @MainActor
     func clearNostrKeyMappingsForPanic() {
         nostrKeyMapping.removeAll()
         geoDMGeohashByPeerID.removeAll()

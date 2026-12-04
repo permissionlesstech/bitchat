@@ -38,7 +38,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     var sendToDefaultRelays: @MainActor (_ event: NostrEvent) -> Void = { _ in }
     /// Hands a locally signed kind-1/kind-7 event to a nearby BLE gateway peer
     /// when internet relays are unreachable.
-    var uplinkViaMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Bool = { _, _ in false }
+    var uplinkViaMesh: @MainActor (_ event: NostrEvent, _ geohash: String, _ mirrorToDefaultRelays: Bool) -> Bool = { _, _, _ in false }
     /// Rebroadcasts an inbound relay kind-1/kind-7 event onto the local BLE mesh
     /// when this device has Gateway Mode enabled.
     var rebroadcastToMesh: @MainActor (_ event: NostrEvent, _ geohash: String) -> Void = { _, _ in }
@@ -104,10 +104,14 @@ struct LocationNotesDependencies: @unchecked Sendable {
             try idBridge.getCurrentNostrIdentity()
         },
         sendToDefaultRelays: { event in
-            NostrRelayManager.shared.sendEvent(event)
+            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
         },
-        uplinkViaMesh: { event, geohash in
-            GatewayService.shared.uplinkViaMesh(event: event, geohash: geohash)
+        uplinkViaMesh: { event, geohash, mirrorToDefaultRelays in
+            GatewayService.shared.uplinkViaMesh(
+                event: event,
+                geohash: geohash,
+                mirrorToDefaultRelays: mirrorToDefaultRelays
+            )
         },
         rebroadcastToMesh: { event, geohash in
             GatewayService.shared.rebroadcastRelayEvent(

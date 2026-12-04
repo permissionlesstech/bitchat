@@ -276,8 +276,10 @@ struct BLEFanoutSelectorTests {
         #expect(selection.centralIDs == Set(["c1", "c2"]))
     }
 
-    @Test
-    func voiceFramesAreNotSubsettedInDenseTopologies() {
+    /// Voice frames and gateway/bridge carriers are never gossip-synced, so
+    /// a link left out of the subset would lose them for good.
+    @Test(arguments: [MessageType.voiceFrame.rawValue, MessageType.nostrCarrier.rawValue])
+    func unsyncedLiveTypesAreNotSubsettedInDenseTopologies(packetType: UInt8) {
         let peripherals = (1...8).map { "p\($0)" }
         let centrals = (1...8).map { "c\($0)" }
 
@@ -286,8 +288,8 @@ struct BLEFanoutSelectorTests {
             centralIDs: centrals,
             ingressLink: .peripheral("p1"),
             directedPeerHint: nil,
-            packetType: MessageType.voiceFrame.rawValue,
-            messageID: "voice-1"
+            packetType: packetType,
+            messageID: "live-1"
         )
 
         #expect(selection.peripheralIDs == Set(peripherals.dropFirst()))

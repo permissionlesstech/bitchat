@@ -462,8 +462,7 @@ final class CommandProcessor {
                     if let name = visibleIndex[pk.lowercased()] {
                         geoNames.append(name)
                     } else {
-                        let suffix = String(pk.suffix(4))
-                        geoNames.append("anon#\(suffix)")
+                        geoNames.append(Self.listedAnonName(forNostrPubkey: pk))
                     }
                 }
             }
@@ -532,6 +531,15 @@ final class CommandProcessor {
 
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
 
+        // A key blocked from Place Feed, Home Feed or a thread is usually not
+        // a visible geohash participant, so `/block` lists it as `anon#…`.
+        // A mesh peer or a geohash participant can show the same name, so
+        // check the listed key first. The next `/unblock` reaches the other.
+        if let pub = blockedNostrPubkey(forListedName: nickname) {
+            identityManager.setNostrBlocked(pub, isBlocked: false)
+            contextProvider?.geohashBlockListDidChange()
+            return .success(message: String(format: String(localized: "command.unblock.done", defaultValue: "unblocked %@", comment: "Confirmation after unblocking a mesh peer"), locale: .current, nickname))
+        }
         if let (peerID, fingerprint) = resolveBlockTarget(nickname: nickname, includeBlocked: true) {
             if !identityManager.isBlocked(fingerprint: fingerprint) {
                 return .success(message: String(format: String(localized: "command.unblock.not_blocked", defaultValue: "%@ is not blocked", comment: "Reply when /unblock targets a nickname that isn't blocked"), locale: .current, nickname))
@@ -558,6 +566,24 @@ final class CommandProcessor {
             return .success(message: String(format: String(localized: "command.unblock.done_geo", defaultValue: "unblocked %@ in geohash chats", comment: "Confirmation after unblocking a geohash participant"), locale: .current, nickname))
         }
         return .error(message: String(format: String(localized: "command.unblock.failed", defaultValue: "cannot unblock %@: not found", comment: "Error when /unblock can't resolve the target"), locale: .current, nickname))
+    }
+
+    /// The name `/block` lists for a blocked Nostr key that is not a visible
+    /// geohash participant: `anon#` and the key's last 4 hex digits, the
+    /// same suffix the feeds show next to an author.
+    private static func listedAnonName(forNostrPubkey pubkey: String) -> String {
+        "anon#\(pubkey.lowercased().suffix(4))"
+    }
+
+    /// The one blocked Nostr key that `/block` lists as `name`. Nil when no
+    /// key or more than one key has that name, so a shared suffix never
+    /// unblocks the wrong person.
+    private func blockedNostrPubkey(forListedName name: String) -> String? {
+        let listedName = name.lowercased()
+        let matches = identityManager.getBlockedNostrPubkeys().filter {
+            Self.listedAnonName(forNostrPubkey: $0) == listedName
+        }
+        return matches.count == 1 ? matches.first : nil
     }
     
     private static var groupUsage: String { String(localized: "command.group.usage", defaultValue: "usage: /group create <name> · invite @name · remove @name · leave · list", comment: "Usage hint for /group subcommands") }
