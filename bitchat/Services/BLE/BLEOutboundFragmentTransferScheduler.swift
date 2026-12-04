@@ -83,6 +83,7 @@ struct BLEOutboundFragmentTransferScheduler {
 
     private var activeTransfers: [String: ActiveTransferState] = [:]
     private var pendingTransfers: [BLEOutboundFragmentTransferRequest] = []
+    private var pendingHead = 0
 
     /// A transfer of the same content whose audience covers `directedPeer`:
     /// a broadcast covers every peer; a directed transfer covers only its
@@ -94,7 +95,7 @@ struct BLEOutboundFragmentTransferScheduler {
                 return transferId
             }
         }
-        for request in pendingTransfers where request.contentKey == contentKey {
+        for request in pendingTransfers.dropFirst(pendingHead) where request.contentKey == contentKey {
             if request.directedPeer == nil || request.directedPeer == directedPeer {
                 return request.resolvedTransferId
             }
@@ -107,13 +108,14 @@ struct BLEOutboundFragmentTransferScheduler {
     }
 
     var pendingCount: Int {
-        pendingTransfers.count
+        pendingTransfers.count &- pendingHead
     }
 
     mutating func removeAll() -> [(id: String, workItems: [DispatchWorkItem])] {
         let active = activeTransfers.map { ($0.key, $0.value.workItems) }
         activeTransfers.removeAll()
         pendingTransfers.removeAll()
+        pendingHead = 0
         return active
     }
 
@@ -147,7 +149,12 @@ struct BLEOutboundFragmentTransferScheduler {
             if request.requireDirectPeerLink {
                 return .rejectedStrict(request: request, transferId: transferId)
             }
-            pendingTransfers.insert(request, at: 0)
+            if pendingHead > 0 {
+                pendingHead -= 1
+                pendingTransfers[pendingHead] = request
+            } else {
+                pendingTransfers.insert(request, at: 0)
+            }
             return .queued(request: request, transferId: transferId, position: .front)
         }
 
@@ -200,7 +207,7 @@ struct BLEOutboundFragmentTransferScheduler {
             return .active(transferId: transferId, workItems: active.workItems)
         }
 
-        if let pendingIndex = pendingTransfers.firstIndex(where: { $0.resolvedTransferId == transferId || $0.transferId == transferId }) {
+        if let pendingIndex = pendingTransfers.dropFirst(pendingHead).firstIndex(where: { $0.resolvedTransferId == transferId || $0.transferId == transferId }) {
             pendingTransfers.remove(at: pendingIndex)
             return .pending(transferId: transferId)
         }
@@ -225,13 +232,14 @@ struct BLEOutboundFragmentTransferScheduler {
 
     mutating func reservePendingStarts(maxConcurrentTransfers: Int) -> [SubmitResult] {
         var availableSlots = max(0, maxConcurrentTransfers - activeTransfers.count)
-        guard availableSlots > 0, !pendingTransfers.isEmpty else { return [] }
+        guard availableSlots > 0, pendingHead < pendingTransfers.count else { return [] }
 
         var results: [SubmitResult] = []
         var blockedFront: [BLEOutboundFragmentTransferRequest] = []
 
-        while availableSlots > 0, !pendingTransfers.isEmpty {
-            let request = pendingTransfers.removeFirst()
+        while availableSlots > 0, pendingHead < pendingTransfers.count {
+            let request = pendingTransfers[pendingHead]
+            pendingHead += 1
 
             guard let transferId = request.resolvedTransferId else {
                 availableSlots -= 1
@@ -250,7 +258,7 @@ struct BLEOutboundFragmentTransferScheduler {
             }
 
             guard activeTransfers.count < maxConcurrentTransfers else {
-                pendingTransfers.insert(request, at: 0)
+                pendingHead -= 1
                 results.append(.queued(request: request, transferId: transferId, position: .front))
                 break
             }
@@ -278,7 +286,7 @@ struct BLEOutboundFragmentTransferScheduler {
         }
 
         if !blockedFront.isEmpty {
-            pendingTransfers.insert(contentsOf: blockedFront, at: 0)
+            pendingTransfers.insert(contentsOf: blockedFront, at: pendingHead)
         }
 
         return results
