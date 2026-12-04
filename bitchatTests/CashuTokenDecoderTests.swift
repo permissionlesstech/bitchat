@@ -30,11 +30,16 @@ struct CashuTokenDecoderTests {
         memo: String? = nil
     ) -> String {
         var json: [String: Any] = [
-            "token": entries.map { entry in
+            "token": entries.enumerated().map { entryIndex, entry in
                 [
                     "mint": entry.mint,
-                    "proofs": entry.amounts.map {
-                        ["amount": $0, "id": "009a1f293253e41e", "secret": "s", "C": "02c"] as [String: Any]
+                    "proofs": entry.amounts.enumerated().map { proofIndex, amount in
+                        [
+                            "amount": amount,
+                            "id": "009a1f293253e41e",
+                            "secret": "s-\(entryIndex)-\(proofIndex)",
+                            "C": "02c"
+                        ] as [String: Any]
                     }
                 ] as [String: Any]
             }
@@ -105,10 +110,10 @@ struct CashuTokenDecoderTests {
             ("u", CBOREncode.text(unit))
         ]
         if let memo { pairs.append(("d", CBOREncode.text(memo))) }
-        let proofs = amounts.map { amount in
+        let proofs = amounts.enumerated().map { index, amount in
             CBOREncode.map([
                 ("a", CBOREncode.uint(amount)),
-                ("s", CBOREncode.text("secret")),
+                ("s", CBOREncode.text("secret-\(index)")),
                 ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
             ])
         }
@@ -146,8 +151,227 @@ struct CashuTokenDecoderTests {
         ])
         let info = CashuTokenDecoder.decode(token)
         #expect(info?.amount == 31)
-        // First mint wins for the display host
-        #expect(info?.mintHost == "a.mint.example")
+        // Multi-mint V3 tokens show the first host plus additional mint count, matching CashuWalletStore.
+        #expect(info?.mintHost == "a.mint.example +1")
+    }
+
+    @Test func multiMintV3SummaryLabelsAdditionalMintsAndHidesUnresolvedHost() throws {
+        // Same host repeated across entries stays a single host label.
+        let sameHost = makeV3Token(entries: [
+            ("https://a.mint.example", [1]),
+            ("https://A.MINT.EXAMPLE/", [2])
+        ])
+        #expect(CashuTokenDecoder.decode(sameHost)?.mintHost == "a.mint.example")
+
+        // Three distinct hosts show "+2".
+        let threeHosts = makeV3Token(entries: [
+            ("https://a.mint.example", [1]),
+            ("https://b.mint.example", [2]),
+            ("https://c.mint.example", [4])
+        ])
+        #expect(CashuTokenDecoder.decode(threeHosts)?.mintHost == "a.mint.example +2")
+
+        // Mixed valid first mint + missing/invalid second mint must not attribute the total to the first mint.
+        let mixedMintJSON: [String: Any] = [
+            "token": [
+                ["mint": "https://trusted.mint.example", "proofs": [["amount": 1, "secret": "s1"]]],
+                ["proofs": [["amount": 99_999, "secret": "s2"]]]
+            ]
+        ]
+        let mixedToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: mixedMintJSON))
+        #expect(CashuTokenDecoder.decode(mixedToken)?.mintHost == nil)
+    }
+
+    @Test func multiMintV3DeduplicatesHostsBeforeTruncation() {
+        let sharedPrefix = String(repeating: "a", count: 40) + ".sub1234"
+        #expect(sharedPrefix.count == 48)
+        let firstHost = sharedPrefix + ".one.example"
+        let secondHost = sharedPrefix + ".two.example"
+
+        // Distinct DNS hosts sharing the first 48 characters must still show "+1".
+        let distinctLongHosts = makeV3Token(entries: [
+            ("https://\(firstHost)", [1]),
+            ("https://\(secondHost)", [2])
+        ])
+        #expect(CashuTokenDecoder.decode(distinctLongHosts)?.mintHost == "\(sharedPrefix) +1")
+
+        // The same >48-char host repeated across entries stays a single truncated label.
+        let sameLongHost = makeV3Token(entries: [
+            ("https://\(firstHost)", [1]),
+            ("https://\(firstHost.uppercased())/", [2])
+        ])
+        #expect(CashuTokenDecoder.decode(sameLongHost)?.mintHost == sharedPrefix)
+    }
+
+    @Test func duplicateProofSecretsDoNotInflateSummaryOrPassStrict() throws {
+        // V3: repeated secret within the same mint (even across canonicalized mint URL variants)
+        let v3SameEntryJSON: [String: Any] = [
+            "token": [[
+                "mint": "https://mint.example.com",
+                "proofs": [
+                    ["amount": 8, "id": "009a1f293253e41e", "secret": "dup-8", "C": "02c"],
+                    ["amount": 8, "id": "009a1f293253e41e", "secret": "dup-8", "C": "02c"]
+                ]
+            ]]
+        ]
+        let v3SameEntry = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: v3SameEntryJSON))
+        #expect(CashuTokenDecoder.decode(v3SameEntry)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v3SameEntry, strict: true) == nil)
+
+        let v3CanonicalDupJSON: [String: Any] = [
+            "token": [
+                ["mint": "https://mint.example.com/", "proofs": [["amount": 8, "secret": "dup-8"]]],
+                ["mint": "https://MINT.EXAMPLE.COM", "proofs": [["amount": 8, "secret": "dup-8"]]]
+            ]
+        ]
+        let v3CanonicalDup = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: v3CanonicalDupJSON))
+        #expect(CashuTokenDecoder.decode(v3CanonicalDup)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v3CanonicalDup, strict: true) == nil)
+
+        // V3: same secret on two distinct mints is valid (mints track spent sets independently).
+        let v3DifferentMintsJSON: [String: Any] = [
+            "token": [
+                ["mint": "https://a.mint.example", "proofs": [["amount": 4, "secret": "shared"]]],
+                ["mint": "https://b.mint.example", "proofs": [["amount": 8, "secret": "shared"]]]
+            ]
+        ]
+        let v3DifferentMints = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: v3DifferentMintsJSON))
+        #expect(CashuTokenDecoder.decode(v3DifferentMints)?.amount == 12)
+        #expect(CashuTokenDecoder.decode(v3DifferentMints, strict: true)?.amount == 12)
+
+        // V4: repeated secret within one group and across groups of the same token.
+        let validC = CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32))
+        let dupProof = CBOREncode.map([
+            ("a", CBOREncode.uint(8)),
+            ("s", CBOREncode.text("dup-8")),
+            ("c", validC)
+        ])
+        let v4SameGroup = "cashuB" + base64URL(Data(CBOREncode.map([
+            ("m", CBOREncode.text("https://mint.example.com")),
+            ("u", CBOREncode.text("sat")),
+            ("t", CBOREncode.array([
+                CBOREncode.map([
+                    ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                    ("p", CBOREncode.array([dupProof, dupProof]))
+                ])
+            ]))
+        ])))
+        #expect(CashuTokenDecoder.decode(v4SameGroup)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v4SameGroup, strict: true) == nil)
+
+        let v4CrossGroup = "cashuB" + base64URL(Data(CBOREncode.map([
+            ("m", CBOREncode.text("https://mint.example.com")),
+            ("u", CBOREncode.text("sat")),
+            ("t", CBOREncode.array([
+                CBOREncode.map([
+                    ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                    ("p", CBOREncode.array([dupProof]))
+                ]),
+                CBOREncode.map([
+                    ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8D])),
+                    ("p", CBOREncode.array([dupProof]))
+                ])
+            ]))
+        ])))
+        #expect(CashuTokenDecoder.decode(v4CrossGroup)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v4CrossGroup, strict: true) == nil)
+    }
+
+    @Test func duplicateSecretCheckUsesUTF8BytesInV3AndV4() throws {
+        // Canonically equivalent in Swift String, but distinct UTF-8 byte sequences (and secretPointY).
+        let angstrom = "\u{212B}"
+        let aRing = "\u{00C5}"
+        #expect(angstrom == aRing)
+        #expect(Data(angstrom.utf8) != Data(aRing.utf8))
+        #expect(try CashuProtocol.secretPointY(for: angstrom) != CashuProtocol.secretPointY(for: aRing))
+
+        let v3DistinctJSON: [String: Any] = [
+            "token": [[
+                "mint": "https://mint.example.com",
+                "proofs": [
+                    ["amount": 4, "id": "009a1f293253e41e", "secret": angstrom, "C": "02c"],
+                    ["amount": 8, "id": "009a1f293253e41e", "secret": aRing, "C": "02c"]
+                ]
+            ]]
+        ]
+        let v3Distinct = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: v3DistinctJSON))
+        #expect(CashuTokenDecoder.decode(v3Distinct)?.amount == 12)
+        #expect(CashuTokenDecoder.decode(v3Distinct, strict: true)?.amount == 12)
+
+        let v3IdenticalJSON: [String: Any] = [
+            "token": [[
+                "mint": "https://mint.example.com",
+                "proofs": [
+                    ["amount": 4, "id": "009a1f293253e41e", "secret": angstrom, "C": "02c"],
+                    ["amount": 8, "id": "009a1f293253e41e", "secret": angstrom, "C": "02c"]
+                ]
+            ]]
+        ]
+        let v3Identical = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: v3IdenticalJSON))
+        #expect(CashuTokenDecoder.decode(v3Identical)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v3Identical, strict: true) == nil)
+
+        let validC = CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32))
+        let angstromProof = CBOREncode.map([
+            ("a", CBOREncode.uint(4)),
+            ("s", CBOREncode.text(angstrom)),
+            ("c", validC)
+        ])
+        let aRingProof = CBOREncode.map([
+            ("a", CBOREncode.uint(8)),
+            ("s", CBOREncode.text(aRing)),
+            ("c", validC)
+        ])
+        let v4Distinct = "cashuB" + base64URL(Data(CBOREncode.map([
+            ("m", CBOREncode.text("https://mint.example.com")),
+            ("u", CBOREncode.text("sat")),
+            ("t", CBOREncode.array([
+                CBOREncode.map([
+                    ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                    ("p", CBOREncode.array([angstromProof, aRingProof]))
+                ])
+            ]))
+        ])))
+        #expect(CashuTokenDecoder.decode(v4Distinct)?.amount == 12)
+        #expect(CashuTokenDecoder.decode(v4Distinct, strict: true)?.amount == 12)
+
+        let v4Identical = "cashuB" + base64URL(Data(CBOREncode.map([
+            ("m", CBOREncode.text("https://mint.example.com")),
+            ("u", CBOREncode.text("sat")),
+            ("t", CBOREncode.array([
+                CBOREncode.map([
+                    ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                    ("p", CBOREncode.array([angstromProof, angstromProof]))
+                ])
+            ]))
+        ])))
+        #expect(CashuTokenDecoder.decode(v4Identical)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(v4Identical, strict: true) == nil)
+    }
+
+    @Test func v3SecretTrackingScopesPerMintWithoutDelimiterCollisionOrAmplification() throws {
+        // Pipe characters across mint/secret boundaries must not collide across distinct mints.
+        let delimiterJSON: [String: Any] = [
+            "token": [
+                ["mint": "https://mint.example/a|b", "proofs": [["amount": 4, "secret": "c"]]],
+                ["mint": "https://mint.example/a", "proofs": [["amount": 8, "secret": "b|c"]]]
+            ]
+        ]
+        let delimiterToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: delimiterJSON))
+        #expect(CashuTokenDecoder.decode(delimiterToken)?.amount == 12)
+        #expect(CashuTokenDecoder.decode(delimiterToken, strict: true)?.amount == 12)
+
+        // A long mint URL paired with many distinct proofs stays O(payload) and decodes cleanly.
+        let longMint = "https://mint.example.com/" + String(repeating: "p", count: 40_000)
+        let proofs: [[String: Any]] = (0..<1_000).map { index in
+            ["amount": 1, "secret": "s-\(index)"]
+        }
+        let longMintJSON: [String: Any] = [
+            "token": [["mint": longMint, "proofs": proofs]]
+        ]
+        let longMintToken = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: longMintJSON))
+        #expect(CashuTokenDecoder.decode(longMintToken)?.amount == 1_000)
+        #expect(CashuTokenDecoder.decode(longMintToken, strict: true)?.amount == 1_000)
     }
 
     @Test func v3MissingUnitDefaultsToSatForDisplay() {
@@ -157,19 +381,61 @@ struct CashuTokenDecoderTests {
         #expect(info?.displayAmount == "5 sat")
     }
 
+    @Test func explicitInvalidUnitNeverFallsBackToSat() {
+        let validC = "02" + String(repeating: "ab", count: 32)
+        // V3: non-alphanumeric, oversized, and non-string explicit units must never display as "sat".
+        for unitJSON in [#""usd-cents""#, #""very_long_currency_unit""#, "123", "true"] {
+            let json = #"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":500,"secret":"s1","C":"\#(validC)"}]}],"unit":\#(unitJSON)}"#
+            let token = "cashuA" + base64URL(Data(json.utf8))
+            let display = CashuTokenDecoder.decode(token)
+            #expect(display?.amount == nil, "V3 display fell back to sat for unit \(unitJSON)")
+            #expect(display?.displayAmount == nil, "V3 displayAmount spoofed sat for unit \(unitJSON)")
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil, "V3 strict accepted unit \(unitJSON)")
+        }
+
+        // V4: non-alphanumeric, oversized, and non-text explicit units must never display as "sat".
+        let v4Proof = CBOREncode.map([
+            ("a", CBOREncode.uint(500)),
+            ("s", CBOREncode.text("s1")),
+            ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
+        ])
+        let v4Group = CBOREncode.map([
+            ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+            ("p", CBOREncode.array([v4Proof]))
+        ])
+        for unitCBOR in [
+            CBOREncode.text("usd-cents"),
+            CBOREncode.text("very_long_currency_unit"),
+            CBOREncode.uint(123),
+            [0xF5] // CBOR true
+        ] {
+            let payload = CBOREncode.map([
+                ("m", CBOREncode.text("https://mint.example.com")),
+                ("u", unitCBOR),
+                ("t", CBOREncode.array([v4Group]))
+            ])
+            let token = "cashuB" + base64URL(Data(payload))
+            let display = CashuTokenDecoder.decode(token)
+            #expect(display?.amount == nil)
+            #expect(display?.displayAmount == nil)
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+        }
+    }
+
     @Test func v3RejectsNonsenseAmounts() throws {
-        // Negative and absurd amounts must not poison the sum
+        // Negative or malformed proofs must not produce a misleading partial sum.
         let json: [String: Any] = [
             "token": [[
                 "mint": "https://mint.example.com",
                 "proofs": [
-                    ["amount": -5, "id": "x", "secret": "s", "C": "c"],
-                    ["amount": 3, "id": "x", "secret": "s", "C": "c"]
+                    ["amount": -5, "id": "x", "secret": "s1", "C": "c"],
+                    ["amount": 3, "id": "x", "secret": "s2", "C": "c"]
                 ]
             ] as [String: Any]]
         ]
         let token = "cashuA" + base64URL(try JSONSerialization.data(withJSONObject: json))
-        #expect(CashuTokenDecoder.decode(token)?.amount == 3)
+        #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+        #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
     }
 
     @Test func v3MemoIsSanitizedForDisplay() {
@@ -319,8 +585,8 @@ struct CashuTokenDecoderTests {
         let sumJSON: [String: Any] = [
             "token": [[
                 "mint": "https://mint.example.com",
-                "proofs": (0..<3).map { _ in
-                    ["amount": 1_500_000_000_000_000, "id": "x", "secret": "s", "C": "c"] as [String: Any]
+                "proofs": (0..<3).map { index in
+                    ["amount": 1_500_000_000_000_000, "id": "x", "secret": "s-\(index)", "C": "c"] as [String: Any]
                 }
             ] as [String: Any]]
         ]
@@ -535,7 +801,7 @@ struct CashuTokenDecoderTests {
             for proofs in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
                 let json = "{\"token\":[{\"proofs\":[\(proofs)]}]}"
                 let token = "cashuA" + base64URL(Data(json.utf8))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -546,7 +812,7 @@ struct CashuTokenDecoderTests {
         for malformed in ["{}", "{\"proofs\":[]}", "{\"proofs\":1}", "{\"proofs\":[1]}"] {
             for entries in ["\(valid),\(malformed)", "\(malformed),\(valid)"] {
                 let token = "cashuA" + base64URL(Data("{\"token\":[\(entries)]}".utf8))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -565,7 +831,7 @@ struct CashuTokenDecoderTests {
                 let group = CBOREncode.map([("p", CBOREncode.array(proofs))])
                 let payload = CBOREncode.map([("t", CBOREncode.array([group]))])
                 let token = "cashuB" + base64URL(Data(payload))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
@@ -583,7 +849,7 @@ struct CashuTokenDecoderTests {
             for groups in [[valid, malformed], [malformed, valid]] {
                 let payload = CBOREncode.map([("t", CBOREncode.array(groups))])
                 let token = "cashuB" + base64URL(Data(payload))
-                #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+                #expect(CashuTokenDecoder.decode(token)?.amount == nil)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
             }
         }
