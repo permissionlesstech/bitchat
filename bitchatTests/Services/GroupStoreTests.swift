@@ -768,6 +768,64 @@ struct GroupStoreTests {
         #expect(storedRetiredKey(wiped) == nil)
     }
 
+    @Test func stealthDeletesStoredRetiredKeysAndEverydayStoresThemAgain() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        // A disk-backed store, so it follows privacy-mode changes.
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        let now = Date()
+        func storedRetiredKey() -> Data? {
+            let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
+            defer { cleanUpRestarted() }
+            return restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now)
+        }
+        #expect(storedRetiredKey() == firstKey)
+
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
+        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == nil }, timeout: TestConstants.longTimeout))
+        // The live session can still open copies sealed before the rotation.
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
+
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
+        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == firstKey }, timeout: TestConstants.longTimeout))
+    }
+
+    @Test func unreadableRetiredKeysAreNotOverwritten() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        AppSupportFileStore.drainPendingWrites()
+
+        // After a relaunch the retired-key item cannot be read for a moment.
+        keychain.simulatedReadErrorKeys = ["groupRetiredKeys-\(group.groupID.hexEncodedString())"]
+        keychain.simulatedReadError = .deviceLocked
+        let relaunched = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(relaunched.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        keychain.simulatedReadError = nil
+
+        let (later, cleanUpLater) = persistingStore(keychain: keychain)
+        defer { cleanUpLater() }
+        #expect(later.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == firstKey)
+    }
+
     @Test func retiredKeysStayInMemoryWhenHistoryIsNotPersisted() throws {
         let keychain = MockKeychain()
         let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()

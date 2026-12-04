@@ -254,9 +254,9 @@ final class GroupStore: ObservableObject {
         return fetched
     }
 
-    /// The key of an older `epoch` of `groupID`, if the group left that epoch
-    /// at most `GroupOutboxStore.messageTTLSeconds` ago, the longest a queued
-    /// copy sealed before a roster change can wait. Only for opening messages.
+    /// The key of an older `epoch` of `groupID`, if this device moved past that
+    /// epoch at most `GroupOutboxStore.messageTTLSeconds` ago, the longest a
+    /// queued copy sealed before a roster change can wait. Only for opening messages.
     func retiredKey(forGroupID groupID: Data, epoch: UInt32, at now: Date) -> Data? {
         liveRetiredKeys(forGroupID: groupID, at: now).first { $0.epoch == epoch }?.key
     }
@@ -652,7 +652,11 @@ final class GroupStore: ObservableObject {
     }
 
     private func retire(_ retired: RetiredKey, groupID: Data) {
-        var keys = liveRetiredKeys(forGroupID: groupID, at: retired.retiredAt).filter { $0.epoch != retired.epoch }
+        // An unreadable keychain must not overwrite the stored list.
+        guard let stored = loadRetiredKeys(forGroupID: groupID) else { return }
+        var keys = stored.filter {
+            $0.epoch != retired.epoch && Self.isLive($0, at: retired.retiredAt)
+        }
         keys.append(retired)
         // Every roster change rotates the key, so one burst of invites can
         // retire up to `maxMembers` keys. The age limit is the real bound.
@@ -663,15 +667,22 @@ final class GroupStore: ObservableObject {
     }
 
     private func liveRetiredKeys(forGroupID groupID: Data, at now: Date) -> [RetiredKey] {
-        let stored = loadRetiredKeys(forGroupID: groupID)
-        let live = stored.filter { abs(now.timeIntervalSince($0.retiredAt)) <= GroupOutboxStore.messageTTLSeconds }
+        guard let stored = loadRetiredKeys(forGroupID: groupID) else { return [] }
+        let live = stored.filter { Self.isLive($0, at: now) }
         if live.count != stored.count {
             storeRetiredKeys(live, forGroupID: groupID)
         }
         return live
     }
 
-    private func loadRetiredKeys(forGroupID groupID: Data) -> [RetiredKey] {
+    /// Kept for the outbox lifetime after this device left the epoch.
+    /// `abs` also bounds a retirement stamped ahead of a clock that later moved back.
+    private static func isLive(_ retired: RetiredKey, at now: Date) -> Bool {
+        abs(now.timeIntervalSince(retired.retiredAt)) <= GroupOutboxStore.messageTTLSeconds
+    }
+
+    /// The stored retired keys, or nil when the keychain cannot be read right now.
+    private func loadRetiredKeys(forGroupID groupID: Data) -> [RetiredKey]? {
         if let cached = retiredKeysByGroupID[groupID] {
             return cached
         }
@@ -685,7 +696,7 @@ final class GroupStore: ObservableObject {
             retiredKeysByGroupID[groupID] = []
             return []
         case .accessDenied, .deviceLocked, .authenticationFailed, .otherError:
-            return []
+            return nil
         }
     }
 

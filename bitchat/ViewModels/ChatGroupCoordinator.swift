@@ -1009,8 +1009,9 @@ final class ChatGroupCoordinator {
     // MARK: - Receiving
 
     /// Decrypt-verify path for an incoming 0x25 broadcast. Drops silently for
-    /// unknown groups (non-members relay but never read), stale epochs, bad
-    /// sender signatures, and senders missing from the pinned roster. Buffers
+    /// unknown groups (non-members relay but never read), older epochs without
+    /// a retired key, bad sender signatures, and senders missing from the
+    /// pinned roster. Buffers
     /// newer-epoch or key-mismatched messages briefly and requests an
     /// authenticated key sync so messages decrypt once the rotated key arrives.
     /// Returns false while a later invite or key could make the ciphertext readable.

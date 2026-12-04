@@ -1598,6 +1598,8 @@ struct ChatGroupCoordinatorContextTests {
     func oldEpochCopyThatDoesNotOpenIsDroppedNotBuffered() throws {
         let (context, coordinator, _) = try makeJoinedGroup()
         try rotate(coordinator, members: [creator.member, member.member, me.member])
+        // With the creator on mesh, a buffered copy would send a key-sync request there.
+        context.connectedFingerprints.insert(creator.fingerprint)
 
         // Right epoch number, but sealed with a key this group never had.
         let forged = try memberMessage("wrong key", epoch: joinedEpoch, key: Data(repeating: 0xEE, count: 32))
@@ -1606,5 +1608,23 @@ struct ChatGroupCoordinatorContextTests {
         #expect(handled) // false would mean it was buffered for a key sync
         #expect(context.appendedMessages.isEmpty)
         #expect(context.meshKeyUpdates.isEmpty)
+    }
+
+    @Test
+    func copySeenBeforeTheRotationIsNotShownOrNotifiedAgainAfterIt() throws {
+        let (context, coordinator, _) = try makeJoinedGroup()
+        context.selectedPrivateChatPeer = nil
+        let message = try memberMessage("seen once", epoch: joinedEpoch, key: groupKey)
+
+        coordinator.handleGroupMessagePayload(message, timestamp: Date()) // the mesh copy
+        let unreadAfterFirstCopy = context.unreadMarkedPeers.count
+        let notifiedAfterFirstCopy = context.notifiedMessages.count
+        try rotate(coordinator, members: [creator.member, member.member, me.member])
+        coordinator.handleGroupMessagePayload(message, timestamp: Date(), viaNostr: true) // the late relay copy
+
+        #expect(context.appendedMessages.map(\.message.content) == ["seen once"])
+        #expect(unreadAfterFirstCopy == 1)
+        #expect(context.unreadMarkedPeers.count == unreadAfterFirstCopy)
+        #expect(context.notifiedMessages.count == notifiedAfterFirstCopy)
     }
 }
