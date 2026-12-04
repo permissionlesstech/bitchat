@@ -2300,6 +2300,117 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func test_torReady_promotedTrackerDropsItsRelayOnceTheREQWasSent() async throws {
+        let relayURL = "wss://tor-eose-sent-then-drop.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-sent",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        context.torWaiter.resolve(true)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let sent = await waitUntil { connection.sentStrings.count == 1 }
+        XCTAssertTrue(sent)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // A relay that got the REQ and then drops must not hold the callback.
+        connection.fail(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
+    func test_torReady_promotedTrackerKeepsItsRelayWhenTheREQSendFails() async {
+        let relayURL = "wss://tor-eose-send-fail.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        context.sessionFactory.sendErrorByURL[relayURL] = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-send-fail",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        context.torWaiter.resolve(true)
+        let attempted = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1
+        }
+        XCTAssertTrue(attempted)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        // The write failed, so the relay never got the REQ.
+        XCTAssertEqual(eoseCount, 0)
+    }
+
+    func test_torReady_promotedTrackerKeepsItsRelayWhenItDropsWithTheREQSendPending() async throws {
+        let relayURL = "wss://tor-eose-send-pending.example"
+        let context = makeContext(
+            permission: .denied,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false
+        )
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "geo-send-pending",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        // The connection exists at once; the REQ goes out on a later tick.
+        context.torWaiter.resolve(true)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+        let sending = await waitUntil { connection.sentStrings.count == 1 }
+        XCTAssertTrue(sending)
+        // A second subscription flushes the pool again while the first write
+        // is still pending.
+        context.manager.subscribe(filter: makeFilter(), id: "geo-other", relayUrls: [relayURL], handler: { _ in })
+
+        connection.fail(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        let fallback = TransportConfig.nostrSubscriptionEOSEFallbackSeconds
+        let reconnectScheduled = await waitUntil {
+            context.scheduler.scheduled.contains { $0.delay < fallback }
+        }
+        XCTAssertTrue(reconnectScheduled)
+        XCTAssertEqual(eoseCount, 0)
+
+        // The reconnect sends the REQ, and that relay's EOSE completes the tracker.
+        let reconnect = try XCTUnwrap(context.scheduler.scheduled.first { $0.delay < fallback })
+        context.scheduler.runFirst(matchingDelay: reconnect.delay)
+        let resent = await waitUntil {
+            let latest = context.sessionFactory.latestConnection(for: relayURL)
+            return latest !== connection
+                && latest?.sentStrings.contains { $0.contains("geo-send-pending") } == true
+        }
+        XCTAssertTrue(resent)
+        XCTAssertEqual(eoseCount, 0)
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "geo-send-pending")
+        let completed = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(completed)
+    }
+
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
         let relayURL = "wss://panic-connected.example"
         let context = makeContext(permission: .denied)

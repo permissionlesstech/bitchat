@@ -483,6 +483,9 @@ extension NostrRelayManager {
                                 self.eoseTrackers[id] = tracker
                             }
                         }
+                    } else if let connection, self.connections[poolKey] === connection,
+                              self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
+                        self.eoseTrackers[id]?.hasSentREQ = true
                     }
                 }
             }
