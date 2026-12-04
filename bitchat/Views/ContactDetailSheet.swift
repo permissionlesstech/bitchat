@@ -53,6 +53,16 @@ struct ContactDetailSheet: View {
     @State private var showBlockConfirm = false
     @State private var copiedNpub = false
 
+    private var resolvedBlockTarget: ConversationTarget? {
+        if let explicitTarget = actions.blockTarget {
+            return explicitTarget
+        }
+        if isInDirectChat {
+            return .privateChat(peerID: conversationPeerID ?? peerID, channel: .mesh)
+        }
+        return nil
+    }
+
     private func sharedImageURLs(for convPeerID: PeerID?) -> [URL] {
         guard let convPeerID else { return [] }
         let messages = privateInboxModel.messages(for: convPeerID)
@@ -210,7 +220,7 @@ struct ContactDetailSheet: View {
                 privateConversationModel.toggleBlock(
                     for: peerID,
                     displayName: displayName,
-                    target: actions.blockTarget
+                    target: resolvedBlockTarget
                 )
                 dismiss()
             }
@@ -937,7 +947,7 @@ struct ContactDetailSheet: View {
                             privateConversationModel.toggleBlock(
                                 for: peerID,
                                 displayName: displayName,
-                                target: actions.blockTarget
+                                target: resolvedBlockTarget
                             )
                         } else {
                             showBlockConfirm = true

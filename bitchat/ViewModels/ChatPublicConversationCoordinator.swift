@@ -219,23 +219,37 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         for pubkeyHexLowercased: String,
         target: ConversationTarget?
     ) -> (geohash: String?, conversation: ConversationID?) {
-        if let explicitGeohash = target?.geohash {
-            return (explicitGeohash, .geohash(explicitGeohash))
-        }
-        if case .privateChat(let peerID, _) = target,
-           let registered = context.geohashForGeoDM(peerID), !registered.isEmpty {
-            return (registered, .geohash(registered))
-        }
-        if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
-            return (registered, .geohash(registered))
-        }
-        if let current = context.currentGeohash, !current.isEmpty {
-            return (current, .geohash(current))
-        }
-        if case .publicChannel(let channel) = target {
+        switch target {
+        case .privateChat(let peerID, _):
+            if let registered = context.geohashForGeoDM(peerID), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            // Private GeoDMs with no saved origin (e.g. legacy snapshots) must
+            // queue notices rather than attributing them to an unrelated Place
+            // currently in `currentGeohash`.
+            return (nil, nil)
+
+        case .publicChannel(let channel):
+            if let explicitGeohash = target?.geohash, !explicitGeohash.isEmpty {
+                return (explicitGeohash, .geohash(explicitGeohash))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
             return (nil, ConversationID(channelID: channel))
+
+        case nil:
+            if let current = context.currentGeohash, !current.isEmpty {
+                return (current, .geohash(current))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            return (nil, nil)
         }
-        return (nil, nil)
     }
 
     func blockGeohashUser(
