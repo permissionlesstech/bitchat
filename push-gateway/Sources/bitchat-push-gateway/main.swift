@@ -204,7 +204,8 @@ let store = RegistrationStore(
     registrationTTL: registrationTTL,
     recordTombstones: clusterConfig != nil,
     digestKey: storeDigestKeys.primary,
-    fallbackDigestKeys: storeDigestKeys.fallbacks
+    fallbackDigestKeys: storeDigestKeys.fallbacks,
+    dualWriteFallbackKeys: storeDigestKeys.dualWriteFallbacks
 )
 
 final class WatcherBox: @unchecked Sendable {
@@ -337,7 +338,10 @@ print("  Team ID     : \(teamID)")
 print("  Bundle ID   : \(bundleID)")
 print("  Relays      : \(relays.joined(separator: ", "))")
 print("  TTL         : \(ttlDays) day(s)")
-print("  Digest key  : \(storeDigestKeys.sourceDescription) (\(storeDigestKeys.fallbacks.count) fallback(s))")
+let rotationNote = storeDigestKeys.dualWriteFallbacks.isEmpty
+    ? ""
+    : ", dual-writing \(storeDigestKeys.dualWriteFallbacks.count) rotation key(s)"
+print("  Digest key  : \(storeDigestKeys.sourceDescription) (\(storeDigestKeys.fallbacks.count) read fallback(s)\(rotationNote))")
 print("  Registered  : \(store.pubkeyCount) pubkey(s)")
 if let region, !region.isEmpty {
     print("  Region      : \(region)")

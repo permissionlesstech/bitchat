@@ -3519,10 +3519,144 @@ struct PushGatewayTests {
             recordTombstones: false,
             digestKey: standaloneKeysAfter.primary,
             fallbackDigestKeys: standaloneKeysAfter.fallbacks,
+            dualWriteFallbackKeys: standaloneKeysAfter.dualWriteFallbacks,
             now: { baseDate.addingTimeInterval(60) }
         )
         #expect(standaloneAfter.hasDelivered(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
         #expect(!standaloneAfter.tryBeginDelivery(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
+    }
+
+    @Test func dualWriteDuringStoreKeyRotationSyncsTombstonesAndDeliveryDedupToUnupgradedPeers() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let pem = p256.pemRepresentation
+        let oldKeyString = "store-digest-key-old-v1"
+        let newKeyString = "store-digest-key-new-v2"
+        let oldKey = SymmetricKey(data: Data(oldKeyString.utf8))
+        let newKey = SymmetricKey(data: Data(newKeyString.utf8))
+
+        let pub = String(repeating: "c7", count: 32)
+        let tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let ev1 = String(repeating: "d8", count: 32)
+        let ev2 = String(repeating: "e9", count: 32)
+
+        // 1. Steady-state resolution (no STORE_DIGEST_KEY_PREVIOUS) must NOT enable dual-writing.
+        let steadyClusterKeys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: newKeyString,
+            previousDigestKey: nil,
+            clusterAuthToken: "shared-cluster-secret",
+            privateKeyPEM: pem,
+            clusterEnabled: true
+        )
+        #expect(steadyClusterKeys.dualWriteFallbacks.isEmpty)
+        let steadyStore = RegistrationStore(
+            recordTombstones: true,
+            digestKey: steadyClusterKeys.primary,
+            fallbackDigestKeys: steadyClusterKeys.fallbacks,
+            dualWriteFallbackKeys: steadyClusterKeys.dualWriteFallbacks,
+            now: { baseDate }
+        )
+        _ = steadyStore.unregister(pubkeyHex: pub, token: tok, now: baseDate)
+        steadyStore.markDelivered(eventID: ev1, deviceToken: tok, now: baseDate)
+        let steadySnap = steadyStore.snapshot(now: baseDate)
+        #expect(steadySnap.tombstones.count == 1)
+        #expect(steadySnap.seenEventIDs.count == 1)
+
+        // 2. Active rotation resolution (STORE_DIGEST_KEY_PREVIOUS set) dual-writes to [newKey, oldKey].
+        let rotatingKeys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: newKeyString,
+            previousDigestKey: oldKeyString,
+            clusterAuthToken: "shared-cluster-secret",
+            privateKeyPEM: pem,
+            clusterEnabled: true
+        )
+        #expect(rotatingKeys.primary == newKey)
+        #expect(rotatingKeys.dualWriteFallbacks == [oldKey])
+
+        // Upgraded node uses newKey + dual-write fallback oldKey.
+        let upgradedNode = RegistrationStore(
+            recordTombstones: true,
+            digestKey: rotatingKeys.primary,
+            fallbackDigestKeys: rotatingKeys.fallbacks,
+            dualWriteFallbackKeys: rotatingKeys.dualWriteFallbacks,
+            now: { baseDate }
+        )
+        // Un-upgraded peer still runs ONLY oldKey with empty fallbacks.
+        let unupgradedPeer = RegistrationStore(
+            recordTombstones: true,
+            digestKey: oldKey,
+            fallbackDigestKeys: [],
+            now: { baseDate }
+        )
+
+        let initialDevice = DeviceRegistration(
+            token: tok,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: baseDate
+        )
+        upgradedNode.register(pubkeyHex: pub, device: initialDevice, now: baseDate)
+        unupgradedPeer.register(pubkeyHex: pub, device: initialDevice, now: baseDate)
+        #expect(unupgradedPeer.pubkeyCount == 1)
+
+        // Upgraded node unregisters `(pub, tok)` and delivers `ev1` + `ev2` during rolling deploy.
+        let tAction = baseDate.addingTimeInterval(30)
+        #expect(upgradedNode.unregister(pubkeyHex: pub, token: tok, now: tAction))
+        #expect(upgradedNode.tryBeginDelivery(eventID: ev1, deviceToken: tok, now: tAction))
+        upgradedNode.markDelivered(eventID: ev1, deviceToken: tok, now: tAction)
+        #expect(upgradedNode.markEventSeenIfNew("\(ev2):\(tok)", now: tAction))
+
+        let upgradedSnap = upgradedNode.snapshot(now: tAction)
+        // Both primary (newKey) and rotation fallback (oldKey) digests are written.
+        #expect(upgradedSnap.tombstones.count == 2)
+        #expect(upgradedSnap.tombstones[upgradedNode.tombstoneKey(pubkeyHex: pub, token: tok)] == tAction)
+        #expect(upgradedSnap.tombstones[unupgradedPeer.tombstoneKey(pubkeyHex: pub, token: tok)] == tAction)
+        #expect(upgradedSnap.seenEventIDs.count == 4) // 2 events * 2 keys
+        #expect(upgradedSnap.seenEventIDs[upgradedNode.deliveryKey(eventID: ev1, deviceToken: tok)] != nil)
+        #expect(upgradedSnap.seenEventIDs[unupgradedPeer.deliveryKey(eventID: ev1, deviceToken: tok)] != nil)
+
+        // Sync upgraded node's snapshot into the un-upgraded peer:
+        // - peer deletes matching registration and cannot resurrect it from stale state;
+        // - peer recognizes both delivered events (preventing duplicate push on failover).
+        #expect(unupgradedPeer.merge(snapshot: upgradedSnap, now: tAction))
+        #expect(unupgradedPeer.pubkeyCount == 0)
+        #expect(!unupgradedPeer.applyRemoteRegister(pubkeyHex: pub, device: initialDevice, now: tAction))
+        #expect(unupgradedPeer.pubkeyCount == 0)
+        #expect(unupgradedPeer.hasDelivered(eventID: ev1, deviceToken: tok, now: tAction))
+        #expect(!unupgradedPeer.tryBeginDelivery(eventID: ev1, deviceToken: tok, now: tAction))
+        #expect(unupgradedPeer.hasDelivered(eventID: ev2, deviceToken: tok, now: tAction))
+
+        // Fresh re-registration on upgraded node clears BOTH primary and fallback tombstones
+        // and converges cleanly back to the un-upgraded peer.
+        let tReReg = baseDate.addingTimeInterval(60)
+        let freshDevice = DeviceRegistration(
+            token: tok,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: tReReg
+        )
+        upgradedNode.register(pubkeyHex: pub, device: freshDevice, now: tReReg)
+        #expect(upgradedNode.snapshot(now: tReReg).tombstones.isEmpty)
+        #expect(unupgradedPeer.merge(snapshot: upgradedNode.snapshot(now: tReReg), now: tReReg))
+        #expect(unupgradedPeer.pubkeyCount == 1)
+
+        // Direct initializer with non-empty `fallbackDigestKeys` (default `dualWriteFallbackKeys == nil`)
+        // also dual-writes automatically.
+        let directRotating = RegistrationStore(
+            recordTombstones: true,
+            digestKey: newKey,
+            fallbackDigestKeys: [oldKey],
+            now: { baseDate }
+        )
+        _ = directRotating.unregister(pubkeyHex: pub, token: tok, now: tAction)
+        directRotating.markDelivered(eventID: ev1, deviceToken: tok, now: tAction)
+        let directSnap = directRotating.snapshot(now: tAction)
+        #expect(directSnap.tombstones.count == 2)
+        #expect(directSnap.seenEventIDs.count == 2)
     }
 
     @Test func internalPortIsolationRoutesClusterSyncOffPublicPortAndFly6PNDialsInternalPort() async throws {

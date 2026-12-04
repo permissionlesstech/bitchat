@@ -32,9 +32,10 @@ primary_region = "sjc"
   #   1. fly secrets set --app bitchat-push \
   #        CLUSTER_SECRET="$(openssl rand -hex 32)" \
   #        STORE_DIGEST_KEY="$(openssl rand -hex 32)"
-  #      (Existing .p8-derived digests stay verifiable automatically via fallback keys;
-  #       for future STORE_DIGEST_KEY rotations, set STORE_DIGEST_KEY_PREVIOUS to the old key
-  #       for PUSH_TTL_DAYS before removing it.)
+  #      (Existing .p8-derived digests stay verifiable automatically via read fallback;
+  #       for zero-downtime rolling key rotations on a live cluster, also set
+  #       STORE_DIGEST_KEY_PREVIOUS to the previous key to dual-write digests until all
+  #       machines roll and PUSH_TTL_DAYS elapses, then unset STORE_DIGEST_KEY_PREVIOUS.)
   #   2. Uncomment REQUIRE_EXPLICIT_CLUSTER_SECRET = "1" below and redeploy.
   # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 

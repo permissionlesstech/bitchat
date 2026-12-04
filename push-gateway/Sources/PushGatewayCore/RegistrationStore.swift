@@ -185,16 +185,22 @@ public final class RegistrationStore: @unchecked Sendable {
     /// Resolved primary and fallback input key materials for `RegistrationStore` HMAC digests.
     public struct ResolvedDigestKeys: Equatable, Sendable {
         public let primary: SymmetricKey
+        /// Additional keys verified on reads (tombstone fencing and delivery dedup).
         public let fallbacks: [SymmetricKey]
+        /// Subset of `fallbacks` also dual-written alongside `primary` during an active cluster
+        /// key rotation so un-upgraded peers still recognize new tombstones and delivery markers.
+        public let dualWriteFallbacks: [SymmetricKey]
         public let sourceDescription: String
 
         public init(
             primary: SymmetricKey,
             fallbacks: [SymmetricKey] = [],
+            dualWriteFallbacks: [SymmetricKey] = [],
             sourceDescription: String = "explicit"
         ) {
             self.primary = primary
             self.fallbacks = fallbacks
+            self.dualWriteFallbacks = dualWriteFallbacks
             self.sourceDescription = sourceDescription
         }
     }
@@ -235,6 +241,8 @@ public final class RegistrationStore: @unchecked Sendable {
     private let deliveryHMACKey: SymmetricKey
     private let fallbackTombstoneHMACKeys: [SymmetricKey]
     private let fallbackDeliveryHMACKeys: [SymmetricKey]
+    private let dualWriteTombstoneHMACKeys: [SymmetricKey]
+    private let dualWriteDeliveryHMACKeys: [SymmetricKey]
     private let clock: @Sendable () -> Date
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var deviceIndexByTombstoneDigest: [String: (pubkey: String, tokenLower: String)] = [:]
@@ -266,6 +274,7 @@ public final class RegistrationStore: @unchecked Sendable {
         digestKey: SymmetricKey? = nil,
         digestKeyMaterial: Data? = nil,
         fallbackDigestKeys: [SymmetricKey] = [],
+        dualWriteFallbackKeys: [SymmetricKey]? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         let resolvedPrimaryKey: SymmetricKey
@@ -285,6 +294,20 @@ public final class RegistrationStore: @unchecked Sendable {
             }
         }
 
+        // When `dualWriteFallbackKeys` is omitted, dual-write all `fallbackDigestKeys`
+        // (empty in steady state -> single primary digest written; non-empty during rotation
+        // -> dual-written so un-upgraded peers still recognize tombstones and delivery markers).
+        var uniqueDualWrites: [SymmetricKey] = []
+        for candidate in (dualWriteFallbackKeys ?? uniqueFallbacks) {
+            guard candidate.bitCount > 0, candidate != resolvedPrimaryKey else { continue }
+            if !uniqueDualWrites.contains(candidate) {
+                uniqueDualWrites.append(candidate)
+            }
+            if !uniqueFallbacks.contains(candidate) {
+                uniqueFallbacks.append(candidate)
+            }
+        }
+
         let resolvedRegistrationTTL = max(60, registrationTTL)
         self.persistenceURL = persistenceURL
         self.persistDebounceInterval = max(0.01, persistDebounceInterval)
@@ -298,6 +321,8 @@ public final class RegistrationStore: @unchecked Sendable {
         self.deliveryHMACKey = Self.deriveDeliveryKey(from: resolvedPrimaryKey)
         self.fallbackTombstoneHMACKeys = uniqueFallbacks.map { Self.deriveTombstoneKey(from: $0) }
         self.fallbackDeliveryHMACKeys = uniqueFallbacks.map { Self.deriveDeliveryKey(from: $0) }
+        self.dualWriteTombstoneHMACKeys = uniqueDualWrites.map { Self.deriveTombstoneKey(from: $0) }
+        self.dualWriteDeliveryHMACKeys = uniqueDualWrites.map { Self.deriveDeliveryKey(from: $0) }
         self.clock = now
         load()
     }
@@ -404,24 +429,30 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: false)
             let allPairKeys = allTombstoneDigests(pubkeyHex: key, token: token)
-            let primaryPairKey = allPairKeys[0]
+            let writePairKeys = writeTombstoneDigests(pubkeyHex: key, token: token)
+            let writePairKeySet = Set(writePairKeys)
             var mutated = false
             if recordTombstones {
                 var effectiveDeletedAt = current
-                for fallbackKey in allPairKeys.dropFirst() {
-                    if let older = tombstones.removeValue(forKey: fallbackKey) {
-                        effectiveDeletedAt = max(effectiveDeletedAt, older)
+                for candidateKey in allPairKeys {
+                    if let existing = tombstones[candidateKey] {
+                        effectiveDeletedAt = max(effectiveDeletedAt, existing)
+                    }
+                    if !writePairKeySet.contains(candidateKey),
+                       tombstones.removeValue(forKey: candidateKey) != nil {
                         mutated = true
                     }
                 }
-                if let existingTombstone = tombstones[primaryPairKey] {
-                    if effectiveDeletedAt > existingTombstone {
-                        tombstones[primaryPairKey] = effectiveDeletedAt
+                for writeKey in writePairKeys {
+                    if let existingTombstone = tombstones[writeKey] {
+                        if effectiveDeletedAt > existingTombstone {
+                            tombstones[writeKey] = effectiveDeletedAt
+                            mutated = true
+                        }
+                    } else {
+                        tombstones[writeKey] = effectiveDeletedAt
                         mutated = true
                     }
-                } else {
-                    tombstones[primaryPairKey] = effectiveDeletedAt
-                    mutated = true
                 }
                 if trimTombstonesLocked() {
                     mutated = true
@@ -501,8 +532,13 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             let beforePubkeys = Set(devicesByPubkey.keys)
             var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
-            let pairKey = tombstoneKey(pubkeyHex: key, token: token)
-            if mergeHashedTombstoneLocked(digestKey: pairKey, deletedAt: deletedAt, at: current) {
+            let writePairKeys = writeTombstoneDigests(pubkeyHex: key, token: token)
+            if mergeHashedTombstoneLocked(
+                digestKey: writePairKeys[0],
+                extraWriteDigests: Array(writePairKeys.dropFirst()),
+                deletedAt: deletedAt,
+                at: current
+            ) {
                 mutated = true
             }
             if mutated {
@@ -543,8 +579,14 @@ public final class RegistrationStore: @unchecked Sendable {
             // Accepts both modern 64-char HMAC digests and legacy plaintext `pubkey:token`
             // entries from rolling-upgrade peers, always normalizing to hashed digests locally.
             for (rawKey, deletedAt) in remote.tombstones {
-                guard let digestKey = normalizeIncomingTombstoneKey(rawKey) else { continue }
-                if mergeHashedTombstoneLocked(digestKey: digestKey, deletedAt: deletedAt, at: current) {
+                let normalizedDigests = normalizeIncomingTombstoneKeys(rawKey)
+                guard let firstDigest = normalizedDigests.first else { continue }
+                if mergeHashedTombstoneLocked(
+                    digestKey: firstDigest,
+                    extraWriteDigests: Array(normalizedDigests.dropFirst()),
+                    deletedAt: deletedAt,
+                    at: current
+                ) {
                     mutated = true
                 }
             }
@@ -560,15 +602,17 @@ public final class RegistrationStore: @unchecked Sendable {
 
             for (rawSeenKey, seenAt) in remote.seenEventIDs {
                 guard !rawSeenKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
-                let (normalizedKey, eventID) = normalizeIncomingSeenKey(rawSeenKey)
-                if let existing = seenEventTimestamps[normalizedKey] {
-                    if seenAt > existing {
+                let (normalizedKeys, eventID) = normalizeIncomingSeenKeys(rawSeenKey)
+                for normalizedKey in normalizedKeys {
+                    if let existing = seenEventTimestamps[normalizedKey] {
+                        if seenAt > existing {
+                            insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
+                            mutated = true
+                        }
+                    } else {
                         insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
                         mutated = true
                     }
-                } else {
-                    insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
-                    mutated = true
                 }
             }
             if trimSeenEventsLocked() {
@@ -886,27 +930,43 @@ public final class RegistrationStore: @unchecked Sendable {
             sourceDescription = "APNs .p8-derived cluster fallback"
         }
 
-        var candidates: [SymmetricKey] = []
-        if let previous {
-            candidates.append(SymmetricKey(data: Data(previous.utf8)))
+        var dualWriteCandidates: [SymmetricKey] = []
+        if clusterEnabled, let previous {
+            dualWriteCandidates.append(SymmetricKey(data: Data(previous.utf8)))
             if previous.contains("-----BEGIN") {
                 let derivedFromPreviousPEM = ClusterAuth.deriveToken(fromPrivateKeyPEM: previous)
-                candidates.append(SymmetricKey(data: Data(derivedFromPreviousPEM.utf8)))
+                dualWriteCandidates.append(SymmetricKey(data: Data(derivedFromPreviousPEM.utf8)))
+            }
+        }
+        var dualWriteFallbacks: [SymmetricKey] = []
+        for candidate in dualWriteCandidates {
+            guard candidate.bitCount > 0, candidate != primary else { continue }
+            if !dualWriteFallbacks.contains(candidate) {
+                dualWriteFallbacks.append(candidate)
+            }
+        }
+
+        var readCandidates: [SymmetricKey] = dualWriteFallbacks
+        if let previous {
+            readCandidates.append(SymmetricKey(data: Data(previous.utf8)))
+            if previous.contains("-----BEGIN") {
+                let derivedFromPreviousPEM = ClusterAuth.deriveToken(fromPrivateKeyPEM: previous)
+                readCandidates.append(SymmetricKey(data: Data(derivedFromPreviousPEM.utf8)))
             }
         }
         if let existingPersistedKey {
-            candidates.append(existingPersistedKey)
+            readCandidates.append(existingPersistedKey)
         }
         if let clusterToken {
-            candidates.append(SymmetricKey(data: Data(clusterToken.utf8)))
+            readCandidates.append(SymmetricKey(data: Data(clusterToken.utf8)))
         }
-        candidates.append(SymmetricKey(data: Data(apnsDerivedToken.utf8)))
-        if !privateKeyPEM.isEmpty {
-            candidates.append(SymmetricKey(data: Data(privateKeyPEM.utf8)))
+        readCandidates.append(SymmetricKey(data: Data(apnsDerivedToken.utf8)))
+        if !clusterEnabled, !privateKeyPEM.isEmpty {
+            readCandidates.append(SymmetricKey(data: Data(privateKeyPEM.utf8)))
         }
 
         var fallbacks: [SymmetricKey] = []
-        for candidate in candidates {
+        for candidate in readCandidates {
             guard candidate.bitCount > 0, candidate != primary else { continue }
             if !fallbacks.contains(candidate) {
                 fallbacks.append(candidate)
@@ -916,6 +976,7 @@ public final class RegistrationStore: @unchecked Sendable {
         return ResolvedDigestKeys(
             primary: primary,
             fallbacks: fallbacks,
+            dualWriteFallbacks: dualWriteFallbacks,
             sourceDescription: sourceDescription
         )
     }
@@ -1080,6 +1141,32 @@ public final class RegistrationStore: @unchecked Sendable {
         return digests
     }
 
+    private func writeDeliveryDigests(eventID: String, deviceToken: String) -> [String] {
+        let lowerEvent = eventID.lowercased()
+        let lowerToken = deviceToken.lowercased()
+        var digests: [String] = []
+        digests.reserveCapacity(1 + dualWriteDeliveryHMACKeys.count)
+        digests.append(
+            Self.computeKeyedDigest(
+                domain: "delivery:",
+                first: lowerEvent,
+                second: lowerToken,
+                using: deliveryHMACKey
+            )
+        )
+        for fallbackKey in dualWriteDeliveryHMACKeys {
+            digests.append(
+                Self.computeKeyedDigest(
+                    domain: "delivery:",
+                    first: lowerEvent,
+                    second: lowerToken,
+                    using: fallbackKey
+                )
+            )
+        }
+        return digests
+    }
+
     private func allTombstoneDigests(pubkeyHex: String, token: String) -> [String] {
         let lowerPubkey = pubkeyHex.lowercased()
         let lowerToken = token.lowercased()
@@ -1106,6 +1193,32 @@ public final class RegistrationStore: @unchecked Sendable {
         return digests
     }
 
+    private func writeTombstoneDigests(pubkeyHex: String, token: String) -> [String] {
+        let lowerPubkey = pubkeyHex.lowercased()
+        let lowerToken = token.lowercased()
+        var digests: [String] = []
+        digests.reserveCapacity(1 + dualWriteTombstoneHMACKeys.count)
+        digests.append(
+            Self.computeKeyedDigest(
+                domain: "tombstone:",
+                first: lowerPubkey,
+                second: lowerToken,
+                using: tombstoneHMACKey
+            )
+        )
+        for fallbackKey in dualWriteTombstoneHMACKeys {
+            digests.append(
+                Self.computeKeyedDigest(
+                    domain: "tombstone:",
+                    first: lowerPubkey,
+                    second: lowerToken,
+                    using: fallbackKey
+                )
+            )
+        }
+        return digests
+    }
+
     private static func parseLegacyDeliveryKey(_ key: String) -> (eventID: String, deviceToken: String)? {
         guard let colon = key.lastIndex(of: ":") else { return nil }
         let eventID = String(key[..<colon]).lowercased()
@@ -1114,11 +1227,11 @@ public final class RegistrationStore: @unchecked Sendable {
         return (eventID, token)
     }
 
-    private func normalizeIncomingSeenKey(_ rawKey: String) -> (key: String, eventID: String?) {
+    private func normalizeIncomingSeenKeys(_ rawKey: String) -> (keys: [String], eventID: String?) {
         if let (legacyEventID, legacyToken) = Self.parseLegacyDeliveryKey(rawKey) {
-            return (deliveryKey(eventID: legacyEventID, deviceToken: legacyToken), legacyEventID)
+            return (writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken), legacyEventID)
         }
-        return (rawKey, nil)
+        return ([rawKey], nil)
     }
 
     private func insertSeenKeyLocked(_ key: String, eventID: String? = nil, at timestamp: Date) {
@@ -1231,11 +1344,14 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return }
         let current = now ?? clock()
-        let pairKey = deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        let writePairKeys = writeDeliveryDigests(eventID: cleanEvent, deviceToken: cleanToken)
+        let primaryPairKey = writePairKeys[0]
         lock.withLock {
-            removeInFlightKeyLocked(pairKey)
+            removeInFlightKeyLocked(primaryPairKey)
             _ = pruneSeenEventsLocked(at: current)
-            insertSeenKeyLocked(pairKey, eventID: cleanEvent, at: current)
+            for pairKey in writePairKeys {
+                insertSeenKeyLocked(pairKey, eventID: cleanEvent, at: current)
+            }
             _ = trimSeenEventsLocked()
             persistLocked()
         }
@@ -1284,11 +1400,27 @@ public final class RegistrationStore: @unchecked Sendable {
     /// persisting it so restarts and failovers never re-push already seen events.
     public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {
         let current = now ?? clock()
-        let (normalizedKey, baseEventID) = normalizeIncomingSeenKey(eventID)
+        let legacyPair = Self.parseLegacyDeliveryKey(eventID)
+        let readKeys: [String]
+        let writeKeys: [String]
+        let baseEventID: String?
+        if let (legacyEventID, legacyToken) = legacyPair {
+            readKeys = allDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
+            writeKeys = writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
+            baseEventID = legacyEventID
+        } else {
+            readKeys = [eventID]
+            writeKeys = [eventID]
+            baseEventID = nil
+        }
         return lock.withLock {
             _ = pruneSeenEventsLocked(at: current)
-            guard seenEventTimestamps[normalizedKey] == nil else { return false }
-            insertSeenKeyLocked(normalizedKey, eventID: baseEventID, at: current)
+            if readKeys.contains(where: { seenEventTimestamps[$0] != nil }) {
+                return false
+            }
+            for key in writeKeys {
+                insertSeenKeyLocked(key, eventID: baseEventID, at: current)
+            }
             _ = trimSeenEventsLocked()
             persistLocked()
             return true
@@ -1359,14 +1491,14 @@ public final class RegistrationStore: @unchecked Sendable {
         return (pubkey, token)
     }
 
-    private func normalizeIncomingTombstoneKey(_ rawKey: String) -> String? {
+    private func normalizeIncomingTombstoneKeys(_ rawKey: String) -> [String] {
         if let (pubkey, token) = Self.parseLegacyTombstoneKey(rawKey) {
-            return tombstoneKey(pubkeyHex: pubkey, token: token)
+            return writeTombstoneDigests(pubkeyHex: pubkey, token: token)
         }
         guard NIP98Verifier.isStrictLowercaseHex(rawKey, expectedLength: 64) else {
-            return nil
+            return []
         }
-        return rawKey
+        return [rawKey]
     }
 
     private func isExpired(_ timestamp: Date, at date: Date) -> Bool {
@@ -1482,6 +1614,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private func mergeHashedTombstoneLocked(
         digestKey: String,
+        extraWriteDigests: [String] = [],
         deletedAt: Date,
         at current: Date
     ) -> Bool {
@@ -1489,6 +1622,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
         var mutated = false
         var newerDeviceExists = false
+        var keysToRecord: [String] = [digestKey] + extraWriteDigests
 
         if let location = deviceIndexByTombstoneDigest[digestKey],
            var list = devicesByPubkey[location.pubkey] {
@@ -1505,6 +1639,9 @@ public final class RegistrationStore: @unchecked Sendable {
                     for digest in allTombstoneDigests(pubkeyHex: location.pubkey, token: location.tokenLower) {
                         deviceIndexByTombstoneDigest.removeValue(forKey: digest)
                     }
+                    for writeDigest in writeTombstoneDigests(pubkeyHex: location.pubkey, token: location.tokenLower) where !keysToRecord.contains(writeDigest) {
+                        keysToRecord.append(writeDigest)
+                    }
                 }
                 if list.isEmpty {
                     devicesByPubkey.removeValue(forKey: location.pubkey)
@@ -1514,16 +1651,22 @@ public final class RegistrationStore: @unchecked Sendable {
             }
         }
 
-        if recordTombstones {
-            if let existingTombstone = tombstones[digestKey] {
-                if !newerDeviceExists && deletedAt > existingTombstone {
-                    tombstones[digestKey] = deletedAt
+        if recordTombstones && !newerDeviceExists {
+            var insertedNew = false
+            for keyToRecord in keysToRecord {
+                if let existingTombstone = tombstones[keyToRecord] {
+                    if deletedAt > existingTombstone {
+                        tombstones[keyToRecord] = deletedAt
+                        mutated = true
+                    }
+                } else {
+                    tombstones[keyToRecord] = deletedAt
+                    insertedNew = true
                     mutated = true
                 }
-            } else if !newerDeviceExists {
-                tombstones[digestKey] = deletedAt
+            }
+            if insertedNew {
                 _ = trimTombstonesLocked()
-                mutated = true
             }
         }
 
@@ -1604,11 +1747,12 @@ public final class RegistrationStore: @unchecked Sendable {
                         continue
                     }
                     if let (pubkey, token) = Self.parseLegacyTombstoneKey(rawKey) {
-                        let digest = tombstoneKey(pubkeyHex: pubkey, token: token)
-                        if let existing = migratedTombstones[digest] {
-                            migratedTombstones[digest] = max(existing, deletedAt)
-                        } else {
-                            migratedTombstones[digest] = deletedAt
+                        for digest in writeTombstoneDigests(pubkeyHex: pubkey, token: token) {
+                            if let existing = migratedTombstones[digest] {
+                                migratedTombstones[digest] = max(existing, deletedAt)
+                            } else {
+                                migratedTombstones[digest] = deletedAt
+                            }
                         }
                         scrubbedLegacyOrDisallowed = true
                     } else if NIP98Verifier.isStrictLowercaseHex(rawKey, expectedLength: 64) {
@@ -1633,13 +1777,14 @@ public final class RegistrationStore: @unchecked Sendable {
                         continue
                     }
                     if let (legacyEventID, legacyToken) = Self.parseLegacyDeliveryKey(rawKey) {
-                        let digest = deliveryKey(eventID: legacyEventID, deviceToken: legacyToken)
-                        if let existing = seenEventTimestamps[digest] {
-                            if seenAt > existing {
+                        for digest in writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken) {
+                            if let existing = seenEventTimestamps[digest] {
+                                if seenAt > existing {
+                                    insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
+                                }
+                            } else {
                                 insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
                             }
-                        } else {
-                            insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
                         }
                         scrubbedLegacyOrDisallowed = true
                     } else {
