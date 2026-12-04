@@ -508,6 +508,9 @@ struct PeerListModelTests {
             model.toggleUnread(for: routeRow)
             model.deleteInboxChat(routeRow)
             #expect(viewModel.conversations.conversationsByID[.directPeer(routePeerID)] == nil)
+            #expect(viewModel.nostrPeerRouteStore.route(forFingerprint: routeFP) == nil)
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == routeFP }))
+            #expect(!model.groupInviteCandidates().contains(where: { $0.fingerprint == routeFP }))
         }
     }
 
