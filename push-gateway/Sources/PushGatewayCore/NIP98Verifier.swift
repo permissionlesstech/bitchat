@@ -295,15 +295,30 @@ public enum NIP98Verifier {
         }
     }
 
+    /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
+    static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: return byte &- 48
+        case 97...102: return byte &- 87
+        case 65...70: return byte &- 55
+        default: return nil
+        }
+    }
+
     public static func hexData(_ hex: String) -> Data? {
-        let chars = Array(hex)
-        guard chars.count % 2 == 0 else { return nil }
-        var out = Data(capacity: chars.count / 2)
-        var i = 0
-        while i < chars.count {
-            guard let byte = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
-            out.append(byte)
-            i += 2
+        let utf8 = hex.utf8
+        guard utf8.count & 1 == 0 else { return nil }
+        var out = Data()
+        out.reserveCapacity(utf8.count / 2)
+        var pending: UInt8?
+        for byte in utf8 {
+            guard let nibble = hexNibble(byte) else { return nil }
+            if let high = pending {
+                out.append(high &<< 4 | nibble)
+                pending = nil
+            } else {
+                pending = nibble
+            }
         }
         return out
     }
