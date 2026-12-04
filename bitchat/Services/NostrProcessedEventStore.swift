@@ -123,7 +123,7 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         for evicted in ids.prefix(overflow) {
             known.remove(evicted)
         }
-        ids.removeFirst(overflow)
+        ids = Array(ids.suffix(cap))
     }
 
     private func loadAndFlushOutcomeLocked() -> AsyncLoadResult {
