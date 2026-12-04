@@ -2272,6 +2272,67 @@ struct ChatMediaTransferCoordinatorContextTests {
             withExtendedLifetime(coordinator) {}
         }
     }
+
+    @Test @MainActor
+    func initialCapabilityProofRejectionReprobesOnceBeforeFailing() async throws {
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let context = MockChatMediaTransferContext()
+        context.selectedPrivateChatPeer = peer
+        context.bleMediaReachableOverride = true
+        context.privateMediaPolicy = .encrypted
+        context.resolvesPrivateMediaPolicyImmediately = false
+
+        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let voiceURL = try makeCoordinatorVoiceURL(fileName: "voice_reprobe_race.m4a")
+        defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+
+        coordinator.sendVoiceNote(at: voiceURL, target: .privateChat(peer))
+        try #require(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 1 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let firstSend = try #require(context.privateFileSends.first)
+        let messageID = try #require(coordinator.transferIdToMessageIDs[firstSend.transferId]?.first)
+
+        // Simulate a Noise session rotation racing between MainActor's policy
+        // check (.encrypted) and BLEService.sendFilePrivate (.awaitingCapabilityProof).
+        context.privateMediaPolicy = .awaitingCapabilityProof
+        coordinator.handleTransferEvent(
+            .rejected(id: firstSend.transferId, reason: coordinator.privateMediaCapabilityUnresolvedReason)
+        )
+
+        // Must re-probe once instead of immediately failing the message.
+        #expect(context.pendingPrivateMediaPolicyResolutionCount == 1)
+        #expect(context.deliveryStatusUpdates.allSatisfy {
+            if case .failed = $0.status { return false }
+            return true
+        })
+
+        // Resolving to .encrypted resends transparently under a fresh transfer ID.
+        context.privateMediaPolicy = .encrypted
+        context.resolveNextPrivateMediaPolicy(.encrypted)
+        try #require(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 2 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let secondSend = try #require(context.privateFileSends.last)
+        #expect(secondSend.transferId != firstSend.transferId)
+        #expect(secondSend.peerID == peer)
+        #expect(context.privateFileLegacyAllowances == [false, false])
+
+        // A second unresolved-capability rejection for the same message must NOT loop; it fails honestly.
+        context.privateMediaPolicy = .awaitingCapabilityProof
+        coordinator.handleTransferEvent(
+            .rejected(id: secondSend.transferId, reason: coordinator.privateMediaCapabilityUnresolvedReason)
+        )
+        #expect(context.pendingPrivateMediaPolicyResolutionCount == 0)
+        #expect(context.deliveryStatusUpdates.contains {
+            if $0.messageID == messageID, case .failed(let reason) = $0.status {
+                return reason == coordinator.privateMediaCapabilityUnresolvedReason
+            }
+            return false
+        })
+    }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

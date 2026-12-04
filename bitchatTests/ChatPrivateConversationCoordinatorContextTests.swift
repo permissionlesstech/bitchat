@@ -302,9 +302,16 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
 
     // System messages
     private(set) var privateSystemMessages: [(content: String, peerID: PeerID)] = []
+    private(set) var absorbedPrivateVoiceNotes: [BitchatMessage] = []
+    var shouldAbsorbPrivateVoiceNote: (BitchatMessage) -> Bool = { _ in false }
 
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
         privateSystemMessages.append((content, peerID))
+    }
+
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool {
+        absorbedPrivateVoiceNotes.append(message)
+        return shouldAbsorbPrivateVoiceNote(message)
     }
 
     static let dummyIdentity = NostrIdentity(
@@ -2085,5 +2092,53 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(storedNIP17.content == "🫂 jack hugs you")
         #expect(context.privateMessageNotifications.last?.senderName == "jack")
         #expect(context.privateMessageNotifications.last?.message == "🫂 jack hugs you")
+    }
+
+    @Test @MainActor
+    func nostrPrivateVoiceNoteAbsorptionPreventsDuplicateBubbles() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let nostrPubkey = String(repeating: "b", count: 64)
+        let nostrNoiseKey = Data(repeating: 0x44, count: 32)
+        let nostrConvKey = PeerID(hexData: nostrNoiseKey)
+        context.favoriteRelationshipsByNoiseKey[nostrNoiseKey] = makeFavoriteRelationship(
+            noiseKey: nostrNoiseKey,
+            nostrPublicKey: nostrPubkey,
+            nickname: "lulu"
+        )
+        context.shouldAbsorbPrivateVoiceNote = { $0.content.hasPrefix("[voice] ") }
+
+        // 1. Embedded BitChat Nostr DM finalized voice note absorbs cleanly without appending a duplicate.
+        let pmPacket = PrivateMessagePacket(
+            messageID: "nostr-voice-1",
+            content: "[voice] \(UUID().uuidString)_voice_0011223344556677.m4a"
+        )
+        let payload = NoisePayload(type: .privateMessage, data: try #require(pmPacket.encode()))
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        #expect(context.absorbedPrivateVoiceNotes.map(\.id) == ["nostr-voice-1"])
+        #expect(context.privateChats[nostrConvKey] == nil)
+        #expect(context.privateMessageNotifications.isEmpty)
+
+        // 2. Standard NIP-17 DM finalized voice note also absorbs cleanly without duplicating.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-voice-2",
+            content: "[voice] \(UUID().uuidString)_voice_8899aabbccddeeff.m4a",
+            senderPubkey: nostrPubkey,
+            convKey: nostrConvKey,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+
+        #expect(context.absorbedPrivateVoiceNotes.map(\.id) == ["nostr-voice-1", "nip17-voice-2"])
+        #expect(context.privateChats[nostrConvKey] == nil)
+        #expect(context.privateMessageNotifications.isEmpty)
     }
 }

@@ -396,6 +396,16 @@ extension BLEService {
         if let timedOut = state.timedOut,
            timedOut.fingerprint.caseInsensitiveCompare(fingerprint) == .orderedSame,
            timedOut.sessionGeneration == state.sessionGeneration {
+            // An idle post-handshake watchdog expiry (before any media send) on
+            // a previously capable peer with remaining probe budget should still
+            // actively re-probe `0x21` over the live session rather than
+            // condemning the entire session on a single dropped BLE packet.
+            if wasPreviouslyCapable,
+               !timedOut.hadActiveWaiter,
+               state.sessionGeneration != nil,
+               privateMediaSessions.canProbePeerState(for: normalizedPeerID) {
+                return .awaitingCapabilityProof
+            }
             return wasPreviouslyCapable ? .blockedDowngrade : .legacyRequiresConsent
         }
 
@@ -436,6 +446,12 @@ extension BLEService {
                 return
             }
 
+            let clearedPassiveTimeout = self.privateMediaSessions.clearPassiveTimeoutForProbe(
+                for: normalizedPeerID,
+                fingerprint: fingerprint,
+                currentNoiseGeneration: self.noiseService.sessionGeneration(for: normalizedPeerID)
+            )
+
             let requestID = UUID()
             let registration = self.privateMediaSessions.registerPolicyResolution(
                 for: normalizedPeerID,
@@ -457,7 +473,20 @@ extension BLEService {
                 )
             }
 
-            if !self.noiseService.hasEstablishedSession(with: normalizedPeerID) {
+            if self.noiseService.hasEstablishedSession(with: normalizedPeerID) {
+                let liveGeneration = self.privateMediaSessions.currentGeneration(for: normalizedPeerID)
+                self.probeAuthenticatedPeerStateIfNeeded(
+                    to: normalizedPeerID,
+                    expectedGeneration: liveGeneration,
+                    scheduleDeferredIfThrottled: true
+                )
+                if clearedPassiveTimeout, let liveGeneration {
+                    self.scheduleAuthenticatedPeerStateProbeRetry(
+                        for: normalizedPeerID,
+                        generation: liveGeneration
+                    )
+                }
+            } else {
                 self.initiateNoiseHandshake(with: normalizedPeerID)
             }
         }
@@ -495,6 +524,32 @@ extension BLEService {
         sessionGeneration: UUID?,
         nonce: UUID
     ) {
+        // If a pre-handshake proof timer fires right as the Noise handshake
+        // finishes on `noiseQueue` (before `handleNoisePeerAuthenticated` has
+        // reconciled the new generation), reconcile the live generation so
+        // waiting sends re-bind to its proof deadline instead of resolving to
+        // `.awaitingCapabilityProof` and failing immediately.
+        if sessionGeneration == nil,
+           privateMediaSessions.currentGeneration(for: peerID) == nil,
+           let liveGeneration = noiseService.sessionGeneration(for: peerID),
+           let liveFingerprint = noiseService.getPeerFingerprint(peerID) {
+            if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
+                handleNoisePeerAuthenticated(
+                    peerID: peerID,
+                    fingerprint: liveFingerprint,
+                    sessionGeneration: liveGeneration
+                )
+            } else {
+                messageQueue.async { [weak self] in
+                    self?.handleNoisePeerAuthenticated(
+                        peerID: peerID,
+                        fingerprint: liveFingerprint,
+                        sessionGeneration: liveGeneration
+                    )
+                }
+            }
+            return
+        }
         let expiration = privateMediaSessions.expireProofDeadline(
             for: peerID,
             fingerprint: fingerprint,

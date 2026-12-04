@@ -191,4 +191,105 @@ struct BLEPrivateMediaSessionStoreTests {
         )
         #expect(store.markPeerStateSend(for: peer, echo: false))
     }
+
+    @Test func peerStateProbesAndExtraEchoesAreRateLimitedAndBounded() {
+        let store = BLEPrivateMediaSessionStore()
+        let generation = UUID()
+        let base = Date(timeIntervalSince1970: 1_000)
+        _ = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: generation
+        )
+        #expect(store.markPeerStateSend(for: peer, echo: false, now: base))
+
+        // Within minInterval, probes defer instead of spamming.
+        let throttled = store.markPeerStateProbe(
+            for: peer, expectedGeneration: generation, now: base.addingTimeInterval(0.3), minInterval: 1.0, maxProbes: 2
+        )
+        if case .retryAfter(let delay) = throttled {
+            #expect(delay >= 0.65 && delay <= 0.75)
+        } else {
+            Issue.record("Expected throttled retryAfter decision, got \(throttled)")
+        }
+
+        // After minInterval, bounded probes succeed up to maxProbes.
+        #expect(store.markPeerStateProbe(
+            for: peer, expectedGeneration: generation, now: base.addingTimeInterval(1.1), minInterval: 1.0, maxProbes: 2
+        ) == .sendNow)
+        #expect(store.markPeerStateProbe(
+            for: peer, expectedGeneration: generation, now: base.addingTimeInterval(2.2), minInterval: 1.0, maxProbes: 2
+        ) == .sendNow)
+        #expect(!store.canProbePeerState(for: peer, maxProbes: 2))
+        #expect(store.markPeerStateProbe(
+            for: peer, expectedGeneration: generation, now: base.addingTimeInterval(5.0), minInterval: 1.0, maxProbes: 2
+        ) == .skip)
+
+        // First echo reply is immediate; extra echoes are rate-limited and capped.
+        #expect(store.markPeerStateEchoReply(
+            for: peer, now: base.addingTimeInterval(2.3), minInterval: 1.0, maxExtraEchoes: 1
+        ))
+        #expect(!store.markPeerStateEchoReply(
+            for: peer, now: base.addingTimeInterval(2.8), minInterval: 1.0, maxExtraEchoes: 1
+        ))
+        #expect(store.markPeerStateEchoReply(
+            for: peer, now: base.addingTimeInterval(3.4), minInterval: 1.0, maxExtraEchoes: 1
+        ))
+        #expect(!store.markPeerStateEchoReply(
+            for: peer, now: base.addingTimeInterval(10.0), minInterval: 1.0, maxExtraEchoes: 1
+        ))
+
+        // Once authenticated peer state arrives, probes are skipped permanently for this generation.
+        _ = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: UUID()
+        )
+        let secondGen = store.currentGeneration(for: peer)!
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: secondGen, capabilities: [.privateMedia]
+        )
+        #expect(store.hasAuthenticatedState(for: peer, generation: secondGen))
+        #expect(!store.canProbePeerState(for: peer))
+        #expect(store.markPeerStateProbe(for: peer, expectedGeneration: secondGen) == .skip)
+    }
+
+    @Test func passiveTimeoutCanClearForActiveProbeWhileActiveWaiterTimeoutStaysPinned() {
+        let store = BLEPrivateMediaSessionStore()
+        let passiveGen = UUID()
+        let freshPassive = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: passiveGen
+        )
+        #expect(store.markPeerStateSend(for: peer, echo: false, now: Date()))
+
+        // Idle watchdog expiry records hadActiveWaiter == false and can clear for an active re-probe.
+        let passiveExpired = store.expireProofDeadline(
+            for: peer, fingerprint: fingerprint,
+            sessionGeneration: passiveGen, nonce: freshPassive?.watchdogNonce ?? UUID()
+        )
+        #expect(passiveExpired.expired)
+        #expect(store.policyInputs(for: peer).timedOut?.hadActiveWaiter == false)
+        #expect(store.clearPassiveTimeoutForProbe(
+            for: peer, fingerprint: fingerprint, currentNoiseGeneration: passiveGen
+        ))
+        #expect(store.policyInputs(for: peer).timedOut == nil)
+        // Clearing passive timeout resets lastOutboundAt so the active probe fires immediately.
+        #expect(store.markPeerStateProbe(for: peer, expectedGeneration: passiveGen) == .sendNow)
+
+        // Active waiter timeout records hadActiveWaiter == true and must NOT clear via clearPassiveTimeoutForProbe.
+        let activeGen = UUID()
+        let freshActive = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: activeGen
+        )
+        _ = store.registerPolicyResolution(
+            for: peer, fingerprint: fingerprint, requestID: UUID(), completion: { _ in }
+        )
+        let activeExpired = store.expireProofDeadline(
+            for: peer, fingerprint: fingerprint,
+            sessionGeneration: activeGen, nonce: freshActive?.watchdogNonce ?? UUID()
+        )
+        #expect(activeExpired.expired)
+        #expect(activeExpired.completions.count == 1)
+        #expect(store.policyInputs(for: peer).timedOut?.hadActiveWaiter == true)
+        #expect(!store.clearPassiveTimeoutForProbe(
+            for: peer, fingerprint: fingerprint, currentNoiseGeneration: activeGen
+        ))
+        #expect(store.policyInputs(for: peer).timedOut?.hadActiveWaiter == true)
+    }
 }

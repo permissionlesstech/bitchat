@@ -109,6 +109,11 @@ final class ChatMediaTransferCoordinator {
     ] = [:]
     var reconnectRetryExpiryTasks: [String: Task<Void, Never>] = [:]
     private var remoteUploadTasks: [String: Task<Void, Never>] = [:]
+    /// Holds initial encrypted private-media sends so a MainActor → transport
+    /// session-rotation race that rejects with `.awaitingCapabilityProof` can
+    /// transparently re-resolve capability proof once instead of failing.
+    private var pendingInitialCapabilityReprobes: [String: (packet: BitchatFilePacket, peerID: PeerID)] = [:]
+    private var reprobedInitialCapabilityMessageIDs: Set<String> = []
 
     deinit {
         for task in reconnectRetryExpiryTasks.values {
@@ -573,6 +578,9 @@ final class ChatMediaTransferCoordinator {
     ) {
         switch policy {
         case .encrypted:
+            if !reprobedInitialCapabilityMessageIDs.contains(messageID) {
+                pendingInitialCapabilityReprobes[messageID] = (packet: packet, peerID: peerID)
+            }
             retainForReconnectRetryIfEligible(
                 packet,
                 peerID: peerID,
@@ -730,6 +738,8 @@ final class ChatMediaTransferCoordinator {
     }
 
     func handleMediaSendFailure(messageID: String, reason: String) {
+        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+        reprobedInitialCapabilityMessageIDs.remove(messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: false
@@ -762,6 +772,8 @@ final class ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
+            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+            reprobedInitialCapabilityMessageIDs.remove(messageID)
             let ownsRetainedRecord =
                 reconnectRetryRecords[messageID]?.activeTransferID == id
             let retryAfterCompletion = ownsRetainedRecord
@@ -794,6 +806,8 @@ final class ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
+            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+            reprobedInitialCapabilityMessageIDs.remove(messageID)
             if isRetainedPrivateMediaTransfer(id, messageID: messageID) {
                 finishRetainedTransfer(
                     id,
@@ -813,6 +827,32 @@ final class ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
+            // A Noise session replacement can race between MainActor's
+            // `.encrypted` policy read and BLEService's `messageQueue` send.
+            // Re-enter capability proof resolution once instead of failing
+            // the voice note immediately on a transient `.awaitingCapabilityProof`.
+            if !isReconnectRetryTransfer(id, messageID: messageID),
+               reason == privateMediaCapabilityUnresolvedReason,
+               let pending = pendingInitialCapabilityReprobes.removeValue(forKey: messageID),
+               reprobedInitialCapabilityMessageIDs.insert(messageID).inserted,
+               context.privateMediaSendPolicy(to: pending.peerID) == .awaitingCapabilityProof {
+                discardReconnectRetry(
+                    messageID: messageID,
+                    cancelActiveTransfer: false
+                )
+                clearTransferMapping(for: messageID)
+                let replacementTransferID = makeTransferID(messageID: messageID)
+                registerTransfer(transferId: replacementTransferID, messageID: messageID)
+                continuePrivateMediaSend(
+                    pending.packet,
+                    to: pending.peerID,
+                    transferId: replacementTransferID,
+                    messageID: messageID,
+                    policy: .awaitingCapabilityProof
+                )
+                return
+            }
+            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
             if isRetainedPrivateMediaTransfer(id, messageID: messageID) {
                 finishRetainedTransfer(
                     id,
@@ -963,6 +1003,8 @@ final class ChatMediaTransferCoordinator {
     }
 
     private func cancelAllMediaSendOwners(messageID: String) {
+        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+        reprobedInitialCapabilityMessageIDs.remove(messageID)
         // This releases the retained packet and expiry/retry owner. When its
         // exact active transfer still owns the mapping, it cancels that owner
         // before any deletion persistence or UI mutation can proceed.
@@ -1017,6 +1059,8 @@ final class ChatMediaTransferCoordinator {
         guard PrivateMediaMessageIdentity.isStableID(messageID) else {
             return
         }
+        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
+        reprobedInitialCapabilityMessageIDs.remove(messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: true
@@ -1046,6 +1090,8 @@ final class ChatMediaTransferCoordinator {
         }
         remoteUploadTasks.removeAll(keepingCapacity: false)
         reconnectRetryRecords.removeAll(keepingCapacity: false)
+        pendingInitialCapabilityReprobes.removeAll(keepingCapacity: false)
+        reprobedInitialCapabilityMessageIDs.removeAll(keepingCapacity: false)
         let transferIDs = Set(transferIdToMessageIDs.keys)
         transferIdToMessageIDs.removeAll(keepingCapacity: false)
         messageIDToTransferId.removeAll(keepingCapacity: false)
