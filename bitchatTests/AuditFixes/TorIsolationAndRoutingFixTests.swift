@@ -171,6 +171,35 @@ struct TorIsolationAndRoutingFixTests {
         #expect(snapshot[1] == CapturedSocksAuth(username: "nostr-geo:9q8yy", password: epoch1))
         #expect(snapshot[2] == CapturedSocksAuth(username: "nostr-geo:u4pruyd", password: epoch1))
         #expect(snapshot[3] == CapturedSocksAuth(username: "nostr-courier", password: epoch1))
+
+        // Verify URLSessionWebSocketTask also honors ProxyConfiguration + RFC 1929
+        // credentials and sends a fresh rotated password after rotateSession(for:).
+        let wsTask1 = dmURLSession.webSocketTask(with: try #require(URL(string: "wss://relay.damus.io")))
+        wsTask1.resume()
+        let ws1Observed = await TestHelpers.waitUntil(
+            { captured.withLock { $0.count >= 5 } },
+            timeout: TestConstants.settleTimeout
+        )
+        wsTask1.cancel(with: .goingAway, reason: nil)
+        try #require(ws1Observed)
+
+        torSession.rotateSession(for: .nostrDM)
+        let rotatedPassword = torSession.currentPassword(for: .nostrDM)
+        #expect(rotatedPassword != epoch1)
+
+        let rotatedDMURLSession = torSession.session(for: .nostrDM)
+        let wsTask2 = rotatedDMURLSession.webSocketTask(with: try #require(URL(string: "wss://relay.damus.io")))
+        wsTask2.resume()
+        let ws2Observed = await TestHelpers.waitUntil(
+            { captured.withLock { $0.count >= 6 } },
+            timeout: TestConstants.settleTimeout
+        )
+        wsTask2.cancel(with: .goingAway, reason: nil)
+        try #require(ws2Observed)
+
+        let wsSnapshot = captured.withLock { $0 }
+        #expect(wsSnapshot[4] == CapturedSocksAuth(username: "nostr-dm", password: epoch1))
+        #expect(wsSnapshot[5] == CapturedSocksAuth(username: "nostr-dm", password: rotatedPassword))
     }
 
     @Test("NostrRelayManager opens distinct WebSocket connections per isolation context on the same relay URL and cleans up geohash pools on channel switch and panic wipe")

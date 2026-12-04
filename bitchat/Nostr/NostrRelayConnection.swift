@@ -131,6 +131,15 @@ struct NostrRelayManagerDependencies {
     /// Releases the active hold when a dynamic isolation context no longer owns
     /// any live sockets.
     var markSessionContextIdle: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
+    /// Rotates the SOCKS5 isolation credential for a context so retry attempts
+    /// build a fresh Tor circuit instead of reusing a dead/blocked exit node.
+    var rotateSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil
+    /// Ensures Tor has started (or wakes a dormant instance) when a foreground
+    /// DM send finds Tor unready while network activation is allowed.
+    var ensureTorRunning: (() -> Void)? = nil
+    /// Restarts Arti when all standing DM relays fail across consecutive
+    /// rotated Tor circuits while Tor still reports ready (blackholed guard).
+    var restartTorForStalledCircuits: (() -> Void)? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -200,6 +209,15 @@ extension NostrRelayManagerDependencies {
             },
             markSessionContextIdle: { context in
                 TorURLSession.shared.markContextIdle(context)
+            },
+            rotateSessionForContext: { context in
+                TorURLSession.shared.rotateSession(for: context)
+            },
+            ensureTorRunning: {
+                TorManager.shared.startIfNeeded()
+            },
+            restartTorForStalledCircuits: {
+                TorManager.shared.ensureRunningOnForeground(forceRestart: true)
             }
         )
     }

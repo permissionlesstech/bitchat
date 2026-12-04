@@ -128,6 +128,7 @@ extension BLEService {
                 }
                 let peerID = request.peerID
                 guard self.isPeerReachable(peerID) else {
+                    self.noteNoiseSessionCleared(for: peerID)
                     service.cancelHandshakeRecovery(request)
                     return
                 }
@@ -470,6 +471,9 @@ extension BLEService {
                 sessionGeneration: nil,
                 nonce: reset.nonce
             )
+        }
+        notifyUI { [weak self] in
+            self?.deliverTransportEvent(.noiseSessionCleared(normalizedPeerID))
         }
     }
 

@@ -83,6 +83,9 @@ enum TransportEvent: @unchecked Sendable {
     /// bounded transport queue so the view model unmarks it for retry after
     /// authentication completes.
     case readReceiptEvicted(messageID: String)
+    /// Emitted when a Noise session is cleared or a handshake times out without
+    /// recovery so the UI drops any stale `.noiseHandshaking` indicator promptly.
+    case noiseSessionCleared(PeerID)
     case bluetoothStateUpdated(CBManagerState)
 }
 

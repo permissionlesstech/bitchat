@@ -52,6 +52,8 @@ protocol ChatPeerIdentityContext: AnyObject {
     func unifiedPeerID(forNickname nickname: String) -> PeerID?
 
     // MARK: Mesh & Noise sessions
+    func isPeerConnected(_ peerID: PeerID) -> Bool
+    func isPeerReachable(_ peerID: PeerID) -> Bool
     func peerNickname(for peerID: PeerID) -> String?
     func meshPeerNicknames() -> [PeerID: String]
     func noiseSessionState(for peerID: PeerID) -> LazyHandshakeState
@@ -305,11 +307,17 @@ final class ChatPeerIdentityCoordinator {
         _ = context.consolidatePrivateMessages(for: peerID)
 
         if !peerID.isGeoDM && !peerID.isGeoChat {
-            switch context.noiseSessionState(for: peerID) {
-            case .none, .failed:
-                context.triggerHandshake(with: peerID)
-            case .handshakeQueued, .handshaking, .established:
-                break
+            // Only initiate a BLE Noise handshake when the peer is actually
+            // connected or reachable on the mesh; triggering a handshake for
+            // remote Nostr or offline peers creates a doomed `.handshaking`
+            // session (red lock.rotation icon) that sits stale until timeout.
+            if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
+                switch context.noiseSessionState(for: peerID) {
+                case .none, .failed:
+                    context.triggerHandshake(with: peerID)
+                case .handshakeQueued, .handshaking, .established:
+                    break
+                }
             }
         } else {
             SecureLogger.debug("GeoDM: skipping mesh handshake for virtual peerID=\(peerID)", category: .session)

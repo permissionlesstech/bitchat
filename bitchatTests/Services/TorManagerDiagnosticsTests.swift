@@ -1436,4 +1436,131 @@ struct TorManagerDiagnosticsTests {
             idleManager.shutdownCompletely()
         }
     }
+
+    @Test("Interface change immediately restarts ready Arti even within the 15s startup grace window")
+    @MainActor
+    func interfaceChangeDuringStartupGraceRestartsReadyArtiImmediately() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-iface-grace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 5_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && mock.snapshot().startCalls == 1 })
+
+        // Switch interface (e.g. Cellular -> Airplane Mode + Wi-Fi) well within 15s of startup.
+        manager.handleNetworkPathChange(interfaceChanged: true)
+
+        #expect(await waitForCondition {
+            mock.snapshot().stopCalls == 1 && mock.snapshot().startCalls == 2 && manager.isReady
+        })
+    }
+
+    @Test("Restart waits for lingering runtime reaping instead of misclassifying as alreadyRunning")
+    @MainActor
+    func restartWaitsForLingeringReaperBeforeCallingArtiStart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-reaper-wait-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class ReapingRuntimeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var running = false
+            var reapingPollsRemaining = 0
+            var progress: Int32 = 0
+            var startCalls = 0
+            var stopCalls = 0
+
+            func start() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                startCalls += 1
+                running = true
+                progress = 100
+                return 0
+            }
+
+            func stop() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                stopCalls += 1
+                running = false
+                progress = 0
+                // Exceed `restartArti`'s 40-poll stop budget so `executor.start`
+                // encounters `isRunning() == 1` (simulating `IS_REAPING`).
+                reapingPollsRemaining = 45
+                return 0
+            }
+
+            func isRunning() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                if running { return 1 }
+                if reapingPollsRemaining > 0 {
+                    reapingPollsRemaining -= 1
+                    return 1
+                }
+                return 0
+            }
+
+            func snapshot() -> (running: Bool, progress: Int32, startCalls: Int, stopCalls: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running, progress, startCalls, stopCalls)
+            }
+        }
+
+        let box = ReapingRuntimeBox()
+        let runtime = ArtiRuntime(
+            start: { _, _ in box.start() },
+            stop: { box.stop() },
+            isRunning: { box.isRunning() },
+            bootstrapProgress: { box.snapshot().progress },
+            bootstrapSummary: { box.snapshot().progress >= 100 ? "Ready" : "Starting..." },
+            probeSocks: { _ in box.snapshot().running && box.snapshot().progress >= 100 },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        manager.goDormantOnBackground()
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground()
+
+        #expect(await waitForCondition {
+            box.snapshot().stopCalls == 1 && box.snapshot().startCalls == 2 && manager.isReady
+        })
+        #expect(!manager.bootstrapDidStall)
+    }
 }

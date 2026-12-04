@@ -157,6 +157,14 @@ public final class TorManager: ObservableObject {
     private var startPendingAfterShutdown = false
     private var wipeDataDirectoryOnShutdown = false
     private var bootstrapMonitorStarted = false
+    /// Set after our own `stop()` (restart or shutdown) so the next `start()`
+    /// never mistakes a still-reaping prior Tokio runtime (`IS_REAPING`) for a
+    /// live `.alreadyRunning` Arti instance.
+    private var awaitingFreshStartAfterStop = false
+    /// Set when an interface change arrives while a restart or cooldown is in
+    /// flight so we still rebuild blackholed guard connections once it settles.
+    private var pendingInterfaceChangeRestart = false
+    private var pendingInterfaceRestartTask: Task<Void, Never>?
     // Fences detached lifecycle tasks (start, bootstrap poll, SOCKS probe) and
     // cross-actor executor hops (`artiExecutor.start` vs synchronous panic wipe):
     // lock-protected so `ArtiLifecycleExecutor` checks generation and panic
@@ -377,6 +385,7 @@ public final class TorManager: ObservableObject {
         let executor = artiExecutor
         let socksTimeout = runtime.socksProbeTimeout
         let runtime = self.runtime
+        let waitForPriorStop = awaitingFreshStartAfterStop
 
         // Run directory creation and Arti FFI startup off the main actor on
         // the serialized lifecycle executor so launch/foreground recovery never
@@ -387,7 +396,8 @@ public final class TorManager: ObservableObject {
                 dirURL: dirURL,
                 socksPort: UInt16(port),
                 generation: generation,
-                panicEpoch: panicEpoch
+                panicEpoch: panicEpoch,
+                waitForPriorStop: waitForPriorStop
             )
 
             switch outcome {
@@ -401,6 +411,7 @@ public final class TorManager: ObservableObject {
                 )
                 await MainActor.run {
                     guard generation == self.bootstrapGeneration else { return }
+                    self.awaitingFreshStartAfterStop = false
                     self.isStarting = false
                     self.didStart = false
                     self.bootstrapMonitorStarted = false
@@ -417,6 +428,7 @@ public final class TorManager: ObservableObject {
 
             let stillCurrent: Bool = await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return false }
+                self.awaitingFreshStartAfterStop = false
                 self.startBootstrapMonitor(generation: generation)
                 return true
             }
@@ -744,6 +756,9 @@ public final class TorManager: ObservableObject {
         SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .tor)
         _ = lifecycleFence.bumpGeneration()
         startPendingAfterShutdown = false
+        pendingInterfaceChangeRestart = false
+        pendingInterfaceRestartTask?.cancel()
+        pendingInterfaceRestartTask = nil
         isDormant = true
         isReady = false
         socksReady = false
@@ -755,6 +770,9 @@ public final class TorManager: ObservableObject {
     public func shutdownCompletely() {
         SecureLogger.debug("TorManager: shutdownCompletely() called", category: .tor)
         startPendingAfterShutdown = false
+        pendingInterfaceChangeRestart = false
+        pendingInterfaceRestartTask?.cancel()
+        pendingInterfaceRestartTask = nil
         isDormant = false
         let (shutdownGeneration, _) = lifecycleFence.bumpGeneration()
         // Mark not-ready synchronously so no caller awaiting Tor readiness can
@@ -775,6 +793,7 @@ public final class TorManager: ObservableObject {
             }
             return
         }
+        awaitingFreshStartAfterStop = true
         shutdownsInFlight += 1
         let executor = artiExecutor
         Task.detached { [weak self] in
@@ -824,6 +843,10 @@ public final class TorManager: ObservableObject {
     @discardableResult
     public func wipeStateDirectoryForPanic() -> Bool {
         startPendingAfterShutdown = false
+        pendingInterfaceChangeRestart = false
+        pendingInterfaceRestartTask?.cancel()
+        pendingInterfaceRestartTask = nil
+        awaitingFreshStartAfterStop = false
         isDormant = false
         isReady = false
         socksReady = false
@@ -895,6 +918,10 @@ public final class TorManager: ObservableObject {
             }
             _ = lifecycleFence.bumpGeneration()
             self.isDormant = false
+            self.pendingInterfaceChangeRestart = false
+            self.pendingInterfaceRestartTask?.cancel()
+            self.pendingInterfaceRestartTask = nil
+            self.awaitingFreshStartAfterStop = true
             self.isReady = false
             self.socksReady = false
             self.bootstrapProgress = 0
@@ -933,6 +960,11 @@ public final class TorManager: ObservableObject {
             self.isStarting = false
             self.bootstrapMonitorStarted = false
             self.didStart = false
+            // Any interface switch during `stop()` is satisfied by the fresh
+            // `startIfNeeded()` we are about to launch on the current interface.
+            self.pendingInterfaceChangeRestart = false
+            self.pendingInterfaceRestartTask?.cancel()
+            self.pendingInterfaceRestartTask = nil
             self.startIfNeeded()
         }
     }
@@ -951,19 +983,79 @@ public final class TorManager: ObservableObject {
                 didAttemptCorruptStateRecovery = false
                 drainReadyWaiters(returning: true)
                 notificationCenter.post(name: .TorDidBecomeReady, object: nil)
+                if pendingInterfaceChangeRestart {
+                    schedulePendingInterfaceChangeRestart()
+                }
             }
         }
+    }
+
+    private func schedulePendingInterfaceChangeRestart() {
+        guard pendingInterfaceChangeRestart, allowAutoStart, isAppForeground else { return }
+        pendingInterfaceRestartTask?.cancel()
+        let remainingDelay: TimeInterval
+        if let last = lastRestartAt {
+            remainingDelay = max(0, 3.0 - Date().timeIntervalSince(last))
+        } else {
+            remainingDelay = 0
+        }
+        let delayNs = UInt64(remainingDelay * 1_000_000_000)
+        pendingInterfaceRestartTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingInterfaceRestartTask = nil
+            guard self.pendingInterfaceChangeRestart,
+                  self.allowAutoStart,
+                  self.isAppForeground else { return }
+            guard !self.restarting else { return }
+            self.pendingInterfaceChangeRestart = false
+            self.restartForInterfaceChange()
+        }
+    }
+
+    private func restartForInterfaceChange() {
+        guard allowAutoStart, isAppForeground else { return }
+        guard !restarting else {
+            pendingInterfaceChangeRestart = true
+            return
+        }
+        if shutdownsInFlight > 0 {
+            startPendingAfterShutdown = true
+            return
+        }
+        // Cancel any in-flight bootstrap against the old interface as well as
+        // rebuilding blackholed guard connections on an already-ready client.
+        restarting = true
+        let expectedGeneration = bootstrapGeneration
+        SecureLogger.info("TorManager: restarting Arti after network interface change", category: .tor)
+        scheduleRestart(clearState: false, expectedGeneration: expectedGeneration)
     }
 
     /// Driven by `NetworkActivationService`'s single `NWPathReachabilityMonitor`
     /// (avoiding a second OS `NWPathMonitor`). Restarts Arti when either:
     /// - Arti is not ready yet (e.g. previously stalled on a dead/captive link), or
-    /// - The active network interface switched (e.g. Wi-Fi ↔ Cellular) while
-    ///   Arti was running, because existing guard TCP connections on the old
-    ///   interface otherwise hang silently until TCP timeout.
+    /// - The active network interface switched (e.g. Wi-Fi ↔ Cellular or
+    ///   Cellular → Airplane Mode + Wi-Fi) while Arti was running or starting,
+    ///   because existing guard TCP connections on the old interface otherwise
+    ///   hang silently until TCP timeout while `isReady` remains `true`.
     public func handleNetworkPathChange(interfaceChanged: Bool = false) {
         guard allowAutoStart, isAppForeground else { return }
-        // Skip if we recently restarted
+        if interfaceChanged {
+            // Interface switches must never be silently dropped during the 15s
+            // startup grace window or an in-flight bootstrap: guard sockets
+            // opened on the previous interface will blackhole while `isReady`
+            // stays true. Respect only the 3s restart cooldown by deferring.
+            if restarting || (lastRestartAt.map { Date().timeIntervalSince($0) < 3.0 } ?? false) {
+                pendingInterfaceChangeRestart = true
+                schedulePendingInterfaceChangeRestart()
+                return
+            }
+            restartForInterfaceChange()
+            return
+        }
+        // Skip short-blip recovery if we recently restarted
         if let last = lastRestartAt, Date().timeIntervalSince(last) < 3.0 {
             SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - recent restart", category: .tor)
             return
@@ -977,12 +1069,12 @@ public final class TorManager: ObservableObject {
             SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - isStarting=\(isStarting) restarting=\(restarting)", category: .tor)
             return
         }
-        if isReady && !interfaceChanged { return }
+        if isReady { return }
         SecureLogger.debug(
-            "TorManager: handleNetworkPathChange(interfaceChanged=\(interfaceChanged)) - initiating recovery",
+            "TorManager: handleNetworkPathChange(interfaceChanged=false) - initiating recovery",
             category: .tor
         )
-        ensureRunningOnForeground(forceRestart: interfaceChanged)
+        ensureRunningOnForeground(forceRestart: false)
     }
 }
 
@@ -1093,18 +1185,28 @@ private actor ArtiLifecycleExecutor {
         dirURL: URL,
         socksPort: UInt16,
         generation: Int,
-        panicEpoch: Int
+        panicEpoch: Int,
+        waitForPriorStop: Bool = false
     ) async -> StartOutcome {
         await acquire()
         defer { release() }
         guard lifecycleFence.isCurrent(generation: generation) else {
             return .superseded
         }
-        if runtime.isRunning() != 0 {
+        if waitForPriorStop && runtime.isRunning() != 0 {
+            // A previous stop's Tokio runtime reaper may still be unwinding
+            // (`IS_REAPING`); wait for it to clear instead of mistaking it for
+            // a live already-running Arti client and skipping `arti_start`.
+            await pollUntilStopped(maxPolls: 60, generation: generation)
+            guard lifecycleFence.isCurrent(generation: generation) else {
+                return .superseded
+            }
+        }
+        if !waitForPriorStop && runtime.isRunning() != 0 {
             return .alreadyRunning
         }
         guard let outcome = lifecycleFence.withStartTransaction(generation: generation, { () -> StartOutcome in
-            if runtime.isRunning() != 0 {
+            if !waitForPriorStop && runtime.isRunning() != 0 {
                 return .alreadyRunning
             }
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
@@ -1150,9 +1252,12 @@ private actor ArtiLifecycleExecutor {
         }
     }
 
-    private func pollUntilStopped(maxPolls: Int) async {
+    private func pollUntilStopped(maxPolls: Int, generation: Int? = nil) async {
         var waited = 0
         while runtime.isRunning() != 0 && waited < maxPolls {
+            if let generation, !lifecycleFence.isCurrent(generation: generation) {
+                return
+            }
             try? await Task.sleep(nanoseconds: runtime.stopPollIntervalNanoseconds)
             waited += 1
         }
