@@ -16,8 +16,9 @@
 //   active until every replacement chunk hits `EOSE`, then old chunks are `CLOSE`d.
 // - Inbound WebSocket text frames exceeding `maxInboundFrameBytes` (default 128 KiB)
 //   are dropped before JSON parsing.
-// - Live events must carry a plausible NIP-59 `created_at` (within 54h past /
-//   15m future of current time; NIP-59 backdates up to 48h).
+// - Live events must carry a plausible gift-wrap `created_at` (within 54h past /
+//   30m future of current time; NIP-59 backdates up to 48h and legacy `v2:`
+//   gift wraps randomize up to ±15m).
 //
 // This is free and unencumbered software released into the public domain.
 //
@@ -41,7 +42,9 @@ public final class RelayWatcher: @unchecked Sendable {
     /// NIP-59 randomizes outer kind-1059 `created_at` up to 48 hours in the past;
     /// allow 6 hours of clock skew before rejecting an event as stale.
     public static let maxGiftWrapLookbackSeconds: TimeInterval = 54 * 60 * 60
-    public static let maxGiftWrapFutureSkewSeconds: TimeInterval = 15 * 60
+    /// Legacy `v2:` gift wraps randomize outer `created_at` up to ±15 minutes;
+    /// allow 15 minutes of clock skew on top of that jitter.
+    public static let maxGiftWrapFutureSkewSeconds: TimeInterval = 30 * 60
     /// Lower bound included in `REQ` alongside `"limit": 0` so relays that treat
     /// `limit: 0` as unset only scan recent history before sending `EOSE`, while
     /// still accepting all future live NIP-59 gift wraps (whose `created_at` is
@@ -597,8 +600,8 @@ public final class RelayWatcher: @unchecked Sendable {
             guard isLiveForSub else { return }
         }
 
-        // Enforce NIP-59 `created_at` freshness: outer timestamps are randomized up to
-        // 48h in the past, so anything older than 54h cannot be a newly sent DM.
+        // Enforce gift-wrap `created_at` freshness: NIP-59 backdates up to 48h (54h cap)
+        // and legacy `v2:` randomizes up to +15m (30m future cap with clock-skew margin).
         let createdAtInt: Int
         if let intVal = event["created_at"] as? Int {
             createdAtInt = intVal
