@@ -38,6 +38,7 @@ final class GlobeTouchSurface: UIView {
     private var lastCentroid: CGPoint?
     private var lastSpan: CGFloat?
     private var samples: [(time: TimeInterval, position: CGPoint)] = []
+    private var sampleHead = 0
     private var lastTapTime: TimeInterval = 0
     private var lastTapPosition: CGPoint = .zero
 
@@ -60,11 +61,13 @@ final class GlobeTouchSurface: UIView {
             dragStarted = false
             hadMultipleTouches = false
             samples = [(first.timestamp, downPosition)]
+            sampleHead = 0
         }
         touches.formUnion(began)
         if touches.count > 1 {
             hadMultipleTouches = true
             samples.removeAll()
+            sampleHead = 0
         }
         resetBaseline()
     }
@@ -89,7 +92,10 @@ final class GlobeTouchSurface: UIView {
         lastCentroid = centroid
         if !hadMultipleTouches, touches.count == 1, let touch = touches.first {
             samples.append((touch.timestamp, touch.location(in: self)))
-            if samples.count > 20 { samples.removeFirst(samples.count - 20) }
+            let liveSamples = samples.count &- sampleHead
+            if liveSamples > 20 {
+                sampleHead += liveSamples &- 20
+            }
         }
     }
 
@@ -148,7 +154,7 @@ final class GlobeTouchSurface: UIView {
     /// before lifting.
     private func releaseVelocity(at upTime: TimeInterval) -> CGVector {
         guard let last = samples.last, upTime - last.time < 0.04 else { return .zero }
-        let window = samples.filter { last.time - $0.time <= 0.1 }
+        let window = samples.dropFirst(sampleHead).filter { last.time - $0.time <= 0.1 }
         guard let first = window.first, last.time - first.time > 0.005 else { return .zero }
         let dt = CGFloat(last.time - first.time)
         return CGVector(dx: (last.position.x - first.position.x) / dt, dy: (last.position.y - first.position.y) / dt)
@@ -204,6 +210,7 @@ final class GlobeTouchSurface: NSView {
     private var lastDrag: CGPoint?
     private var dragDistance: CGFloat = 0
     private var samples: [(time: TimeInterval, position: CGPoint)] = []
+    private var sampleHead = 0
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -214,6 +221,7 @@ final class GlobeTouchSurface: NSView {
         lastDrag = p
         dragDistance = 0
         samples = [(event.timestamp, p)]
+        sampleHead = 0
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -224,7 +232,10 @@ final class GlobeTouchSurface: NSView {
         }
         lastDrag = p
         samples.append((event.timestamp, p))
-        if samples.count > 20 { samples.removeFirst(samples.count - 20) }
+        let liveSamples = samples.count &- sampleHead
+        if liveSamples > 20 {
+            sampleHead += liveSamples &- 20
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -243,7 +254,7 @@ final class GlobeTouchSurface: NSView {
             }
             state.endInteraction()
         } else if let last = samples.last, event.timestamp - last.time < 0.04,
-                  let first = samples.first(where: { last.time - $0.time <= 0.1 }),
+                  let first = samples.dropFirst(sampleHead).first(where: { last.time - $0.time <= 0.1 }),
                   last.time - first.time > 0.005 {
             let dt = CGFloat(last.time - first.time)
             state.endInteraction(
