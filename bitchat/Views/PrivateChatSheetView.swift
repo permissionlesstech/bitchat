@@ -543,7 +543,7 @@ private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
                     )
                     .installAppEnvironment(models)
                     #if os(iOS)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents(WalkieTalkieSheetView.iOSPresentationDetents)
                     .presentationDragIndicator(.visible)
                     #endif
                 }

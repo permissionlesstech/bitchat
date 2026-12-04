@@ -760,6 +760,128 @@ struct PrivateMediaEndToEndTests {
     }
 
     @Test
+    func droppedInitialProofRecoversViaActiveReprobeEvenAfterPassiveWatchdogExpiry() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("private-media-reprobe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = MockIdentityManager(MockKeychain())
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let bobKey = bob.noiseStaticPublicKeyData()
+        let bobFingerprint = bobKey.sha256Fingerprint()
+
+        // Session 1: establish and pin Bob as encrypted-media capable.
+        let aliceInitial = makeService(
+            baseDirectory: root.appendingPathComponent("alice-1", isDirectory: true),
+            identityManager: identity
+        )
+        aliceInitial._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bobKey
+        )
+        try await establishSession(alice: aliceInitial, bob: bob)
+        #expect(await TestHelpers.waitUntil(
+            { identity.hasObservedPrivateMediaCapability(fingerprint: bobFingerprint) },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // Session 2: reconnect to Bob (fresh session), drop BOTH peers' initial 0x21 packets.
+        let alice = makeService(
+            baseDirectory: root.appendingPathComponent("alice-2", isDirectory: true),
+            identityManager: identity
+        )
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bobKey
+        )
+        bob._test_seedConnectedPeer(
+            alice.myPeerID,
+            nickname: "Alice",
+            capabilities: .privateMedia,
+            noisePublicKey: alice.noiseStaticPublicKeyData()
+        )
+        _ = try await establishSessionCapturingPeerState(alice: alice, bob: bob)
+
+        // Expire Alice's idle post-handshake watchdog (no active send waiter yet).
+        alice._test_forcePrivateMediaProofTimeout(for: bob.myPeerID)
+        await alice._test_drainNoiseMessagePipeline()
+        // Must stay re-probable (.awaitingCapabilityProof), NOT permanently .blockedDowngrade.
+        #expect(alice.privateMediaSendPolicy(to: bob.myPeerID) == .awaitingCapabilityProof)
+
+        // Tap Alice's and Bob's outbound traffic, then resolve policy as a user media send would.
+        let aliceProbeTap = PacketTap()
+        let bobEchoTap = PacketTap()
+        alice._test_onOutboundPacket = aliceProbeTap.record
+        bob._test_onOutboundPacket = bobEchoTap.record
+
+        let recorder = PrivateMediaPolicyRecorder()
+        alice.resolvePrivateMediaSendPolicy(to: bob.myPeerID) { recorder.record($0) }
+
+        let probeSent = await TestHelpers.waitUntil(
+            { aliceProbeTap.snapshot().contains { $0.type == MessageType.noiseEncrypted.rawValue } },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(probeSent)
+        let probe = try #require(
+            aliceProbeTap.snapshot().first { $0.type == MessageType.noiseEncrypted.rawValue }
+        )
+
+        // Bob receives Alice's 0x21 probe and echoes his authenticated capabilities back.
+        bob._test_handlePacket(probe, fromPeerID: alice.myPeerID)
+        let echoSent = await TestHelpers.waitUntil(
+            { bobEchoTap.snapshot().contains { $0.type == MessageType.noiseEncrypted.rawValue } },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(echoSent)
+        let echo = try #require(
+            bobEchoTap.snapshot().first { $0.type == MessageType.noiseEncrypted.rawValue }
+        )
+
+        alice._test_handlePacket(echo, fromPeerID: bob.myPeerID)
+        let converged = await TestHelpers.waitUntil(
+            {
+                recorder.snapshot() == .encrypted
+                    && alice.privateMediaSendPolicy(to: bob.myPeerID) == .encrypted
+            },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(converged)
+        alice._test_onOutboundPacket = nil
+        bob._test_onOutboundPacket = nil
+
+        // Session 3: an active-waiter timeout on a previously-capable peer still
+        // fails closed to .blockedDowngrade (never silently downgrading to clear media).
+        let aliceBlocked = makeService(
+            baseDirectory: root.appendingPathComponent("alice-3", isDirectory: true),
+            identityManager: identity
+        )
+        aliceBlocked._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bobKey
+        )
+        _ = try await establishSessionCapturingPeerState(alice: aliceBlocked, bob: bob)
+        let blockedRecorder = PrivateMediaPolicyRecorder()
+        aliceBlocked.resolvePrivateMediaSendPolicy(to: bob.myPeerID) { blockedRecorder.record($0) }
+        #expect(await TestHelpers.waitUntil(
+            { aliceBlocked._test_hasPendingPrivateMediaPolicyResolution(for: bob.myPeerID) },
+            timeout: TestConstants.longTimeout
+        ))
+        aliceBlocked._test_forcePrivateMediaProofTimeout(for: bob.myPeerID)
+        #expect(await TestHelpers.waitUntil(
+            { blockedRecorder.snapshot() == .blockedDowngrade },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(aliceBlocked.privateMediaSendPolicy(to: bob.myPeerID) == .blockedDowngrade)
+        aliceBlocked._test_onOutboundPacket = nil
+        bob._test_onOutboundPacket = nil
+    }
+
+    @Test
     func panicDropsPendingPrivateMediaPolicyCompletion() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(
@@ -1157,6 +1279,109 @@ struct PrivateMediaEndToEndTests {
             marker: marker,
             expectedMessagePrefix: "[voice]"
         )
+    }
+
+    @Test
+    func liveVoiceBurstAndEncrypted0x20FinalizedM4AProduceSingleBubbleEndToEnd() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-voice-e2e-single-bubble-\(UUID().uuidString)", isDirectory: true)
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let bobRoot = root.appendingPathComponent("bob", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let alice = makeService(baseDirectory: aliceRoot)
+        let bob = makeService(baseDirectory: bobRoot)
+        let tap = PacketTap()
+        let delegate = MessageCaptureDelegate()
+        bob.eventDelegate = delegate
+
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bob.noiseStaticPublicKeyData()
+        )
+        bob._test_seedConnectedPeer(
+            alice.myPeerID,
+            nickname: "Alice",
+            capabilities: .privateMedia,
+            noisePublicKey: alice.noiseStaticPublicKeyData()
+        )
+        try await establishSession(alice: alice, bob: bob)
+        alice._test_onOutboundPacket = tap.record
+
+        let burstID = Data([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0])
+        let burstHex = burstID.hexEncodedString()
+        let bobStore = BLEIncomingFileStore(baseDirectory: bobRoot)
+        let liveContext = await MainActor.run { E2ELiveVoiceContext(myPeerID: bob.myPeerID) }
+        let liveCoordinator = await MainActor.run {
+            let coordinator = ChatLiveVoiceCoordinator(
+                context: liveContext,
+                fileStore: bobStore,
+                sweepsOnInit: false
+            )
+            coordinator.liveVoiceEnabled = { true }
+            return coordinator
+        }
+
+        // 1. Live voice burst arrives on Bob first, creating 1 live bubble and promoting its .aac fallback.
+        let start = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+        let frames = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x33, count: 60)])))
+        let end = try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64)))
+        await MainActor.run {
+            liveCoordinator.handleVoiceFramePayload(from: alice.myPeerID, payload: start.encode(), timestamp: Date())
+            liveCoordinator.handleVoiceFramePayload(from: alice.myPeerID, payload: frames.encode(), timestamp: Date())
+            liveCoordinator.handleVoiceFramePayload(from: alice.myPeerID, payload: end.encode(), timestamp: Date())
+        }
+        let fallbackPath = try bobStore
+            .incomingDirectory(subdirectory: "voicenotes/incoming")
+            .appendingPathComponent("voice_\(burstHex)_\(alice.myPeerID.id)_dm.aac")
+        #expect(FileManager.default.fileExists(atPath: fallbackPath.path))
+        let countBeforeFinalize = await MainActor.run { liveContext.messages.count }
+        #expect(countBeforeFinalize == 1)
+
+        // 2. Alice sends the finalized voice_<burstID>.m4a over encrypted 0x20 BLE media.
+        let marker = Data("LIVE_VOICE_E2E_FINALIZED_MARKER".utf8)
+        let m4aBytes = try makeValidM4APayload(embedding: marker, extraPaddingBytes: 4 * 1024)
+        let fileName = "voice_\(burstHex).m4a"
+        let file = BitchatFilePacket(
+            fileName: fileName,
+            fileSize: UInt64(m4aBytes.count),
+            mimeType: "audio/mp4",
+            content: m4aBytes
+        )
+        alice.sendFilePrivate(file, to: bob.myPeerID, transferId: "live-e2e-\(UUID().uuidString)", allowLegacyFallback: false)
+        #expect(await TestHelpers.waitUntil({ tap.hasCompleteFragmentTrain }, timeout: 10))
+
+        let fragments = tap.snapshot()
+            .filter { $0.type == MessageType.fragment.rawValue }
+            .sorted { fragmentIndex($0) < fragmentIndex($1) }
+        for fragment in fragments {
+            bob._test_handlePacket(fragment, fromPeerID: alice.myPeerID)
+        }
+        await bob._test_drainFragmentPipeline()
+        #expect(await TestHelpers.waitUntil({ delegate.snapshot().count == 1 }, timeout: TestConstants.longTimeout))
+
+        let finalizedMessage = try #require(delegate.snapshot().first)
+        // BLEIncomingFileStore persisted the finalized file with a UUID prefix.
+        #expect(finalizedMessage.content.hasPrefix("[voice] "))
+        #expect(finalizedMessage.content.hasSuffix("_\(fileName)"))
+
+        // 3. Bob's live-voice coordinator absorbs the UUID-prefixed finalized note into the single bubble.
+        let (absorbed, finalMessages) = await MainActor.run {
+            let ok = liveCoordinator.absorbFinalizedVoiceNote(finalizedMessage)
+            return (ok, liveContext.messages)
+        }
+        #expect(absorbed)
+        #expect(finalMessages.count == 1)
+        #expect(finalMessages.first?.id == finalizedMessage.id)
+        #expect(finalMessages.first?.content == finalizedMessage.content)
+        #expect(!FileManager.default.fileExists(atPath: fallbackPath.path))
+        let storedFiles = recursivelyStoredFiles(under: bobRoot)
+        #expect(storedFiles.count == 1)
+        if let storedURL = storedFiles.first {
+            #expect(try Data(contentsOf: storedURL) == m4aBytes)
+        }
     }
 
     /// Generates a real AAC `.m4a` container and appends a spec-compliant ISO BMFF
@@ -1760,4 +1985,46 @@ private final class TransferCancellationRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         return rejectionReasons[transferID]
     }
+}
+
+@MainActor
+private final class E2ELiveVoiceContext: ChatLiveVoiceContext {
+    var nickname = "Bob"
+    var myPeerID: PeerID
+    var selectedPrivateChatPeer: PeerID?
+    var isViewingPublicMeshTimeline = false
+    var isAppActive = true
+    var sendReadReceiptsEnabled = true
+    var messages: [BitchatMessage] = []
+
+    init(myPeerID: PeerID) {
+        self.myPeerID = myPeerID
+    }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
+    func resolveNickname(for peerID: PeerID) -> String { "Alice" }
+    func handlePrivateMessage(_ message: BitchatMessage) { messages.append(message) }
+    func appendPublicMeshMessage(_ message: BitchatMessage) {}
+    func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
+        if let index = messages.firstIndex(where: { $0.id == message.id }) {
+            messages[index] = message
+        } else {
+            messages.append(message)
+        }
+    }
+    func upsertPublicMeshMessage(_ message: BitchatMessage) {}
+    @discardableResult
+    func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return nil }
+        return messages.remove(at: index)
+    }
+    func hasSentReadReceipt(_ messageID: String) -> Bool { false }
+    @discardableResult
+    func markReadReceiptSent(_ messageID: String) -> Bool { true }
+    @discardableResult
+    func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool { true }
+    func removeMessage(withID messageID: String, cleanupFile: Bool) {
+        messages.removeAll { $0.id == messageID }
+    }
+    func setActivePublicVoiceTalker(_ nickname: String?) {}
 }
