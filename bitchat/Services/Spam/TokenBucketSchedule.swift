@@ -31,6 +31,7 @@ struct TokenBucketSchedule {
 
     private let buckets: [TokenBucketConfig]
     private var entries: [Entry] = []
+    private var entryHead = 0
     private var checkpoint: TimeInterval?
     private var checkpointTokens: [Double]
     /// Tokens left after the newest entry, as a replay would compute them, so
@@ -50,7 +51,7 @@ struct TokenBucketSchedule {
         precondition(costs.count == buckets.count)
         let time = checkpoint.map { max($0, time) } ?? time
         var insertAt = entries.count
-        while insertAt > 0 && entries[insertAt - 1].time > time { insertAt -= 1 }
+        while insertAt > entryHead && entries[insertAt - 1].time > time { insertAt -= 1 }
         let candidate = Entry(time: time, costs: costs)
 
         if insertAt == entries.count {
@@ -68,7 +69,7 @@ struct TokenBucketSchedule {
 
         var tokens = checkpointTokens
         var last = checkpoint
-        for i in 0...entries.count {
+        for i in entryHead...entries.count {
             let entry: Entry
             if i < insertAt {
                 entry = entries[i]
@@ -94,15 +95,19 @@ struct TokenBucketSchedule {
 
     /// Folds entries before `cutoff` into the checkpoint.
     mutating func prune(before cutoff: TimeInterval) {
-        var folded = 0
-        while folded < entries.count && entries[folded].time < cutoff {
-            let entry = entries[folded]
+        var index = entryHead
+        while index < entries.count && entries[index].time < cutoff {
+            let entry = entries[index]
             refill(&checkpointTokens, from: checkpoint, to: entry.time)
             for b in buckets.indices { checkpointTokens[b] -= entry.costs[b] }
             checkpoint = entry.time
-            folded += 1
+            index += 1
         }
-        if folded > 0 { entries.removeFirst(folded) }
+        entryHead = index
+        if entryHead > 0, entryHead &* 2 >= entries.count {
+            entries.removeFirst(entryHead)
+            entryHead = 0
+        }
     }
 
     private func refill(_ tokens: inout [Double], from: TimeInterval?, to: TimeInterval) {
