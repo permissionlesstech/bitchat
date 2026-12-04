@@ -28926,7 +28926,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "WALLET & SYNC"
+            "value": "WALLET & SYNCHRONISIERUNG"
           }
         },
         "el": {
@@ -57591,7 +57591,7 @@
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "+%1$lld %2$@ (%3$@, offline)"
+            "value": "+%1$lld %2$@ (%3$@, offline-tilassa)"
           }
         },
         "fil": {
@@ -62019,7 +62019,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sync"
+            "value": "Synchronisieren"
           }
         },
         "el": {
@@ -62193,7 +62193,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sync"
+            "value": "Synchroniseren"
           }
         },
         "pa": {
@@ -169971,7 +169971,7 @@
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "بائیں جانب سے کوئی چیٹ منتخب کریں یا نئی انکرپٹڈ گفتگو شروع کریں۔"
+            "value": "فہرست سے کوئی چیٹ منتخب کریں یا نئی انکرپٹڈ گفتگو شروع کریں۔"
           }
         },
         "uz": {
@@ -175631,7 +175631,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verifizierung entfernen"
+            "value": "Verifizierung entfernen"
           }
         },
         "el": {
@@ -175649,7 +175649,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "eliminar verificación"
+            "value": "Eliminar verificación"
           }
         },
         "es-419": {
@@ -175673,13 +175673,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "alisin ang beripikasyon"
+            "value": "Alisin ang beripikasyon"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "retirer la vérification"
+            "value": "Retirer la vérification"
           }
         },
         "gu": {
@@ -175721,13 +175721,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "hapus verifikasi"
+            "value": "Hapus verifikasi"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "rimuovi verifica"
+            "value": "Rimuovi verifica"
           }
         },
         "ja": {
@@ -175781,7 +175781,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "hapus verifikasi"
+            "value": "Hapus verifikasi"
           }
         },
         "my": {
@@ -175805,7 +175805,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "verificatie verwijderen"
+            "value": "Verificatie verwijderen"
           }
         },
         "pa": {
@@ -175817,7 +175817,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "usuń weryfikację"
+            "value": "Usuń weryfikację"
           }
         },
         "ps": {
@@ -175829,13 +175829,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "remover verificação"
+            "value": "Remover verificação"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "remover verificação"
+            "value": "Remover verificação"
           }
         },
         "ro": {
@@ -175847,7 +175847,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "удалить проверку"
+            "value": "Удалить проверку"
           }
         },
         "si": {
@@ -175865,7 +175865,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "ta bort verifiering"
+            "value": "Ta bort verifiering"
           }
         },
         "sw": {
@@ -175895,13 +175895,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "doğrulamayı kaldır"
+            "value": "Doğrulamayı kaldır"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "зняти перевірку"
+            "value": "Зняти перевірку"
           }
         },
         "ur": {
@@ -175919,7 +175919,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "xóa xác thực"
+            "value": "Xóa xác thực"
           }
         },
         "zh-HK": {
@@ -301403,7 +301403,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "speichern"
+            "value": "Speichern"
           }
         },
         "el": {
@@ -301421,7 +301421,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "guardar"
+            "value": "Guardar"
           }
         },
         "es-419": {
@@ -301445,13 +301445,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "i-save"
+            "value": "I-save"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "enregistrer"
+            "value": "Enregistrer"
           }
         },
         "gu": {
@@ -301493,13 +301493,13 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "simpan"
+            "value": "Simpan"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "salva"
+            "value": "Salva"
           }
         },
         "ja": {
@@ -301553,7 +301553,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "simpan"
+            "value": "Simpan"
           }
         },
         "my": {
@@ -301577,7 +301577,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "opslaan"
+            "value": "Opslaan"
           }
         },
         "pa": {
@@ -301589,7 +301589,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "zapisz"
+            "value": "Zapisz"
           }
         },
         "ps": {
@@ -301601,13 +301601,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "salvar"
+            "value": "Salvar"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "guardar"
+            "value": "Guardar"
           }
         },
         "ro": {
@@ -301619,7 +301619,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "сохранить"
+            "value": "Сохранить"
           }
         },
         "si": {
@@ -301637,7 +301637,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "spara"
+            "value": "Spara"
           }
         },
         "sw": {
@@ -301667,13 +301667,13 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "kaydet"
+            "value": "Kaydet"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "зберегти"
+            "value": "Зберегти"
           }
         },
         "ur": {
@@ -301691,7 +301691,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "lưu"
+            "value": "Lưu"
           }
         },
         "zh-HK": {
@@ -324351,13 +324351,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "阅后即焚（不保存）"
+            "value": "暂存（不保存）"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "限時不留存（不儲存）"
+            "value": "暫存（不儲存）"
           }
         }
       }
