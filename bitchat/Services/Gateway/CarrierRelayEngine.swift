@@ -36,7 +36,11 @@ final class CarrierRelayEngine {
     /// Loop rule 3: event IDs this device already rebroadcast onto the mesh.
     var rebroadcastEventIDs: BoundedIDSet
 
-    private(set) var queuedUplinks: [QueuedUplink] = []
+    private var queuedUplinkStorage: [QueuedUplink] = []
+    private var queuedUplinkHead = 0
+    var queuedUplinks: [QueuedUplink] {
+        Array(queuedUplinkStorage.dropFirst(queuedUplinkHead))
+    }
     private(set) var pendingDownlinks: [(event: NostrEvent, scope: String)] = []
     private var uplinkDepositTimes: [PeerID: [Date]] = [:]
     private var downlinkSendTimes: [Date] = []
@@ -61,7 +65,8 @@ final class CarrierRelayEngine {
     // MARK: - Lifecycle
 
     func clearQueuesOnDisable() {
-        queuedUplinks.removeAll()
+        queuedUplinkStorage.removeAll()
+        queuedUplinkHead = 0
         pendingDownlinks.removeAll()
         downlinkDrainTask?.cancel()
         downlinkDrainTask = nil
@@ -70,7 +75,8 @@ final class CarrierRelayEngine {
     }
 
     func resetForPanic() {
-        queuedUplinks.removeAll(keepingCapacity: false)
+        queuedUplinkStorage.removeAll(keepingCapacity: false)
+        queuedUplinkHead = 0
         pendingDownlinks.removeAll(keepingCapacity: false)
         downlinkDrainTask?.cancel()
         downlinkDrainTask = nil
@@ -107,21 +113,27 @@ final class CarrierRelayEngine {
 
     @discardableResult
     func enqueueUplink(depositor: PeerID, scope: String, event: NostrEvent) -> Bool {
-        let fromDepositor = queuedUplinks.filter { $0.depositor == depositor }.count
+        let fromDepositor = queuedUplinkStorage.dropFirst(queuedUplinkHead).filter { $0.depositor == depositor }.count
         guard fromDepositor < config.maxQueuedUplinksPerDepositor else {
             return false
         }
-        if queuedUplinks.count >= config.maxQueuedUplinks {
-            queuedUplinks.removeFirst(queuedUplinks.count - config.maxQueuedUplinks + 1)
+        let live = queuedUplinkStorage.count &- queuedUplinkHead
+        if live >= config.maxQueuedUplinks {
+            queuedUplinkHead += live &- config.maxQueuedUplinks &+ 1
         }
-        queuedUplinks.append(QueuedUplink(depositor: depositor, scope: scope, event: event))
+        queuedUplinkStorage.append(QueuedUplink(depositor: depositor, scope: scope, event: event))
+        if queuedUplinkHead > 0, queuedUplinkHead &* 2 >= queuedUplinkStorage.count {
+            queuedUplinkStorage.removeFirst(queuedUplinkHead)
+            queuedUplinkHead = 0
+        }
         return true
     }
 
     func flushQueuedUplinks(publish: (NostrEvent, String) -> Void) {
-        guard !queuedUplinks.isEmpty else { return }
-        let queued = queuedUplinks
-        queuedUplinks.removeAll()
+        guard queuedUplinkHead < queuedUplinkStorage.count else { return }
+        let queued = Array(queuedUplinkStorage.dropFirst(queuedUplinkHead))
+        queuedUplinkStorage.removeAll()
+        queuedUplinkHead = 0
         for item in queued where !publishedEventIDs.contains(item.event.id) {
             publish(item.event, item.scope)
         }
