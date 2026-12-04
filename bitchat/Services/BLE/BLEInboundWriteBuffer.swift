@@ -114,6 +114,16 @@ struct BLEInboundWriteBuffer {
                     liveOrderIndex.removeValue(forKey: oldest)
                 }
             }
+            if centralHead >= 32, centralHead &* 2 >= centralOrder.count {
+                let drop = centralHead
+                centralOrder.removeFirst(drop)
+                centralHead = 0
+                for key in Array(liveOrderIndex.keys) {
+                    if let index = liveOrderIndex[key] {
+                        liveOrderIndex[key] = index &- drop
+                    }
+                }
+            }
             liveOrderIndex[centralID] = centralOrder.count
             centralOrder.append(centralID)
         }
