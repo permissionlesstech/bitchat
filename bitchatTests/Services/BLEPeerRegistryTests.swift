@@ -295,4 +295,30 @@ struct BLEPeerRegistryTests {
         ))
         #expect(registry.advertisedBridgeGeohash(now: later) == "u4pruz")
     }
+
+    @Test func olderAnnounceDoesNotRollBackNickname() {
+        var registry = BLEPeerRegistry()
+        let peerID = PeerID(str: "1122334455667788")
+        let now = Date()
+        _ = registry.upsertVerifiedAnnounce(
+            peerID: peerID,
+            nickname: "new",
+            noisePublicKey: Data(repeating: 0x01, count: 32),
+            signingPublicKey: Data(repeating: 0x02, count: 32),
+            isConnected: true,
+            now: now,
+            announceTimestamp: 2_000
+        )
+        let stale = registry.upsertVerifiedAnnounce(
+            peerID: peerID,
+            nickname: "old",
+            noisePublicKey: Data(repeating: 0x01, count: 32),
+            signingPublicKey: Data(repeating: 0x02, count: 32),
+            isConnected: true,
+            now: now.addingTimeInterval(5),
+            announceTimestamp: 1_000
+        )
+        #expect(stale?.ignoredStaleAnnounce == true)
+        #expect(registry.nickname(for: peerID, connectedOnly: false) == "new")
+    }
 }
