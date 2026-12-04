@@ -130,6 +130,8 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
         geoDMGeohashes[peerID]
     }
 
+    // Mirrors `ChatViewModel.removeNostrKeyMappings`: drops only key mappings
+    // while leaving `geoDMGeohashes` intact for follow-up unblock routing.
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String) {
         for (key, value) in nostrKeyMapping where value.lowercased() == hex {
             nostrKeyMapping.removeValue(forKey: key)

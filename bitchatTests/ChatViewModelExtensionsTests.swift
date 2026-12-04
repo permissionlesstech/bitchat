@@ -1064,15 +1064,62 @@ struct ChatViewModelIntentOperationTests {
         let (viewModel, _) = makeTestableViewModel()
         let hex = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
         let otherHex = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+        let convKey = PeerID(nostr_: hex)
         viewModel.registerNostrKeyMapping(hex.uppercased(), for: PeerID(nostr: hex))
-        viewModel.registerNostrKeyMapping(hex, for: PeerID(nostr_: hex))
+        viewModel.registerNostrKeyMapping(hex, for: convKey)
+        viewModel.registerGeoDMGeohash("u4pruy", for: convKey)
         viewModel.registerNostrKeyMapping(otherHex, for: PeerID(nostr_: otherHex))
 
         viewModel.removeNostrKeyMappings(matchingPubkeyHexLowercased: hex)
 
         #expect(viewModel.nostrKeyMapping[PeerID(nostr: hex)] == nil)
-        #expect(viewModel.nostrKeyMapping[PeerID(nostr_: hex)] == nil)
+        #expect(viewModel.nostrKeyMapping[convKey] == nil)
         #expect(viewModel.nostrKeyMapping[PeerID(nostr_: otherHex)] == otherHex)
+        // Origin geohash stays intact across block so an immediate unblock still
+        // routes to the registered geohash; panic wipe clears it cleanly.
+        #expect(viewModel.geohashForGeoDM(convKey) == "u4pruy")
+
+        viewModel.clearNostrKeyMappingsForPanic()
+        #expect(viewModel.geohashForGeoDM(convKey) == nil)
+    }
+
+    @Test @MainActor
+    func blockAndUnblockGeoDM_onRealChatViewModel_routesBothNoticesToRegisteredGeohash() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let hex = String(repeating: "ef", count: 32)
+        let convKey = PeerID(nostr_: hex)
+        let originGeo = GeohashChannel(level: .city, geohash: "u4pruy")
+        let otherGeo = GeohashChannel(level: .city, geohash: "9q8yy")
+
+        viewModel.registerNostrKeyMapping(hex, for: convKey)
+        viewModel.registerGeoDMGeohash(originGeo.geohash, for: convKey)
+        viewModel.activeChannel = .mesh
+
+        let privateTarget = ConversationTarget.privateChat(peerID: convKey, channel: .mesh)
+        viewModel.blockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "rude#efef",
+            target: privateTarget
+        )
+
+        #expect(viewModel.nostrKeyMapping[convKey] == nil)
+        #expect(viewModel.geohashForGeoDM(convKey) == originGeo.geohash)
+        #expect(viewModel.publicMessages(for: .mesh).isEmpty)
+        #expect(viewModel.publicMessages(for: .location(originGeo)).count == 1)
+
+        // Even if the active channel switches to another Place before unblocking,
+        // the preserved registered GeoDM route keeps the unblock notice in originGeo.
+        viewModel.activeChannel = .location(otherGeo)
+        viewModel.currentGeohash = otherGeo.geohash
+        viewModel.unblockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "rude#efef",
+            target: privateTarget
+        )
+
+        #expect(viewModel.publicMessages(for: .mesh).isEmpty)
+        #expect(viewModel.publicMessages(for: .location(otherGeo)).isEmpty)
+        #expect(viewModel.publicMessages(for: .location(originGeo)).count == 2)
     }
 
     @Test @MainActor
