@@ -70,9 +70,13 @@ struct BLENoiseSessionQueues {
                 evicted = queue.remove(at: controlIndex)
             } else {
                 evicted = queue[head]
+                // Drop the file bytes now. The slot stays until compaction, but
+                // cancellation only searches the live suffix, so a later
+                // remove would never release this payload.
+                queue[head] = BLEPendingTypedPayload(payload: Data(), transferId: nil)
                 head += 1
             }
-            if head >= 32, head &* 2 >= queue.count {
+            if head > 0, head &* 2 >= queue.count {
                 queue.removeFirst(head)
                 head = 0
             }
