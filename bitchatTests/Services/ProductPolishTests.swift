@@ -273,6 +273,81 @@ struct ProductPolishTests {
         #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
     }
 
+    @Test @MainActor func invalidateAndClearCancelsInFlightDownloadAndPurgesCaches() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-polish-wipe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "wipe.jpg",
+                    s: plaintext.count
+                )
+
+                let existingPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let existingSealed = try EncryptedRemoteMedia.seal(plaintext: existingPlain)
+                let existingDescriptor = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(existingSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(existingSealed.keyData),
+                    h: existingSealed.cipherSha256Hex,
+                    p: existingSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "existing-wipe.jpg",
+                    s: existingPlain.count
+                )
+
+                let suite = "ProductPolishTests.Wipe.\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suite)!
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                }
+
+                let existingURL = try #require(
+                    BlossomMediaService.precacheDecryptedFile(plaintext: existingPlain, descriptor: existingDescriptor, defaults: defaults)
+                )
+                #expect(ImageDownsampler.loadDownsampledImage(from: existingURL, maxPixelSize: 64) != nil)
+                #expect(ImageDownsampler.cachedImage(for: existingURL, maxPixelSize: 64) != nil)
+
+                var serviceRef: BlossomMediaService?
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            await MainActor.run {
+                                serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
+                            }
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                serviceRef = service
+
+                await #expect(throws: CancellationError.self) {
+                    _ = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                }
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: existingDescriptor) == nil)
+                #expect(ImageDownsampler.cachedImage(for: existingURL, maxPixelSize: 64) == nil)
+            }
+        }
+    }
+
     @Test @MainActor func classicGroupVoiceNoteIsNotMistakenForLiveBurst() {
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_20261129_201500_ABCDEF.m4a") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_0102030405060708.m4a") != nil)

@@ -97,6 +97,12 @@ struct BlossomMediaDependencies: Sendable {
     )
 }
 
+/// Task-scoped cache directory override so parallel Swift Testing suites
+/// exercising `clearEncryptedRemoteMediaCache()` never wipe sibling tests.
+nonisolated enum BlossomMediaCacheTestScope {
+    @TaskLocal static var directoryOverride: URL?
+}
+
 @MainActor
 final class BlossomMediaService {
     static let shared = BlossomMediaService()
@@ -156,6 +162,7 @@ final class BlossomMediaService {
 
     private let cache = VerifiedImageCache()
     private var panicGeneration: UInt64 = 0
+    private var cacheWipeGeneration: UInt64 = 0
     private var cacheInvalidationGenerationByHash: [String: UInt64] = [:]
     private let defaults: UserDefaults
     private let dependencies: BlossomMediaDependencies
@@ -478,7 +485,7 @@ final class BlossomMediaService {
         cacheInvalidationGenerationByHash.removeAll()
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
-        Self.clearEncryptedRemoteMediaCache()
+        invalidateAndClearEncryptedRemoteMediaCache()
     }
 
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
@@ -569,6 +576,12 @@ final class BlossomMediaService {
     }
 
     nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
+        if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
+            if create {
+                try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            }
+            return override
+        }
         let base = try FileManager.default.url(
             for: .cachesDirectory,
             in: .userDomainMask,
@@ -585,11 +598,18 @@ final class BlossomMediaService {
         return dir
     }
 
-    nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return nil }
+    nonisolated private static func expectedDecryptedFileURL(
+        for descriptor: EncryptedRemoteMediaDescriptor,
+        createDirectory: Bool
+    ) -> URL? {
+        guard let dir = try? encryptedMediaCacheDirectory(create: createDirectory) else { return nil }
         let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
         guard safeHash.count == 64 else { return nil }
-        let url = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+        return dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+    }
+
+    nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
+        guard let url = expectedDecryptedFileURL(for: descriptor, createDirectory: false) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -619,8 +639,8 @@ final class BlossomMediaService {
             ephemeralPlaintextCache.store(plaintext, for: safeHash)
             return nil
         }
-        guard let dir = try? encryptedMediaCacheDirectory(create: true) else { return nil }
-        let target = dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+        guard let target = expectedDecryptedFileURL(for: descriptor, createDirectory: true) else { return nil }
+        let dir = target.deletingLastPathComponent()
         do {
             #if os(iOS)
             try plaintext.write(to: target, options: [.atomic, .completeFileProtection])
@@ -653,18 +673,60 @@ final class BlossomMediaService {
         }
         guard totalBytes > maxEncryptedMediaCacheTotalBytes else { return }
         entries.sort { $0.mtime < $1.mtime }
+        let keepCanonical = keepURL.standardizedFileURL.resolvingSymlinksInPath()
         for entry in entries where totalBytes > maxEncryptedMediaCacheTotalBytes {
-            if entry.url.standardizedFileURL == keepURL.standardizedFileURL { continue }
+            if entry.url.standardizedFileURL.resolvingSymlinksInPath() == keepCanonical { continue }
+            let purgeTargets = decodedCachePurgeTargets(for: entry.url, in: dir)
             if (try? fm.removeItem(at: entry.url)) != nil {
+                purgeDecodedCaches(targets: purgeTargets)
                 totalBytes -= entry.size
             }
+        }
+    }
+
+    nonisolated private static func decodedCachePurgeTargets(for fileURL: URL, in dir: URL? = nil) -> [URL] {
+        var candidates: [URL] = [
+            fileURL.standardizedFileURL.resolvingSymlinksInPath(),
+            fileURL.standardizedFileURL
+        ]
+        if let dir {
+            let alias = dir.appendingPathComponent(fileURL.lastPathComponent)
+            candidates.append(alias.standardizedFileURL.resolvingSymlinksInPath())
+            candidates.append(alias.standardizedFileURL)
+        }
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.path).inserted }
+    }
+
+    nonisolated private static func purgeDecodedCaches(targets: [URL]) {
+        for target in targets {
+            ImageDownsampler.purge(url: target)
+            WaveformCache.shared.purge(url: target)
         }
     }
 
     nonisolated static func clearEncryptedRemoteMediaCache() {
         ephemeralPlaintextCache.reset()
         guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        var seenPaths = Set<String>()
+        let purgeTargets = urls
+            .flatMap { decodedCachePurgeTargets(for: $0, in: dir) }
+            .filter { seenPaths.insert($0.path).inserted }
         try? FileManager.default.removeItem(at: dir)
+        purgeDecodedCaches(targets: purgeTargets)
+    }
+
+    /// Invalidates any in-flight downloads before clearing RAM and disk caches so a
+    /// racing download started before Stealth backgrounding or history clear cannot
+    /// re-populate disk or RAM caches after cleanup.
+    func invalidateAndClearEncryptedRemoteMediaCache() {
+        cacheWipeGeneration &+= 1
+        Self.clearEncryptedRemoteMediaCache()
     }
 
     /// Invalidates any in-flight download for `descriptor`'s plaintext hash
@@ -676,9 +738,15 @@ final class BlossomMediaService {
         Self.removeCachedDecryptedFile(for: descriptor)
     }
 
-    private func isDownloadValid(panicGen: UInt64, hashKey: String, hashGen: UInt64) -> Bool {
+    private func isDownloadValid(
+        panicGen: UInt64,
+        wipeGen: UInt64,
+        hashKey: String,
+        hashGen: UInt64
+    ) -> Bool {
         !Task.isCancelled
             && panicGeneration == panicGen
+            && cacheWipeGeneration == wipeGen
             && (cacheInvalidationGenerationByHash[hashKey] ?? 0) == hashGen
     }
 
@@ -686,10 +754,10 @@ final class BlossomMediaService {
     /// single encrypted remote media attachment and purges decoded image/waveform caches.
     static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
         clearEphemeralPlaintext(for: descriptor)
-        guard let url = cachedDecryptedFileURL(for: descriptor) else { return }
-        ImageDownsampler.purge(url: url)
-        WaveformCache.shared.purge(url: url)
+        guard let url = expectedDecryptedFileURL(for: descriptor, createDirectory: false) else { return }
+        let purgeTargets = decodedCachePurgeTargets(for: url, in: url.deletingLastPathComponent())
         try? FileManager.default.removeItem(at: url)
+        purgeDecodedCaches(targets: purgeTargets)
     }
 
     /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
@@ -771,6 +839,7 @@ final class BlossomMediaService {
         allowDiskCache: Bool = true
     ) async throws -> (plaintext: Data, cachedFileURL: URL?) {
         let generation = panicGeneration
+        let wipeGeneration = cacheWipeGeneration
         let hashKey = descriptor.p.lowercased()
         let hashGeneration = cacheInvalidationGenerationByHash[hashKey] ?? 0
         let effectiveAllowDiskCache = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
@@ -799,7 +868,7 @@ final class BlossomMediaService {
         guard await dependencies.awaitTorReady() else {
             throw BlossomMediaError.torNotReady
         }
-        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+        guard isDownloadValid(panicGen: generation, wipeGen: wipeGeneration, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
         guard dependencies.isNetworkActivationAllowed() else {
@@ -814,7 +883,7 @@ final class BlossomMediaService {
         request.timeoutInterval = 45
 
         let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
-        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+        guard isDownloadValid(panicGen: generation, wipeGen: wipeGeneration, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
         guard (200...299).contains(statusCode) else {
@@ -824,7 +893,7 @@ final class BlossomMediaService {
         let plaintext = try await Task.detached(priority: .userInitiated) {
             try EncryptedRemoteMedia.open(ciphertext: ciphertext, descriptor: descriptor)
         }.value
-        guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+        guard isDownloadValid(panicGen: generation, wipeGen: wipeGeneration, hashKey: hashKey, hashGen: hashGeneration) else {
             throw CancellationError()
         }
 
@@ -836,7 +905,7 @@ final class BlossomMediaService {
                 }
                 return ImageContainerValidator.validateDimensions(of: source) == nil
             }.value
-            guard isDownloadValid(panicGen: generation, hashKey: hashKey, hashGen: hashGeneration) else {
+            guard isDownloadValid(panicGen: generation, wipeGen: wipeGeneration, hashKey: hashKey, hashGen: hashGeneration) else {
                 throw CancellationError()
             }
             guard validImage else {

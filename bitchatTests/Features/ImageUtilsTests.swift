@@ -243,6 +243,29 @@ struct ImageUtilsTests {
     }
 
     @Test
+    func imageDownsampler_purgeCanonicalizesSymlinksAndBlocksInFlightStore() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-race-\(UUID().uuidString)")
+        let aliasDir = makeTemporaryDirectoryURL("image-purge-alias-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: aliasDir)
+        }
+        try FileManager.default.createDirectory(at: aliasDir, withIntermediateDirectories: true)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+        let symlinkURL = aliasDir.appendingPathComponent(fileURL.lastPathComponent)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: fileURL)
+
+        let decoded = cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+            cache.purge(url: symlinkURL)
+        }
+        #expect(decoded != nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: symlinkURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
     func imageDownsampler_evictionCleansUpTrackedKeysWithoutOrphans() throws {
         let dir = makeTemporaryDirectoryURL("image-evict-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

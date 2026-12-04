@@ -121,6 +121,77 @@ struct WaveformTests {
         #expect((bins.max() ?? 0) > 0.5)
     }
 
+    @Test("WaveformCache.purge handles canonical/symlink URLs and invalidates in-flight computations")
+    func purgeCanonicalizesURLAndDiscardsInFlightCompletion() async throws {
+        let m4aURL = try makeValidM4A(durationSeconds: 0.4)
+        let aliasDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("waveform-alias-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: aliasDir, withIntermediateDirectories: true)
+        let symlinkURL = aliasDir.appendingPathComponent(m4aURL.lastPathComponent)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: m4aURL)
+        defer {
+            try? FileManager.default.removeItem(at: aliasDir)
+            try? FileManager.default.removeItem(at: m4aURL)
+        }
+
+        let cache = WaveformCache()
+        let loaded = await withCheckedContinuation { continuation in
+            cache.waveformAndDuration(for: m4aURL, bins: 16) { samples, duration in
+                continuation.resume(returning: !samples.isEmpty && duration > 0)
+            }
+        }
+        #expect(loaded)
+        #expect(cache.cachedWaveform(for: m4aURL) != nil)
+        #expect(cache.cachedWaveform(for: symlinkURL) != nil)
+
+        cache.purge(url: symlinkURL)
+        #expect(cache.cachedWaveform(for: m4aURL) == nil)
+        #expect(cache.cachedDuration(for: m4aURL) == nil)
+
+        // Deterministically park the background compute handler, purge mid-flight,
+        // release compute to return non-empty samples, and verify the post-compute
+        // barrier executes without writing stale samples into the cache.
+        let (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
+        let (settledStream, settledCont) = AsyncStream.makeStream(of: Void.self)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let controlledCache = WaveformCache(
+            computeHandler: { _, _ in
+                startedCont.yield()
+                releaseGate.wait()
+                return ([0.25, 0.75, 0.5], 0.5)
+            },
+            onPostComputeBarrier: {
+                settledCont.finish()
+            }
+        )
+
+        var completionTask: Task<[Float], Never>?
+        let started = await withCheckedContinuation { continuation in
+            Task {
+                var iter = startedStream.makeAsyncIterator()
+                _ = await iter.next()
+                continuation.resume(returning: true)
+            }
+            completionTask = Task {
+                await withCheckedContinuation { inner in
+                    controlledCache.waveformAndDuration(for: m4aURL, bins: 3) { samples, _ in
+                        inner.resume(returning: samples)
+                    }
+                }
+            }
+        }
+        #expect(started)
+
+        controlledCache.purge(url: m4aURL)
+        let completionSamples = await completionTask?.value ?? [1.0]
+        #expect(completionSamples.isEmpty)
+
+        releaseGate.signal()
+        for await _ in settledStream {}
+        #expect(controlledCache.cachedWaveform(for: m4aURL) == nil)
+        #expect(controlledCache.cachedDuration(for: m4aURL) == nil)
+    }
+
     // MARK: - Fixtures
 
     /// Minimal Apple CAF header (big-endian) with a Linear PCM `desc` chunk and a `data` chunk
