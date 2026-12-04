@@ -70,7 +70,8 @@ struct BlossomMediaDependencies: Sendable {
     static let live = BlossomMediaDependencies(
         awaitTorReady: {
             guard NetworkActivationService.persistedTorPreference() else { return true }
-            return await TorManager.shared.awaitReady()
+            guard await TorManager.shared.awaitReady() else { return false }
+            return await MainActor.run { NetworkActivationService.shared.activationAllowed }
         },
         isNetworkActivationAllowed: {
             NetworkActivationService.shared.activationAllowed

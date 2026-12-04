@@ -299,6 +299,61 @@ struct CashuMintClientTests {
             _ = try await client500Detail.fetchKeysets(mintURL: "https://mint.example.com")
         }
     }
+
+    @Test("Revalidates network activation after Tor readiness so a temporary Tor lease cannot release a pre-wipe request")
+    func revalidatesActivationAfterTorReadiness() async {
+        let called = CallCounter()
+        let allowed = AtomicBoolBox(true)
+        let client = CashuMintClient(
+            dependencies: CashuMintClient.Dependencies(
+                isNetworkActivationAllowed: { allowed.value },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    // Simulate panic wipe closing normal activation while a temporary
+                    // Tor lease brings Tor to ready.
+                    allowed.set(false)
+                    return true
+                },
+                performRequest: { req in
+                    called.increment()
+                    return (Data(), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+            )
+        )
+
+        let yHex = "02" + String(repeating: "a", count: 64)
+        await #expect(throws: CashuMintError.networkDisabled) {
+            _ = try await client.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
+        }
+        #expect(called.value == 0)
+    }
+
+    @Test("resetForPanic aborts an in-flight mint request even if network activation remains allowed")
+    func resetForPanicAbortsInFlightMintRequest() async {
+        let called = CallCounter()
+        let clientBox = ClientBox()
+        let client = CashuMintClient(
+            dependencies: CashuMintClient.Dependencies(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    clientBox.client?.resetForPanic()
+                    return true
+                },
+                performRequest: { req in
+                    called.increment()
+                    return (Data(), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+            )
+        )
+        clientBox.client = client
+
+        let yHex = "02" + String(repeating: "b", count: 64)
+        await #expect(throws: CashuMintError.networkDisabled) {
+            _ = try await client.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
+        }
+        #expect(called.value == 0)
+    }
 }
 
 private final class CallCounter: @unchecked Sendable {
@@ -306,4 +361,21 @@ private final class CallCounter: @unchecked Sendable {
     private var storage = 0
     var value: Int { lock.withLock { storage } }
     func increment() { lock.withLock { storage += 1 } }
+}
+
+private final class AtomicBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Bool
+    init(_ initial: Bool) { storage = initial }
+    var value: Bool { lock.withLock { storage } }
+    func set(_ newValue: Bool) { lock.withLock { storage = newValue } }
+}
+
+private final class ClientBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: CashuMintClient?
+    var client: CashuMintClient? {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
 }

@@ -59,6 +59,7 @@ final class PushWakeupService: ObservableObject {
         var isTorEnabled: @Sendable () -> Bool
         var awaitTorReady: @Sendable () async -> Bool
         var awaitTorReadyForPanic: @Sendable () async -> Bool
+        var withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)?
         var isStealthMode: @Sendable () -> Bool
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
         var performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))?
@@ -75,6 +76,7 @@ final class PushWakeupService: ObservableObject {
             isTorEnabled: @escaping @Sendable () -> Bool,
             awaitTorReady: @escaping @Sendable () async -> Bool,
             awaitTorReadyForPanic: (@Sendable () async -> Bool)? = nil,
+            withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)? = nil,
             isStealthMode: @escaping @Sendable () -> Bool,
             performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
             performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil,
@@ -104,6 +106,7 @@ final class PushWakeupService: ObservableObject {
             self.isTorEnabled = isTorEnabled
             self.awaitTorReady = awaitTorReady
             self.awaitTorReadyForPanic = awaitTorReadyForPanic ?? awaitTorReady
+            self.withPanicTorSession = withPanicTorSession
             self.isStealthMode = isStealthMode
             self.performRequest = performRequest
             self.performPanicRevocationRequest = performPanicRevocationRequest
@@ -114,6 +117,30 @@ final class PushWakeupService: ObservableObject {
             self.blockedNostrPubkeys = blockedNostrPubkeys
             self.syncExtensionBridge = syncExtensionBridge
             self.now = now
+        }
+
+        /// Cold bootstrap wait budget for post-panic revocation while a
+        /// temporary Tor lease is held. Matches `TorManager.defaultBootstrapTimeout`
+        /// so a fresh post-wipe Arti bootstrap can finish before the lease releases.
+        static let panicTorBootstrapTimeout: TimeInterval = TorManager.defaultBootstrapTimeout
+
+        static func awaitPanicTorReady(
+            timeout: TimeInterval = panicTorBootstrapTimeout,
+            isTorBootstrapActive: @Sendable () async -> Bool,
+            awaitReady: @Sendable (TimeInterval) async -> Bool
+        ) async -> Bool {
+            guard await isTorBootstrapActive() else { return false }
+            return await awaitReady(timeout)
+        }
+
+        static func runWithPanicTorSession(
+            beginHold: @Sendable () async -> UUID?,
+            endHold: @Sendable (UUID) async -> Void,
+            work: @Sendable () async -> Void
+        ) async {
+            guard let holdID = await beginHold() else { return }
+            await work()
+            await endHold(holdID)
         }
 
         static let live = Dependencies(
@@ -127,15 +154,35 @@ final class PushWakeupService: ObservableObject {
                 await TorManager.shared.awaitReady()
             },
             awaitTorReadyForPanic: {
-                // Bounded check: if Tor is already ready, proceed immediately; if a
-                // fresh post-panic Tor bootstrap is actively starting, allow up to 15s
-                // so the pre-signed revocation transmits over a clean Tor circuit; if
-                // Tor is stopped/not starting, return false immediately without pinning RAM.
-                let isReadyOrStarting = await MainActor.run {
-                    TorManager.shared.isReadyOrStarting
-                }
-                guard isReadyOrStarting else { return false }
-                return await TorManager.shared.awaitReady(timeout: 15.0)
+                // Wait out a real cold Tor bootstrap (~75s) whenever Tor is ready,
+                // starting, deferred behind shutdown, or auto-start is allowed under
+                // the temporary panic lease. Short-circuit immediately when Tor is
+                // stopped and auto-start is disallowed.
+                await Self.awaitPanicTorReady(
+                    isTorBootstrapActive: {
+                        await MainActor.run {
+                            TorManager.shared.isReadyOrStarting || TorManager.shared.isAutoStartAllowed()
+                        }
+                    },
+                    awaitReady: { timeout in
+                        await TorManager.shared.awaitReady(timeout: timeout)
+                    }
+                )
+            },
+            withPanicTorSession: { work in
+                await Self.runWithPanicTorSession(
+                    beginHold: {
+                        await MainActor.run {
+                            NetworkActivationService.shared.beginTemporaryTorForPanicRevocation()
+                        }
+                    },
+                    endHold: { holdID in
+                        await MainActor.run {
+                            NetworkActivationService.shared.endTemporaryTorForPanicRevocation(holdID)
+                        }
+                    },
+                    work: work
+                )
             },
             isStealthMode: {
                 PrivacyModeSettings.mode == .stealth
@@ -477,11 +524,18 @@ final class PushWakeupService: ObservableObject {
         guard let plan, plan.torEnabled else { return }
         let deps = dependencies
         Task.detached(priority: .utility) {
-            guard await deps.awaitTorReadyForPanic() else { return }
-            if let performPanic = deps.performPanicRevocationRequest {
-                _ = try? await performPanic(plan.request, true)
+            let runRevocation: @Sendable () async -> Void = {
+                guard await deps.awaitTorReadyForPanic() else { return }
+                if let performPanic = deps.performPanicRevocationRequest {
+                    _ = try? await performPanic(plan.request, true)
+                } else {
+                    _ = try? await deps.performRequest(plan.request)
+                }
+            }
+            if let withPanicTorSession = deps.withPanicTorSession {
+                await withPanicTorSession(runRevocation)
             } else {
-                _ = try? await deps.performRequest(plan.request)
+                await runRevocation()
             }
         }
     }
@@ -647,6 +701,13 @@ final class PushWakeupService: ObservableObject {
                 state = .failed("Waiting for Tor to connect.")
                 return
             }
+            let stillAllowed = await dependencies.isNetworkActivationAllowed()
+            guard isRegistrationStillValid(generation: gen) else { return }
+            guard stillAllowed else {
+                SecureLogger.warning("PushWakeup: network activation is disabled", category: .push)
+                state = .failed("Network activation is disabled.")
+                return
+            }
         }
         guard isRegistrationStillValid(generation: gen) else { return }
         guard let identity = dependencies.currentNostrIdentity() else {
@@ -747,6 +808,7 @@ final class PushWakeupService: ObservableObject {
         gatewayURL explicitGatewayURL: String? = nil,
         identity explicitIdentity: NostrIdentity? = nil
     ) async {
+        let gen = wipeGeneration
         guard let tokenHex = loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
             return
@@ -758,11 +820,17 @@ final class PushWakeupService: ObservableObject {
         let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
-              await dependencies.isNetworkActivationAllowed() else {
+              await dependencies.isNetworkActivationAllowed(),
+              wipeGeneration == gen else {
             return
         }
         if torEnabled {
             guard await dependencies.awaitTorReady() else { return }
+            guard wipeGeneration == gen,
+                  await dependencies.isNetworkActivationAllowed(),
+                  wipeGeneration == gen else {
+                return
+            }
         }
         let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
         guard let endpointURL = URL(string: endpointString) else { return }
@@ -808,11 +876,14 @@ final class PushWakeupService: ObservableObject {
         }
         let isTorEnabled = dependencies.isTorEnabled
         let awaitTorReady = dependencies.awaitTorReady
+        let isNetworkActivationAllowed = dependencies.isNetworkActivationAllowed
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
             group.addTask {
                 if isTorEnabled() {
                     let ready = await awaitTorReady()
                     guard ready, !Task.isCancelled else { return nil }
+                    let stillAllowed = await isNetworkActivationAllowed()
+                    guard stillAllowed, !Task.isCancelled else { return nil }
                 }
                 let stillValid = await MainActor.run { self.wipeGeneration == gen }
                 guard stillValid, !Task.isCancelled else { return nil }
