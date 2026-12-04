@@ -655,18 +655,49 @@ struct NostrTransportTests {
 
     @Test("Ack pacer drops the oldest DELIVERED ack at the cap and keeps READ receipts")
     func ackPacerEvictsDeliveredAcksBeforeReadReceipts() {
+        let order = ackSendOrder { enqueue in
+            enqueue(0, true)
+            for index in 1...200 { enqueue(index, false) }
+            for index in 201...299 { enqueue(index, true) }
+        }
+
+        // 256 acks wait behind the one in flight. The 43 extra DELIVERED acks
+        // evict the oldest DELIVERED ones (201...243), never a READ.
+        #expect(order == [0] + Array(1...200) + Array(244...299))
+    }
+
+    @Test("Ack pacer drops a new DELIVERED ack when only READ receipts wait at the cap")
+    func ackPacerDropsNewDeliveredAckWhenOnlyReadsWait() {
+        let order = ackSendOrder { enqueue in
+            enqueue(0, false)
+            for index in 1...256 { enqueue(index, false) }
+            enqueue(999, true)
+        }
+
+        #expect(order == Array(0...256))
+    }
+
+    @Test("Ack pacer holds at most 2048 waiting READ receipts")
+    func ackPacerCapsWaitingReadReceipts() {
+        let order = ackSendOrder { enqueue in
+            for index in 0...2100 { enqueue(index, false) }
+        }
+
+        // Ack 0 is in flight, so 1...2048 wait behind it.
+        #expect(order == Array(0...2048))
+    }
+
+    /// Enqueues `(index, evictable)` acks while the first one is in flight,
+    /// then steps the pacer until it is idle and returns the send order.
+    private func ackSendOrder(_ fill: ((Int, Bool) -> Void) -> Void) -> [Int] {
         let probe = NostrTransportProbe()
         let recorder = AckOrderRecorder()
         let pacer = NostrTransport.AckPacer { delay, action in
             probe.enqueueScheduledAction(delay: delay, action: action)
         }
 
-        pacer.enqueue(evictable: true) { recorder.record(0) }
-        for index in 1...200 {
-            pacer.enqueue(evictable: false) { recorder.record(index) }
-        }
-        for index in 201...299 {
-            pacer.enqueue(evictable: true) { recorder.record(index) }
+        fill { index, evictable in
+            pacer.enqueue(evictable: evictable) { recorder.record(index) }
         }
         // currentGeneration() syncs on the pacer queue, so each call waits
         // for the enqueue or scheduled step before it.
@@ -674,10 +705,7 @@ struct NostrTransportTests {
         while probe.runNextScheduledAction() {
             _ = pacer.currentGeneration()
         }
-
-        // 256 acks wait behind the one in flight. The 43 extra DELIVERED acks
-        // evict the oldest DELIVERED ones (201...243), never a READ.
-        #expect(recorder.order == [0] + Array(1...200) + Array(244...299))
+        return recorder.order
     }
 
     // These thread-safety tests must hammer from the dispatch pool

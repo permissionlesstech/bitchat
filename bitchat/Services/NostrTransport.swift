@@ -202,7 +202,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         case readGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
 
         /// A READ is recorded as sent when it is queued, so the next read scan
-        /// never retries it. Only DELIVERED acks may be dropped at the cap.
+        /// never retries it. DELIVERED acks are dropped first.
         var isEvictable: Bool {
             switch self {
             case .readDirect, .readGeohash: return false
@@ -229,6 +229,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         private static let maxPendingAcks = 256
+        /// Above `TransportConfig.privateChatCap`, so one full chat of READs fits.
+        private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var pending: [PendingAck] = []
         private var pendingHead: Int = 0
@@ -243,14 +245,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        /// At the cap, the oldest evictable ack is dropped. With none queued,
-        /// the queue grows past the cap: a READ comes once per stored message.
+        /// At the cap, the oldest evictable ack is dropped. With none queued, a
+        /// new evictable ack is dropped, and READs wait up to a higher limit.
         func enqueue(evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
             queue.async {
-                if self.pending.count - self.pendingHead >= Self.maxPendingAcks,
-                   let index = self.pending[self.pendingHead...].firstIndex(where: \.evictable) {
-                    self.pending.remove(at: index)
-                    SecureLogger.warning("NostrTransport: ack queue full; dropped the oldest DELIVERED ack", category: .nostr)
+                let waiting = self.pending.count - self.pendingHead
+                if waiting >= Self.maxPendingAcks {
+                    if let index = self.pending[self.pendingHead...].firstIndex(where: \.evictable) {
+                        self.pending.remove(at: index)
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped the oldest DELIVERED ack", category: .nostr)
+                    } else if evictable || waiting >= Self.maxPendingReadAcks {
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped a new ack", category: .nostr)
+                        return
+                    }
                 }
                 self.pending.append(PendingAck(send: send, evictable: evictable))
                 self.processNext()
