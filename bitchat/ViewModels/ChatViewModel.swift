@@ -424,6 +424,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor var privateChatClearInFlight = false
     @MainActor var privateChatClearGeneration: UInt64 = 0
     var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []
+    var pendingLegacyConsentHead = 0
 
     func performDeliveryUpdate(_ update: @escaping @MainActor (ChatDeliveryCoordinator) -> Void) {
         update(deliveryCoordinator)

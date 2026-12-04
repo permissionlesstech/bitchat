@@ -580,10 +580,12 @@ extension ChatViewModel {
         // binding's dismissal. Resolve only the exact request that was shown;
         // a duplicate callback for it must not consume the next queued send.
         guard legacyPrivateMediaConsentRequest?.id == requestID,
-              pendingLegacyPrivateMediaConsents.first?.request.id == requestID else {
+              pendingLegacyConsentHead < pendingLegacyPrivateMediaConsents.count,
+              pendingLegacyPrivateMediaConsents[pendingLegacyConsentHead].request.id == requestID else {
             return
         }
-        let resolved = pendingLegacyPrivateMediaConsents.removeFirst()
+        let resolved = pendingLegacyPrivateMediaConsents[pendingLegacyConsentHead]
+        pendingLegacyConsentHead += 1
         // Drive the boolean presentation state through false before showing
         // the next queued per-send warning. Otherwise SwiftUI sees true→true,
         // closes the first dialog, and never presents the second.
@@ -603,9 +605,10 @@ extension ChatViewModel {
         )
         guard !invalidatedIDs.isEmpty else { return }
 
-        pendingLegacyPrivateMediaConsents.removeAll {
-            invalidatedIDs.contains($0.request.id)
+        pendingLegacyPrivateMediaConsents = pendingLegacyPrivateMediaConsents.dropFirst(pendingLegacyConsentHead).filter {
+            !invalidatedIDs.contains($0.request.id)
         }
+        pendingLegacyConsentHead = 0
         if let currentID = legacyPrivateMediaConsentRequest?.id,
            invalidatedIDs.contains(currentID) {
             legacyPrivateMediaConsentRequest = nil
@@ -614,8 +617,9 @@ extension ChatViewModel {
     }
 
     func cancelAllLegacyPrivateMediaConsents() {
-        let pending = pendingLegacyPrivateMediaConsents
+        let pending = Array(pendingLegacyPrivateMediaConsents.dropFirst(pendingLegacyConsentHead))
         pendingLegacyPrivateMediaConsents.removeAll()
+        pendingLegacyConsentHead = 0
         legacyPrivateMediaConsentRequest = nil
         for item in pending {
             item.completion(false)
@@ -624,16 +628,18 @@ extension ChatViewModel {
 
     private func presentNextLegacyPrivateMediaConsentDeferred() {
         guard legacyPrivateMediaConsentRequest == nil,
-              let nextRequestID = pendingLegacyPrivateMediaConsents.first?.request.id else {
+              pendingLegacyConsentHead < pendingLegacyPrivateMediaConsents.count,
+              let nextRequestID = pendingLegacyPrivateMediaConsents[pendingLegacyConsentHead].request.id else {
             return
         }
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   self.legacyPrivateMediaConsentRequest == nil,
-                  self.pendingLegacyPrivateMediaConsents.first?.request.id == nextRequestID else {
+                  self.pendingLegacyConsentHead < self.pendingLegacyPrivateMediaConsents.count,
+                  self.pendingLegacyPrivateMediaConsents[self.pendingLegacyConsentHead].request.id == nextRequestID else {
                 return
             }
-            self.legacyPrivateMediaConsentRequest = self.pendingLegacyPrivateMediaConsents[0].request
+            self.legacyPrivateMediaConsentRequest = self.pendingLegacyPrivateMediaConsents[self.pendingLegacyConsentHead].request
         }
     }
 }
