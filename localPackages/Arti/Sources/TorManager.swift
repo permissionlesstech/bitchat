@@ -179,6 +179,7 @@ public final class TorManager: ObservableObject {
         let timeoutTask: Task<Void, Never>
     }
     private var readyWaiters: [UUID: ReadyWaiter] = [:]
+    var readyWaiterCount: Int { readyWaiters.count }
 
     private convenience init() {
         self.init(runtime: .live, notificationCenter: .default)
@@ -327,13 +328,13 @@ public final class TorManager: ObservableObject {
         pending.continuation.resume(returning: false)
     }
 
-    private func resumeAllReadyWaiters() {
+    private func drainReadyWaiters(returning ready: Bool) {
         guard !readyWaiters.isEmpty else { return }
         let waiters = readyWaiters
         readyWaiters.removeAll()
         for waiter in waiters.values {
             waiter.timeoutTask.cancel()
-            waiter.continuation.resume(returning: true)
+            waiter.continuation.resume(returning: ready)
         }
     }
 
@@ -702,6 +703,10 @@ public final class TorManager: ObservableObject {
             startPendingAfterShutdown = true
             return
         }
+        if !forceRestart && !didStart && !isDormant {
+            startIfNeeded()
+            return
+        }
         restarting = true
         let expectedGeneration = bootstrapGeneration
         SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
@@ -727,6 +732,7 @@ public final class TorManager: ObservableObject {
         socksReady = false
         isStarting = false
         restarting = false
+        drainReadyWaiters(returning: false)
     }
 
     public func shutdownCompletely() {
@@ -743,6 +749,7 @@ public final class TorManager: ObservableObject {
         let wasActive = didStart || isStarting || restarting || bootstrapMonitorStarted || shutdownsInFlight > 0
         isStarting = false
         restarting = false
+        drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
         guard wasActive else {
             if wipeDataDirectoryOnShutdown {
@@ -801,11 +808,6 @@ public final class TorManager: ObservableObject {
     public func wipeStateDirectoryForPanic() -> Bool {
         startPendingAfterShutdown = false
         isDormant = false
-        for (_, waiter) in readyWaiters {
-            waiter.timeoutTask.cancel()
-            waiter.continuation.resume(returning: false)
-        }
-        readyWaiters.removeAll()
         isReady = false
         socksReady = false
         bootstrapProgress = 0
@@ -815,6 +817,7 @@ public final class TorManager: ObservableObject {
         restarting = false
         bootstrapMonitorStarted = false
         didAttemptCorruptStateRecovery = false
+        drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
 
         // Always invoke `runtime.stop()` before unlinking on-disk state so any
@@ -929,7 +932,7 @@ public final class TorManager: ObservableObject {
                     bootstrapDidStall = false
                 }
                 didAttemptCorruptStateRecovery = false
-                resumeAllReadyWaiters()
+                drainReadyWaiters(returning: true)
                 notificationCenter.post(name: .TorDidBecomeReady, object: nil)
             }
         }

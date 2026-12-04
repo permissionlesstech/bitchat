@@ -1086,4 +1086,145 @@ struct TorManagerDiagnosticsTests {
         #expect(FileManager.default.fileExists(atPath: newGenMarker.path))
         #expect(!manager.restarting)
     }
+
+    @Test("Cold and dormant foreground wakes start Arti once across ensureRunningOnForeground and awaitReady")
+    @MainActor
+    func coldAndDormantWakeStartsArtiOnce() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-cold-wake-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let center = NotificationCenter()
+        let restartNotifications = OSAllocatedUnfairLock(initialState: 0)
+        let token = center.addObserver(forName: .TorWillRestart, object: nil, queue: nil) { _ in
+            restartNotifications.withLock { $0 += 1 }
+        }
+        defer { center.removeObserver(token) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 50, summary: "Bootstrapping", socksReachable: false)
+            Task.detached {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            }
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: TestConstants.settleTimeout,
+            socksProbeTimeout: TestConstants.settleTimeout,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: center)
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(false)
+
+        // Cold foreground wake (`!didStart && !isDormant`) starts directly via
+        // `startIfNeeded()` without stopping Arti or emitting `.TorWillRestart`,
+        // and `awaitReady()` joins the in-flight bootstrap.
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground()
+        #expect(manager.isStarting)
+        #expect(!manager.restarting)
+        let coldReady = await manager.awaitReady(timeout: TestConstants.settleTimeout)
+        #expect(coldReady)
+        #expect(mock.snapshot().startCalls == 1)
+        #expect(mock.snapshot().stopCalls == 0)
+        #expect(restartNotifications.withLock { $0 } == 0)
+
+        // Return to dormancy and wake again: performs a full restart once.
+        manager.setAppForeground(false)
+        manager.goDormantOnBackground()
+        #expect(!manager.isReady)
+
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground()
+        #expect(manager.restarting)
+        let warmReady = await manager.awaitReady(timeout: TestConstants.settleTimeout)
+        #expect(warmReady)
+        #expect(mock.snapshot().stopCalls == 1)
+        #expect(mock.snapshot().startCalls == 2)
+        #expect(restartNotifications.withLock { $0 } == 1)
+    }
+
+    @Test("goDormantOnBackground and shutdownCompletely immediately unblock awaiting callers with false")
+    @MainActor
+    func dormancyAndShutdownDrainReadyWaiters() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-waiter-drain-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            // Remain running at 40% so awaitReady stays parked until drained.
+            state.set(running: true, progress: 40, summary: "Bootstrapping", socksReachable: false)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: TestConstants.settleTimeout,
+            socksProbeTimeout: TestConstants.settleTimeout,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+
+        @MainActor
+        func expectImmediateWaiterDrain(
+            on target: TorManager,
+            trigger: @MainActor () -> Void
+        ) async {
+            let waiter = Task { @MainActor in
+                await target.awaitReady(timeout: TestConstants.settleTimeout)
+            }
+            #expect(await waitForCondition { target.readyWaiterCount == 1 })
+            trigger()
+            #expect(target.readyWaiterCount == 0)
+            #expect(await waiter.value == false)
+        }
+
+        await expectImmediateWaiterDrain(on: manager) {
+            manager.setAppForeground(false)
+            manager.goDormantOnBackground()
+        }
+
+        // Active shutdown drains parked waiters immediately.
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground()
+        #expect(await waitForCondition { mock.snapshot().startCalls == 2 })
+
+        await expectImmediateWaiterDrain(on: manager) {
+            manager.setAppForeground(false)
+            manager.shutdownCompletely()
+        }
+        #expect(await waitForCondition { mock.snapshot().stopCalls == 2 })
+
+        // Inactive shutdown (`!wasActive`) also drains parked waiters immediately.
+        let idleManager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        idleManager.setAppForeground(false)
+        await expectImmediateWaiterDrain(on: idleManager) {
+            idleManager.shutdownCompletely()
+        }
+    }
 }
