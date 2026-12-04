@@ -465,7 +465,7 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
             options: [.new]
         ) { [weak self] _, change in
             guard let angle = change.newValue else { return }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 self?.applyPreviewRotation(angle)
             }
         }
