@@ -90,7 +90,7 @@ struct MessageRateLimiter {
             return allowed
         }
 
-        private mutating func evictIfNeeded(maxBuckets: Int, idleTTL: TimeInterval, now: Date) {
+        private mutating func evictIfNeeded(maxBuckets: Int, idleTTL: TimeInterval, now: ContinuousClock.Instant) {
             guard indexByKey.count >= maxBuckets else { return }
 
             // Evict any expired idle buckets from the LRU head first (O(evicted)).

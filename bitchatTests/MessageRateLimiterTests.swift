@@ -121,4 +121,24 @@ struct MessageRateLimiterTests {
         #expect(limiter.bucketCountsForTesting.sender == 2)
         #expect(limiter.bucketCountsForTesting.content == 2)
     }
+
+    @Test func fractionalRefillRestoresATokenAndIdleTTLDropsTheBucket() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 1,
+            senderRefillPerSec: 2,
+            contentCapacity: 10,
+            contentRefillPerSec: 10,
+            maxSenderBuckets: 2,
+            maxContentBuckets: 2,
+            bucketIdleTTL: 1
+        )
+        let t0 = ContinuousClock.now
+        #expect(limiter.allow(senderKey: "a", contentKey: "a", now: t0))
+        #expect(!limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(100))))
+        #expect(limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(600))))
+        _ = limiter.allow(senderKey: "b", contentKey: "b", now: t0.advanced(by: .milliseconds(600)))
+        #expect(limiter.bucketCountsForTesting.sender == 2)
+        _ = limiter.allow(senderKey: "c", contentKey: "c", now: t0.advanced(by: .seconds(2)))
+        #expect(limiter.bucketCountsForTesting.sender == 1)
+    }
 }
