@@ -1252,6 +1252,16 @@ enum NotificationServiceProcessor {
         return String(hex.prefix(12))
     }
 
+    /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
+    static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: return byte &- 48
+        case 97...102: return byte &- 87
+        case 65...70: return byte &- 55
+        default: return nil
+        }
+    }
+
     static func hexData(_ hex: String) -> Data? {
         let chars = Array(hex)
         guard chars.count % 2 == 0 else { return nil }
