@@ -316,23 +316,33 @@ final class DuoSplitPolicyTests: XCTestCase {
             DelayedFinishSession(outputURL: secondFile)
         ]
         vm.sessionProvider = { sessionQueue.removeFirst() }
+        // The test moves this clock to pass VoiceRecorder.minRecordingDuration without a sleep.
+        var now = Date()
+        vm.now = { now }
 
         var delivered: [URL] = []
         vm.start(shouldShow: true, target: .publicMesh)
-        // Wait longer than VoiceRecorder.minRecordingDuration (1.0s) so recording is valid.
-        try await Task.sleep(nanoseconds: 1_050_000_000)
+        let firstIsRecording = await TestHelpers.waitUntil({ vm.state == .recording(startDate: now) })
+        XCTAssertTrue(firstIsRecording)
+        now = now.addingTimeInterval(2)
         vm.finish { url, _ in delivered.append(url) }
 
         // Start a second press immediately while the first note is finalizing.
         vm.start(shouldShow: true, target: .publicMesh)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        _ = await TestHelpers.waitUntil({ !delivered.isEmpty })
         XCTAssertEqual(delivered, [firstFile], "Released note should deliver even after a newer press starts.")
 
         // Now release second note and trigger panicWipe() before finalize completes: must NOT deliver.
-        try await Task.sleep(nanoseconds: 950_000_000)
+        let secondIsRecording = await TestHelpers.waitUntil({ vm.state == .recording(startDate: now) })
+        XCTAssertTrue(secondIsRecording)
+        now = now.addingTimeInterval(2)
         vm.finish { url, _ in delivered.append(url) }
         vm.panicWipe()
-        try await Task.sleep(nanoseconds: 150_000_000)
+        // A blocked finalize deletes the file. A broken one delivers it. Wait for one of the two.
+        _ = await TestHelpers.waitUntil({
+            delivered.count > 1 || !FileManager.default.fileExists(atPath: secondFile.path)
+        })
         XCTAssertEqual(delivered, [firstFile], "Panic wipe must block in-flight note delivery.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondFile.path), "Panic wipe must delete the blocked note.")
     }
 }
