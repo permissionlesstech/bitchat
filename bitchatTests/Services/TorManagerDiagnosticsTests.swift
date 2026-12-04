@@ -1258,6 +1258,114 @@ struct TorManagerDiagnosticsTests {
         #expect(!manager.isReady)
     }
 
+    @Test("awaitReady returns true when Tor recovers and becomes ready after a dormancy epoch bump before registration")
+    @MainActor
+    func awaitReadyReturnsTrueWhenReadyAfterEpochBumpBeforeRegistration() async {
+        final class AsyncPause: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var released = false
+            private var enterCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func pause() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    entered = true
+                    let notifyEnter = enterCont
+                    enterCont = nil
+                    if released {
+                        lock.unlock()
+                        notifyEnter?.resume()
+                        cont.resume()
+                    } else {
+                        releaseCont = cont
+                        lock.unlock()
+                        notifyEnter?.resume()
+                    }
+                }
+            }
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        enterCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let cont = releaseCont
+                releaseCont = nil
+                lock.unlock()
+                cont?.resume()
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-waiter-ready-after-epoch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { attempt, _, state in
+            if attempt == 1 {
+                state.set(running: true, progress: 40, summary: "Bootstrapping", socksReachable: false)
+            } else {
+                state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            }
+            return 0
+        }
+        let pause = AsyncPause()
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: TestConstants.settleTimeout,
+            socksProbeTimeout: TestConstants.settleTimeout,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000,
+            beforeRegisterReadyWaiter: { await pause.pause() }
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { mock.snapshot().startCalls == 1 && !manager.isReady })
+
+        let waiter = Task {
+            await manager.awaitReady(timeout: TestConstants.unlosableInterval)
+        }
+        await pause.waitUntilEntered()
+
+        // Dormancy bumps readyWaiterEpoch while awaitReady is suspended between
+        // sampling the epoch and its nested MainActor registration hop.
+        manager.setAppForeground(false)
+        manager.goDormantOnBackground()
+        #expect(!manager.isReady)
+
+        // Tor restarts and becomes ready before the nested registration hop runs.
+        manager.setAppForeground(true)
+        manager.ensureRunningOnForeground()
+        #expect(await waitForCondition { manager.isReady && mock.snapshot().startCalls == 2 })
+
+        pause.release()
+        #expect(await waiter.value == true)
+        #expect(manager.readyWaiterCount == 0)
+    }
+
     @Test("goDormantOnBackground and shutdownCompletely immediately unblock awaiting callers with false")
     @MainActor
     func dormancyAndShutdownDrainReadyWaiters() async {

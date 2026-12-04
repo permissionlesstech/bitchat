@@ -39,6 +39,7 @@ struct ArtiRuntime: Sendable {
     var pollIntervalNanoseconds: UInt64
     var stopPollIntervalNanoseconds: UInt64
     var rebuildURLSession: @Sendable () -> Void = {}
+    var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
 
     static let live = ArtiRuntime(
         start: { path, port in
@@ -287,6 +288,9 @@ public final class TorManager: ObservableObject {
         }
         if alreadyPermitted { return true }
         guard timeout > 0 else { return false }
+        if let hook = runtime.beforeRegisterReadyWaiter {
+            await hook()
+        }
 
         let waiterID = UUID()
         let cancellationFlag = AtomicOnceFlag()
@@ -303,12 +307,12 @@ public final class TorManager: ObservableObject {
                         continuation.resume(returning: false)
                         return
                     }
-                    if self.readyWaiterEpoch != startEpoch {
-                        continuation.resume(returning: false)
-                        return
-                    }
                     if self.networkPermitted {
                         continuation.resume(returning: true)
+                        return
+                    }
+                    if self.readyWaiterEpoch != startEpoch {
+                        continuation.resume(returning: false)
                         return
                     }
                     let timeoutTask = Task { @MainActor [weak self] in
