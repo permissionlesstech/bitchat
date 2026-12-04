@@ -92,10 +92,10 @@ struct BoundedCache<Key: Hashable, Value> {
                 let seq = nextSeq
                 nextSeq &+= 1
                 storage[key] = Entry(value: value, timestamp: nowSeconds, seq: seq)
-        order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
-        noteOutOfOrderInsert(nowSeconds)
-        evictIfNeeded()
-        return false
+                order.append(OrderItem(key: key, seq: seq, timestamp: nowSeconds))
+                noteOutOfOrderInsert(nowSeconds)
+                evictIfNeeded()
+                return false
             }
             return true
         }
@@ -155,7 +155,11 @@ struct BoundedCache<Key: Hashable, Value> {
 
     @discardableResult
     mutating func remove(_ key: Key) -> Value? {
-        storage.removeValue(forKey: key)?.value
+        let removed = storage.removeValue(forKey: key)?.value
+        if storage.isEmpty {
+            clearOrderWatermarks()
+        }
+        return removed
     }
 
     mutating func mutateAllValues(_ body: (inout Value) -> Void) {
@@ -170,8 +174,7 @@ struct BoundedCache<Key: Hashable, Value> {
         storage.removeAll(keepingCapacity: keepingCapacity)
         order.removeAll(keepingCapacity: keepingCapacity)
         head = 0
-        maxQueueTimestamp = nil
-        earliestOutOfOrder = nil
+        clearOrderWatermarks()
     }
 
     mutating func pruneExpired(now: Date) {
@@ -180,32 +183,42 @@ struct BoundedCache<Key: Hashable, Value> {
 
     @inline(__always)
     mutating func pruneExpiredFast(nowSeconds: TimeInterval) {
-        guard let ttl, head < order.count else { return }
-        // Fast path: 0 dictionary lookups when the oldest item has not expired.
-        // A head stamped in the future is not "still fresh": the clock stepped
-        // backward, and older entries behind it still have to expire.
-        if let headTs = order[head].timestamp,
-           let entry = storage[order[head].key], entry.seq == order[head].seq {
+        guard let ttl else { return }
+        if storage.isEmpty {
+            clearOrderWatermarks()
+            return
+        }
+        guard head < order.count else { return }
+        // Fast path: 0 dictionary lookups. `headTs` lower-bounds every live
+        // entry when the queue is monotonic, even if `order[head]` is a
+        // tombstone. A future head is still the oldest stamp in that case.
+        if let headTs = order[head].timestamp {
             let headFresh = nowSeconds - headTs <= ttl
-            if earliestOutOfOrder == nil {
-                // Monotonic from head, so a future head is the oldest entry too.
-                if headFresh { return }
-            } else if let earliest = earliestOutOfOrder,
-                      headFresh, nowSeconds - earliest <= ttl {
-                return
-            } else {
+            if let earliest = earliestOutOfOrder {
+                if nowSeconds - earliest <= ttl {
+                    // Inversions are still inside the window. Drop only the
+                    // expired prefix; do not rescan the suffix on each one.
+                    if headFresh { return }
+                    pruneExpiredPrefix(nowSeconds: nowSeconds, ttl: ttl)
+                    return
+                }
                 sweepOutOfOrder(nowSeconds: nowSeconds, ttl: ttl)
                 return
             }
+            if headFresh { return }
         }
+        pruneExpiredPrefix(nowSeconds: nowSeconds, ttl: ttl)
+    }
+
+    /// Walks from `head`, skipping tombstones and dropping expired live entries.
+    /// Stops at the first live entry still inside the TTL. Does not scan for
+    /// inversions behind that entry.
+    private mutating func pruneExpiredPrefix(nowSeconds: TimeInterval, ttl: TimeInterval) {
         while head < order.count {
             let item = order[head]
             if let itemTs = item.timestamp, nowSeconds - itemTs <= ttl {
                 // Only stop if this item is still live; otherwise skip stale tombstone.
                 if let entry = storage[item.key], entry.seq == item.seq {
-                    if nowSeconds - itemTs < 0 {
-                        sweepOutOfOrder(nowSeconds: nowSeconds, ttl: ttl)
-                    }
                     break
                 }
                 head &+= 1
@@ -223,6 +236,14 @@ struct BoundedCache<Key: Hashable, Value> {
             }
         }
         compactIfNeeded()
+        if storage.isEmpty {
+            clearOrderWatermarks()
+        }
+    }
+
+    private mutating func clearOrderWatermarks() {
+        maxQueueTimestamp = nil
+        earliestOutOfOrder = nil
     }
 
     /// Drops every expired live entry, then rebuilds both watermarks from
@@ -283,6 +304,9 @@ struct BoundedCache<Key: Hashable, Value> {
             if let entry = storage[item.key], entry.seq == item.seq {
                 storage.removeValue(forKey: item.key)
             }
+        }
+        if storage.isEmpty {
+            clearOrderWatermarks()
         }
         if head >= 32 && head &* 2 >= order.count {
             order.removeFirst(head)

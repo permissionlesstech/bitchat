@@ -156,4 +156,42 @@ struct BoundedCacheTests {
         #expect(cache.value(for: "c", now: now) == nil)
         #expect(cache.value(for: "b", now: now) == 2)
     }
+
+    @Test func removedHeadStillExpiresTheOutOfOrderEntryBehindIt() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1000))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1008))
+        cache.set("c", value: 3, now: Date(timeIntervalSinceReferenceDate: 1003))
+        #expect(cache.remove("a") == 1)
+
+        let now = Date(timeIntervalSinceReferenceDate: 1014)
+        cache.pruneExpired(now: now)
+        #expect(cache.value(for: "c", now: now) == nil)
+        #expect(cache.value(for: "b", now: now) == 2)
+    }
+
+    @Test func fullCacheDropsTheExpiredEntryInsteadOfTheFreshHead() {
+        var cache = BoundedCache<String, Int>(capacity: 2, ttl: 10)
+        #expect(!cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
+        #expect(cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
+        #expect(!cache.containsOrInsert("stale", value: 2, nowSeconds: 990))
+
+        let inserted = cache.containsOrInsert("next", value: 3, nowSeconds: 1001)
+        #expect(!inserted)
+        #expect(cache.contains("fresh", nowSeconds: 1001))
+        #expect(!cache.contains("stale", nowSeconds: 1001))
+        #expect(cache.contains("next", nowSeconds: 1001))
+    }
+
+    @Test func emptyingTheCacheClearsTheTimestampWatermark() {
+        var cache = BoundedCache<String, Int>(capacity: 2, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 10_000))
+        cache.pruneExpired(now: Date(timeIntervalSinceReferenceDate: 10_011))
+        #expect(cache.count == 0)
+
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1000))
+        let stillLive = Date(timeIntervalSinceReferenceDate: 1005)
+        cache.pruneExpired(now: stillLive)
+        #expect(cache.value(for: "b", now: stillLive) == 2)
+    }
 }
