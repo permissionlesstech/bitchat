@@ -466,7 +466,7 @@ private extension ChatViewModelBootstrapper {
             Self.publishToGeoRelays(event: event, geohash: geohash, logPrefix: "🌐 Gateway")
         }
         gateway.publishToDefaultRelays = { event in
-            NostrRelayManager.shared.sendEvent(event)
+            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
         }
         gateway.broadcastToMesh = { [weak bleService] payload in
             bleService?.broadcastNostrCarrier(payload)

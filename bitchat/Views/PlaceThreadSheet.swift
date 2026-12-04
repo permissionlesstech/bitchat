@@ -23,6 +23,9 @@ struct PlaceThreadSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
+    private let followsStore = NostrFollowsStore.shared
+    private let profileStore = NostrProfileStore.shared
+
     @State private var replyDraft = ""
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
@@ -30,6 +33,8 @@ struct PlaceThreadSheet: View {
     /// Reply whose author waits for the Block confirmation.
     @State private var replyPendingBlock: LocationNotesManager.Note?
     @State private var showReplyBlockConfirm = false
+    /// Author whose profile sheet is currently presented from the root post or a reply.
+    @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
@@ -89,15 +94,43 @@ struct PlaceThreadSheet: View {
                     }
 
                     // Root post card
+                    let rootIsOwn = manager.isOwnNote(rootNote)
+                    let rootSourceGeohash = rootNote.geohash.trimmedOrNilIfEmpty ?? geohash
+                    let rootDisplayName = profileStore.displayName(
+                        for: rootNote.pubkey,
+                        fallbackNickname: rootNote.nickname
+                    )
                     PlaceFeedPostCard(
                         item: NoticeItem(note: rootNote),
-                        isOwn: manager.isOwnNote(rootNote),
+                        isOwn: rootIsOwn,
                         replyCount: currentReplies.count,
                         reactions: manager.reactions(forNoteID: rootNote.id),
-                        onBlockAuthor: manager.isOwnNote(rootNote) ? nil : {
+                        authorDisplayName: rootDisplayName,
+                        authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
+                        authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
+                        isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
+                        onTapAuthor: {
+                            selectedAuthorProfile = FeedAuthorProfileTarget(
+                                pubkeyHex: rootNote.pubkey,
+                                fallbackNickname: rootNote.nickname,
+                                sourceGeohash: rootSourceGeohash,
+                                isOwn: rootIsOwn
+                            )
+                        },
+                        onToggleFollow: rootIsOwn ? nil : {
+                            followsStore.toggleFollow(
+                                rootNote.pubkey,
+                                alias: rootDisplayName,
+                                sourceGeohash: rootSourceGeohash
+                            )
+                            if followsStore.isFollowing(rootNote.pubkey) {
+                                profileStore.ensureProfiles(for: [rootNote.pubkey])
+                            }
+                        },
+                        onBlockAuthor: rootIsOwn ? nil : {
                             let hex = rootNote.pubkey
                             LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                            NostrFollowsStore.shared.unfollow(hex)
+                            followsStore.unfollow(hex)
                             blockedPubkeys.insert(hex.lowercased())
                             dismiss()
                         },
@@ -160,6 +193,14 @@ struct PlaceThreadSheet: View {
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         }
+        .sheet(item: $selectedAuthorProfile) { target in
+            FeedAuthorProfileSheet(target: target) {
+                blockedPubkeys.insert(target.pubkeyHex.lowercased())
+                if target.pubkeyHex.lowercased() == rootNote.pubkey.lowercased() {
+                    dismiss()
+                }
+            }
+        }
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 460, minHeight: 560, idealHeight: 660)
         #endif
@@ -183,12 +224,24 @@ struct PlaceThreadSheet: View {
             ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
             : Color(peerSeed: reply.pubkey, isDark: colorScheme == .dark)
         let reactions = manager.reactions(forNoteID: reply.id)
-        let resolvedAuthorName = NostrProfileStore.shared.displayName(
+        let resolvedAuthorName = profileStore.displayName(
             for: reply.pubkey,
             fallbackNickname: reply.nickname
         )
+        let replySourceGeohash = reply.geohash.trimmedOrNilIfEmpty ?? geohash
+        let isFollowingReplyAuthor = followsStore.isFollowing(reply.pubkey)
+        let isExplicitlyFollowingReplyAuthor = followsStore.isExplicitlyFollowing(reply.pubkey)
+        let authorTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: reply.pubkey)
         let parentReply = reply.replyToEventID.flatMap { parentID in
             replies.first(where: { $0.id == parentID })
+        }
+        let openReplyAuthorProfile = {
+            selectedAuthorProfile = FeedAuthorProfileTarget(
+                pubkeyHex: reply.pubkey,
+                fallbackNickname: reply.nickname,
+                sourceGeohash: replySourceGeohash,
+                isOwn: isOwn
+            )
         }
 
         return HStack(alignment: .top, spacing: 10) {
@@ -199,14 +252,39 @@ struct PlaceThreadSheet: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text(verbatim: "@\(resolvedAuthorName)")
-                        .bitchatFont(size: 13, weight: .semibold)
-                        .foregroundColor(authorColor)
-                        .lineLimit(1)
-                    Text(verbatim: "#\(reply.authorSuffix)")
-                        .bitchatFont(size: 11)
-                        .foregroundColor(palette.secondary)
-                        .lineLimit(1)
+                    Button(action: openReplyAuthorProfile) {
+                        HStack(spacing: 5) {
+                            Text(verbatim: String(resolvedAuthorName.prefix(1)).uppercased())
+                                .bitchatFont(size: 10, weight: .bold)
+                                .foregroundColor(authorColor)
+                                .frame(width: 22, height: 22)
+                                .background(authorColor.opacity(0.15))
+                                .clipShape(Circle())
+
+                            Text(verbatim: "@\(resolvedAuthorName)")
+                                .bitchatFont(size: 13, weight: .semibold)
+                                .foregroundColor(authorColor)
+                                .lineLimit(1)
+
+                            Text(verbatim: "#\(reply.authorSuffix)")
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                                .lineLimit(1)
+
+                            if case .verified = authorTrust {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.green)
+                            } else if case .vouched = authorTrust {
+                                Image(systemName: "person.badge.shield.checkmark.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(palette.locationAccent)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
                     Text(verbatim: "·")
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
@@ -239,6 +317,32 @@ struct PlaceThreadSheet: View {
                         .accessibilityLabel(String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete own reply"))
                     } else {
                         Menu {
+                            Button(action: openReplyAuthorProfile) {
+                                Label(
+                                    String(localized: "contact.detail.title", defaultValue: "Contact Info", comment: "Open reply author's profile"),
+                                    systemImage: "person.crop.circle"
+                                )
+                            }
+                            if !isFollowingReplyAuthor || isExplicitlyFollowingReplyAuthor {
+                                Button {
+                                    followsStore.toggleFollow(
+                                        reply.pubkey,
+                                        alias: resolvedAuthorName,
+                                        sourceGeohash: replySourceGeohash
+                                    )
+                                    if followsStore.isFollowing(reply.pubkey) {
+                                        profileStore.ensureProfiles(for: [reply.pubkey])
+                                    }
+                                } label: {
+                                    Label(
+                                        isExplicitlyFollowingReplyAuthor
+                                            ? String(localized: "public_profile.action.unfollow", defaultValue: "Unfollow", comment: "Unfollow reply author")
+                                            : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Follow reply author"),
+                                        systemImage: isExplicitlyFollowingReplyAuthor ? "person.badge.minus" : "person.badge.plus"
+                                    )
+                                }
+                            }
+                            Divider()
                             Button(role: .destructive) {
                                 replyPendingBlock = reply
                                 showReplyBlockConfirm = true

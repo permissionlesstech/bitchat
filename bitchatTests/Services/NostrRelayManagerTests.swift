@@ -559,6 +559,31 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "chat-messages"))
     }
 
+    func test_hasFollowedAuthors_opensDefaultRelayPolicyWithoutPermissionOrFavorites() async throws {
+        let followedSubject = CurrentValueSubject<Bool, Never>(false)
+        let context = makeContext(
+            permission: .denied,
+            favorites: [],
+            hasFollowedAuthorsSubject: followedSubject
+        )
+        let filter = NostrFilter.authorNotes([String(repeating: "b", count: 64)])
+
+        XCTAssertFalse(context.manager.allowDefaultRelays)
+        context.manager.subscribe(filter: filter, id: "homefeed-following-test") { _ in }
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "homefeed-following-test"))
+
+        followedSubject.send(true)
+        let policyOpened = await waitUntil { context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyOpened)
+
+        context.manager.subscribe(filter: filter, id: "homefeed-following-test") { _ in }
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "homefeed-following-test"))
+
+        followedSubject.send(false)
+        let policyClosed = await waitUntil { !context.manager.allowDefaultRelays }
+        XCTAssertTrue(policyClosed)
+    }
+
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
         let context = makeContext(
             permission: .authorized,
@@ -3385,6 +3410,7 @@ final class NostrRelayManagerTests: XCTestCase {
         torIsForeground: Bool = true,
         notificationCenter: NotificationCenter = NotificationCenter(),
         customRelays: MutableRelayList = MutableRelayList(urls: []),
+        hasFollowedAuthorsSubject: CurrentValueSubject<Bool, Never>? = nil,
         jitterUnit: @escaping () -> Double = { 0.5 } // 0.5 -> jitter factor 1.0 (no jitter)
     ) -> RelayManagerTestContext {
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(permission)
@@ -3414,7 +3440,9 @@ final class NostrRelayManagerTests: XCTestCase {
                 now: { clock.now },
                 jitterUnit: jitterUnit,
                 notificationCenter: notificationCenter,
-                customRelays: { customRelays.urls }
+                customRelays: { customRelays.urls },
+                hasFollowedAuthors: { hasFollowedAuthorsSubject?.value ?? false },
+                hasFollowedAuthorsPublisher: hasFollowedAuthorsSubject?.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
             )
         )
         return RelayManagerTestContext(
