@@ -152,6 +152,35 @@ final class MessageRouter {
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
     private var outbox: [PeerID: [QueuedMessage]] = [:]
+    private var outboxHead: [PeerID: Int] = [:]
+
+    private func liveOutbox(for peerID: PeerID) -> ArraySlice<QueuedMessage> {
+        (outbox[peerID] ?? []).dropFirst(outboxHead[peerID] ?? 0)
+    }
+
+    private func liveOutboxSnapshot() -> [PeerID: [QueuedMessage]] {
+        var live: [PeerID: [QueuedMessage]] = [:]
+        for (peerID, queue) in outbox {
+            let slice = Array(queue.dropFirst(outboxHead[peerID] ?? 0))
+            if !slice.isEmpty { live[peerID] = slice }
+        }
+        return live
+    }
+
+    private func compactOutbox(for peerID: PeerID) {
+        guard let head = outboxHead[peerID], head > 0 else { return }
+        guard var queue = outbox[peerID] else {
+            outboxHead[peerID] = nil
+            return
+        }
+        if head >= queue.count {
+            outbox[peerID] = nil
+        } else {
+            queue.removeFirst(head)
+            outbox[peerID] = queue
+        }
+        outboxHead[peerID] = nil
+    }
     /// Peer/message pairs whose latest router-owned transmission used an
     /// already-established secure session and still await an ack. Peer scope
     /// is required because message IDs are not globally unique across direct
@@ -186,6 +215,7 @@ final class MessageRouter {
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
         self.outbox = outboxStore?.load() ?? [:]
+        self.outboxHead.removeAll()
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
         }
@@ -311,7 +341,8 @@ final class MessageRouter {
             var unsent = message
             unsent.sendAttempts = 0
             enqueue(unsent, for: peerID)
-            SecureLogger.info("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(outbox[peerID]?.count ?? 0)", category: .routing)
+            let queuedCount = liveOutbox(for: peerID).count
+            SecureLogger.info("Queued PM for \(peerID.id.prefix(8))… (no reachable transport) id=\(messageID.prefix(8))… queue=\(queuedCount)", category: .routing)
             attemptCourierDeposit(messageID: messageID, for: peerID)
         }
     }
@@ -420,7 +451,8 @@ final class MessageRouter {
     }
 
     private func queuedMessage(_ messageID: String, for peerID: PeerID) -> QueuedMessage? {
-        outbox[peerID]?.first { $0.messageID == messageID }
+        compactOutbox(for: peerID)
+        return outbox[peerID]?.first { $0.messageID == messageID }
     }
 
     private func requestBridgeCourierDeposit(
@@ -442,6 +474,7 @@ final class MessageRouter {
     }
 
     private func recordCourierDeposit(messageID: String, for peerID: PeerID, courierKeys: [Data], persist: Bool = true) {
+        compactOutbox(for: peerID)
         guard var queue = outbox[peerID],
               let index = queue.firstIndex(where: { $0.messageID == messageID }) else { return }
         queue[index].depositedCourierKeys.formUnion(courierKeys)
@@ -483,6 +516,7 @@ final class MessageRouter {
         let targetPeers = peerIDs.map(Array.init) ?? Array(outbox.keys)
         var cleared = false
         for peerID in targetPeers {
+            compactOutbox(for: peerID)
             guard let queue = outbox[peerID] else { continue }
             let filtered = queue.filter { $0.messageID != messageID }
             guard filtered.count != queue.count else { continue }
@@ -522,28 +556,33 @@ final class MessageRouter {
     private func enqueue(_ message: QueuedMessage, for peerID: PeerID) {
         var message = message
         var queue = outbox[peerID] ?? []
+        var head = outboxHead[peerID] ?? 0
         // Re-sending an already-queued ID replaces the entry (keeps attempt
         // count fresh) but must not forget which couriers already carry it,
         // or the replacement re-burns the same courier slots.
-        if let existing = queue.firstIndex(where: { $0.messageID == message.messageID }) {
+        if let existing = queue.dropFirst(head).firstIndex(where: { $0.messageID == message.messageID }) {
             message.acceptedNostrRecipientNpub = queue[existing].acceptedNostrRecipientNpub
             message.depositedCourierKeys.formUnion(queue[existing].depositedCourierKeys)
             queue.remove(at: existing)
+            if existing < head { head -= 1 }
         }
         queue.append(message)
 
         // Enforce per-peer size limit with FIFO eviction
-        if queue.count > Self.maxMessagesPerPeer {
-            let evicted = queue.removeFirst()
+        if queue.count &- head > Self.maxMessagesPerPeer {
+            let evicted = queue[head]
+            head += 1
             SecureLogger.warning("📤 Outbox overflow for \(peerID.id.prefix(8))… - evicted oldest message: \(evicted.messageID.prefix(8))…", category: .routing)
             dropMessage(evicted, for: peerID)
         }
         outbox[peerID] = queue
+        outboxHead[peerID] = head > 0 ? head : nil
         persistOutbox()
     }
 
     @discardableResult
     private func removeQueuedMessage(_ messageID: String, for peerID: PeerID) -> Bool {
+        compactOutbox(for: peerID)
         guard let queue = outbox[peerID],
               let index = queue.firstIndex(where: { $0.messageID == messageID }) else {
             return false
@@ -556,6 +595,7 @@ final class MessageRouter {
 
     @discardableResult
     private func incrementSendAttemptsIfQueued(_ messageID: String, for peerID: PeerID) -> Bool {
+        compactOutbox(for: peerID)
         guard var queue = outbox[peerID],
               let index = queue.firstIndex(where: { $0.messageID == messageID }) else {
             // A synchronous delivery/read ack may have cleared the retained
@@ -574,6 +614,7 @@ final class MessageRouter {
     /// from duplicating the message BLE's handshake queue already drains.
     @discardableResult
     private func markPreHandshakeHandoffIfUnsent(_ messageID: String, for peerID: PeerID) -> Bool {
+        compactOutbox(for: peerID)
         guard var queue = outbox[peerID],
               let index = queue.firstIndex(where: { $0.messageID == messageID }),
               queue[index].sendAttempts == 0 else {
@@ -598,7 +639,7 @@ final class MessageRouter {
     }
 
     private func persistOutbox() {
-        outboxStore?.save(outbox)
+        outboxStore?.save(liveOutboxSnapshot())
     }
 
     /// A cold BLE restoration can launch before protected files are readable.
@@ -607,7 +648,7 @@ final class MessageRouter {
     /// accepted during the locked wake, persist the union, and immediately
     /// resume normal delivery attempts.
     private func mergeRecoveredOutbox(_ recovered: MessageOutboxStore.Snapshot) {
-        var merged = MessageOutboxStore.merge(outbox, recovered)
+        var merged = MessageOutboxStore.merge(liveOutboxSnapshot(), recovered)
         for (peerID, var queue) in merged where queue.count > Self.maxMessagesPerPeer {
             let overflow = queue.count - Self.maxMessagesPerPeer
             for dropped in queue.prefix(overflow) {
@@ -617,6 +658,7 @@ final class MessageRouter {
             merged[peerID] = queue
         }
         outbox = merged
+        outboxHead.removeAll()
         persistOutbox()
         flushAllOutbox()
         retryBridgeCourierDeposits()
@@ -631,6 +673,7 @@ final class MessageRouter {
         }
         connectedFailoverTasks.removeAll()
         outbox.removeAll()
+        outboxHead.removeAll()
         secureTransmissions.removeAll()
         unconfirmedNostrMessages.removeAll()
         inFlightNostrPublishes.removeAll()
@@ -761,6 +804,7 @@ final class MessageRouter {
                 return
             }
             if let receiptNpub {
+                self.compactOutbox(for: peerID)
                 guard let index = self.outbox[peerID]?.firstIndex(where: { $0.messageID == message.messageID }) else { return }
                 self.outbox[peerID]?[index].acceptedNostrRecipientNpub = receiptNpub
                 self.persistOutbox()
@@ -856,6 +900,7 @@ final class MessageRouter {
     ) -> [MergedOutboxEntry] {
         var entries: [MergedOutboxEntry] = []
         for (aliasOrder, alias) in aliases.enumerated() {
+            compactOutbox(for: alias)
             guard let queued = outbox[alias], !queued.isEmpty else { continue }
             for (queueOrder, message) in queued.enumerated() where predicate(alias, message) {
                 entries.append(MergedOutboxEntry(
@@ -942,7 +987,7 @@ final class MessageRouter {
     private func outboxAliases(for peerID: PeerID) -> [PeerID] {
         let targetShort = peerID.toShort()
         var matched: [PeerID] = []
-        if outbox[peerID] != nil {
+        if !liveOutbox(for: peerID).isEmpty {
             matched.append(peerID)
         }
         let otherAliases = outbox.keys
@@ -992,6 +1037,7 @@ final class MessageRouter {
     }
 
     private func flushOutbox(for peerID: PeerID, fallbackPeerID: PeerID? = nil, persist: Bool) -> Bool {
+        compactOutbox(for: peerID)
         guard let queued = outbox[peerID], !queued.isEmpty else { return false }
         SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .routing)
 
@@ -1314,6 +1360,7 @@ final class MessageRouter {
         var droppedAny = false
         for peerID in Array(outbox.keys) {
             var expiredMessages: [QueuedMessage] = []
+            compactOutbox(for: peerID)
             outbox[peerID]?.removeAll { message in
                 guard now.timeIntervalSince(message.timestamp) > Self.messageTTLSeconds else { return false }
                 expiredMessages.append(message)
