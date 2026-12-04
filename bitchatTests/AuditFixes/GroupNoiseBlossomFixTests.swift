@@ -311,71 +311,79 @@ struct GroupNoiseBlossomFixTests {
     @Test("M4: BlossomMediaService never writes decrypted plaintext to disk in Stealth Mode or ephemeral chats")
     @MainActor
     func blossomEncryptedMediaStaysRAMOnlyInStealthAndEphemeralModes() async throws {
-        let suiteName = "audit-blossom-stealth-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set("https://blossom.example.com", forKey: BlossomMediaService.serverURLKey)
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("audit-blossom-cache-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-        let secretBytes = Data("stealth-ephemeral-secret-audio-\(UUID().uuidString)".utf8)
-        let sealed = try EncryptedRemoteMedia.seal(plaintext: secretBytes)
-        let descriptor = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://cdn.example.com/\(sealed.cipherSha256Hex).bin",
-            k: Base64URLCoding.encode(sealed.keyData),
-            h: sealed.cipherSha256Hex,
-            p: sealed.plainSha256Hex,
-            m: "audio/mp4",
-            n: "secret.m4a",
-            s: secretBytes.count
-        )
-        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let suiteName = "audit-blossom-stealth-\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suiteName)!
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+                defaults.set("https://blossom.example.com", forKey: BlossomMediaService.serverURLKey)
 
-        let service = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (sealed.ciphertext, 200) },
-                now: { Date() }
-            )
-        )
+                let secretBytes = Data("stealth-ephemeral-secret-audio-\(UUID().uuidString)".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: secretBytes)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://cdn.example.com/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "secret.m4a",
+                    s: secretBytes.count
+                )
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
 
-        // 1. Everyday Mode + Ephemeral chat (`allowDiskCache: false`, matching DisappearingTimer.ephemeral):
-        //    must return plaintext in RAM without writing to Library/Caches/bitchat-encrypted-media/.
-        let (ephemeralPlain, ephemeralURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: false)
-        #expect(ephemeralPlain == secretBytes)
-        #expect(ephemeralURL == nil)
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
-        BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in (sealed.ciphertext, 200) },
+                        now: { Date() }
+                    )
+                )
 
-        // 2. Stealth Mode (`persistPrivateHistory == false`):
-        //    even `allowDiskCache: true`, `precacheDecryptedFile`, and `downloadAndDecryptBlob`
-        //    must NEVER write plaintext to disk.
-        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
-        defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+                // 1. Everyday Mode + Ephemeral chat (`allowDiskCache: false`, matching DisappearingTimer.ephemeral):
+                //    must return plaintext in RAM without writing to Library/Caches/bitchat-encrypted-media/.
+                let (ephemeralPlain, ephemeralURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: false)
+                #expect(ephemeralPlain == secretBytes)
+                #expect(ephemeralURL == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
 
-        #expect(BlossomMediaService.precacheDecryptedFile(
-            plaintext: secretBytes,
-            descriptor: descriptor,
-            defaults: defaults
-        ) == nil)
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
-        BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
+                // 2. Stealth Mode (`persistPrivateHistory == false`):
+                //    even `allowDiskCache: true`, `precacheDecryptedFile`, and `downloadAndDecryptBlob`
+                //    must NEVER write plaintext to disk.
+                defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+                defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
 
-        let (stealthPlain, stealthURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
-        #expect(stealthPlain == secretBytes)
-        #expect(stealthURL == nil)
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                #expect(BlossomMediaService.precacheDecryptedFile(
+                    plaintext: secretBytes,
+                    descriptor: descriptor,
+                    defaults: defaults
+                ) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
 
-        await #expect(throws: BlossomMediaError.diskCacheDisabled) {
-            _ = try await service.downloadAndDecryptBlob(descriptor)
+                let (stealthPlain, stealthURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                #expect(stealthPlain == secretBytes)
+                #expect(stealthURL == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+
+                await #expect(throws: BlossomMediaError.diskCacheDisabled) {
+                    _ = try await service.downloadAndDecryptBlob(descriptor)
+                }
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+
+                // Panic wipe clears the in-memory ephemeral buffer too.
+                service.resetForPanic()
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
+            }
         }
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
-
-        // Panic wipe clears the in-memory ephemeral buffer too.
-        service.resetForPanic()
-        #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
     }
 
     @Test("M4: GroupStore encrypts groups.json with ChaCha20-Poly1305, migrates legacy plaintext, and stays RAM-only in Stealth Mode")

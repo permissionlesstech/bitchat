@@ -210,16 +210,29 @@ struct WaveformTests {
             try? FileManager.default.removeItem(at: baseDir)
         }
 
+        let cache = WaveformCache()
+        let loaded = await withCheckedContinuation { continuation in
+            cache.waveformAndDuration(for: m4aURL, bins: 16) { samples, duration in
+                continuation.resume(returning: !samples.isEmpty && duration > 0)
+            }
+        }
+        #expect(loaded)
+        #expect(cache.cachedWaveform(for: m4aURL) != nil)
+
+        // Exercise the shared singleton monotonically without positive cache-hit
+        // assertions that could race against parallel panic-wipe suites.
         let sharedLoaded = await withCheckedContinuation { continuation in
             WaveformCache.shared.waveformAndDuration(for: m4aURL, bins: 16) { samples, duration in
                 continuation.resume(returning: !samples.isEmpty && duration > 0)
             }
         }
         #expect(sharedLoaded)
-        #expect(WaveformCache.shared.cachedWaveform(for: m4aURL) != nil)
 
         try FileManager.default.removeItem(at: m4aURL)
+        cache.purge(url: aliasURL)
         WaveformCache.shared.purge(url: aliasURL)
+        #expect(cache.cachedWaveform(for: m4aURL) == nil)
+        #expect(cache.cachedDuration(for: m4aURL) == nil)
         #expect(WaveformCache.shared.cachedWaveform(for: m4aURL) == nil)
         #expect(WaveformCache.shared.cachedDuration(for: m4aURL) == nil)
 

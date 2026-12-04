@@ -181,96 +181,108 @@ struct ProductPolishTests {
     }
 
     @Test @MainActor func panicWipeInvalidatesInFlightEncryptedMediaWrites() async throws {
-        let plaintext = Data("secret-voice-note-bytes-before-panic".utf8)
-        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
-        let descriptor = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
-            k: Base64URLCoding.encode(sealed.keyData),
-            h: sealed.cipherSha256Hex,
-            p: sealed.plainSha256Hex,
-            m: "audio/mp4",
-            n: "voice.m4a",
-            s: plaintext.count
-        )
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-polish-panic-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-        let suite = "ProductPolishTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = Data("secret-voice-note-bytes-before-panic".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice.m4a",
+                    s: plaintext.count
+                )
+
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                let suite = "ProductPolishTests.\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suite)!
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                }
+
+                // Trigger panic wipe while performRequest is suspended on download.
+                var serviceRef: BlossomMediaService?
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            await MainActor.run {
+                                serviceRef?.resetForPanic()
+                            }
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                serviceRef = service
+
+                await #expect(throws: CancellationError.self) {
+                    _ = try await service.downloadAndDecryptBlob(descriptor)
+                }
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+            }
         }
+    }
 
-        // Trigger panic wipe while performRequest is suspended on download.
-        var serviceRef: BlossomMediaService?
-        let service = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
-                    await MainActor.run {
-                        serviceRef?.resetForPanic()
-                    }
-                    return (sealed.ciphertext, 200)
-                },
-                now: { Date() }
+    @Test @MainActor func clearInvalidatesInFlightEncryptedMediaDownload() async throws {
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-polish-clear-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let plaintext = Data("secret-photo-bytes-during-clear-\(UUID().uuidString)".utf8)
+            let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+            let descriptor = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+                k: Base64URLCoding.encode(sealed.keyData),
+                h: sealed.cipherSha256Hex,
+                p: sealed.plainSha256Hex,
+                m: "audio/mp4",
+                n: "voice.m4a",
+                s: plaintext.count
             )
-        )
-        serviceRef = service
 
-        await SharedStateTestGate.shared.withExclusiveAccess {
+            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            let suite = "ProductPolishTests.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            }
+
+            var serviceRef: BlossomMediaService?
+            let service = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        await MainActor.run {
+                            serviceRef?.invalidateEncryptedMediaCache(for: descriptor)
+                        }
+                        return (sealed.ciphertext, 200)
+                    },
+                    now: { Date() }
+                )
+            )
+            serviceRef = service
+
             await #expect(throws: CancellationError.self) {
                 _ = try await service.downloadAndDecryptBlob(descriptor)
             }
             #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
         }
-    }
-
-    @Test @MainActor func clearInvalidatesInFlightEncryptedMediaDownload() async throws {
-        let plaintext = Data("secret-photo-bytes-during-clear-\(UUID().uuidString)".utf8)
-        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
-        let descriptor = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
-            k: Base64URLCoding.encode(sealed.keyData),
-            h: sealed.cipherSha256Hex,
-            p: sealed.plainSha256Hex,
-            m: "audio/mp4",
-            n: "voice.m4a",
-            s: plaintext.count
-        )
-
-        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-        let suite = "ProductPolishTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
-        }
-
-        var serviceRef: BlossomMediaService?
-        let service = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
-                    await MainActor.run {
-                        serviceRef?.invalidateEncryptedMediaCache(for: descriptor)
-                    }
-                    return (sealed.ciphertext, 200)
-                },
-                now: { Date() }
-            )
-        )
-        serviceRef = service
-
-        await #expect(throws: CancellationError.self) {
-            _ = try await service.downloadAndDecryptBlob(descriptor)
-        }
-        #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
     }
 
     @Test @MainActor func invalidateAndClearCancelsInFlightDownloadAndPurgesCaches() async throws {
