@@ -122,9 +122,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     var canSendMediaInCurrentContext: Bool {
         if let peer = selectedPrivateChatPeer {
+            if peer.isGeoDM || peer.isGeoChat {
+                return false
+            }
+            if peer.isGroup {
+                return isActiveGroup(peer)
+            }
             // Photos and voice notes work in 1:1 DMs (BLE Noise when nearby,
             // encrypted Blossom over Nostr when remote) and encrypted groups.
-            return !(peer.isGeoDM || peer.isGeoChat)
+            return true
         }
         switch activeChannel {
         case .mesh: return true
