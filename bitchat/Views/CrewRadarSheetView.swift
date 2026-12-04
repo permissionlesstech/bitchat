@@ -107,6 +107,7 @@ struct CrewRadarSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .privacySensitiveSurface()
         .onAppear {
             radarStore.pruneExpired()
             if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {

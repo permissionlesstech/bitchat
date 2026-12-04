@@ -212,6 +212,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let onTimerBecameEphemeral: () -> Void
     private let persistenceEnabledProvider: () -> Bool
     private nonisolated let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
@@ -248,6 +249,7 @@ final class EncryptedHistoryStore: ObservableObject {
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        onTimerBecameEphemeral: @escaping () -> Void = {},
         persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.persistPrivateHistory },
         notificationCenter: NotificationCenter = .default,
         readData: (@Sendable (URL) throws -> Data)? = nil
@@ -260,6 +262,7 @@ final class EncryptedHistoryStore: ObservableObject {
             fileName: "private-chats.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
         self.notificationCenter = notificationCenter
         self.readData = readData
@@ -287,11 +290,38 @@ final class EncryptedHistoryStore: ObservableObject {
     }
 
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {
             timers.removeValue(forKey: peerID)
         } else {
             timers[peerID] = timer
         }
+        if becameEphemeral {
+            onTimerBecameEphemeral()
+        }
+    }
+
+    /// Returns `true` when the currently selected private/group conversation is
+    /// RAM-only (`.ephemeral`), or when any `.ephemeral` conversation currently
+    /// holds in-memory messages (whose latest preview appears in the Chats inbox).
+    /// Also `true` while persisted timers are not loaded yet: until then every
+    /// timer reads `.off`, so this fails closed.
+    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+        if isLoadInFlight || loadUnavailable {
+            return true
+        }
+        if let selected = conversations.selectedPrivatePeerID,
+           timer(for: selected) == .ephemeral {
+            return true
+        }
+        for (id, conversation) in conversations.conversationsByID {
+            guard !conversation.messages.isEmpty,
+                  case .direct(let handle) = id else { continue }
+            if timer(for: handle.routingPeerID) == .ephemeral {
+                return true
+            }
+        }
+        return false
     }
 
     /// Moves a disappearing timer when a conversation migrates from one peer ID
@@ -991,13 +1021,18 @@ final class EncryptedHistoryStore: ObservableObject {
     // MARK: - Internals
 
     private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
+        var introducedEphemeral = false
         for (rawPeerID, timer) in stored where timer != .off {
             let peerID = PeerID(str: rawPeerID)
-            if let existing = timers[peerID] {
-                timers[peerID] = DisappearingTimer.stricter(existing, timer)
-            } else {
-                timers[peerID] = timer
+            let previous = timers[peerID] ?? .off
+            let next = previous == .off ? timer : DisappearingTimer.stricter(previous, timer)
+            timers[peerID] = next
+            if next == .ephemeral && previous != .ephemeral {
+                introducedEphemeral = true
             }
+        }
+        if introducedEphemeral {
+            onTimerBecameEphemeral()
         }
     }
 

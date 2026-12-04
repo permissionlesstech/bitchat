@@ -154,10 +154,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // Clear any unencrypted snapshots cached under builds where Everyday
-        // Mode defaulted the cover off, then install before the first
-        // background transition.
+        // Mode defaulted the cover off, wire up per-conversation RAM-only
+        // detection, and install before the first background transition.
         if !TestEnvironment.isRunningTests {
             PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
+        }
+        PrivacyScreen.shared.setSensitiveSurfaceProvider { [weak self] in
+            guard let runtime = self?.resolvedRuntime else { return false }
+            return runtime.chatViewModel.encryptedHistoryStore.hasActiveEphemeralChat(in: runtime.conversations)
         }
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(

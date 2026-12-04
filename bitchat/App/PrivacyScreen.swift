@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import SwiftUI
 #if os(iOS)
 import BitLogger
 @preconcurrency import UIKit
@@ -36,16 +37,19 @@ final class PrivacyScreen {
 
     private nonisolated let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
+    private var sensitiveSurfaceProvider: () -> Bool
     private let windowsProvider: () -> [UIWindow]
     private let onClearSnapshots: () -> Bool
 
     private var covers: [ObjectIdentifier: UIView] = [:]
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var lastShouldCover = false
+    private var activeSensitiveSurfaceTokens: Set<UUID> = []
 
     init(
         notificationCenter: NotificationCenter = .default,
         shouldCover: @escaping () -> Bool = { PrivacyModeSettings.shouldHideAppSwitcherScreen() },
+        hasSensitiveSurface: @escaping () -> Bool = { false },
         windowsProvider: @escaping () -> [UIWindow] = { PrivacyScreen.allWindows() },
         onClearSnapshots: @escaping () -> Bool = {
             guard !TestEnvironment.isRunningTests else { return true }
@@ -54,8 +58,27 @@ final class PrivacyScreen {
     ) {
         self.notificationCenter = notificationCenter
         self.shouldCover = shouldCover
+        self.sensitiveSurfaceProvider = hasSensitiveSurface
         self.windowsProvider = windowsProvider
         self.onClearSnapshots = onClearSnapshots
+    }
+
+    func setSensitiveSurfaceProvider(_ provider: @escaping () -> Bool) {
+        sensitiveSurfaceProvider = provider
+    }
+
+    func beginSensitiveSurface() -> UUID {
+        let token = UUID()
+        activeSensitiveSurfaceTokens.insert(token)
+        return token
+    }
+
+    func endSensitiveSurface(_ token: UUID) {
+        activeSensitiveSurfaceTokens.remove(token)
+    }
+
+    private var effectiveShouldCover: Bool {
+        shouldCover() || sensitiveSurfaceProvider() || !activeSensitiveSurfaceTokens.isEmpty
     }
 
     deinit {
@@ -246,17 +269,18 @@ final class PrivacyScreen {
     }
 
     private func handlePrivacySettingsChanged(didTighten: Bool) {
-        let nowCovering = shouldCover()
-        if !nowCovering {
-            hideAll()
-        } else if !lastShouldCover || didTighten {
+        let appWideCovering = shouldCover()
+        if appWideCovering && (!lastShouldCover || didTighten) {
             _ = onClearSnapshots()
         }
-        lastShouldCover = nowCovering
+        if !effectiveShouldCover {
+            hideAll()
+        }
+        lastShouldCover = appWideCovering
     }
 
     private func showIfEnabled(windows: [UIWindow]) {
-        guard shouldCover() else { return }
+        guard effectiveShouldCover else { return }
         show(windows: windows)
     }
 
@@ -308,6 +332,41 @@ final class PrivacyScreen {
         UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)
+    }
+}
+#endif
+
+extension View {
+    /// Marks a view as displaying RAM-only or secret material (such as Crew
+    /// Radar GPS pins or device-linking PINs) so iOS covers the app-switcher
+    /// snapshot while this view is presented, even when app-switcher privacy
+    /// is turned off in Everyday Mode.
+    func privacySensitiveSurface() -> some View {
+        #if os(iOS)
+        modifier(PrivacySensitiveSurfaceModifier())
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct PrivacySensitiveSurfaceModifier: ViewModifier {
+    @State private var token: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if token == nil {
+                    token = PrivacyScreen.shared.beginSensitiveSurface()
+                }
+            }
+            .onDisappear {
+                if let token {
+                    PrivacyScreen.shared.endSensitiveSurface(token)
+                    self.token = nil
+                }
+            }
     }
 }
 #endif
