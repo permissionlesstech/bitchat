@@ -673,6 +673,19 @@ import Testing
         #expect(filter.enabled)
         #expect(!filter.wasHidden(messageID: "6"))
     }
+
+    @Test func aCopyOlderThanTheCrossUserWindowIsAllowed() {
+        var config = SpamFilterConfig()
+        config.repetition.crossUserHistorySize = 2
+        config.repetition.crossUserAllowedRepeats = 0
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let filter = SpamFilter(config: config, clock: { now })
+        let phrase = "the mesh stays up when the relay does not"
+        #expect(filter.check(senderKey: "a", messageID: "1", content: phrase, timestamp: now) == .allowed)
+        #expect(filter.check(senderKey: "b", messageID: "2", content: "unrelated words about weather and tea", timestamp: now) == .allowed)
+        #expect(filter.check(senderKey: "c", messageID: "3", content: "another note about maps and routes", timestamp: now) == .allowed)
+        #expect(filter.check(senderKey: "d", messageID: "4", content: phrase, timestamp: now) == .allowed)
+    }
 }
 
 /// Small seeded generator so the synthetic prose is the same on every run.
