@@ -577,11 +577,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             }
         } else {
             let meshPeers = context.meshPeerNicknames()
-            let collisions = meshPeers.values.filter {
-                $0.normalizedNickname.lowercased().hasPrefix(myNickname + "#")
+            let collisionPrefix = myNickname + "#"
+            let hasCollision = meshPeers.values.contains {
+                $0.hasNormalizedLowercasedPrefix(collisionPrefix)
             }
             let suffix = "#" + String(context.myPeerID.id.prefix(4)).lowercased()
-            if !collisions.isEmpty {
+            if hasCollision {
                 myTokens = [myNickname + suffix]
             } else {
                 myTokens.insert(myNickname + suffix)
