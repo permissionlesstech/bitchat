@@ -28,4 +28,12 @@ struct NostrPendingGiftWrapTrackerTests {
         tracker.register(id: "a")
         #expect(tracker.order == ["a"])
     }
+
+    @Test @MainActor func compactionStillReportsTheLiveTail() {
+        let tracker = NostrPendingGiftWrapTracker(capacity: 2)
+        for index in 0..<40 {
+            tracker.register(id: "id-\(index)")
+        }
+        #expect(tracker.order == ["id-38", "id-39"])
+    }
 }
