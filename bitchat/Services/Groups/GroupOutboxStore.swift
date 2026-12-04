@@ -121,6 +121,17 @@ final class GroupOutboxStore {
     private var lifecycleGeneration: UInt64 = 0
     private var onEntriesRestored: (() -> Void)?
     private(set) var entries: [Entry] = []
+    private var entryHead = 0
+
+    private func compactEntries() {
+        guard entryHead > 0 else { return }
+        if entryHead >= entries.count {
+            entries.removeAll(keepingCapacity: true)
+        } else {
+            entries.removeFirst(entryHead)
+        }
+        entryHead = 0
+    }
 
     /// Registers a callback invoked on `@MainActor` when an asynchronous cold-launch
     /// disk load restores persisted outbox entries (or immediately if entries are
@@ -157,6 +168,7 @@ final class GroupOutboxStore {
 
     @discardableResult
     func enqueue(_ entry: Entry) -> [Entry] {
+        compactEntries()
         guard !entry.pendingMemberFingerprints.isEmpty else { return [] }
         if loadUnavailable {
             loadFromDisk()
@@ -179,7 +191,7 @@ final class GroupOutboxStore {
         if entries.count > Self.maxTotalMessages {
             let overflow = entries.count - Self.maxTotalMessages
             evicted.append(contentsOf: entries.prefix(overflow))
-            entries.removeFirst(overflow)
+            entryHead = overflow
         }
         persist()
         return evicted
@@ -188,6 +200,7 @@ final class GroupOutboxStore {
     /// Preserve relay fanout after a mesh handoff, while retaining the local
     /// send status across restarts and later expiration of the relay copies.
     func markMeshDeliveries(_ messageIDsByGroup: [Data: Set<String>]) {
+        compactEntries()
         guard !messageIDsByGroup.isEmpty else { return }
         for index in entries.indices {
             if messageIDsByGroup[entries[index].groupID]?.contains(entries[index].messageID) == true {
@@ -206,6 +219,7 @@ final class GroupOutboxStore {
         groupID: Data,
         memberFingerprint: String
     ) -> (remainingEntry: Entry?, shouldMarkSent: Bool) {
+        compactEntries()
         guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }) else {
             return (nil, false)
         }
@@ -239,6 +253,7 @@ final class GroupOutboxStore {
         groupID: Data,
         memberFingerprint: String
     ) -> Entry? {
+        compactEntries()
         guard let idx = entries.firstIndex(where: { $0.groupID == groupID && $0.messageID == messageID }),
               entries[idx].pendingMemberFingerprints.contains(memberFingerprint) else {
             return nil
@@ -269,6 +284,7 @@ final class GroupOutboxStore {
         validMembersByGroupID: [Data: Set<String>],
         currentEpochs: [Data: UInt32] = [:]
     ) -> [Entry] {
+        compactEntries()
         var failedEntries: [Entry] = []
         var changed = false
         var kept: [Entry] = []
@@ -313,6 +329,7 @@ final class GroupOutboxStore {
     }
 
     func removeGroup(withID groupID: Data) {
+        compactEntries()
         if isInitialLoadPending {
             removedGroupIDsDuringLoad.insert(groupID)
             needsPersistAfterLoad = true
@@ -331,6 +348,7 @@ final class GroupOutboxStore {
         removedGroupIDsDuringLoad.removeAll()
         loadUnavailable = false
         entries.removeAll()
+        entryHead = 0
         cachedKey = nil
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         fileStore.removeIgnoringErrors()
@@ -501,12 +519,12 @@ final class GroupOutboxStore {
             needsPersistAfterLoad = true
             return
         }
-        if entries.isEmpty {
+        if entryHead >= entries.count {
             fileStore.removeOffMain()
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
-        let snapshot = entries
+        let snapshot = Array(entries.dropFirst(entryHead))
         let store = fileStore
         AppSupportFileStore.performOffMain {
             do {
