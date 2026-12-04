@@ -687,4 +687,22 @@ struct GroupStoreTests {
         #expect(r2.group.adminFingerprints == [creator.fingerprint])
         #expect(!r2.group.crewModeEnabled)
     }
+
+    @Test func removalCapForgetsTheOldestGroup() {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let cap = BitchatGroup.maxGroups * 2
+        for index in 0..<(cap + 2) {
+            var id = Data(count: BitchatGroup.groupIDLength)
+            id[0] = UInt8(index & 0xFF)
+            id[1] = UInt8((index >> 8) & 0xFF)
+            store.removeGroup(withID: id, throughEpoch: 1)
+        }
+        var oldest = Data(count: BitchatGroup.groupIDLength)
+        oldest[0] = 0
+        #expect(!store.isRemoved(groupID: oldest, throughEpoch: 1))
+        var newest = Data(count: BitchatGroup.groupIDLength)
+        newest[0] = UInt8((cap + 1) & 0xFF)
+        newest[1] = UInt8(((cap + 1) >> 8) & 0xFF)
+        #expect(store.isRemoved(groupID: newest, throughEpoch: 1))
+    }
 }
