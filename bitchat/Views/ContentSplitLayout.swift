@@ -76,7 +76,7 @@ struct ContentSplitLayout: Equatable {
         isRightToLeft: Bool = false,
         division: CGRect?
     ) -> ContentSplitLayout? {
-        guard isRegularWidth, width > 0 else { return nil }
+        guard isRegularWidth, width > 0, height > 0 else { return nil }
 
         let leadingWidth: CGFloat
         let gapWidth: CGFloat
@@ -94,7 +94,7 @@ struct ContentSplitLayout: Equatable {
             // Without a reported division region, only split landscape/wide
             // canvases (e.g. Duo book orientation 951x669) so tall portrait
             // canvases with a horizontal fold never split side by side.
-            guard height <= 0 || width > height else { return nil }
+            guard width > height else { return nil }
             let hingeX = (width + leadingInset + trailingInset) / 2 - leadingInset
             gapWidth = fallbackGapWidth
             leadingWidth = hingeX - gapWidth / 2
