@@ -550,7 +550,7 @@ enum PushNotificationExtensionBridge {
             }
             guard mutated else { return }
             if seen.count > maxSeenEventIDs {
-                seen.removeFirst(seen.count - maxSeenEventIDs)
+                seen = Array(seen.suffix(maxSeenEventIDs))
             }
             store.set(seen, forKey: seenEventIDsKey)
             _ = store.synchronize()
