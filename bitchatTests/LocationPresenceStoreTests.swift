@@ -60,4 +60,14 @@ struct LocationPresenceStoreTests {
         store.markTeleported("cc")
         #expect(store.teleportedGeo == Set(["bb", "cc"]))
     }
+
+    @Test func nicknameOrderCompactsAndKeepsTheLiveTail() {
+        let store = LocationPresenceStore(geoNicknameCapacity: 2)
+        for index in 0..<40 {
+            store.setNickname("n\(index)", for: String(format: "%02x", index))
+        }
+        #expect(store.geoNicknames[String(format: "%02x", 38)] == "n38")
+        #expect(store.geoNicknames[String(format: "%02x", 39)] == "n39")
+        #expect(store.geoNicknames.count == 2)
+    }
 }
