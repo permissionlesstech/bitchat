@@ -20,6 +20,7 @@ struct BLENoiseSessionQueues {
 
     private var privateMessagesByPeerID: [PeerID: [BLEPendingPrivateMessage]] = [:]
     private var typedPayloadsByPeerID: [PeerID: [BLEPendingTypedPayload]] = [:]
+    private var typedPayloadHead: [PeerID: Int] = [:]
 
     var isEmpty: Bool {
         privateMessagesByPeerID.isEmpty && typedPayloadsByPeerID.isEmpty
@@ -28,6 +29,7 @@ struct BLENoiseSessionQueues {
     mutating func removeAll() {
         privateMessagesByPeerID.removeAll()
         typedPayloadsByPeerID.removeAll()
+        typedPayloadHead.removeAll()
     }
 
     mutating func appendPrivateMessage(content: String, messageID: String, for peerID: PeerID) {
@@ -53,53 +55,68 @@ struct BLENoiseSessionQueues {
     ) -> BLEPendingTypedPayload? {
         let entry = BLEPendingTypedPayload(payload: payload, transferId: transferId)
         var queue = typedPayloadsByPeerID[peerID] ?? []
+        var head = typedPayloadHead[peerID] ?? 0
         // Deduplicate identical control payloads (e.g. repeated read/delivery
         // receipts queued before handshake completion).
-        if transferId == nil, queue.contains(entry) {
+        if transferId == nil, queue[head...].contains(entry) {
             return nil
         }
         queue.append(entry)
         var evicted: BLEPendingTypedPayload?
-        if queue.count > Self.maxTypedPayloadsPerPeer {
+        if queue.count &- head > Self.maxTypedPayloadsPerPeer {
             // Prefer evicting the oldest non-media control payload over an
             // in-flight media transfer tracked by TransferProgressManager.
-            if let controlIndex = queue.firstIndex(where: { $0.transferId == nil }) {
+            if let controlIndex = queue[head...].firstIndex(where: { $0.transferId == nil }) {
                 evicted = queue.remove(at: controlIndex)
             } else {
-                evicted = queue.removeFirst()
+                evicted = queue[head]
+                head += 1
+            }
+            if head >= 32, head &* 2 >= queue.count {
+                queue.removeFirst(head)
+                head = 0
             }
         }
+        typedPayloadHead[peerID] = head
         typedPayloadsByPeerID[peerID] = queue
         return evicted
     }
 
     mutating func takeTypedPayloads(for peerID: PeerID) -> [BLEPendingTypedPayload] {
-        let payloads = typedPayloadsByPeerID[peerID] ?? []
+        let head = typedPayloadHead[peerID] ?? 0
+        let payloads = Array((typedPayloadsByPeerID[peerID] ?? []).dropFirst(head))
         typedPayloadsByPeerID.removeValue(forKey: peerID)
+        typedPayloadHead.removeValue(forKey: peerID)
         return payloads
     }
 
     func containsTypedPayload(transferId: String) -> Bool {
-        typedPayloadsByPeerID.values.contains { payloads in
-            payloads.contains { $0.transferId == transferId }
+        typedPayloadsByPeerID.contains { peerID, payloads in
+            payloads.dropFirst(typedPayloadHead[peerID] ?? 0).contains { $0.transferId == transferId }
         }
     }
 
     #if DEBUG
     func typedPayloadCount(for peerID: PeerID) -> Int {
-        typedPayloadsByPeerID[peerID]?.count ?? 0
+        max(0, (typedPayloadsByPeerID[peerID]?.count ?? 0) - (typedPayloadHead[peerID] ?? 0))
     }
     #endif
 
     @discardableResult
     mutating func removeTypedPayload(transferId: String) -> Bool {
         for peerID in Array(typedPayloadsByPeerID.keys) {
+            let head = typedPayloadHead[peerID] ?? 0
             guard var payloads = typedPayloadsByPeerID[peerID],
-                  let index = payloads.firstIndex(where: { $0.transferId == transferId }) else {
+                  let index = payloads[head...].firstIndex(where: { $0.transferId == transferId }) else {
                 continue
             }
             payloads.remove(at: index)
-            typedPayloadsByPeerID[peerID] = payloads.isEmpty ? nil : payloads
+            if payloads.count <= head {
+                typedPayloadsByPeerID.removeValue(forKey: peerID)
+                typedPayloadHead.removeValue(forKey: peerID)
+            } else {
+                typedPayloadsByPeerID[peerID] = payloads
+            }
             return true
         }
         return false
