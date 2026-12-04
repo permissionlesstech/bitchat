@@ -301,27 +301,11 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
-    /// Returns `true` when the currently selected private/group conversation is
-    /// RAM-only (`.ephemeral`), or when any `.ephemeral` conversation currently
-    /// holds in-memory messages (whose latest preview appears in the Chats inbox).
-    /// Also `true` while persisted timers are not loaded yet: until then every
-    /// timer reads `.off`, so this fails closed.
-    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
-        if isLoadInFlight || loadUnavailable {
-            return true
-        }
-        if let selected = conversations.selectedPrivatePeerID,
-           timer(for: selected) == .ephemeral {
-            return true
-        }
-        for (id, conversation) in conversations.conversationsByID {
-            guard !conversation.messages.isEmpty,
-                  case .direct(let handle) = id else { continue }
-            if timer(for: handle.routingPeerID) == .ephemeral {
-                return true
-            }
-        }
-        return false
+    /// `true` while any chat is RAM-only (`.ephemeral`): its text can show in an
+    /// open chat or the inbox, or arrive during a background wake. Also `true`
+    /// until persisted timers load, because every timer reads `.off` until then.
+    var needsAppSwitcherCover: Bool {
+        isLoadInFlight || loadUnavailable || timers.values.contains(.ephemeral)
     }
 
     /// Moves a disappearing timer when a conversation migrates from one peer ID
