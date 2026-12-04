@@ -116,6 +116,7 @@ final class GroupStore: ObservableObject {
     private var locallyParticipatedGroupIDs: Set<Data> = []
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     private var removedMemberships: [RemovedMembership] = []
+    private var removalHead = 0
     private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
@@ -219,7 +220,7 @@ final class GroupStore: ObservableObject {
     }
 
     func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
-        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch }
+        removedMemberships.dropFirst(removalHead).contains { $0.groupID == groupID && epoch <= $0.epoch }
     }
 
     func group(withID groupID: Data) -> BitchatGroup? {
@@ -411,7 +412,8 @@ final class GroupStore: ObservableObject {
                 return false
             }
         }
-        removedMemberships.removeAll { $0.groupID == group.groupID }
+        removedMemberships = removedMemberships.dropFirst(removalHead).filter { $0.groupID != group.groupID }
+        removalHead = 0
         keyCache[group.groupID] = key
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
@@ -600,6 +602,7 @@ final class GroupStore: ObservableObject {
         groups.removeAll()
         keyCache.removeAll()
         removedMemberships.removeAll()
+        removalHead = 0
         verifiedMemberBindingsByGroupID.removeAll()
         locallyParticipatedGroupIDs.removeAll()
         pendingKeyDeliveriesByGroupID.removeAll()
@@ -725,7 +728,7 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: fileURL)
                 }
             }
-        } else if !groups.isEmpty || !removedMemberships.isEmpty {
+        } else if !groups.isEmpty || removalHead < removedMemberships.count {
             // Re-entering persistent Everyday Mode: seal current in-memory groups.
             for group in groups {
                 if let key = keyCache[group.groupID] {
@@ -771,13 +774,18 @@ final class GroupStore: ObservableObject {
 
     private func rememberRemoval(_ removal: RemovedMembership) {
         guard removal.groupID.count == BitchatGroup.groupIDLength else { return }
-        if let previous = removedMemberships.firstIndex(where: { $0.groupID == removal.groupID }) {
+        if let previous = removedMemberships.dropFirst(removalHead).firstIndex(where: { $0.groupID == removal.groupID }) {
             guard removedMemberships[previous].epoch < removal.epoch else { return }
             removedMemberships.remove(at: previous)
+            if previous < removalHead { removalHead -= 1 }
         }
         removedMemberships.append(removal)
-        if removedMemberships.count > BitchatGroup.maxGroups * 2 {
-            removedMemberships.removeFirst()
+        while removedMemberships.count &- removalHead > BitchatGroup.maxGroups * 2, removalHead < removedMemberships.count {
+            removalHead += 1
+        }
+        if removalHead >= 32, removalHead &* 2 >= removedMemberships.count {
+            removedMemberships.removeFirst(removalHead)
+            removalHead = 0
         }
     }
 
@@ -797,7 +805,7 @@ final class GroupStore: ObservableObject {
         }
         return PersistedEnvelope(
             version: PersistedEnvelope.currentVersion,
-            removedMemberships: removedMemberships,
+            removedMemberships: Array(removedMemberships.dropFirst(removalHead)),
             groups: groups,
             verifiedMemberBindingsByGroupHex: encodedBindings,
             locallyParticipatedGroupHexes: participatedHexes,
@@ -824,7 +832,7 @@ final class GroupStore: ObservableObject {
             SecureLogger.warning("⚠️ Skipping group store save while prior disk/keychain load was unavailable", category: .security)
             return
         }
-        if groups.isEmpty && removedMemberships.isEmpty {
+        if groups.isEmpty && removalHead >= removedMemberships.count {
             AppSupportFileStore.performOffMain {
                 Self.secureDeleteFile(at: fileURL)
             }
