@@ -37,7 +37,7 @@ final class PrivacyScreen {
     private nonisolated let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
     private let windowsProvider: () -> [UIWindow]
-    private let onClearSnapshots: () -> Void
+    private let onClearSnapshots: () -> Bool
 
     private var covers: [ObjectIdentifier: UIView] = [:]
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
@@ -47,10 +47,9 @@ final class PrivacyScreen {
         notificationCenter: NotificationCenter = .default,
         shouldCover: @escaping () -> Bool = { PrivacyModeSettings.shouldHideAppSwitcherScreen() },
         windowsProvider: @escaping () -> [UIWindow] = { PrivacyScreen.allWindows() },
-        onClearSnapshots: @escaping () -> Void = {
-            if !TestEnvironment.isRunningTests {
-                PrivacyScreen.clearCachedSnapshots()
-            }
+        onClearSnapshots: @escaping () -> Bool = {
+            guard !TestEnvironment.isRunningTests else { return true }
+            return PrivacyScreen.clearCachedSnapshots()
         }
     ) {
         self.notificationCenter = notificationCenter
@@ -73,11 +72,12 @@ final class PrivacyScreen {
     /// where Everyday Mode left the cover off by default. Skipped while the
     /// user has an explicit Everyday opt-out (`shouldCover() == false`) so
     /// their chosen switcher preview is left intact until covering becomes
-    /// active again.
+    /// active again. Only marks the cleanup complete when `onClearSnapshots()`
+    /// succeeds so transient filesystem errors are retried on a later launch.
     func clearPreMigrationSnapshotsIfNeeded(in defaults: UserDefaults = .standard) {
         guard shouldCover() else { return }
         guard !defaults.bool(forKey: Self.preMigrationSnapshotCleanupKey) else { return }
-        onClearSnapshots()
+        guard onClearSnapshots() else { return }
         defaults.set(true, forKey: Self.preMigrationSnapshotCleanupKey)
     }
 
@@ -151,14 +151,15 @@ final class PrivacyScreen {
                 forName: PrivacyModeSettings.didChangeNotification,
                 object: nil,
                 queue: nil
-            ) { [weak self] _ in
+            ) { [weak self] notification in
+                let didTighten = (notification.userInfo?[PrivacyModeSettings.didTightenAppSwitcherPrivacyUserInfoKey] as? Bool) == true
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.handlePrivacySettingsChanged()
+                        self?.handlePrivacySettingsChanged(didTighten: didTighten)
                     }
                 } else {
                     DispatchQueue.main.async { [weak self] in
-                        self?.handlePrivacySettingsChanged()
+                        self?.handlePrivacySettingsChanged(didTighten: didTighten)
                     }
                 }
             }
@@ -167,11 +168,32 @@ final class PrivacyScreen {
 
     /// Deletes iOS app-switcher snapshot images stored inside the app's
     /// container (`Library/SplashBoard/Snapshots` on modern iOS and the legacy
-    /// `Library/Caches/Snapshots` directory).
+    /// `Library/Caches/Snapshots` directory), continuing past individual item
+    /// failures and asking UIKit to ignore any cached launch snapshot.
+    ///
+    /// - Returns: `true` if every snapshot directory was readable and every
+    ///   existing item was removed without error (or no snapshot directories
+    ///   existed); `false` if locating `Library`, listing a directory, or
+    ///   removing any item failed so callers can retry later.
+    @discardableResult
     nonisolated static func clearCachedSnapshots(
         libraryDirectory: URL? = nil,
         fileManager: FileManager = .default
-    ) {
+    ) -> Bool {
+        defer {
+            if libraryDirectory == nil && !TestEnvironment.isRunningTests {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        UIApplication.shared.ignoreSnapshotOnNextApplicationLaunch()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.ignoreSnapshotOnNextApplicationLaunch()
+                    }
+                }
+            }
+        }
+
         let resolvedLibraryDir: URL
         if let libraryDirectory {
             resolvedLibraryDir = libraryDirectory
@@ -185,7 +207,7 @@ final class PrivacyScreen {
                 )
             } catch {
                 SecureLogger.error("Failed to locate Library directory for snapshot cleanup: \(error)", category: .session)
-                return
+                return false
             }
         }
 
@@ -195,30 +217,40 @@ final class PrivacyScreen {
         ]
 
         var removedAny = false
+        var allSucceeded = true
         for snapshotsDir in snapshotDirs {
             guard fileManager.fileExists(atPath: snapshotsDir.path) else { continue }
+            let contents: [URL]
             do {
-                let contents = try fileManager.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
-                for item in contents {
+                contents = try fileManager.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
+            } catch {
+                allSucceeded = false
+                SecureLogger.error("Failed to list app switcher snapshots in \(snapshotsDir.path): \(error)", category: .session)
+                continue
+            }
+            for item in contents {
+                do {
                     try fileManager.removeItem(at: item)
                     removedAny = true
+                } catch {
+                    allSucceeded = false
+                    SecureLogger.error("Failed to clear app switcher snapshot \(item.lastPathComponent) in \(snapshotsDir.path): \(error)", category: .session)
                 }
-            } catch {
-                SecureLogger.error("Failed to clear app switcher snapshots in \(snapshotsDir.path): \(error)", category: .session)
             }
         }
 
         if removedAny {
             SecureLogger.info("🗑️ Cleared app switcher snapshots", category: .session)
         }
+        return allSucceeded
     }
 
-    private func handlePrivacySettingsChanged() {
+    private func handlePrivacySettingsChanged(didTighten: Bool) {
         let nowCovering = shouldCover()
         if !nowCovering {
             hideAll()
-        } else if !lastShouldCover {
-            onClearSnapshots()
+        } else if !lastShouldCover || didTighten {
+            _ = onClearSnapshots()
         }
         lastShouldCover = nowCovering
     }

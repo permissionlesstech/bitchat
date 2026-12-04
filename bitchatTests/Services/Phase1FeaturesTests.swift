@@ -12,6 +12,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import os
 #if os(iOS)
 import UIKit
 #endif
@@ -225,9 +226,69 @@ final class PrivacyModeSettingsTests: XCTestCase {
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
     }
+
+    func test_privacyModeNotifications_flagOnlyAppSwitcherTighteningTransitions() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let tightenedFlags = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let observer = center.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { notification in
+            let tightened = (notification.userInfo?[PrivacyModeSettings.didTightenAppSwitcherPrivacyUserInfoKey] as? Bool) == true
+            tightenedFlags.withLock { $0.append(tightened) }
+        }
+        defer { center.removeObserver(observer) }
+
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        XCTAssertEqual(tightenedFlags.withLock { $0 }, [true, false, true, true, false, false, false])
+
+        // 1.x legacy migration also flags tightening.
+        let legacyDefaults = makeDefaults()
+        legacyDefaults.set("alice", forKey: "bitchat.nickname")
+        XCTAssertTrue(PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: legacyDefaults, notificationCenter: center))
+        XCTAssertEqual(tightenedFlags.withLock { $0.last }, true)
+    }
 }
 
 #if os(iOS)
+private final class PartialFailSnapshotFileManager: FileManager {
+    private let blockedNames: Set<String>
+    private let unreadableDirSuffixes: Set<String>
+
+    init(blockedNames: Set<String> = [], unreadableDirSuffixes: Set<String> = []) {
+        self.blockedNames = blockedNames
+        self.unreadableDirSuffixes = unreadableDirSuffixes
+        super.init()
+    }
+
+    override func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions = []
+    ) throws -> [URL] {
+        if unreadableDirSuffixes.contains(where: { url.path.hasSuffix($0) }) {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+        }
+        return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+    }
+
+    override func removeItem(at URL: URL) throws {
+        if blockedNames.contains(URL.lastPathComponent) {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+        }
+        try super.removeItem(at: URL)
+    }
+}
+
 @MainActor
 final class PrivacyScreenTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
@@ -245,7 +306,7 @@ final class PrivacyScreenTests: XCTestCase {
             notificationCenter: center,
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
             windowsProvider: { [window] },
-            onClearSnapshots: {}
+            onClearSnapshots: { true }
         )
         screen.install()
 
@@ -274,7 +335,10 @@ final class PrivacyScreenTests: XCTestCase {
             notificationCenter: center,
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
             windowsProvider: { [window] },
-            onClearSnapshots: { clearCount += 1 }
+            onClearSnapshots: {
+                clearCount += 1
+                return true
+            }
         )
         screen.install()
 
@@ -310,12 +374,49 @@ final class PrivacyScreenTests: XCTestCase {
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
+    func test_privacyScreen_clearsSnapshotsOnEveryTighteningTransitionEvenWhenAlreadyCovered() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var clearCount = 0
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: {
+                clearCount += 1
+                return true
+            }
+        )
+        screen.install()
+
+        // Explicit tightening still sweeps snapshots even though Everyday Mode covers by default.
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 1)
+
+        // Unrelated setting changes do not trigger redundant snapshot cleanup.
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 1)
+
+        // Disabling history persistence while already covered still clears snapshots.
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 2)
+
+        // Entering Stealth while already covered still clears snapshots.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 3)
+    }
+
     func test_clearPreMigrationSnapshotsIfNeeded_runsOnceWhenCoveringAndSkipsExplicitOptOut() {
         let defaultDefaults = makeDefaults()
         var defaultClearCount = 0
         let defaultScreen = PrivacyScreen(
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaultDefaults) },
-            onClearSnapshots: { defaultClearCount += 1 }
+            onClearSnapshots: {
+                defaultClearCount += 1
+                return true
+            }
         )
 
         defaultScreen.clearPreMigrationSnapshotsIfNeeded(in: defaultDefaults)
@@ -329,7 +430,10 @@ final class PrivacyScreenTests: XCTestCase {
         var optOutClearCount = 0
         let optOutScreen = PrivacyScreen(
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: optOutDefaults) },
-            onClearSnapshots: { optOutClearCount += 1 }
+            onClearSnapshots: {
+                optOutClearCount += 1
+                return true
+            }
         )
 
         optOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optOutDefaults)
@@ -342,6 +446,31 @@ final class PrivacyScreenTests: XCTestCase {
         optOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optOutDefaults)
         XCTAssertEqual(optOutClearCount, 1)
         XCTAssertTrue(optOutDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+    }
+
+    func test_clearPreMigrationSnapshotsIfNeeded_retriesAfterCleanupFailure() {
+        let defaults = makeDefaults()
+        var attempts = 0
+        var shouldSucceed = false
+        let screen = PrivacyScreen(
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            onClearSnapshots: {
+                attempts += 1
+                return shouldSucceed
+            }
+        )
+
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertFalse(defaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        shouldSucceed = true
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(defaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 2)
     }
 
     func test_clearCachedSnapshots_removesBothSplashBoardAndLegacyCachesSnapshots() throws {
@@ -365,11 +494,64 @@ final class PrivacyScreenTests: XCTestCase {
         try Data("legacy".utf8).write(to: legacySnapshot)
         try Data("keep".utf8).write(to: unrelatedFile)
 
-        PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary)
+        XCTAssertTrue(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary))
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: modernSnapshot.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedFile.path))
+    }
+
+    func test_clearCachedSnapshots_continuesAfterSingleItemRemovalFailure() throws {
+        let tempLibrary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempLibrary) }
+
+        let splashBoardRoot = tempLibrary.appendingPathComponent("SplashBoard/Snapshots", isDirectory: true)
+        let blockedScene = splashBoardRoot.appendingPathComponent("locked-scene", isDirectory: true)
+        let removableScene = splashBoardRoot.appendingPathComponent("removable-scene", isDirectory: true)
+        let legacyDir = tempLibrary.appendingPathComponent("Caches/Snapshots/chat.bitchat", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: blockedScene, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: removableScene, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+
+        let blockedSnapshot = blockedScene.appendingPathComponent("locked.ktx")
+        let removableSnapshot = removableScene.appendingPathComponent("chat.ktx")
+        let legacySnapshot = legacyDir.appendingPathComponent("legacy.png")
+
+        try Data("locked".utf8).write(to: blockedSnapshot)
+        try Data("chat".utf8).write(to: removableSnapshot)
+        try Data("legacy".utf8).write(to: legacySnapshot)
+
+        let fileManager = PartialFailSnapshotFileManager(blockedNames: ["locked-scene"])
+        XCTAssertFalse(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary, fileManager: fileManager))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blockedSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: removableSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
+    }
+
+    func test_clearCachedSnapshots_continuesAndReturnsFalseWhenDirectoryListingFails() throws {
+        let tempLibrary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempLibrary) }
+
+        let splashBoardDir = tempLibrary.appendingPathComponent("SplashBoard/Snapshots/scene-board", isDirectory: true)
+        let legacyDir = tempLibrary.appendingPathComponent("Caches/Snapshots/chat.bitchat", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: splashBoardDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+
+        let modernSnapshot = splashBoardDir.appendingPathComponent("snapshot.ktx")
+        let legacySnapshot = legacyDir.appendingPathComponent("legacy.png")
+        try Data("modern".utf8).write(to: modernSnapshot)
+        try Data("legacy".utf8).write(to: legacySnapshot)
+
+        let fileManager = PartialFailSnapshotFileManager(unreadableDirSuffixes: ["SplashBoard/Snapshots"])
+        XCTAssertFalse(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary, fileManager: fileManager))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: modernSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
     }
 }
 #endif

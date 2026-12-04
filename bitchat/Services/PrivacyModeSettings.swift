@@ -30,6 +30,7 @@ enum PrivacyModeSettings {
     static let hideAppSwitcherKey = "bitchat.hideAppSwitcherScreen"
     static let migrationCompletedKey = "bitchat.privacyMode.migrationV2Completed"
     static let didChangeNotification = Notification.Name("bitchat.privacyModeDidChange")
+    static let didTightenAppSwitcherPrivacyUserInfoKey = "didTightenAppSwitcherPrivacy"
 
     /// Pre-2.0 keys written on every 1.x launch or user session. Presence of any
     /// of these while `modeKey` is absent proves this container is an upgrade from
@@ -94,7 +95,11 @@ enum PrivacyModeSettings {
             defaults.set(false, forKey: persistHistoryKey)
         }
 
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: [didTightenAppSwitcherPrivacyUserInfoKey: true]
+        )
         return true
     }
 
@@ -140,7 +145,11 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: persistHistoryKey)
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: enabled ? nil : [didTightenAppSwitcherPrivacyUserInfoKey: true]
+        )
     }
 
     /// Whether outbound read receipts are emitted when viewing private messages.
@@ -195,7 +204,11 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: hideAppSwitcherKey)
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: enabled ? [didTightenAppSwitcherPrivacyUserInfoKey: true] : nil
+        )
     }
 
     /// Whether the hidden triple-tap panic wipe gesture on the top bar is armed.
@@ -216,7 +229,11 @@ enum PrivacyModeSettings {
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
         }
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: newMode == .stealth ? [didTightenAppSwitcherPrivacyUserInfoKey: true] : nil
+        )
     }
 
     /// Applies a full mode switch across Tor routing, notification redaction,
