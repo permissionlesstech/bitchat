@@ -508,14 +508,19 @@ struct PeerListModelTests {
             model.toggleMute(for: sheetMutedRow)
             #expect(!viewModel.isConversationMuted(for: peerID))
 
-            // Muted from the row: it still holds under the short mesh ID.
+            // Muted from the row: it holds under the short mesh ID, and an
+            // unmute there leaves no key that mutes the 64-hex chat again.
             model.refreshNow()
             let unmutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
             #expect(!unmutedRow.isMuted)
             model.toggleMute(for: unmutedRow)
+            #expect(!InboxMutedChats.isMuted(peerID.id))
             let shortID = peerID.toShort()
             transport.peerFingerprints[shortID] = fingerprint
             #expect(viewModel.isConversationMuted(for: shortID))
+            viewModel.toggleConversationMute(for: shortID)
+            #expect(!viewModel.isConversationMuted(for: shortID))
+            #expect(!viewModel.isConversationMuted(for: peerID))
         }
     }
 

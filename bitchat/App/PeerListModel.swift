@@ -222,12 +222,9 @@ final class PeerListModel {
             InboxMutedChats.unmute(row.peerID.id)
             InboxMutedChats.unmute(chatViewModel.canonicalMuteKey(for: row.peerID))
         } else {
-            // Also store the contact sheet's key, so the mute still holds
-            // when a chat moves from the 64-hex key to the short mesh ID.
-            let muted = InboxMutedChats.mutedKeys()
-            for key in Set([row.pinKey, chatViewModel.canonicalMuteKey(for: row.peerID)]) where !muted.contains(key) {
-                InboxMutedChats.toggle(key)
-            }
+            // Store only the contact sheet's key: it still holds when a 64-hex
+            // chat moves to the short mesh ID, and no raw alias is left behind.
+            InboxMutedChats.toggle(chatViewModel.canonicalMuteKey(for: row.peerID))
         }
         refresh(sections: .inbox)
     }
