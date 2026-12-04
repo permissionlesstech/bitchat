@@ -1340,20 +1340,30 @@ struct PushWakeupServiceTests {
                     await torManager.awaitReady(timeout: 5.0)
                 },
                 awaitTorReadyForPanic: {
-                    let isReadyOrStarting = await MainActor.run { torManager.isReadyOrStarting }
-                    guard isReadyOrStarting else { return false }
-                    return await torManager.awaitReady(timeout: 5.0)
+                    await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        timeout: 5.0,
+                        isTorBootstrapActive: {
+                            await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
+                        },
+                        awaitReady: { timeout in
+                            await torManager.awaitReady(timeout: timeout)
+                        }
+                    )
                 },
                 withPanicTorSession: { work in
-                    let holdID = await MainActor.run {
-                        networkActivation.beginTemporaryTorForPanicRevocation()
-                    }
-                    await work()
-                    if let holdID {
-                        await MainActor.run {
-                            networkActivation.endTemporaryTorForPanicRevocation(holdID)
-                        }
-                    }
+                    await PushWakeupService.Dependencies.runWithPanicTorSession(
+                        beginHold: {
+                            await MainActor.run {
+                                networkActivation.beginTemporaryTorForPanicRevocation()
+                            }
+                        },
+                        endHold: { holdID in
+                            await MainActor.run {
+                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
+                            }
+                        },
+                        work: work
+                    )
                 },
                 isStealthMode: { false },
                 performRequest: { req in
@@ -1463,7 +1473,8 @@ struct PushWakeupServiceTests {
         let keychain = PreviewKeychainManager()
         let defaultsBox = MutableBox(defaults)
         let requestBox = RequestRecorder()
-        let panicTorChecked = AsyncGate()
+        let sessionAttempted = AsyncGate()
+        let awaitTorReadyCalled = MutableFlag(false)
 
         let service = PushWakeupService(
             keychain: keychain,
@@ -1475,21 +1486,33 @@ struct PushWakeupServiceTests {
                 isTorEnabled: { NetworkActivationService.persistedTorPreference(in: defaultsBox.value) },
                 awaitTorReady: { await torManager.awaitReady(timeout: 5.0) },
                 awaitTorReadyForPanic: {
-                    let isReadyOrStarting = await MainActor.run { torManager.isReadyOrStarting }
-                    await panicTorChecked.open()
-                    guard isReadyOrStarting else { return false }
-                    return await torManager.awaitReady(timeout: 5.0)
+                    awaitTorReadyCalled.value = true
+                    return await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        timeout: 5.0,
+                        isTorBootstrapActive: {
+                            await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
+                        },
+                        awaitReady: { timeout in
+                            await torManager.awaitReady(timeout: timeout)
+                        }
+                    )
                 },
                 withPanicTorSession: { work in
-                    let holdID = await MainActor.run {
-                        networkActivation.beginTemporaryTorForPanicRevocation()
-                    }
-                    await work()
-                    if let holdID {
-                        await MainActor.run {
-                            networkActivation.endTemporaryTorForPanicRevocation(holdID)
-                        }
-                    }
+                    await PushWakeupService.Dependencies.runWithPanicTorSession(
+                        beginHold: {
+                            let holdID = await MainActor.run {
+                                networkActivation.beginTemporaryTorForPanicRevocation()
+                            }
+                            await sessionAttempted.open()
+                            return holdID
+                        },
+                        endHold: { holdID in
+                            await MainActor.run {
+                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
+                            }
+                        },
+                        work: work
+                    )
                 },
                 isStealthMode: { false },
                 performRequest: { req in
@@ -1521,12 +1544,89 @@ struct PushWakeupServiceTests {
         let startsBeforeDispatch = artiState.snapshot().startCalls
 
         service.dispatchPanicRevocation(plan)
-        await panicTorChecked.wait()
+        await sessionAttempted.wait()
         try? await Task.sleep(nanoseconds: 50_000_000)
 
+        #expect(!awaitTorReadyCalled.value)
         #expect(artiState.snapshot().startCalls == startsBeforeDispatch)
         #expect(!torManager.isAutoStartAllowed())
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
+    @Test("Panic Tor wait uses full bootstrap timeout and keeps hold active until revocation finishes")
+    func panicTorWaitUsesFullBootstrapTimeoutAndHoldsLeaseUntilRevocationCompletes() async {
+        #expect(PushWakeupService.Dependencies.panicTorBootstrapTimeout == TorManager.defaultBootstrapTimeout)
+
+        let holdActive = MutableFlag(false)
+        let holdActiveDuringBootstrap = MutableFlag(false)
+        let holdActiveDuringRevocation = MutableFlag(false)
+        let observedTimeout = MutableBox<TimeInterval?>(nil)
+        let bootstrapStarted = AsyncGate()
+        let allowBootstrapFinish = AsyncGate()
+        let expectedHoldID = UUID()
+        let releasedHoldID = MutableBox<UUID?>(nil)
+
+        let sessionTask = Task {
+            await PushWakeupService.Dependencies.runWithPanicTorSession(
+                beginHold: {
+                    holdActive.value = true
+                    return expectedHoldID
+                },
+                endHold: { holdID in
+                    releasedHoldID.value = holdID
+                    holdActive.value = false
+                },
+                work: {
+                    let ready = await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        isTorBootstrapActive: { holdActive.value },
+                        awaitReady: { timeout in
+                            observedTimeout.value = timeout
+                            holdActiveDuringBootstrap.value = holdActive.value
+                            await bootstrapStarted.open()
+                            await allowBootstrapFinish.wait()
+                            return true
+                        }
+                    )
+                    #expect(ready)
+                    holdActiveDuringRevocation.value = holdActive.value
+                }
+            )
+        }
+
+        await bootstrapStarted.wait()
+        // While cold bootstrap is still running, the temporary hold must remain active.
+        #expect(holdActive.value)
+        #expect(releasedHoldID.value == nil)
+        #expect(observedTimeout.value == TorManager.defaultBootstrapTimeout)
+
+        await allowBootstrapFinish.open()
+        await sessionTask.value
+
+        #expect(holdActiveDuringBootstrap.value)
+        #expect(holdActiveDuringRevocation.value)
+        #expect(releasedHoldID.value == expectedHoldID)
+        #expect(!holdActive.value)
+
+        // When no hold is acquired (failed wipe, offline, or direct mode), work is skipped immediately.
+        let skippedWorkCalled = MutableFlag(false)
+        await PushWakeupService.Dependencies.runWithPanicTorSession(
+            beginHold: { nil },
+            endHold: { _ in Issue.record("endHold must not run when beginHold returns nil") },
+            work: { skippedWorkCalled.value = true }
+        )
+        #expect(!skippedWorkCalled.value)
+
+        // Direct awaitPanicTorReady short-circuits when Tor is neither starting nor auto-start allowed.
+        let directAwaitCalled = MutableFlag(false)
+        let readyWhenInactive = await PushWakeupService.Dependencies.awaitPanicTorReady(
+            isTorBootstrapActive: { false },
+            awaitReady: { _ in
+                directAwaitCalled.value = true
+                return true
+            }
+        )
+        #expect(!readyWhenInactive)
+        #expect(!directAwaitCalled.value)
     }
 
     @MainActor

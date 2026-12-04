@@ -119,6 +119,30 @@ final class PushWakeupService: ObservableObject {
             self.now = now
         }
 
+        /// Cold bootstrap wait budget for post-panic revocation while a
+        /// temporary Tor lease is held. Matches `TorManager.defaultBootstrapTimeout`
+        /// so a fresh post-wipe Arti bootstrap can finish before the lease releases.
+        static let panicTorBootstrapTimeout: TimeInterval = TorManager.defaultBootstrapTimeout
+
+        static func awaitPanicTorReady(
+            timeout: TimeInterval = panicTorBootstrapTimeout,
+            isTorBootstrapActive: @Sendable () async -> Bool,
+            awaitReady: @Sendable (TimeInterval) async -> Bool
+        ) async -> Bool {
+            guard await isTorBootstrapActive() else { return false }
+            return await awaitReady(timeout)
+        }
+
+        static func runWithPanicTorSession(
+            beginHold: @Sendable () async -> UUID?,
+            endHold: @Sendable (UUID) async -> Void,
+            work: @Sendable () async -> Void
+        ) async {
+            guard let holdID = await beginHold() else { return }
+            await work()
+            await endHold(holdID)
+        }
+
         static let live = Dependencies(
             isNetworkActivationAllowed: {
                 await MainActor.run { NetworkActivationService.shared.activationAllowed }
@@ -130,26 +154,35 @@ final class PushWakeupService: ObservableObject {
                 await TorManager.shared.awaitReady()
             },
             awaitTorReadyForPanic: {
-                // Bounded check: if Tor is already ready, proceed immediately; if a
-                // fresh post-panic Tor bootstrap is actively starting, allow up to 15s
-                // so the pre-signed revocation transmits over a clean Tor circuit; if
-                // Tor is stopped/not starting, return false immediately without pinning RAM.
-                let isReadyOrStarting = await MainActor.run {
-                    TorManager.shared.isReadyOrStarting
-                }
-                guard isReadyOrStarting else { return false }
-                return await TorManager.shared.awaitReady(timeout: 15.0)
+                // Wait out a real cold Tor bootstrap (~75s) whenever Tor is ready,
+                // starting, deferred behind shutdown, or auto-start is allowed under
+                // the temporary panic lease. Short-circuit immediately when Tor is
+                // stopped and auto-start is disallowed.
+                await Self.awaitPanicTorReady(
+                    isTorBootstrapActive: {
+                        await MainActor.run {
+                            TorManager.shared.isReadyOrStarting || TorManager.shared.isAutoStartAllowed()
+                        }
+                    },
+                    awaitReady: { timeout in
+                        await TorManager.shared.awaitReady(timeout: timeout)
+                    }
+                )
             },
             withPanicTorSession: { work in
-                let holdID = await MainActor.run {
-                    NetworkActivationService.shared.beginTemporaryTorForPanicRevocation()
-                }
-                await work()
-                if let holdID {
-                    await MainActor.run {
-                        NetworkActivationService.shared.endTemporaryTorForPanicRevocation(holdID)
-                    }
-                }
+                await Self.runWithPanicTorSession(
+                    beginHold: {
+                        await MainActor.run {
+                            NetworkActivationService.shared.beginTemporaryTorForPanicRevocation()
+                        }
+                    },
+                    endHold: { holdID in
+                        await MainActor.run {
+                            NetworkActivationService.shared.endTemporaryTorForPanicRevocation(holdID)
+                        }
+                    },
+                    work: work
+                )
             },
             isStealthMode: {
                 PrivacyModeSettings.mode == .stealth
