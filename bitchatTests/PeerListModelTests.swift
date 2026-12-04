@@ -618,6 +618,149 @@ struct PeerListModelTests {
         }
     }
 
+    @Test func ephemeralChatsRedactInboxPreviewsAndSearchSnippets() async throws {
+        let transport = MockTransport()
+        let viewModel = makeViewModel(transport: transport)
+        let now = Date()
+
+        // 1. Ephemeral 1:1 favorite whose timer lives on its 64-hex Noise key while
+        //    its connected mesh peer uses its 16-hex short ID.
+        let ephNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let ephSigningKey = TestHelpers.generateRandomData(length: 32)
+        let ephNostr = try NostrIdentity.generate()
+        let ephFP = ephNoiseKey.sha256Fingerprint()
+        let ephStableID = PeerID(hexData: ephNoiseKey)
+        let ephShortID = ephStableID.toShort()
+        viewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: ephFP,
+            noisePublicKey: ephNoiseKey,
+            signingPublicKey: ephSigningKey,
+            claimedNickname: "SecretAlice"
+        )
+        let ephRel = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: ephNoiseKey,
+            peerNostrPublicKey: ephNostr.npub,
+            peerNickname: "SecretAlice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: now,
+            lastUpdated: now
+        )
+        viewModel.setDisappearingTimer(.ephemeral, for: ephStableID)
+        transport.updatePeerSnapshots([
+            TransportPeerSnapshot(
+                peerID: ephShortID,
+                nickname: "SecretAlice",
+                isConnected: true,
+                noisePublicKey: ephNoiseKey,
+                lastSeen: now
+            )
+        ])
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "eph-dm-1",
+                sender: "SecretAlice",
+                content: "nuclear launch code alpha",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: ephShortID
+            ),
+            to: .directPeer(ephShortID)
+        )
+
+        // 2. Ephemeral private group.
+        let creator = GroupMember(
+            fingerprint: viewModel.myNoiseFingerprint(),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: viewModel.nickname
+        )
+        let group = try #require(viewModel.groupStore.createGroup(named: "OpsCrew", creator: creator))
+        viewModel.setDisappearingTimer(.ephemeral, for: group.peerID)
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "eph-grp-1",
+                sender: "jack",
+                content: "rendezvous at safehouse",
+                timestamp: now.addingTimeInterval(1),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: PeerID(str: "2222222222222222")
+            ),
+            to: .directPeer(group.peerID)
+        )
+
+        // 3. Ephemeral Geo-DM.
+        let geoPeerID = PeerID(nostr_: String(repeating: "a", count: 64))
+        viewModel.setDisappearingTimer(.ephemeral, for: geoPeerID)
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "eph-geo-1",
+                sender: "GeoAnon",
+                content: "underground tunnel map",
+                timestamp: now.addingTimeInterval(2),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: geoPeerID
+            ),
+            to: .directPeer(geoPeerID)
+        )
+
+        // 4. Normal persisted DM (control: preview + search snippet stay visible).
+        let normalPeerID = PeerID(str: "9999999999999999")
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "normal-dm-1",
+                sender: "Bob",
+                content: "bring coffee tomorrow",
+                timestamp: now.addingTimeInterval(3),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: normalPeerID
+            ),
+            to: .directPeer(normalPeerID)
+        )
+
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            favoritesProvider: { [ephNoiseKey: ephRel] }
+        )
+        let settled = await TestHelpers.waitUntil({
+            model.inboxRows.contains(where: { $0.pinKey == ephFP && $0.peerID == ephShortID })
+                && model.inboxRows.contains(where: { $0.peerID == group.peerID })
+                && model.inboxRows.contains(where: { $0.peerID == geoPeerID })
+                && model.inboxRows.contains(where: { $0.peerID == normalPeerID })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(settled)
+
+        let expectedPlaceholder = DisappearingTimer.ephemeral.shortLabel
+        let ephDMRow = try #require(model.inboxRows.first(where: { $0.pinKey == ephFP }))
+        #expect(ephDMRow.peerID == ephShortID)
+        #expect(ephDMRow.disappearingTimer == .ephemeral)
+        #expect(ephDMRow.subtitle == expectedPlaceholder)
+
+        let ephGroupRow = try #require(model.inboxRows.first(where: { $0.peerID == group.peerID }))
+        #expect(ephGroupRow.disappearingTimer == .ephemeral)
+        #expect(ephGroupRow.subtitle == expectedPlaceholder)
+
+        let ephGeoRow = try #require(model.inboxRows.first(where: { $0.peerID == geoPeerID }))
+        #expect(ephGeoRow.disappearingTimer == .ephemeral)
+        #expect(ephGeoRow.subtitle == expectedPlaceholder)
+
+        let normalRow = try #require(model.inboxRows.first(where: { $0.peerID == normalPeerID }))
+        #expect(normalRow.disappearingTimer == .off)
+        #expect(normalRow.subtitle == "bring coffee tomorrow")
+
+        // Search must never reveal RAM-only message text, while still matching names and persisted messages.
+        #expect(model.filteredInboxRows(matching: "nuclear").isEmpty)
+        #expect(model.filteredInboxRows(matching: "safehouse").isEmpty)
+        #expect(model.filteredInboxRows(matching: "tunnel").isEmpty)
+        #expect(model.filteredInboxRows(matching: "SecretAlice").contains(where: { $0.pinKey == ephFP }))
+        #expect(model.filteredInboxRows(matching: "OpsCrew").contains(where: { $0.peerID == group.peerID }))
+        #expect(model.filteredInboxRows(matching: "coffee").contains(where: { $0.peerID == normalPeerID }))
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
