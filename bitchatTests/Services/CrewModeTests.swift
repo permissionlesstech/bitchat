@@ -315,8 +315,12 @@ struct CrewModeTests {
         ))
 
         let universal = try #require(invite.universalURL)
-        #expect(universal.absoluteString.hasPrefix("https://bitchat.free/crew?"))
+        #expect(universal.absoluteString.hasPrefix("https://bitchat.free/crew#"))
+        #expect(universal.query == nil)
+        let fragment = try #require(universal.fragment)
+        #expect(fragment.contains("t="))
         #expect(CrewInvite.parse(url: universal) == invite)
+        #expect(CrewInvite.parse(from: "Join our crew: \(universal.absoluteString)!") == invite)
 
         let custom = try #require(invite.customSchemeURL)
         #expect(custom.absoluteString.hasPrefix("bitchat://crew?"))
@@ -325,5 +329,53 @@ struct CrewModeTests {
         // Tamper with group name -> Schnorr signature MUST reject
         let tampered = URL(string: universal.absoluteString.replacingOccurrences(of: "Tahoe", with: "Evil"))!
         #expect(CrewInvite.parse(url: tampered) == nil)
+    }
+
+    @Test func crewInviteKeepsTokenInFragmentParsesLegacyQueryAndRejectsCleartextHTTP() throws {
+        let founder = makeTestMember("Alice")
+        let nostrID = try NostrIdentity.generate()
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x55, count: 16),
+            name: "Camp A+B & #1",
+            epoch: 2,
+            members: [founder.member],
+            creatorFingerprint: founder.member.fingerprint,
+            crewModeEnabled: true
+        )
+        let invite = try #require(CrewInvite.makeSigned(
+            group: group,
+            inviterNickname: "Alice + Co",
+            inviterNoisePublicKey: founder.noisePub,
+            inviterSigningPublicKey: founder.member.signingKey,
+            inviterNostrIdentity: nostrID
+        ))
+
+        let universal = try #require(invite.universalURL)
+        let components = try #require(URLComponents(url: universal, resolvingAgainstBaseURL: false))
+        let encodedFragment = try #require(components.percentEncodedFragment)
+        let encodedToken = Base64URLCoding.encode(invite.inviteToken)
+
+        // Invite token and group metadata stay strictly in the client-only URL fragment.
+        #expect(components.query == nil)
+        #expect(components.percentEncodedQuery == nil)
+        #expect(encodedFragment.contains("t=\(encodedToken)"))
+        #expect(!universal.absoluteString.contains("?"))
+        #expect(CrewInvite.parse(url: universal) == invite)
+
+        // Backwards-compatible parsing of legacy `?` query strings (apex, www, and stray #anchor).
+        let legacyURL = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)"))
+        let legacyWWWURL = try #require(URL(string: "https://www.bitchat.free/crew?\(encodedFragment)"))
+        let legacyAnchoredURL = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)#join"))
+        #expect(CrewInvite.parse(url: legacyURL) == invite)
+        #expect(CrewInvite.parse(url: legacyWWWURL) == invite)
+        #expect(CrewInvite.parse(url: legacyAnchoredURL) == invite)
+
+        // Cleartext http:// Universal Links must be rejected.
+        let httpFragmentURL = try #require(URL(string: "http://bitchat.free/crew#\(encodedFragment)"))
+        let httpQueryURL = try #require(URL(string: "http://bitchat.free/crew?\(encodedFragment)"))
+        let httpWWWURL = try #require(URL(string: "http://www.bitchat.free/crew#\(encodedFragment)"))
+        #expect(CrewInvite.parse(url: httpFragmentURL) == nil)
+        #expect(CrewInvite.parse(url: httpQueryURL) == nil)
+        #expect(CrewInvite.parse(url: httpWWWURL) == nil)
     }
 }

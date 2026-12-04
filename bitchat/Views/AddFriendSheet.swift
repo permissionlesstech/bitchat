@@ -91,10 +91,12 @@ struct AddFriendSheet: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let invite, let urlString = invite.universalURL?.absoluteString ?? invite.deepLinkURL?.absoluteString {
+            if let invite,
+               let qrString = invite.qrCodeURL?.absoluteString,
+               let shareURLString = invite.universalURL?.absoluteString ?? invite.deepLinkURL?.absoluteString {
                 ThemedCard(padding: 16, spacing: 12) {
                     VStack(spacing: 12) {
-                        QRCodeImage(data: urlString, size: 220)
+                        QRCodeImage(data: qrString, size: 220)
                             .padding(12)
                             .background(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
@@ -124,7 +126,7 @@ struct AddFriendSheet: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        ClipboardHelper.copy(urlString)
+                        ClipboardHelper.copy(shareURLString)
                         copiedLink = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                             copiedLink = false

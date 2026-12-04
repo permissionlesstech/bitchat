@@ -3,7 +3,7 @@
 // bitchat
 //
 // Dual-scheme universal invite links & QR payloads (`bitchat://crew?...` and
-// `https://bitchat.free/crew?...`, App Clip ready) for instant Offline Crew
+// `https://bitchat.free/crew#...`, App Clip ready) for instant Offline Crew
 // Mode onboarding at trailheads, festivals, trips, and emergencies.
 //
 // Carries the group ID, group name, Crew Mode flag, and the inviter's
@@ -115,15 +115,11 @@ struct CrewInvite: Equatable, Sendable {
         )
     }
 
-    var universalURL: URL? { buildURL(scheme: "https", host: Self.universalHost, path: Self.path) }
-    var customSchemeURL: URL? { buildURL(scheme: "bitchat", host: "crew", path: "") }
+    var universalURL: URL? { buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: true) }
+    var customSchemeURL: URL? { buildURL(scheme: "bitchat", host: "crew", path: "", useFragment: false) }
 
-    private func buildURL(scheme: String, host: String, path: String) -> URL? {
-        var components = URLComponents()
-        components.scheme = scheme
-        components.host = host
-        components.path = path
-        components.queryItems = [
+    private func buildURL(scheme: String, host: String, path: String, useFragment: Bool) -> URL? {
+        let queryItems = [
             URLQueryItem(name: "v", value: Self.currentVersion),
             URLQueryItem(name: "g", value: Base64URLCoding.encode(groupID)),
             URLQueryItem(name: "gn", value: groupName),
@@ -135,6 +131,17 @@ struct CrewInvite: Equatable, Sendable {
             URLQueryItem(name: "t", value: Base64URLCoding.encode(inviteToken)),
             URLQueryItem(name: "b", value: Base64URLCoding.encode(bindingSignature))
         ]
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.path = path
+        if useFragment {
+            var encoder = URLComponents()
+            encoder.queryItems = queryItems
+            components.percentEncodedFragment = encoder.percentEncodedQuery
+        } else {
+            components.queryItems = queryItems
+        }
         return components.url
     }
 
@@ -145,7 +152,7 @@ struct CrewInvite: Equatable, Sendable {
         let isValidRoute: Bool
         if scheme == "bitchat" && host == "crew" {
             isValidRoute = true
-        } else if (scheme == "https" || scheme == "http"),
+        } else if scheme == "https",
                   (host == universalHost || host == "www.\(universalHost)"),
                   (path == Self.path || path == "\(Self.path)/") {
             isValidRoute = true
@@ -153,15 +160,14 @@ struct CrewInvite: Equatable, Sendable {
             isValidRoute = false
         }
         guard isValidRoute,
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let items = components.queryItems else {
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }
 
-        let map = Dictionary(items.compactMap { item -> (String, String)? in
-            guard let v = item.value else { return nil }
-            return (item.name, v)
-        }, uniquingKeysWith: { first, _ in first })
+        let map = extractParameters(from: components)
+        guard !map.isEmpty else {
+            return nil
+        }
 
         guard map["v"] == Self.currentVersion,
               let gRaw = map["g"], let groupID = Base64URLCoding.decode(gRaw), groupID.count == BitchatGroup.groupIDLength,
@@ -216,5 +222,25 @@ struct CrewInvite: Equatable, Sendable {
             }
         }
         return nil
+    }
+
+    private static func extractParameters(from components: URLComponents) -> [String: String] {
+        if let encodedFragment = components.percentEncodedFragment,
+           !encodedFragment.isEmpty,
+           let fragmentComponents = URLComponents(string: "https://invalid/?\(encodedFragment)"),
+           let fragmentItems = fragmentComponents.queryItems {
+            let fragmentParams = parameterMap(from: fragmentItems)
+            if !fragmentParams.isEmpty {
+                return fragmentParams
+            }
+        }
+        return parameterMap(from: components.queryItems ?? [])
+    }
+
+    private static func parameterMap(from items: [URLQueryItem]) -> [String: String] {
+        Dictionary(items.compactMap { item -> (String, String)? in
+            guard let v = item.value else { return nil }
+            return (item.name, v)
+        }, uniquingKeysWith: { first, _ in first })
     }
 }

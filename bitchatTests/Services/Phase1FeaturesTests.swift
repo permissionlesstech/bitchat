@@ -605,22 +605,52 @@ final class FriendInviteTests: XCTestCase {
     }
 
     func test_universalAndDeepLinkRoundTrip() throws {
-        let (invite, _) = try sampleInvite(nickname: "alice")
+        let (invite, _) = try sampleInvite(nickname: "alice & bob #1 = best")
         let universal = try XCTUnwrap(invite.universalURL)
         let deep = try XCTUnwrap(invite.deepLinkURL)
+        let qr = try XCTUnwrap(invite.qrCodeURL)
 
         XCTAssertEqual(universal.scheme, "https")
         XCTAssertEqual(universal.host, "bitchat.free")
+        XCTAssertEqual(universal.path, "/invite")
+        XCTAssertNil(universal.query, "Universal Link must not place invite parameters in the HTTP query string")
+        XCTAssertNotNil(universal.fragment, "Universal Link must carry invite parameters in the client-only fragment")
+        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
+
         XCTAssertEqual(deep.scheme, "bitchat")
+        XCTAssertEqual(qr, deep, "In-person QR payload should prefer offline bitchat:// deep link")
         XCTAssertEqual(FriendInvite.parse(url: universal), invite)
         XCTAssertEqual(FriendInvite.parse(url: deep), invite)
     }
 
     func test_parseExtractsInviteFromFullShareMessageUsingDirectDeepLink() throws {
         let (invite, _) = try sampleInvite(nickname: "bob")
-        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite#"))
+        XCTAssertFalse(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
+    }
+
+    func test_parseAcceptsLegacyQueryUniversalLinksAndRejectsCleartextHTTP() throws {
+        let (invite, _) = try sampleInvite(nickname: "carol")
+        let universal = try XCTUnwrap(invite.universalURL)
+        let fragmentPayload = try XCTUnwrap(URLComponents(url: universal, resolvingAgainstBaseURL: false)?.percentEncodedFragment)
+
+        // Legacy `?` query format remains parseable for backwards compatibility (both apex and www).
+        let legacyURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)"))
+        let legacyWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite?\(fragmentPayload)"))
+        let legacyWithSectionAnchor = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#top"))
+        XCTAssertEqual(FriendInvite.parse(url: legacyURL), invite)
+        XCTAssertEqual(FriendInvite.parse(url: legacyWWWURL), invite)
+        XCTAssertEqual(FriendInvite.parse(url: legacyWithSectionAnchor), invite)
+
+        // Cleartext http:// Universal Links must be rejected (both fragment and legacy query forms).
+        let httpFragmentURL = try XCTUnwrap(URL(string: "http://bitchat.free/invite#\(fragmentPayload)"))
+        let httpQueryURL = try XCTUnwrap(URL(string: "http://bitchat.free/invite?\(fragmentPayload)"))
+        let httpWWWURL = try XCTUnwrap(URL(string: "http://www.bitchat.free/invite#\(fragmentPayload)"))
+        XCTAssertNil(FriendInvite.parse(url: httpFragmentURL))
+        XCTAssertNil(FriendInvite.parse(url: httpQueryURL))
+        XCTAssertNil(FriendInvite.parse(url: httpWWWURL))
     }
 
     func test_parseRejectsRecombinedVictimNpubAndUnsignedInvites() throws {
