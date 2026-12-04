@@ -452,6 +452,72 @@ struct PushGatewayTests {
         #expect(sentFrames.snapshot.count == 2)
     }
 
+    @Test func relayConnectDoesNotHideExpiredKeyFromConnectedRelays() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedValue(baseDate)
+        let store = RegistrationStore(now: { clock.value })
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let keptKey = String(repeating: "a", count: 64)
+        let expiringKey = String(repeating: "b", count: 64)
+        let keptUpdatedAt = baseDate.addingTimeInterval(2 * 24 * 60 * 60)
+        store.register(
+            pubkeyHex: keptKey,
+            device: DeviceRegistration(
+                token: "aaaa1111",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: keptUpdatedAt
+            ),
+            now: keptUpdatedAt
+        )
+        store.register(
+            pubkeyHex: expiringKey,
+            device: DeviceRegistration(
+                token: "bbbb2222",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, now: { clock.value })
+        watcher.start()
+        defer { watcher.stop() }
+        let relay1 = "wss://relay1.example"
+        let relay1Frames = LockedList<String>()
+        let relay1Sub = try #require(watcher.attachSimulatedRelay(key: relay1) { relay1Frames.append($0) })
+        watcher.handleRelayMessage(#"["EOSE","\#(relay1Sub)"]"#, fromRelay: relay1)
+        #expect(relay1Frames.snapshot.count == 1)
+
+        // `expiringKey` passes the 30-day TTL, and a `/health` read prunes it before the hourly sweep.
+        clock.value = baseDate.addingTimeInterval(30 * 24 * 60 * 60 + 3600)
+        #expect(store.pubkeyCount == 1)
+
+        // Another relay connects before the sweep. The sweep must still update relay 1.
+        watcher.attachSimulatedRelay(key: "wss://relay2.example") { _ in }
+        watcher.sweepExpiredAndRefreshIfNeeded()
+        let refreshReq = try #require(relay1Frames.snapshot.dropFirst().first { $0.hasPrefix(#"["REQ""#) })
+        #expect(refreshReq.contains(keptKey))
+        #expect(!refreshReq.contains(expiringKey))
+    }
+
     @Test func relayWatcherDropsPreEOSEBacklogAndStaleGiftWrapsWithMakeBeforeBreakRefresh() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
