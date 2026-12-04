@@ -1338,6 +1338,7 @@ struct PushWakeupServiceTests {
         let aliceIdentity = try NostrIdentity.generate()
         let bobIdentity = try NostrIdentity.generate()
         let charlieIdentity = try NostrIdentity.generate()
+        let daveIdentity = try NostrIdentity.generate()
 
         let suiteName = "push-ext-sync-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -1349,9 +1350,14 @@ struct PushWakeupServiceTests {
         let alicePeerID = PeerID(hexData: aliceNoiseKey)
         let bobFingerprint = bobNoiseKey.sha256Fingerprint()
         let charliePeerID = PeerID(str: "0011223344556677")
+        // A 64-hex contact muted from the inbox or the contact sheet is
+        // stored under its SHA-256 key, not its raw peer ID.
+        let daveNoiseKey = Data(repeating: 0xD4, count: 32)
+        let davePeerID = PeerID(hexData: daveNoiseKey)
 
         _ = InboxMutedChats.toggle(alicePeerID.id, in: defaults)
         _ = InboxMutedChats.toggle(charliePeerID.id, in: defaults)
+        _ = InboxMutedChats.toggle(daveNoiseKey.sha256Fingerprint(), in: defaults)
 
         let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
             aliceNoiseKey: .init(
@@ -1403,7 +1409,7 @@ struct PushWakeupServiceTests {
         service.configureExtensionSyncProviders(
             blockedNostrPubkeys: { [String(repeating: "d", count: 64).uppercased()] },
             isFingerprintBlocked: { $0 == bobFingerprint },
-            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex] }
+            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex, davePeerID: daveIdentity.publicKeyHex] }
         )
 
         let payload = try #require(syncedPayloads.value.last)
@@ -1415,6 +1421,7 @@ struct PushWakeupServiceTests {
         #expect(Set(payload.blockedPubkeys).contains(String(repeating: "d", count: 64)))
         #expect(Set(payload.mutedPubkeys).contains(aliceIdentity.publicKeyHex.lowercased()))
         #expect(Set(payload.mutedPubkeys).contains(charlieIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.mutedPubkeys).contains(daveIdentity.publicKeyHex.lowercased()))
 
         // Stealth mode suppresses extension sync completely.
         let countBeforeStealth = syncedPayloads.value.count

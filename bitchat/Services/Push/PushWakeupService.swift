@@ -608,7 +608,9 @@ final class PushWakeupService: ObservableObject {
             for (peerID, pubkey) in mapped {
                 let normalized = pubkey.lowercased()
                 guard normalized.count == 64 else { continue }
-                if mutedKeys.contains(peerID.id) {
+                // A 64-hex contact's mute is stored under its SHA-256 key.
+                if mutedKeys.contains(peerID.id)
+                    || peerID.noiseKey.map({ mutedKeys.contains($0.sha256Fingerprint()) }) == true {
                     mutedPubkeys.insert(normalized)
                 }
             }

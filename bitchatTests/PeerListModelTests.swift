@@ -514,6 +514,110 @@ struct PeerListModelTests {
         }
     }
 
+    /// The contact sheet mutes through `ChatViewModel`, not through this
+    /// model, so the inbox row has to follow `InboxMutedChats` by itself.
+    @Test func contactSheetMuteUpdatesInboxRow() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let viewModel = makeViewModel(transport: transport)
+            let peerID = PeerID(str: "00000000000000b1")
+            let fingerprint = TestHelpers.generateRandomData(length: 32).sha256Fingerprint()
+            transport.peerFingerprints[peerID] = fingerprint
+            defer { InboxMutedChats.unmute(fingerprint) }
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "mute-sheet-1",
+                    sender: "Carol",
+                    content: "hi",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            let hasRow = await TestHelpers.waitUntil({
+                model.inboxRows.first(where: { $0.peerID == peerID })?.pinKey == fingerprint
+            }, timeout: TestConstants.settleTimeout)
+            #expect(hasRow)
+            // Let refreshes queued by the setup run first, so only the mute
+            // itself can update the row below.
+            await drainMainQueue()
+
+            viewModel.toggleConversationMute(for: peerID)
+            await drainMainQueue()
+
+            #expect(model.inboxRows.first(where: { $0.peerID == peerID })?.isMuted == true)
+        }
+    }
+
+    /// A chat from an absent sender is keyed by the 64-hex Noise key, and
+    /// `getFingerprint` returns nil for it. The row and the contact sheet
+    /// must still agree on mute, and a mute set on the row must still hold
+    /// when the contact is back on the mesh under its short ID.
+    @Test func noiseKeyChatMuteAgreesAcrossInboxAndContactSheet() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let viewModel = makeViewModel(transport: transport)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peerID = PeerID(hexData: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            defer {
+                InboxMutedChats.unmute(peerID.id)
+                InboxMutedChats.unmute(fingerprint)
+            }
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "mute-noise-key-1",
+                    sender: "Dave",
+                    content: "courier hello",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            let hasRow = await TestHelpers.waitUntil({
+                model.inboxRows.contains(where: { $0.peerID == peerID })
+            }, timeout: TestConstants.settleTimeout)
+            #expect(hasRow)
+            #expect(viewModel.getFingerprint(for: peerID) == nil)
+
+            // Muted from the contact sheet: the row shows it.
+            viewModel.toggleConversationMute(for: peerID)
+            model.refreshNow()
+            let sheetMutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
+            #expect(sheetMutedRow.isMuted)
+            model.toggleMute(for: sheetMutedRow)
+            #expect(!viewModel.isConversationMuted(for: peerID))
+
+            // Muted from the row: it holds under the short mesh ID, and an
+            // unmute there leaves no key that mutes the 64-hex chat again.
+            model.refreshNow()
+            let unmutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
+            #expect(!unmutedRow.isMuted)
+            model.toggleMute(for: unmutedRow)
+            #expect(!InboxMutedChats.isMuted(peerID.id))
+            let shortID = peerID.toShort()
+            transport.peerFingerprints[shortID] = fingerprint
+            #expect(viewModel.isConversationMuted(for: shortID))
+            viewModel.toggleConversationMute(for: shortID)
+            #expect(!viewModel.isConversationMuted(for: shortID))
+            #expect(!viewModel.isConversationMuted(for: peerID))
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
