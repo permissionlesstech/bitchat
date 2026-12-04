@@ -133,9 +133,12 @@ struct MessageRateLimiterTests {
             bucketIdleTTL: 1
         )
         let t0 = ContinuousClock.now
-        #expect(limiter.allow(senderKey: "a", contentKey: "a", now: t0))
-        #expect(!limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(100))))
-        #expect(limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(600))))
+        let first = limiter.allow(senderKey: "a", contentKey: "a", now: t0)
+        let tooSoon = limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(100)))
+        let refilled = limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(600)))
+        #expect(first)
+        #expect(!tooSoon)
+        #expect(refilled)
         _ = limiter.allow(senderKey: "b", contentKey: "b", now: t0.advanced(by: .milliseconds(600)))
         #expect(limiter.bucketCountsForTesting.sender == 2)
         _ = limiter.allow(senderKey: "c", contentKey: "c", now: t0.advanced(by: .seconds(2)))
