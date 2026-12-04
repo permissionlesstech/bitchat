@@ -38,6 +38,7 @@ final class CarrierRelayEngine {
 
     private(set) var queuedUplinks: [QueuedUplink] = []
     private(set) var pendingDownlinks: [(event: NostrEvent, scope: String)] = []
+    private var pendingDownlinkHead = 0
     private var uplinkDepositTimes: [PeerID: [Date]] = [:]
     private var downlinkSendTimes: [Date] = []
     private var downlinkDrainScheduled = false
@@ -63,6 +64,7 @@ final class CarrierRelayEngine {
     func clearQueuesOnDisable() {
         queuedUplinks.removeAll()
         pendingDownlinks.removeAll()
+        pendingDownlinkHead = 0
         downlinkDrainTask?.cancel()
         downlinkDrainTask = nil
         downlinkDrainScheduled = false
@@ -72,6 +74,7 @@ final class CarrierRelayEngine {
     func resetForPanic() {
         queuedUplinks.removeAll(keepingCapacity: false)
         pendingDownlinks.removeAll(keepingCapacity: false)
+        pendingDownlinkHead = 0
         downlinkDrainTask?.cancel()
         downlinkDrainTask = nil
         downlinkDrainScheduled = false
@@ -96,11 +99,12 @@ final class CarrierRelayEngine {
     }
 
     func hasPendingDownlink(_ eventID: String) -> Bool {
-        pendingDownlinks.contains(where: { $0.event.id == eventID })
+        pendingDownlinks.dropFirst(pendingDownlinkHead).contains(where: { $0.event.id == eventID })
     }
 
     func removePendingDownlinks(where shouldRemove: ((event: NostrEvent, scope: String)) -> Bool) {
-        pendingDownlinks.removeAll(where: shouldRemove)
+        pendingDownlinks = pendingDownlinks.dropFirst(pendingDownlinkHead).filter { !shouldRemove($0) }
+        pendingDownlinkHead = 0
     }
 
     // MARK: - Uplink Queue & Rate Limiting
@@ -148,11 +152,13 @@ final class CarrierRelayEngine {
 
     func enqueuePendingDownlink(event: NostrEvent, scope: String) {
         pendingDownlinks.append((event, scope))
-        if pendingDownlinks.count > config.maxPendingDownlinks {
+        let overflow = pendingDownlinks.count &- pendingDownlinkHead &- config.maxPendingDownlinks
+        if overflow > 0 {
             // Bandwidth guard: drop-oldest — fresher chat is worth more. Dropped
             // events are not yet marked in `rebroadcastEventIDs`, so a later
             // relay redelivery can still carry them.
-            pendingDownlinks.removeFirst(pendingDownlinks.count - config.maxPendingDownlinks)
+            pendingDownlinkHead += overflow
+            compactPendingDownlinks()
         }
     }
 
@@ -165,9 +171,10 @@ final class CarrierRelayEngine {
     ) {
         let cutoff = now().addingTimeInterval(-60)
         downlinkSendTimes.removeAll { $0 < cutoff }
-        while !pendingDownlinks.isEmpty,
+        while pendingDownlinkHead < pendingDownlinks.count,
               downlinkSendTimes.count < config.downlinkEventsPerMinute {
-            let (event, scope) = pendingDownlinks.removeFirst()
+            let (event, scope) = pendingDownlinks[pendingDownlinkHead]
+            pendingDownlinkHead += 1
             guard isFresh(event), shouldSend(event, scope) else { continue }
             guard let carrier = NostrCarrierPacket(direction: direction, geohash: scope, event: event),
                   let payload = carrier.encode() else { continue }
@@ -175,6 +182,7 @@ final class CarrierRelayEngine {
             rebroadcastEventIDs.insert(event.id)
             downlinkSendTimes.append(now())
         }
+        compactPendingDownlinks()
         scheduleDownlinkDrainIfNeeded(
             jitterDelay: nil,
             scheduleTimer: scheduleTimer,
@@ -187,7 +195,7 @@ final class CarrierRelayEngine {
         scheduleTimer: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?,
         onFire: @escaping @MainActor () -> Void
     ) {
-        guard !pendingDownlinks.isEmpty, !downlinkDrainScheduled else { return }
+        guard pendingDownlinkHead < pendingDownlinks.count, !downlinkDrainScheduled else { return }
         let delay: TimeInterval
         if let jitterDelay {
             delay = jitterDelay
@@ -212,5 +220,11 @@ final class CarrierRelayEngine {
                 fire()
             }
         }
+    }
+
+    private func compactPendingDownlinks() {
+        guard pendingDownlinkHead >= 32, pendingDownlinkHead &* 2 >= pendingDownlinks.count else { return }
+        pendingDownlinks.removeFirst(pendingDownlinkHead)
+        pendingDownlinkHead = 0
     }
 }
