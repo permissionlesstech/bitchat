@@ -112,11 +112,10 @@ do {
 }
 
 // Optional Fly.io 6PN (or static peer) multi-region clustering
-let clusterEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false"
 let clusterSyncInterval = TimeInterval(max(2, Int(env["CLUSTER_SYNC_INTERVAL_SECONDS"] ?? "15") ?? 15))
 let rawClusterPeers = env["CLUSTER_PEERS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
 let rawFlyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-let clusterConfigured = clusterEnabled && ((rawClusterPeers?.isEmpty == false) || (rawFlyApp?.isEmpty == false))
+let clusterConfigured = ClusterConfiguration.isClusteringIntended(environment: env)
 let requireExplicitClusterSecret: Bool = {
     let raw = env["REQUIRE_EXPLICIT_CLUSTER_SECRET"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return raw == "1" || raw == "true" || raw == "yes"
@@ -186,23 +185,35 @@ let clusterConfig: ClusterConfiguration? = {
     return nil
 }()
 
+if clusterConfigured && clusterConfig == nil {
+    fputs(
+        "WARNING: clustering is configured (FLY_APP_NAME/CLUSTER_PEERS) but runtime 6PN discovery failed at startup; retaining hashed deletion tombstones and shared digest keys until cluster connectivity recovers.\n",
+        stderr
+    )
+}
+
 // Derive keyed HMAC secrets for opaque tombstones and per-device delivery dedup keys.
 // Prefer dedicated STORE_DIGEST_KEY (with optional STORE_DIGEST_KEY_PREVIOUS for zero-downtime
 // rotation), persist a local 0600 `.digest-key` in standalone mode, and retain multi-key
 // fallbacks so adding CLUSTER_SECRET or rotating keys preserves existing digests.
+// Use `clusterConfigured` (configured intent) rather than `clusterConfig != nil` so a transient
+// 6PN startup failure on a clustered deploy never drops deletion fences or creates a node-local key.
 let dataURL = URL(fileURLWithPath: dataPath)
 let storeDigestKeys = RegistrationStore.resolveDigestKeys(
     explicitDigestKey: env["STORE_DIGEST_KEY"],
     previousDigestKey: env["STORE_DIGEST_KEY_PREVIOUS"],
     clusterAuthToken: clusterAuthToken,
     privateKeyPEM: pem,
-    clusterEnabled: clusterConfig != nil,
+    clusterEnabled: clusterConfigured,
     stateDirectoryURL: dataURL.deletingLastPathComponent()
 )
+for warning in storeDigestKeys.warnings {
+    fputs("WARNING: \(warning)\n", stderr)
+}
 let store = RegistrationStore(
     persistenceURL: dataURL,
     registrationTTL: registrationTTL,
-    recordTombstones: clusterConfig != nil,
+    recordTombstones: clusterConfigured,
     digestKey: storeDigestKeys.primary,
     fallbackDigestKeys: storeDigestKeys.fallbacks,
     dualWriteFallbackKeys: storeDigestKeys.dualWriteFallbacks

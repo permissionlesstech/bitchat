@@ -247,6 +247,19 @@ public struct ClusterConfiguration: Sendable {
         self.peerDiscovery = peerDiscovery
     }
 
+    /// Returns `true` when environment configuration indicates a clustered deployment
+    /// (`CLUSTER_ENABLED` is not disabled and either `FLY_APP_NAME` or `CLUSTER_PEERS` is set),
+    /// independent of whether runtime 6PN discovery succeeds at startup. Used so degraded startup
+    /// on a clustered deployment still retains hashed deletion tombstones and shared digest keys.
+    public static func isClusteringIntended(environment env: [String: String]) -> Bool {
+        let rawEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let enabled = rawEnabled != "false" && rawEnabled != "0" && rawEnabled != "no"
+        guard enabled else { return false }
+        let rawPeers = env["CLUSTER_PEERS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFlyApp = env["FLY_APP_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (rawPeers?.isEmpty == false) || (rawFlyApp?.isEmpty == false)
+    }
+
     /// Builds a Fly.io 6PN configuration using `<appName>.internal` AAAA DNS discovery.
     public static func fly6PN(
         appName: String,

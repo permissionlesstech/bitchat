@@ -35,7 +35,9 @@ primary_region = "sjc"
   #      (Existing .p8-derived digests stay verifiable automatically via read fallback;
   #       for zero-downtime rolling key rotations on a live cluster, also set
   #       STORE_DIGEST_KEY_PREVIOUS to the previous key to dual-write digests until all
-  #       machines roll and PUSH_TTL_DAYS elapses, then unset STORE_DIGEST_KEY_PREVIOUS.)
+  #       machines roll and PUSH_TTL_DAYS elapses, then unset STORE_DIGEST_KEY_PREVIOUS.
+  #       If promoting a standalone volume with a local /data/.digest-key into a cluster,
+  #       set STORE_DIGEST_KEY or STORE_DIGEST_KEY_PREVIOUS to its contents across all peers.)
   #   2. Uncomment REQUIRE_EXPLICIT_CLUSTER_SECRET = "1" below and redeploy.
   # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 

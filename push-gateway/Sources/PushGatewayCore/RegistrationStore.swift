@@ -191,17 +191,21 @@ public final class RegistrationStore: @unchecked Sendable {
         /// key rotation so un-upgraded peers still recognize new tombstones and delivery markers.
         public let dualWriteFallbacks: [SymmetricKey]
         public let sourceDescription: String
+        /// Operator-facing warnings to log at startup (e.g. node-local `.digest-key` present when clustering).
+        public let warnings: [String]
 
         public init(
             primary: SymmetricKey,
             fallbacks: [SymmetricKey] = [],
             dualWriteFallbacks: [SymmetricKey] = [],
-            sourceDescription: String = "explicit"
+            sourceDescription: String = "explicit",
+            warnings: [String] = []
         ) {
             self.primary = primary
             self.fallbacks = fallbacks
             self.dualWriteFallbacks = dualWriteFallbacks
             self.sourceDescription = sourceDescription
+            self.warnings = warnings
         }
     }
 
@@ -216,6 +220,7 @@ public final class RegistrationStore: @unchecked Sendable {
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
     public static let defaultMaxPubkeys = 50_000
     public static let defaultMaxTombstones = 50_000
+    public static let defaultMaxSeenEvents = 8192
     public static let defaultPersistDebounceInterval: TimeInterval = 0.25
     public static let defaultSyncPageLimit = 1_000
     public static let maxSyncPageLimit = 2_000
@@ -236,6 +241,7 @@ public final class RegistrationStore: @unchecked Sendable {
     public let seenEventTTL: TimeInterval
     public let maxPubkeys: Int
     public let maxTombstones: Int
+    public let maxSeenEvents: Int
     public let recordTombstones: Bool
     private let tombstoneHMACKey: SymmetricKey
     private let deliveryHMACKey: SymmetricKey
@@ -247,7 +253,12 @@ public final class RegistrationStore: @unchecked Sendable {
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var deviceIndexByTombstoneDigest: [String: (pubkey: String, tokenLower: String)] = [:]
     private var tombstones: [String: Date] = [:]
+    private var nextAliasGroupID: UInt64 = 1
+    private var tombstoneAliasGroupIDByKey: [String: UInt64] = [:]
+    private var tombstoneKeysByGroupID: [UInt64: Set<String>] = [:]
     private var seenEventTimestamps: [String: Date] = [:]
+    private var seenAliasGroupIDByKey: [String: UInt64] = [:]
+    private var seenKeysByGroupID: [UInt64: Set<String>] = [:]
     private var seenKeysByEventID: [String: Set<String>] = [:]
     private var eventIDBySeenKey: [String: String] = [:]
     private var inFlightDeliveries: [String: Date] = [:]
@@ -258,7 +269,6 @@ public final class RegistrationStore: @unchecked Sendable {
     private var isDirty = false
     private var scheduledPersistWorkItem: DispatchWorkItem?
     private var completedDiskWrites = 0
-    private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
     private static let inFlightDeliveryTTL: TimeInterval = 60
 
@@ -269,6 +279,7 @@ public final class RegistrationStore: @unchecked Sendable {
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
         maxTombstones: Int = defaultMaxTombstones,
+        maxSeenEvents: Int = defaultMaxSeenEvents,
         persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
         recordTombstones: Bool = true,
         digestKey: SymmetricKey? = nil,
@@ -316,6 +327,7 @@ public final class RegistrationStore: @unchecked Sendable {
         self.seenEventTTL = max(60, seenEventTTL)
         self.maxPubkeys = max(1, maxPubkeys)
         self.maxTombstones = max(1, maxTombstones)
+        self.maxSeenEvents = max(1, maxSeenEvents)
         self.recordTombstones = recordTombstones
         self.tombstoneHMACKey = Self.deriveTombstoneKey(from: resolvedPrimaryKey)
         self.deliveryHMACKey = Self.deriveDeliveryKey(from: resolvedPrimaryKey)
@@ -386,7 +398,7 @@ public final class RegistrationStore: @unchecked Sendable {
                         newestDeletedAt = deletedAt
                     }
                 }
-                tombstones.removeValue(forKey: candidateKey)
+                _ = removeTombstoneKeyLocked(candidateKey)
             }
             let effectiveUpdatedAt: Date
             if let deletedAt = newestDeletedAt, deletedAt >= device.updatedAt {
@@ -439,7 +451,7 @@ public final class RegistrationStore: @unchecked Sendable {
                         effectiveDeletedAt = max(effectiveDeletedAt, existing)
                     }
                     if !writePairKeySet.contains(candidateKey),
-                       tombstones.removeValue(forKey: candidateKey) != nil {
+                       removeTombstoneKeyLocked(candidateKey) {
                         mutated = true
                     }
                 }
@@ -454,11 +466,14 @@ public final class RegistrationStore: @unchecked Sendable {
                         mutated = true
                     }
                 }
+                if writePairKeys.count > 1 {
+                    registerTombstoneAliasGroupLocked(writePairKeys)
+                }
                 if trimTombstonesLocked() {
                     mutated = true
                 }
             } else {
-                for candidateKey in allPairKeys where tombstones.removeValue(forKey: candidateKey) != nil {
+                for candidateKey in allPairKeys where removeTombstoneKeyLocked(candidateKey) {
                     mutated = true
                 }
             }
@@ -613,6 +628,9 @@ public final class RegistrationStore: @unchecked Sendable {
                         insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
                         mutated = true
                     }
+                }
+                if normalizedKeys.count > 1 {
+                    registerSeenAliasGroupLocked(normalizedKeys)
                 }
             }
             if trimSeenEventsLocked() {
@@ -894,8 +912,24 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanExplicit = explicitDigestKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicit = (cleanExplicit?.isEmpty == false) ? cleanExplicit : nil
 
-        let cleanPrevious = previousDigestKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let previous = (cleanPrevious?.isEmpty == false) ? cleanPrevious : nil
+        // Check emptiness on trimmed text, but preserve raw bytes when an operator passes an
+        // APNs `.p8` PEM in `STORE_DIGEST_KEY_PREVIOUS` so a trailing newline matches the
+        // untrimmed `privateKeyPEM` bytes previously hashed by `ClusterAuth.deriveToken`.
+        let rawPrevious: String?
+        let trimmedPrevious: String?
+        if let rawPrev = previousDigestKey {
+            let trimmed = rawPrev.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                rawPrevious = rawPrev
+                trimmedPrevious = trimmed
+            } else {
+                rawPrevious = nil
+                trimmedPrevious = nil
+            }
+        } else {
+            rawPrevious = nil
+            trimmedPrevious = nil
+        }
 
         let cleanClusterToken = clusterAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         let clusterToken = (cleanClusterToken?.isEmpty == false) ? cleanClusterToken : nil
@@ -903,6 +937,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let apnsDerivedToken = ClusterAuth.deriveToken(fromPrivateKeyPEM: privateKeyPEM)
         let keyFileURL = stateDirectoryURL?.appendingPathComponent(standaloneDigestKeyFilename)
         let existingPersistedKey = keyFileURL.flatMap { loadPersistedDigestKey(from: $0) }
+        var warnings: [String] = []
 
         let primary: SymmetricKey
         let sourceDescription: String
@@ -930,12 +965,19 @@ public final class RegistrationStore: @unchecked Sendable {
             sourceDescription = "APNs .p8-derived cluster fallback"
         }
 
+        if clusterEnabled, explicit == nil, existingPersistedKey != nil {
+            warnings.append(
+                "Found standalone \(standaloneDigestKeyFilename) while clustering is enabled without STORE_DIGEST_KEY; delivery markers written under that node-local key remain readable only on this node until you promote \(standaloneDigestKeyFilename) to a shared STORE_DIGEST_KEY (or STORE_DIGEST_KEY_PREVIOUS) across all cluster peers."
+            )
+        }
+
         var dualWriteCandidates: [SymmetricKey] = []
-        if clusterEnabled, let previous {
-            dualWriteCandidates.append(SymmetricKey(data: Data(previous.utf8)))
-            if previous.contains("-----BEGIN") {
-                let derivedFromPreviousPEM = ClusterAuth.deriveToken(fromPrivateKeyPEM: previous)
-                dualWriteCandidates.append(SymmetricKey(data: Data(derivedFromPreviousPEM.utf8)))
+        if clusterEnabled, let rawPrevious, let trimmedPrevious {
+            if rawPrevious.contains("-----BEGIN") {
+                let derivedRaw = ClusterAuth.deriveToken(fromPrivateKeyPEM: rawPrevious)
+                dualWriteCandidates.append(SymmetricKey(data: Data(derivedRaw.utf8)))
+            } else {
+                dualWriteCandidates.append(SymmetricKey(data: Data(trimmedPrevious.utf8)))
             }
         }
         var dualWriteFallbacks: [SymmetricKey] = []
@@ -947,11 +989,26 @@ public final class RegistrationStore: @unchecked Sendable {
         }
 
         var readCandidates: [SymmetricKey] = dualWriteFallbacks
-        if let previous {
-            readCandidates.append(SymmetricKey(data: Data(previous.utf8)))
-            if previous.contains("-----BEGIN") {
-                let derivedFromPreviousPEM = ClusterAuth.deriveToken(fromPrivateKeyPEM: previous)
-                readCandidates.append(SymmetricKey(data: Data(derivedFromPreviousPEM.utf8)))
+        if let rawPrevious, let trimmedPrevious {
+            if rawPrevious.contains("-----BEGIN") {
+                var pemVariants = [rawPrevious]
+                if trimmedPrevious != rawPrevious {
+                    pemVariants.append(trimmedPrevious)
+                }
+                let trimmedWithNewline = trimmedPrevious + "\n"
+                if !pemVariants.contains(trimmedWithNewline) {
+                    pemVariants.append(trimmedWithNewline)
+                }
+                for pemVariant in pemVariants {
+                    let derived = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemVariant)
+                    readCandidates.append(SymmetricKey(data: Data(derived.utf8)))
+                    readCandidates.append(SymmetricKey(data: Data(pemVariant.utf8)))
+                }
+            } else {
+                readCandidates.append(SymmetricKey(data: Data(trimmedPrevious.utf8)))
+                if rawPrevious != trimmedPrevious {
+                    readCandidates.append(SymmetricKey(data: Data(rawPrevious.utf8)))
+                }
             }
         }
         if let existingPersistedKey {
@@ -977,7 +1034,8 @@ public final class RegistrationStore: @unchecked Sendable {
             primary: primary,
             fallbacks: fallbacks,
             dualWriteFallbacks: dualWriteFallbacks,
-            sourceDescription: sourceDescription
+            sourceDescription: sourceDescription,
+            warnings: warnings
         )
     }
 
@@ -1243,6 +1301,15 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private func removeSeenKeyLocked(_ key: String) {
         seenEventTimestamps.removeValue(forKey: key)
+        if let groupID = seenAliasGroupIDByKey.removeValue(forKey: key),
+           var group = seenKeysByGroupID[groupID] {
+            group.remove(key)
+            if group.isEmpty {
+                seenKeysByGroupID.removeValue(forKey: groupID)
+            } else {
+                seenKeysByGroupID[groupID] = group
+            }
+        }
         let base = eventIDBySeenKey.removeValue(forKey: key) ?? key.lowercased()
         if var set = seenKeysByEventID[base] {
             set.remove(key)
@@ -1251,6 +1318,67 @@ public final class RegistrationStore: @unchecked Sendable {
             } else {
                 seenKeysByEventID[base] = set
             }
+        }
+    }
+
+    private func registerSeenAliasGroupLocked(_ keys: [String]) {
+        guard keys.count > 1 else { return }
+        let uniqueKeys = Set(keys)
+        guard uniqueKeys.count > 1 else { return }
+        for key in uniqueKeys {
+            if let oldGroupID = seenAliasGroupIDByKey.removeValue(forKey: key),
+               var oldGroup = seenKeysByGroupID[oldGroupID] {
+                oldGroup.remove(key)
+                if oldGroup.isEmpty {
+                    seenKeysByGroupID.removeValue(forKey: oldGroupID)
+                } else {
+                    seenKeysByGroupID[oldGroupID] = oldGroup
+                }
+            }
+        }
+        let groupID = nextAliasGroupID
+        nextAliasGroupID &+= 1
+        seenKeysByGroupID[groupID] = uniqueKeys
+        for key in uniqueKeys {
+            seenAliasGroupIDByKey[key] = groupID
+        }
+    }
+
+    @discardableResult
+    private func removeTombstoneKeyLocked(_ key: String) -> Bool {
+        let removed = tombstones.removeValue(forKey: key) != nil
+        if let groupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
+           var group = tombstoneKeysByGroupID[groupID] {
+            group.remove(key)
+            if group.isEmpty {
+                tombstoneKeysByGroupID.removeValue(forKey: groupID)
+            } else {
+                tombstoneKeysByGroupID[groupID] = group
+            }
+        }
+        return removed
+    }
+
+    private func registerTombstoneAliasGroupLocked(_ keys: [String]) {
+        guard keys.count > 1 else { return }
+        let uniqueKeys = Set(keys)
+        guard uniqueKeys.count > 1 else { return }
+        for key in uniqueKeys {
+            if let oldGroupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
+               var oldGroup = tombstoneKeysByGroupID[oldGroupID] {
+                oldGroup.remove(key)
+                if oldGroup.isEmpty {
+                    tombstoneKeysByGroupID.removeValue(forKey: oldGroupID)
+                } else {
+                    tombstoneKeysByGroupID[oldGroupID] = oldGroup
+                }
+            }
+        }
+        let groupID = nextAliasGroupID
+        nextAliasGroupID &+= 1
+        tombstoneKeysByGroupID[groupID] = uniqueKeys
+        for key in uniqueKeys {
+            tombstoneAliasGroupIDByKey[key] = groupID
         }
     }
 
@@ -1282,8 +1410,8 @@ public final class RegistrationStore: @unchecked Sendable {
         for (pairKey, startedAt) in Array(inFlightDeliveries) where isInFlightExpired(startedAt, at: date) {
             removeInFlightKeyLocked(pairKey)
         }
-        if inFlightDeliveries.count > Self.maxSeenEvents {
-            let overflow = inFlightDeliveries.count - Self.maxSeenEvents
+        if inFlightDeliveries.count > maxSeenEvents {
+            let overflow = inFlightDeliveries.count - maxSeenEvents
             let oldest = inFlightDeliveries
                 .sorted { $0.value < $1.value }
                 .prefix(overflow)
@@ -1351,6 +1479,9 @@ public final class RegistrationStore: @unchecked Sendable {
             _ = pruneSeenEventsLocked(at: current)
             for pairKey in writePairKeys {
                 insertSeenKeyLocked(pairKey, eventID: cleanEvent, at: current)
+            }
+            if writePairKeys.count > 1 {
+                registerSeenAliasGroupLocked(writePairKeys)
             }
             _ = trimSeenEventsLocked()
             persistLocked()
@@ -1420,6 +1551,9 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             for key in writeKeys {
                 insertSeenKeyLocked(key, eventID: baseEventID, at: current)
+            }
+            if writeKeys.count > 1 {
+                registerSeenAliasGroupLocked(writeKeys)
             }
             _ = trimSeenEventsLocked()
             persistLocked()
@@ -1525,28 +1659,62 @@ public final class RegistrationStore: @unchecked Sendable {
 
     @discardableResult
     private func trimSeenEventsLocked() -> Bool {
-        guard seenEventTimestamps.count > Self.maxSeenEvents else { return false }
-        let overflow = seenEventTimestamps.count - Self.maxSeenEvents
-        let oldest = seenEventTimestamps
-            .sorted { $0.value < $1.value }
-            .prefix(overflow)
-        for (key, _) in oldest {
-            removeSeenKeyLocked(key)
+        let aliasMultiplier = 1 + dualWriteDeliveryHMACKeys.count
+        let (scaledCap, overflow) = maxSeenEvents.multipliedReportingOverflow(by: aliasMultiplier)
+        let effectiveMaxEntries = overflow ? Int.max : scaledCap
+        guard seenEventTimestamps.count > effectiveMaxEntries else { return false }
+
+        let sortedOldest = seenEventTimestamps.sorted { lhs, rhs in
+            if lhs.value != rhs.value {
+                return lhs.value < rhs.value
+            }
+            return lhs.key < rhs.key
         }
-        return true
+        var trimmed = false
+        for (key, _) in sortedOldest {
+            guard seenEventTimestamps.count > effectiveMaxEntries else { break }
+            guard seenEventTimestamps[key] != nil else { continue }
+            if let groupID = seenAliasGroupIDByKey[key],
+               let siblings = seenKeysByGroupID[groupID] {
+                for siblingKey in Array(siblings) {
+                    removeSeenKeyLocked(siblingKey)
+                }
+            } else {
+                removeSeenKeyLocked(key)
+            }
+            trimmed = true
+        }
+        return trimmed
     }
 
     @discardableResult
     private func trimTombstonesLocked() -> Bool {
-        guard tombstones.count > maxTombstones else { return false }
-        let overflow = tombstones.count - maxTombstones
-        let oldest = tombstones
-            .sorted { $0.value < $1.value }
-            .prefix(overflow)
-        for (pairKey, _) in oldest {
-            tombstones.removeValue(forKey: pairKey)
+        let aliasMultiplier = 1 + dualWriteTombstoneHMACKeys.count
+        let (scaledCap, overflow) = maxTombstones.multipliedReportingOverflow(by: aliasMultiplier)
+        let effectiveMaxEntries = overflow ? Int.max : scaledCap
+        guard tombstones.count > effectiveMaxEntries else { return false }
+
+        let sortedOldest = tombstones.sorted { lhs, rhs in
+            if lhs.value != rhs.value {
+                return lhs.value < rhs.value
+            }
+            return lhs.key < rhs.key
         }
-        return true
+        var trimmed = false
+        for (pairKey, _) in sortedOldest {
+            guard tombstones.count > effectiveMaxEntries else { break }
+            guard tombstones[pairKey] != nil else { continue }
+            if let groupID = tombstoneAliasGroupIDByKey[pairKey],
+               let siblings = tombstoneKeysByGroupID[groupID] {
+                for siblingKey in Array(siblings) {
+                    _ = removeTombstoneKeyLocked(siblingKey)
+                }
+            } else {
+                _ = removeTombstoneKeyLocked(pairKey)
+            }
+            trimmed = true
+        }
+        return trimmed
     }
 
     private func rebuildDeviceIndexLocked() {
@@ -1606,7 +1774,7 @@ public final class RegistrationStore: @unchecked Sendable {
             return false
         }
         for pairKey in allPairKeys {
-            tombstones.removeValue(forKey: pairKey)
+            _ = removeTombstoneKeyLocked(pairKey)
         }
         upsertDeviceLocked(pubkeyHex: pubkeyHex, device: device)
         return true
@@ -1665,6 +1833,9 @@ public final class RegistrationStore: @unchecked Sendable {
                     mutated = true
                 }
             }
+            if keysToRecord.count > 1 {
+                registerTombstoneAliasGroupLocked(keysToRecord)
+            }
             if insertedNew {
                 _ = trimTombstonesLocked()
             }
@@ -1707,8 +1878,9 @@ public final class RegistrationStore: @unchecked Sendable {
 
         var removedTombstones = 0
         for (pairKey, deletedAt) in Array(tombstones) where !recordTombstones || isTombstoneExpired(deletedAt, at: date) {
-            tombstones.removeValue(forKey: pairKey)
-            removedTombstones += 1
+            if removeTombstoneKeyLocked(pairKey) {
+                removedTombstones += 1
+            }
         }
 
         let removedSeenEvents = pruneSeenEventsLocked(at: date)
@@ -1740,6 +1912,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 // Migrate & scrub any legacy plaintext `pubkey:token` tombstones, expired
                 // tombstones (>tombstoneTTL), or tombstones when clustering is disabled.
                 var migratedTombstones: [String: Date] = [:]
+                var migratedTombstoneGroups: [[String]] = []
                 var scrubbedLegacyOrDisallowed = false
                 for (rawKey, deletedAt) in decodedSnapshot.tombstones {
                     guard recordTombstones, !isTombstoneExpired(deletedAt, at: current) else {
@@ -1747,12 +1920,16 @@ public final class RegistrationStore: @unchecked Sendable {
                         continue
                     }
                     if let (pubkey, token) = Self.parseLegacyTombstoneKey(rawKey) {
-                        for digest in writeTombstoneDigests(pubkeyHex: pubkey, token: token) {
+                        let digests = writeTombstoneDigests(pubkeyHex: pubkey, token: token)
+                        for digest in digests {
                             if let existing = migratedTombstones[digest] {
                                 migratedTombstones[digest] = max(existing, deletedAt)
                             } else {
                                 migratedTombstones[digest] = deletedAt
                             }
+                        }
+                        if digests.count > 1 {
+                            migratedTombstoneGroups.append(digests)
                         }
                         scrubbedLegacyOrDisallowed = true
                     } else if NIP98Verifier.isStrictLowercaseHex(rawKey, expectedLength: 64) {
@@ -1766,9 +1943,16 @@ public final class RegistrationStore: @unchecked Sendable {
                     }
                 }
                 tombstones = migratedTombstones
+                tombstoneAliasGroupIDByKey = [:]
+                tombstoneKeysByGroupID = [:]
+                for group in migratedTombstoneGroups {
+                    registerTombstoneAliasGroupLocked(group)
+                }
 
                 // Migrate & scrub any legacy plaintext `<eventID>:<deviceToken>` seenEventIDs.
                 seenEventTimestamps = [:]
+                seenAliasGroupIDByKey = [:]
+                seenKeysByGroupID = [:]
                 seenKeysByEventID = [:]
                 eventIDBySeenKey = [:]
                 for (rawKey, seenAt) in decodedSnapshot.seenEventIDs {
@@ -1777,7 +1961,8 @@ public final class RegistrationStore: @unchecked Sendable {
                         continue
                     }
                     if let (legacyEventID, legacyToken) = Self.parseLegacyDeliveryKey(rawKey) {
-                        for digest in writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken) {
+                        let digests = writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
+                        for digest in digests {
                             if let existing = seenEventTimestamps[digest] {
                                 if seenAt > existing {
                                     insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
@@ -1785,6 +1970,9 @@ public final class RegistrationStore: @unchecked Sendable {
                             } else {
                                 insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
                             }
+                        }
+                        if digests.count > 1 {
+                            registerSeenAliasGroupLocked(digests)
                         }
                         scrubbedLegacyOrDisallowed = true
                     } else {
