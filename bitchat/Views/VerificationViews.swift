@@ -76,6 +76,7 @@ enum QRCodeImageCache {
     private struct CacheState: Sendable {
         var entries: [CacheKey: CachedEntry] = [:]
         var order: [CacheKey] = []
+        var head = 0
     }
 
     /// `CIContext` is thread-safe and intended to be reused across renders.
@@ -109,9 +110,14 @@ enum QRCodeImageCache {
 
         cache.withLock { state in
             if state.entries[key] == nil {
-                if state.order.count >= maxEntries, let evicted = state.order.first {
-                    state.order.removeFirst()
+                if state.order.count &- state.head >= maxEntries, state.head < state.order.count {
+                    let evicted = state.order[state.head]
+                    state.head += 1
                     state.entries.removeValue(forKey: evicted)
+                }
+                if state.head >= 8, state.head &* 2 >= state.order.count {
+                    state.order.removeFirst(state.head)
+                    state.head = 0
                 }
                 state.order.append(key)
             }
@@ -124,6 +130,7 @@ enum QRCodeImageCache {
         cache.withLock { state in
             state.entries.removeAll()
             state.order.removeAll()
+            state.head = 0
         }
     }
 }
