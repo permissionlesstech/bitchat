@@ -654,7 +654,9 @@ final class CourierStore: @unchecked Sendable {
             if let victim = merged.firstIndex(where: { $0.tier == .verified }) {
                 merged.remove(at: victim)
             } else {
-                merged.removeFirst()
+                let overflow = merged.count - Limits.maxEnvelopes
+                merged.removeFirst(overflow)
+                break
             }
         }
         return merged
