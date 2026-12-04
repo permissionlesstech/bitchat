@@ -12,11 +12,13 @@ struct MessageRateLimiter {
         var capacity: Double
         var tokens: Double
         var refillPerSec: Double
-        var lastRefill: Date
+        var lastRefill: ContinuousClock.Instant
 
-        mutating func allow(cost: Double = 1.0, now: Date = Date()) -> Bool {
-            let dt = now.timeIntervalSince(lastRefill)
-            if dt > 0 {
+        mutating func allow(cost: Double = 1.0, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+            let elapsed = lastRefill.duration(to: now)
+            if elapsed > .zero {
+                let parts = elapsed.components
+                let dt = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
                 tokens = min(capacity, tokens + dt * refillPerSec)
                 lastRefill = now
             }
@@ -27,8 +29,8 @@ struct MessageRateLimiter {
             return false
         }
 
-        func isIdle(since now: Date, idleTTL: TimeInterval) -> Bool {
-            now.timeIntervalSince(lastRefill) >= idleTTL
+        func isIdle(since now: ContinuousClock.Instant, idleTTL: TimeInterval) -> Bool {
+            lastRefill.duration(to: now) >= .seconds(idleTTL)
         }
     }
 
@@ -64,10 +66,10 @@ struct MessageRateLimiter {
             refillPerSec: Double,
             maxBuckets: Int,
             idleTTL: TimeInterval,
-            now: Date
+            now: ContinuousClock.Instant
         ) -> Bool {
             if let idx = indexByKey[key] {
-                let advanced = now.timeIntervalSince(nodes[idx].bucket.lastRefill) > 0
+                let advanced = nodes[idx].bucket.lastRefill.duration(to: now) > .zero
                 let allowed = nodes[idx].bucket.allow(now: now)
                 if advanced {
                     moveToTail(idx)
@@ -88,7 +90,7 @@ struct MessageRateLimiter {
             return allowed
         }
 
-        private mutating func evictIfNeeded(maxBuckets: Int, idleTTL: TimeInterval, now: Date) {
+        private mutating func evictIfNeeded(maxBuckets: Int, idleTTL: TimeInterval, now: ContinuousClock.Instant) {
             guard indexByKey.count >= maxBuckets else { return }
 
             // Evict any expired idle buckets from the LRU head first (O(evicted)).
@@ -198,7 +200,7 @@ struct MessageRateLimiter {
         self.bucketIdleTTL = bucketIdleTTL
     }
 
-    mutating func allow(senderKey: String, contentKey: String, now: Date = Date()) -> Bool {
+    mutating func allow(senderKey: String, contentKey: String, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
         let senderAllowed = senderBuckets.allow(
             key: senderKey,
             capacity: senderCapacity,
