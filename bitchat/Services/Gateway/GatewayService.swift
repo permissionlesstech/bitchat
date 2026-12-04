@@ -132,7 +132,11 @@ final class GatewayService: ObservableObject {
 
     /// This device's own feed events that only a mesh gateway took, held
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
-    private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
+    private var heldOwnUplinkStorage: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
+    private var heldOwnUplinkHead = 0
+    var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] {
+        Array(heldOwnUplinkStorage.dropFirst(heldOwnUplinkHead))
+    }
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
@@ -170,7 +174,8 @@ final class GatewayService: ObservableObject {
         isEnabled = false
         defaults.removeObject(forKey: Self.enabledKey)
         relayEngine.resetForPanic()
-        heldOwnUplinks.removeAll()
+        heldOwnUplinkStorage.removeAll()
+        heldOwnUplinkHead = 0
         onEnabledChanged?(false)
     }
 
@@ -267,7 +272,8 @@ final class GatewayService: ObservableObject {
     func publishHeldOwnUplinks() {
         guard networkActivationAllowed?() ?? false else { return }
         let held = heldOwnUplinks
-        heldOwnUplinks.removeAll()
+        heldOwnUplinkStorage.removeAll()
+        heldOwnUplinkHead = 0
         for item in held {
             // `publish` also records the ID, so the relay echo of this event
             // is not rebroadcast onto the mesh (loop rule 2).
@@ -391,9 +397,14 @@ final class GatewayService: ObservableObject {
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
         SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
         if Self.relayHeldKinds.contains(event.kind), networkActivationAllowed?() != true {
-            heldOwnUplinks.append((event, geohash, mirrorToDefaultRelays))
-            if heldOwnUplinks.count > Limits.maxHeldOwnUplinks {
-                heldOwnUplinks.removeFirst(heldOwnUplinks.count - Limits.maxHeldOwnUplinks)
+            heldOwnUplinkStorage.append((event, geohash, mirrorToDefaultRelays))
+            let live = heldOwnUplinkStorage.count &- heldOwnUplinkHead
+            if live > Limits.maxHeldOwnUplinks {
+                heldOwnUplinkHead += live &- Limits.maxHeldOwnUplinks
+                if heldOwnUplinkHead &* 2 >= heldOwnUplinkStorage.count {
+                    heldOwnUplinkStorage.removeFirst(heldOwnUplinkHead)
+                    heldOwnUplinkHead = 0
+                }
             }
         }
         return true
