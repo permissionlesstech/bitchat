@@ -652,10 +652,11 @@ struct LocalizationCoverageTests {
     }
 
     /// Ensures every locale in `LocalizablePlurals.xcstrings` matches English's
-    /// substitution placeholders (`%#@name@` or `%2$#@name@`), defines matching
-    /// `argNum` and `formatSpecifier` metadata, and provides a non-empty CLDR
-    /// `other` plural variant so runtime pluralization never falls back to
-    /// English or renders raw placeholders.
+    /// plural structure — either named substitution placeholders (`%#@name@` /
+    /// `%2$#@name@`) with matching argument positions, `argNum`, and
+    /// `formatSpecifier`, or direct top-level `variations.plural` — and
+    /// provides a non-empty CLDR `other` plural variant so runtime
+    /// pluralization never falls back to English or renders raw placeholders.
     @Test func pluralKeysDefineSubstitutionsForEveryLocale() throws {
         let pluralStrings = try Self.loadStrings(Self.pluralsCatalogPath)
         let issues = try Self.pluralSubstitutionIssues(in: pluralStrings)
@@ -680,6 +681,16 @@ struct LocalizationCoverageTests {
                 ]
             ]
         ]
+        let singleArgEn: [String: Any] = [
+            "stringUnit": ["state": "translated", "value": "%#@people@"],
+            "substitutions": [
+                "people": [
+                    "argNum": 1,
+                    "formatSpecifier": "lld",
+                    "variations": ["plural": validOther]
+                ]
+            ]
+        ]
         let sample: [String: Any] = [
             "sample.plural": [
                 "localizations": [
@@ -691,6 +702,16 @@ struct LocalizationCoverageTests {
                         "stringUnit": ["state": "translated", "value": "%1$@ (%2$lld)"],
                         "substitutions": [:]
                     ],
+                    "es": [
+                        "stringUnit": ["state": "translated", "value": "%1$@ [%1$#@people@]"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 2,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
                     "fr": [
                         "stringUnit": ["state": "translated", "value": "%1$@ [%2$#@people@]"],
                         "substitutions": [
@@ -700,7 +721,60 @@ struct LocalizationCoverageTests {
                                 "variations": ["plural": ["one": ["stringUnit": ["value": "%d"]]]]
                             ]
                         ]
+                    ],
+                    "it": [
+                        "stringUnit": ["state": "translated", "value": "%1$@ [%#@people@]"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 2,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
+                    "ja": validEn
+                ]
+            ],
+            "sample.single_arg": [
+                "localizations": [
+                    "en": singleArgEn,
+                    "de": [
+                        "stringUnit": ["state": "translated", "value": "%2$#@people@"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
+                    "fr": [
+                        "stringUnit": ["state": "translated", "value": "%1$#@people@"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
                     ]
+                ]
+            ],
+            "sample.top_level_valid": [
+                "localizations": [
+                    "en": ["variations": ["plural": validOther]],
+                    "fr": ["variations": ["plural": validOther]]
+                ]
+            ],
+            "sample.top_level_missing_other": [
+                "localizations": [
+                    "en": ["variations": ["plural": validOther]],
+                    "de": [
+                        "variations": [
+                            "plural": ["one": ["stringUnit": ["state": "translated", "value": "%d Person"]]]
+                        ]
+                    ],
+                    "es": [:]
                 ]
             ]
         ]
@@ -709,25 +783,59 @@ struct LocalizationCoverageTests {
         #expect(issues.contains("sample.plural [ar] missing stringUnit.value"))
         #expect(issues.contains("sample.plural [de] missing placeholder 'people'"))
         #expect(issues.contains("sample.plural [de] missing substitution 'people'"))
+        #expect(issues.contains("sample.plural [es] placeholder '%1$#@people@' position mismatch (expected 2, got 1)"))
         #expect(issues.contains("sample.plural [fr] substitution 'people' argNum mismatch (expected 2, got 1)"))
         #expect(issues.contains("sample.plural [fr] substitution 'people' formatSpecifier mismatch (expected 'lld', got 'd')"))
         #expect(issues.contains("sample.plural [fr] substitution 'people' missing non-empty plural 'other' value"))
+        #expect(issues.contains("sample.plural [it] placeholder '%#@people@' position mismatch (expected 2, got unnumbered)"))
+        #expect(issues.contains("sample.single_arg [de] placeholder '%2$#@people@' position mismatch (expected 1, got 2)"))
+        #expect(issues.contains("sample.top_level_missing_other [de] missing non-empty plural 'other' value"))
+        #expect(issues.contains("sample.top_level_missing_other [es] missing non-empty plural 'other' value"))
+        #expect(!issues.contains { $0.hasPrefix("sample.plural [ja]") })
+        #expect(!issues.contains { $0.hasPrefix("sample.single_arg [fr]") })
+        #expect(!issues.contains { $0.hasPrefix("sample.top_level_valid ") })
     }
 
     private static func pluralSubstitutionIssues(in pluralStrings: [String: Any]) throws -> [String] {
         let placeholderPattern = try NSRegularExpression(pattern: Self.pluralPlaceholderRegexPattern)
         var issues: [String] = []
 
-        func placeholderNames(in value: String) -> Set<String> {
-            var names: Set<String> = []
+        struct PlaceholderRef: Hashable {
+            let name: String
+            let positionalArg: Int?
+
+            var formatted: String {
+                if let positionalArg {
+                    return "%\(positionalArg)$#@\(name)@"
+                }
+                return "%#@\(name)@"
+            }
+        }
+
+        func placeholders(in value: String) -> [PlaceholderRef] {
+            var refs: [PlaceholderRef] = []
             let range = NSRange(value.startIndex..., in: value)
             placeholderPattern.enumerateMatches(in: value, range: range) { match, _, _ in
                 guard let match,
                       let nameRange = Range(match.range(at: 2), in: value)
                 else { return }
-                names.insert(String(value[nameRange]))
+                let positionalArg: Int?
+                if match.range(at: 1).location != NSNotFound,
+                   let posRange = Range(match.range(at: 1), in: value) {
+                    positionalArg = Int(value[posRange].dropLast())
+                } else {
+                    positionalArg = nil
+                }
+                refs.append(PlaceholderRef(name: String(value[nameRange]), positionalArg: positionalArg))
             }
-            return names
+            return refs
+        }
+
+        func hasNonEmptyPluralOther(in container: [String: Any]) -> Bool {
+            let pluralVariations = (container["variations"] as? [String: Any])?["plural"] as? [String: Any]
+            let otherUnit = (pluralVariations?["other"] as? [String: Any])?["stringUnit"] as? [String: Any]
+            let otherValue = (otherUnit?["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !otherValue.isEmpty
         }
 
         for (key, rawEntry) in pluralStrings.sorted(by: { $0.key < $1.key }) {
@@ -735,8 +843,25 @@ struct LocalizationCoverageTests {
                   let locs = entry["localizations"] as? [String: Any]
             else { continue }
 
-            guard let enLoc = locs["en"] as? [String: Any],
-                  let enUnit = enLoc["stringUnit"] as? [String: Any],
+            guard let enLoc = locs["en"] as? [String: Any] else {
+                issues.append("\(key) [en] missing localization entry")
+                continue
+            }
+
+            let enHasTopLevelPlural = (enLoc["variations"] as? [String: Any])?["plural"] != nil
+            if enLoc["stringUnit"] == nil && enLoc["substitutions"] == nil && enHasTopLevelPlural {
+                for (locale, rawLoc) in locs.sorted(by: { $0.key < $1.key }) {
+                    guard let loc = rawLoc as? [String: Any],
+                          hasNonEmptyPluralOther(in: loc)
+                    else {
+                        issues.append("\(key) [\(locale)] missing non-empty plural 'other' value")
+                        continue
+                    }
+                }
+                continue
+            }
+
+            guard let enUnit = enLoc["stringUnit"] as? [String: Any],
                   let enValue = enUnit["value"] as? String
             else {
                 issues.append("\(key) [en] missing stringUnit.value")
@@ -744,7 +869,9 @@ struct LocalizationCoverageTests {
             }
 
             let enSubstitutions = enLoc["substitutions"] as? [String: Any] ?? [:]
-            let expectedPlaceholders = placeholderNames(in: enValue)
+            let enRefs = placeholders(in: enValue)
+            let expectedPlaceholderNames = Set(enRefs.map(\.name))
+            let enExplicitPositionNames = Set(enRefs.compactMap { $0.positionalArg != nil ? $0.name : nil })
 
             for (locale, rawLoc) in locs.sorted(by: { $0.key < $1.key }) {
                 guard let loc = rawLoc as? [String: Any],
@@ -755,16 +882,37 @@ struct LocalizationCoverageTests {
                     continue
                 }
 
-                let localePlaceholders = placeholderNames(in: value)
-                for name in expectedPlaceholders.subtracting(localePlaceholders).sorted() {
+                let localeRefs = placeholders(in: value)
+                let localePlaceholderNames = Set(localeRefs.map(\.name))
+                for name in expectedPlaceholderNames.subtracting(localePlaceholderNames).sorted() {
                     issues.append("\(key) [\(locale)] missing placeholder '\(name)'")
                 }
-                for name in localePlaceholders.subtracting(expectedPlaceholders).sorted() {
+                for name in localePlaceholderNames.subtracting(expectedPlaceholderNames).sorted() {
                     issues.append("\(key) [\(locale)] unexpected placeholder '\(name)'")
                 }
 
+                for ref in localeRefs {
+                    guard let enSub = enSubstitutions[ref.name] as? [String: Any],
+                          let expectedPos = (enSub["argNum"] as? NSNumber)?.intValue
+                    else { continue }
+                    let resolvedPos: Int?
+                    if let pos = ref.positionalArg {
+                        resolvedPos = pos
+                    } else if expectedPos == 1 && !enExplicitPositionNames.contains(ref.name) {
+                        resolvedPos = 1
+                    } else {
+                        resolvedPos = nil
+                    }
+                    if resolvedPos != expectedPos {
+                        let got = ref.positionalArg.map(String.init) ?? "unnumbered"
+                        issues.append(
+                            "\(key) [\(locale)] placeholder '\(ref.formatted)' position mismatch (expected \(expectedPos), got \(got))"
+                        )
+                    }
+                }
+
                 let substitutions = loc["substitutions"] as? [String: Any] ?? [:]
-                for name in expectedPlaceholders.union(localePlaceholders).sorted() {
+                for name in expectedPlaceholderNames.union(localePlaceholderNames).sorted() {
                     guard let sub = substitutions[name] as? [String: Any] else {
                         issues.append("\(key) [\(locale)] missing substitution '\(name)'")
                         continue
@@ -788,10 +936,7 @@ struct LocalizationCoverageTests {
                         }
                     }
 
-                    let pluralVariations = (sub["variations"] as? [String: Any])?["plural"] as? [String: Any]
-                    let otherUnit = (pluralVariations?["other"] as? [String: Any])?["stringUnit"] as? [String: Any]
-                    let otherValue = (otherUnit?["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if otherValue.isEmpty {
+                    if !hasNonEmptyPluralOther(in: sub) {
                         issues.append("\(key) [\(locale)] substitution '\(name)' missing non-empty plural 'other' value")
                     }
                 }
