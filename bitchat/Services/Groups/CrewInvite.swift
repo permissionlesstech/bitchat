@@ -3,7 +3,7 @@
 // bitchat
 //
 // Dual-scheme universal invite links & QR payloads (`bitchat://crew?...` and
-// `https://bitchat.free/crew#...`, App Clip ready) for instant Offline Crew
+// `https://bitchat.free/crew?...` / `#...`, App Clip ready) for instant Offline Crew
 // Mode onboarding at trailheads, festivals, trips, and emergencies.
 //
 // Carries the group ID, group name, Crew Mode flag, and the inviter's
@@ -115,7 +115,13 @@ struct CrewInvite: Equatable, Sendable {
         )
     }
 
-    var universalURL: URL? { buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: true) }
+    /// Phase 1 emits `?` query parameters for compatibility with released
+    /// query-only v2.1.x clients; flip to `useFragment: true` once `#`-capable
+    /// clients are live on the App Store.
+    var universalURL: URL? { universalURL(useFragment: false) }
+    func universalURL(useFragment: Bool) -> URL? {
+        buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: useFragment)
+    }
     var customSchemeURL: URL? { buildURL(scheme: "bitchat", host: "crew", path: "", useFragment: false) }
 
     private func buildURL(scheme: String, host: String, path: String, useFragment: Bool) -> URL? {

@@ -131,12 +131,18 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
-    /// Universal Link (`https://bitchat.free/invite#...`) accepted by `parse`
-    /// and `onContinueUserActivity` once associated domains are provisioned.
-    /// Parameters live in the client-only URL fragment (`#`) so web servers,
-    /// proxies, and link previewers never receive invite metadata or keys.
+    /// Universal Link accepted by `parse` and `onContinueUserActivity`.
+    /// Phase 1 continues emitting `?` query parameters so released v2.1.x
+    /// query-only clients can accept links from upgraded senders; flip to
+    /// `useFragment: true` once `#`-capable builds are live on the App Store.
     var universalURL: URL? {
-        buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: true)
+        universalURL(useFragment: false)
+    }
+
+    /// Builds a Universal Link carrying parameters either in the client-only
+    /// URL fragment (`#`, `useFragment: true`) or in the query string (`?`).
+    func universalURL(useFragment: Bool) -> URL? {
+        buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: useFragment)
     }
 
     /// Custom-scheme deep link (`bitchat://invite?...`) handled directly by
@@ -151,7 +157,7 @@ struct FriendInvite: Equatable, Sendable {
         deepLinkURL ?? universalURL
     }
 
-    /// Share sheet text using the Universal Link (`https://bitchat.free/invite#...`)
+    /// Share sheet text using the Universal Link (`https://bitchat.free/invite...`)
     /// so it auto-linkifies in SMS, iMessage, and other apps and opens bitchat
     /// directly (or falls back to the App Store landing page).
     var sharePayloadText: String {
