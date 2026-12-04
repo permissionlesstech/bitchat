@@ -208,6 +208,8 @@ final class NostrRelayManager: ObservableObject {
         var requiresLocationAuthorization: Bool
     }
     var messageQueue: [PendingSend] = []
+    private var messageQueueHead = 0
+    var liveMessageQueueCount: Int { messageQueue.count &- messageQueueHead }
 
     /// Non-queued sends whose callers require relay durability via NIP-01 `OK`.
     struct ConfirmedSendState {
@@ -273,7 +275,8 @@ final class NostrRelayManager: ObservableObject {
                 guard let self = self else { return }
                 let authorized = (state == .authorized)
                 if !authorized {
-                    self.messageQueue.removeAll { $0.requiresLocationAuthorization }
+                    self.messageQueue = self.messageQueue.dropFirst(self.messageQueueHead).filter { !$0.requiresLocationAuthorization }
+                    self.messageQueueHead = 0
                 }
                 if authorized == self.hasLocationPermission { return }
                 self.hasLocationPermission = authorized
@@ -723,6 +726,7 @@ final class NostrRelayManager: ObservableObject {
         confirmedSends.removeAll()
 
         messageQueue.removeAll()
+        messageQueueHead = 0
         pendingSendDropCount = 0
 
         syncActiveGeohashContexts()
@@ -1065,9 +1069,13 @@ final class NostrRelayManager: ObservableObject {
                 requiresLocationAuthorization: requiresLocationAuthorization
             )
         )
-        let overflow = messageQueue.count - TransportConfig.nostrPendingSendQueueCap
+        let overflow = messageQueue.count &- messageQueueHead &- TransportConfig.nostrPendingSendQueueCap
         if overflow > 0 {
-            messageQueue.removeFirst(overflow)
+            messageQueueHead += overflow
+            if messageQueueHead &* 2 >= messageQueue.count {
+                messageQueue.removeFirst(messageQueueHead)
+                messageQueueHead = 0
+            }
         }
         guard overflow > 0 else { return }
         pendingSendDropCount += overflow
@@ -1081,14 +1089,14 @@ final class NostrRelayManager: ObservableObject {
     }
 
     func flushMessageQueue(for targetPool: RelayPoolKey? = nil) {
-        guard !messageQueue.isEmpty else { return }
+        guard messageQueueHead < messageQueue.count else { return }
         let locationAuthorized = hasLocationPermission && dependencies.hasLocationPermission()
         var remaining: [PendingSend] = []
         remaining.reserveCapacity(messageQueue.count)
 
         if let target = targetPool {
             guard let conn = connectedConnection(for: target) else { return }
-            for var item in messageQueue {
+            for var item in messageQueue.dropFirst(messageQueueHead) {
                 if item.requiresLocationAuthorization && !locationAuthorized {
                     continue
                 }
@@ -1111,7 +1119,7 @@ final class NostrRelayManager: ObservableObject {
                 }
             }
         } else {
-            for var item in messageQueue {
+            for var item in messageQueue.dropFirst(messageQueueHead) {
                 if item.requiresLocationAuthorization && !locationAuthorized {
                     continue
                 }
@@ -1135,6 +1143,7 @@ final class NostrRelayManager: ObservableObject {
             }
         }
         messageQueue = remaining
+        messageQueueHead = 0
     }
 
     func connectedConnection(for poolKey: RelayPoolKey) -> NostrRelayConnectionProtocol? {
@@ -1298,7 +1307,7 @@ final class NostrRelayManager: ObservableObject {
         let matchingPools = Set(relayIndexByKey.keys.filter { urls.contains($0.url) })
             .union(connections.keys.filter { urls.contains($0.url) })
             .union(pendingTorConnectionKeys.filter { urls.contains($0.url) })
-            .union(messageQueue.flatMap(\.pendingPools).filter { urls.contains($0.url) })
+            .union(messageQueue.dropFirst(messageQueueHead).flatMap(\.pendingPools).filter { urls.contains($0.url) })
         if !matchingPools.isEmpty {
             dropRelayPools(matchingPools, pruneSubscriptionIntent: pruneSubscriptionIntent)
         } else if pruneSubscriptionIntent {
@@ -1345,7 +1354,7 @@ final class NostrRelayManager: ObservableObject {
                 }
             }
         }
-        for index in (0..<messageQueue.count).reversed() {
+        for index in stride(from: messageQueue.count &- 1, through: messageQueueHead, by: -1) {
             var item = messageQueue[index]
             item.pendingPools.subtract(poolKeys)
             if item.pendingPools.isEmpty {
@@ -1435,7 +1444,7 @@ final class NostrRelayManager: ObservableObject {
     }
 
     func hasPendingMessages(for poolKey: RelayPoolKey) -> Bool {
-        messageQueue.contains { $0.pendingPools.contains(poolKey) }
+        messageQueue.dropFirst(messageQueueHead).contains { $0.pendingPools.contains(poolKey) }
     }
 
     func isRelayPoolIdle(_ poolKey: RelayPoolKey) -> Bool {

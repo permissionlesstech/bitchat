@@ -833,7 +833,7 @@ extension NostrRelayManager {
 
     #if DEBUG
     var debugPendingMessageQueueCount: Int {
-        messageQueue.count
+        liveMessageQueueCount
     }
 
     func debugPendingSubscriptionCount(
