@@ -386,6 +386,9 @@ extension ChatViewModel {
         case .readReceiptEvicted(let messageID):
             unmarkReadReceiptsSent([messageID])
 
+        case .noiseSessionCleared(let peerID):
+            updateEncryptionStatus(for: peerID)
+
         case .bluetoothStateUpdated(let state):
             updateBluetoothState(state)
         }

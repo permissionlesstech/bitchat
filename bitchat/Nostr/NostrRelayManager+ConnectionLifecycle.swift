@@ -323,6 +323,9 @@ extension NostrRelayManager {
 
     nonisolated static let defaultConnectPingTimeoutSeconds: TimeInterval = 20.0
     nonisolated static let keepalivePingIntervalSeconds: TimeInterval = 45.0
+    nonisolated static let stalledTorRestartCooldownSeconds: TimeInterval = 120.0
+    nonisolated static let sendTriggeredRecoveryCooldownSeconds: TimeInterval = 5.0
+    nonisolated static let stalledTorFailedWaveThreshold: Int = 2
 
     func cancelConnectTimeoutTask(for poolKey: RelayPoolKey) {
         connectTimeoutTasks.removeValue(forKey: poolKey)?.cancel()
@@ -633,6 +636,11 @@ extension NostrRelayManager {
         }
         updateConnectionStatus()
         if isConnected {
+            if poolKey.context == .nostrDM {
+                dmTorFailedPoolsInCurrentWave.removeAll()
+                dmTorFailedWaveCount = 0
+                lastStalledTorRestartAt = nil
+            }
             flushConfirmedSendsAwaitingConnect(for: poolKey)
             flushMessageQueue(for: poolKey)
         }
@@ -723,6 +731,10 @@ extension NostrRelayManager {
             return
         }
 
+        if shouldUseTor && handleTorCircuitRotationAndStallRecovery(afterFailureOf: poolKey) {
+            return
+        }
+
         let ns = error as NSError
         if backoffPolicy.isPermanentDisconnectError(error, viaTor: shouldUseTor) {
             if let index = relayIndexByKey[poolKey] {
@@ -734,6 +746,12 @@ extension NostrRelayManager {
                 relayStates[index].nextReconnectTime = nil
             }
             pendingSubscriptions[poolKey] = nil
+            // Standing default DM pools must not stay dead forever after a
+            // transient DNS/WAF outage: schedule a cooldown retry so they
+            // recover automatically once `failureCooldownSeconds` elapses.
+            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+                scheduleStandingPoolCooldownRetry(for: poolKey, delay: backoffPolicy.failureCooldownSeconds + 1.0)
+            }
             return
         }
 
@@ -743,6 +761,12 @@ extension NostrRelayManager {
 
         if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
             SecureLogger.warning("Max reconnection attempts (\(maxReconnectAttempts)) reached for \(poolKey.pipelineKey)", category: .nostr)
+            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+                let retryDelay = isDMRelayConnected
+                    ? backoffPolicy.failureCooldownSeconds + 1.0
+                    : backoffPolicy.maxBackoffInterval
+                scheduleStandingPoolCooldownRetry(for: poolKey, delay: retryDelay)
+            }
             return
         }
 
@@ -767,6 +791,89 @@ extension NostrRelayManager {
                 if self.relayIndexByKey[poolKey] != nil {
                     self.connectToRelayPool(poolKey)
                 }
+            }
+        }
+    }
+
+    /// Rotates the Tor SOCKS5 circuit for `poolKey.context` once all sockets in
+    /// that context have failed with no connected relay left, so retries never
+    /// keep hitting the same broken or blocked exit node. For standing `.nostrDM`
+    /// pools, if every default relay fails across consecutive rotated circuits
+    /// while Tor still claims ready (e.g. blackholed guard TCP socket after an
+    /// interface roam), triggers a rate-limited Arti restart and returns `true`.
+    private func handleTorCircuitRotationAndStallRecovery(afterFailureOf poolKey: RelayPoolKey) -> Bool {
+        let context = poolKey.context
+        let hasConnectedInContext = relayStates.contains {
+            $0.isolationContext == context && $0.isConnected
+        }
+        guard !hasConnectedInContext else { return false }
+
+        if isStandingDefaultPool(poolKey) {
+            dmTorFailedPoolsInCurrentWave.insert(poolKey)
+            let eligibleStandingCount = max(1, defaultRelays.reduce(into: 0) { count, url in
+                let key = RelayPoolKey(url: url, context: .nostrDM)
+                guard relayIndexByKey[key] != nil else { return }
+                if dmTorFailedPoolsInCurrentWave.contains(key) || !isPermanentlyFailed(key) {
+                    count += 1
+                }
+            })
+            guard dmTorFailedPoolsInCurrentWave.count >= eligibleStandingCount else {
+                return false
+            }
+            dmTorFailedPoolsInCurrentWave.removeAll()
+            dependencies.rotateSessionForContext?(.nostrDM)
+            dmTorFailedWaveCount += 1
+
+            if dmTorFailedWaveCount >= Self.stalledTorFailedWaveThreshold,
+               dependencies.torIsReady(),
+               dependencies.torIsForeground(),
+               dependencies.restartTorForStalledCircuits != nil {
+                let now = dependencies.now()
+                let cooldownPassed = lastStalledTorRestartAt.map {
+                    now.timeIntervalSince($0) >= Self.stalledTorRestartCooldownSeconds
+                } ?? true
+                if cooldownPassed {
+                    lastStalledTorRestartAt = now
+                    dmTorFailedWaveCount = 0
+                    SecureLogger.warning(
+                        "🔄 All DM relays failed across consecutive Tor circuits while Tor reported ready; restarting Arti",
+                        category: .nostr
+                    )
+                    dependencies.restartTorForStalledCircuits?()
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Non-DM contexts (geohash / courier): rotate circuit once no socket in
+        // this context remains connected or in flight.
+        let hasInFlightInContext = connections.keys.contains { $0.context == context }
+        if !hasInFlightInContext {
+            dependencies.rotateSessionForContext?(context)
+        }
+        return false
+    }
+
+    private func scheduleStandingPoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+        if let index = relayIndexByKey[poolKey] {
+            relayStates[index].nextReconnectTime = dependencies.now().addingTimeInterval(delay)
+        }
+        let gen = connectionGeneration
+        dependencies.scheduleAfter(delay) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      gen == self.connectionGeneration,
+                      self.dependencies.activationAllowed(),
+                      self.isStandingDefaultPool(poolKey),
+                      self.allowDefaultRelays,
+                      let index = self.relayIndexByKey[poolKey],
+                      !self.relayStates[index].isConnected,
+                      self.connections[poolKey] == nil else { return }
+                self.relayStates[index].reconnectAttempts = 0
+                self.relayStates[index].nextReconnectTime = nil
+                self.relayStates[index].lastError = nil
+                self.connectToRelayPool(poolKey)
             }
         }
     }

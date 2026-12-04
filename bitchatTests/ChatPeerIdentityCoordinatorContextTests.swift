@@ -84,6 +84,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func unifiedPeerID(forNickname nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
 
     // Mesh & Noise sessions
+    var reachablePeers: Set<PeerID> = []
     var nicknamesByPeerID: [PeerID: String] = [:]
     var noiseSessionStates: [PeerID: LazyHandshakeState] = [:]
     var establishedNoiseSessions: Set<PeerID> = []
@@ -91,6 +92,10 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var myNoiseFingerprint = "my-fingerprint"
     private(set) var triggeredHandshakes: [PeerID] = []
 
+    func isPeerConnected(_ peerID: PeerID) -> Bool { connectedPeers.contains(peerID) }
+    func isPeerReachable(_ peerID: PeerID) -> Bool {
+        reachablePeers.contains(peerID) || connectedPeers.contains(peerID)
+    }
     func peerNickname(for peerID: PeerID) -> String? { nicknamesByPeerID[peerID] }
     func meshPeerNicknames() -> [PeerID: String] { nicknamesByPeerID }
     func noiseSessionState(for peerID: PeerID) -> LazyHandshakeState {
@@ -201,6 +206,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         let context = MockChatPeerIdentityContext()
         let coordinator = ChatPeerIdentityCoordinator(context: context)
         let peerID = PeerID(str: "1122334455667788")
+        context.connectedPeers = [peerID]
         context.nicknamesByPeerID[peerID] = "alice"
         context.fingerprintsByPeerID[peerID] = "fp-alice"
 
@@ -211,7 +217,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         coordinator.startPrivateChat(with: peerID)
 
         #expect(context.consolidatedPeers == [peerID])
-        // No Noise session yet -> handshake triggered.
+        // Connected BLE peer with no Noise session yet -> handshake triggered.
         #expect(context.triggeredHandshakes == [peerID])
         #expect(context.storedFingerprints.map(\.fingerprint) == ["fp-alice"])
         #expect(context.selectedPrivateChatFingerprint == "fp-alice")
@@ -222,6 +228,24 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.noiseSessionStates[peerID] = .established
         coordinator.startPrivateChat(with: peerID)
         #expect(context.triggeredHandshakes == [peerID])
+    }
+
+    @Test @MainActor
+    func startPrivateChat_remoteOrOfflinePeerDoesNotTriggerBLEHandshake() async {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let noiseKey = Data((1...32).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        context.nicknamesByPeerID[peerID] = "lulu"
+        context.fingerprintsByPeerID[peerID] = noiseKey.sha256Fingerprint()
+
+        // Peer is not connected or reachable on BLE (e.g. Nostr-only remote DM):
+        // opening the chat must not launch a doomed BLE Noise handshake.
+        coordinator.startPrivateChat(with: peerID)
+
+        #expect(context.triggeredHandshakes.isEmpty)
+        #expect(context.begunChatSessions == [peerID])
+        #expect(context.markedReadPeers == [peerID])
     }
 
     @Test @MainActor

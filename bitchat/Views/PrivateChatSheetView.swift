@@ -9,6 +9,7 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
@@ -88,6 +89,7 @@ struct ContentPrivateChatSheetView: View {
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
                         privateHeaderBar
+                        privateConnectivityBanner
                         privateSearchBar
                         privateTimelineList
                     }
@@ -105,6 +107,7 @@ struct ContentPrivateChatSheetView: View {
             } else {
                 VStack(spacing: 0) {
                     privateHeaderBar
+                    privateConnectivityBanner
                     privateSearchBar
                     privateTimelineList
                     privacyCaption
@@ -299,6 +302,15 @@ struct ContentPrivateChatSheetView: View {
                 )
                 .accessibilityValue(activeTimer.displayName)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var privateConnectivityBanner: some View {
+        if appChromeModel.torBlocked,
+           let availability = privateConversationModel.selectedHeaderState?.availability,
+           availability == .nostrQueued || availability == .nostrAvailable {
+            ConnectivityStatusBanner(issue: .torBlocked)
         }
     }
 

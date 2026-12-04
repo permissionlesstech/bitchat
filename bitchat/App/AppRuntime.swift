@@ -49,6 +49,8 @@ struct AppRuntimeDependencies {
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
     #if os(iOS)
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
+    var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
+    var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
     #endif
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
@@ -84,6 +86,7 @@ struct AppRuntimeDependencies {
     #endif
     #if os(iOS)
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
+    var torIsReadyOrStarting: () -> Bool = { TorManager.shared.isReadyOrStarting }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
     #endif
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
@@ -161,6 +164,7 @@ final class AppRuntime {
 
     #if os(iOS)
     private var didEnterBackground = false
+    private var isInBackgroundPhase = false
     #endif
     private var foregroundTorReconnectTask: Task<Void, Never>?
 
@@ -407,22 +411,27 @@ final class AppRuntime {
             guard let self else { return 0 }
             // Ensure background relay connections are permitted while Tor wakes
             // cleanly during a silent-push / BGAppRefresh window, then restore
-            // background dormancy on exit if the user has not foregrounded the app.
-            let wasBackgrounded = !self.chatViewModel.isAppActive
+            // background dormancy on exit only if the app is genuinely
+            // backgrounded (never merely `.inactive`, e.g. Control Center).
+            let shouldManageBackgroundLifecycle = self.isInBackgroundPhase || !self.started
             var temporarilyEnabledTorForeground = false
-            if wasBackgrounded && self.dependencies.torEnforced() && self.dependencies.torIsAutoStartAllowed() {
+            if shouldManageBackgroundLifecycle && self.dependencies.torEnforced() && self.dependencies.torIsAutoStartAllowed() {
                 temporarilyEnabledTorForeground = true
                 self.dependencies.setTorAppForeground(true)
                 self.dependencies.torEnsureRunningOnForeground()
                 _ = await self.dependencies.torAwaitReady(6.0)
             }
             defer {
-                if !self.chatViewModel.isAppActive {
+                if self.isInBackgroundPhase || !self.started {
                     disconnectRelays()
                     if temporarilyEnabledTorForeground {
                         self.dependencies.setTorAppForeground(false)
                         self.dependencies.torGoDormantOnBackground()
                     }
+                    // Ensure the next foreground `.active` transition always
+                    // restarts Tor and reconnects relays, even after a cold
+                    // background launch where `.background` never fired.
+                    self.didEnterBackground = true
                 }
             }
 
@@ -458,6 +467,7 @@ final class AppRuntime {
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
+            isInBackgroundPhase = true
             foregroundTorReconnectTask?.cancel()
             foregroundTorReconnectTask = nil
             chatViewModel.flushPersistedPrivateHistorySynchronously()
@@ -474,6 +484,7 @@ final class AppRuntime {
             didEnterBackground = true
 
         case .active:
+            isInBackgroundPhase = false
             chatViewModel.setAppActive(true)
             // Always restore foreground state and BLE mesh before checking the
             // internet activation gate: returning from background while offline
@@ -485,11 +496,20 @@ final class AppRuntime {
             didEnterBackground = false
             guard chatViewModel.networkActivationAllowed else { return }
 
+            let activationAllowed = dependencies.activationAllowed()
+            let userTorEnabled = dependencies.userTorEnabled()
+            let torAutoStartAllowed = dependencies.torIsAutoStartAllowed()
+            let needsDormantTorRecovery = !wasInBackground
+                && activationAllowed
+                && userTorEnabled
+                && torAutoStartAllowed
+                && !dependencies.torIsReadyOrStarting()
+
             let reconnectAction = Self.resolveForegroundNostrReconnectAction(
-                didEnterBackground: wasInBackground,
-                activationAllowed: dependencies.activationAllowed(),
-                userTorEnabled: dependencies.userTorEnabled(),
-                torAutoStartAllowed: dependencies.torIsAutoStartAllowed()
+                didEnterBackground: wasInBackground || needsDormantTorRecovery,
+                activationAllowed: activationAllowed,
+                userTorEnabled: userTorEnabled,
+                torAutoStartAllowed: torAutoStartAllowed
             )
 
             foregroundTorReconnectTask?.cancel()
@@ -497,7 +517,12 @@ final class AppRuntime {
 
             switch reconnectAction {
             case .none:
-                break
+                if activationAllowed,
+                   !dependencies.isNostrDMRelayConnected(),
+                   (!userTorEnabled || dependencies.torIsReady()) {
+                    dependencies.recoverFailedNostrRelays()
+                    dependencies.connectNostrRelays()
+                }
             case .reconnectDirect:
                 dependencies.rebuildTorURLSession()
                 dependencies.resetAllNostrConnections()
