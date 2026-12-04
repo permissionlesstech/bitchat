@@ -145,12 +145,19 @@ final class BridgeCourierService: ObservableObject {
 
     private(set) var myTagsHex: Set<String> = []
     private(set) var watchedPeerTags: [(peerID: PeerID, tagsHex: Set<String>)] = []
-    private(set) var pendingDrops: [(
+    private var pendingDropStorage: [(
         envelope: CourierEnvelope,
         dedupKey: String?,
         operationID: UUID?
     )] = []
     private var pendingDropHead = 0
+    var pendingDrops: [(
+        envelope: CourierEnvelope,
+        dedupKey: String?,
+        operationID: UUID?
+    )] {
+        Array(pendingDropStorage.dropFirst(pendingDropHead))
+    }
     /// Opaque recipient/message keys already published as drops (sender-side
     /// dedup) and drop event IDs already handled (multi-relay dedup). Both
     /// persist across relaunches: relays hold drops for the full 24h NIP-40
@@ -404,9 +411,9 @@ final class BridgeCourierService: ObservableObject {
                 untrackedCompletion?(false)
                 return
             }
-            pendingDrops.append((envelope, dedupKey, operationID))
-            while pendingDrops.count &- pendingDropHead > Limits.maxPendingDrops {
-                let evicted = pendingDrops[pendingDropHead]
+            pendingDropStorage.append((envelope, dedupKey, operationID))
+            while pendingDropStorage.count &- pendingDropHead > Limits.maxPendingDrops {
+                let evicted = pendingDropStorage[pendingDropHead]
                 pendingDropHead += 1
                 finishPublish(
                     dedupKey: evicted.dedupKey,
@@ -414,8 +421,8 @@ final class BridgeCourierService: ObservableObject {
                     succeeded: false
                 )
             }
-            if pendingDropHead >= 32, pendingDropHead &* 2 >= pendingDrops.count {
-                pendingDrops.removeFirst(pendingDropHead)
+            if pendingDropHead >= 32, pendingDropHead &* 2 >= pendingDropStorage.count {
+                pendingDropStorage.removeFirst(pendingDropHead)
                 pendingDropHead = 0
             }
             return
@@ -489,9 +496,9 @@ final class BridgeCourierService: ObservableObject {
 
     /// Drops queued while relays were unreachable publish on reconnect.
     func flushPendingDrops() {
-        guard bridgeEnabled?() ?? false, relaysConnected?() ?? false, pendingDropHead < pendingDrops.count else { return }
-        let queued = Array(pendingDrops.dropFirst(pendingDropHead))
-        pendingDrops.removeAll()
+        guard bridgeEnabled?() ?? false, relaysConnected?() ?? false, pendingDropHead < pendingDropStorage.count else { return }
+        let queued = Array(pendingDropStorage.dropFirst(pendingDropHead))
+        pendingDropStorage.removeAll()
         pendingDropHead = 0
         for item in queued {
             publishDrop(
@@ -657,7 +664,7 @@ final class BridgeCourierService: ObservableObject {
     /// cannot be mistaken for an active operation; late relay callbacks no-op.
     private func cancelActivePublishes() {
         let invalidated = activeDropOperations.values.map(\.completion)
-        pendingDrops.removeAll()
+        pendingDropStorage.removeAll()
         pendingDropHead = 0
         activeDropOperations.removeAll()
         // Untracked held publishes are invalidated too. Their late relay
