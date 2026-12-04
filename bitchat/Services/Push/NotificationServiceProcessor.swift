@@ -1263,14 +1263,19 @@ enum NotificationServiceProcessor {
     }
 
     static func hexData(_ hex: String) -> Data? {
-        let chars = Array(hex)
-        guard chars.count % 2 == 0 else { return nil }
-        var out = Data(capacity: chars.count / 2)
-        var i = 0
-        while i < chars.count {
-            guard let byte = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
-            out.append(byte)
-            i += 2
+        let utf8 = hex.utf8
+        guard utf8.count & 1 == 0 else { return nil }
+        var out = Data()
+        out.reserveCapacity(utf8.count / 2)
+        var high: UInt8?
+        for byte in utf8 {
+            guard let nibble = hexNibble(byte) else { return nil }
+            if let high {
+                out.append(high &<< 4 | nibble)
+                high = nil
+            } else {
+                high = nibble
+            }
         }
         return out
     }
