@@ -310,14 +310,14 @@ public enum NIP98Verifier {
         guard utf8.count & 1 == 0 else { return nil }
         var out = Data()
         out.reserveCapacity(utf8.count / 2)
-        var high: UInt8?
+        var pending: UInt8?
         for byte in utf8 {
             guard let nibble = hexNibble(byte) else { return nil }
-            if let high {
+            if let high = pending {
                 out.append(high &<< 4 | nibble)
-                high = nil
+                pending = nil
             } else {
-                high = nibble
+                pending = nibble
             }
         }
         return out
