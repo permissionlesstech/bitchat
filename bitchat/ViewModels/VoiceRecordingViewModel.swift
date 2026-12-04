@@ -237,6 +237,11 @@ final class VoiceRecordingViewModel {
     func lockRecording() {
         guard state.isActive, !isLockedRecording else { return }
         isLockedRecording = true
+        // Locked hands-free capture outlives the press and its presenter
+        // (e.g. unfolding into the embedded cockpit or reopening the sheet),
+        // so release view-instance hold ownership to let any presenter stop
+        // or cancel it while keeping `controlRemoved(owner:)` inert.
+        holdOwner = nil
         WalkieFeedback.detent()
     }
 

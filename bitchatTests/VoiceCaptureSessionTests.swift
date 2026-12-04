@@ -901,4 +901,72 @@ struct VoiceCaptureSessionTests {
         }
     }
     #endif
+
+    @Test func lockedRecordingStopsAndDeliversFromReplacementPresenter() async throws {
+        let session = GatedVoiceCaptureSession()
+        let viewModel = VoiceRecordingViewModel()
+        viewModel.sessionProvider = { session }
+        var now = Date()
+        viewModel.now = { now }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-locked-stop-\(UUID().uuidString).m4a")
+        try Data([0x01]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let ownerA = UUID()
+        let ownerB = UUID()
+        var deliveredURL: URL?
+        var deliveredTarget: VoiceNoteTarget?
+
+        viewModel.start(shouldShow: true, target: .publicMesh, owner: ownerA)
+        await waitUntil { self.isRecording(viewModel.state) }
+        viewModel.lockRecording()
+        #expect(viewModel.isLockedRecording)
+        #expect(viewModel.holdOwner == nil)
+
+        // Tearing down the original presenter must not cancel the locked capture.
+        viewModel.controlRemoved(owner: ownerA)
+        #expect(self.isRecording(viewModel.state))
+        #expect(session.cancelCount == 0)
+
+        now = now.addingTimeInterval(2)
+        viewModel.stopLockedRecording(owner: ownerB) { receivedURL, target in
+            deliveredURL = receivedURL
+            deliveredTarget = target
+        }
+        await waitUntil { session.finishStarted }
+        session.resolveFinish(with: url)
+        await waitUntil { deliveredURL != nil }
+
+        #expect(deliveredURL == url)
+        #expect(deliveredTarget == .publicMesh)
+        #expect(viewModel.state == .idle)
+        #expect(!viewModel.isLockedRecording)
+    }
+
+    @Test func lockedRecordingCancelsFromReplacementPresenterWhileUnlockedStillGuardsOwner() async {
+        let session = GatedVoiceCaptureSession()
+        let viewModel = VoiceRecordingViewModel()
+        viewModel.sessionProvider = { session }
+
+        let ownerA = UUID()
+        let ownerB = UUID()
+
+        viewModel.start(shouldShow: true, target: .publicMesh, owner: ownerA)
+        await waitUntil { self.isRecording(viewModel.state) }
+
+        // While unlocked, a different presenter cannot cancel or finish ownerA's hold.
+        viewModel.cancel(owner: ownerB)
+        viewModel.finish(owner: ownerB, completion: { _, _ in })
+        #expect(self.isRecording(viewModel.state))
+        #expect(session.cancelCount == 0)
+
+        viewModel.lockRecording()
+        viewModel.cancel(owner: ownerB)
+        await waitUntil { session.cancelCount == 1 }
+
+        #expect(viewModel.state == .idle)
+        #expect(!viewModel.isLockedRecording)
+        #expect(session.cancelCount == 1)
+    }
 }
