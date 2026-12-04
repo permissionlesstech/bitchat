@@ -173,26 +173,14 @@ final class NostrRelayManager: ObservableObject {
 
     // Bounded lookup from derived per-geohash Nostr pubkey hex -> canonical geohash
     // so outbound Geohash DMs & ACKs route on `.nostrGeo(geohash)` instead of `.nostrDM`.
-    private static let derivedGeohashIdentityCap = 128
-    private var geohashByDerivedPubkeyHex: [String: String] = [:]
-    private var derivedPubkeyInsertionOrder: [String] = []
+    private var derivedGeohashIdentities = DerivedGeohashIdentityCache()
 
     func recordDerivedGeohashIdentity(pubkeyHex: String, geohash: String) {
-        let normPub = pubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normGeo = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normPub.isEmpty, !normGeo.isEmpty else { return }
-        if geohashByDerivedPubkeyHex[normPub] == nil {
-            derivedPubkeyInsertionOrder.append(normPub)
-            while derivedPubkeyInsertionOrder.count > Self.derivedGeohashIdentityCap {
-                let evicted = derivedPubkeyInsertionOrder.removeFirst()
-                geohashByDerivedPubkeyHex.removeValue(forKey: evicted)
-            }
-        }
-        geohashByDerivedPubkeyHex[normPub] = normGeo
+        derivedGeohashIdentities.record(pubkeyHex: pubkeyHex, geohash: geohash)
     }
 
     func geohash(forDerivedPubkeyHex pubkeyHex: String) -> String? {
-        geohashByDerivedPubkeyHex[pubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+        derivedGeohashIdentities.geohash(forPubkeyHex: pubkeyHex)
     }
 
     // Message queue for reliability
