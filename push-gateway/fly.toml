@@ -21,12 +21,17 @@ primary_region = "sjc"
 
 [env]
   PORT = "8787"
+  INTERNAL_PORT = "8788"
   APNS_TEAM_ID = "L3N5LHJD5Y"
   APNS_BUNDLE_ID = "chat.bitchat"
   PUSH_DATA_PATH = "/data/registrations.json"
   PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
   CLUSTER_SYNC_INTERVAL_SECONDS = "15"
+  # Two-step secret hardening (do not enable before setting CLUSTER_SECRET in Fly secrets):
+  #   1. fly secrets set --app bitchat-push CLUSTER_SECRET="$(openssl rand -hex 32)"
+  #   2. Uncomment REQUIRE_EXPLICIT_CLUSTER_SECRET = "1" below and redeploy.
+  # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 
 [mounts]
   source = "bitchat_push_data"

@@ -111,11 +111,6 @@ do {
     fail("APNs init failed: \(error.localizedDescription)")
 }
 
-let store = RegistrationStore(
-    persistenceURL: URL(fileURLWithPath: dataPath),
-    registrationTTL: registrationTTL
-)
-
 // Optional Fly.io 6PN (or static peer) multi-region clustering
 let clusterEnabled = env["CLUSTER_ENABLED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "false"
 let clusterSyncInterval = TimeInterval(max(2, Int(env["CLUSTER_SYNC_INTERVAL_SECONDS"] ?? "15") ?? 15))
@@ -127,18 +122,18 @@ let requireExplicitClusterSecret: Bool = {
     return raw == "1" || raw == "true" || raw == "yes"
 }()
 
-let clusterAuthToken: String? = {
-    guard clusterConfigured else { return nil }
+let (clusterAuthToken, usingFallbackClusterSecret): (String?, Bool) = {
+    guard clusterConfigured else { return (nil, false) }
     switch ClusterAuth.resolveClusterSecret(
         explicitSecret: env["CLUSTER_SECRET"],
         privateKeyPEM: pem,
         requireExplicit: requireExplicitClusterSecret
     ) {
     case .explicit(let token):
-        return token
+        return (token, false)
     case .derivedFallback(let token, let warning):
         fputs("WARNING: \(warning)\n", stderr)
-        return token
+        return (token, true)
     case .missingRequired:
         fail("CLUSTER_SECRET must be set when REQUIRE_EXPLICIT_CLUSTER_SECRET=1 and clustering is enabled.")
     }
@@ -190,6 +185,17 @@ let clusterConfig: ClusterConfiguration? = {
     }
     return nil
 }()
+
+// Derive keyed HMAC secrets for opaque tombstones and per-device delivery dedup keys from
+// the shared cluster secret (or local .p8 PEM when standalone), and skip tombstones entirely
+// when clustering is disabled so /v1/unregister leaves zero deletion record on disk.
+let storeDigestKeyMaterial = Data((clusterAuthToken ?? pem).utf8)
+let store = RegistrationStore(
+    persistenceURL: URL(fileURLWithPath: dataPath),
+    registrationTTL: registrationTTL,
+    recordTombstones: clusterConfig != nil,
+    digestKeyMaterial: storeDigestKeyMaterial
+)
 
 final class WatcherBox: @unchecked Sendable {
     var watcher: RelayWatcher?
@@ -261,7 +267,7 @@ let publicRouter = PushGatewayRouter(
     onUnregisterReplicated: onUnregisterReplicated
 )
 
-let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
+let internalServer: POSIXHTTPServer? = (cluster != nil ? internalPort : nil).map { iPort in
     let internalRouter = PushGatewayRouter(
         store: store,
         apns: apns,
@@ -312,7 +318,7 @@ if let internalServer, let internalPort {
 cluster?.start()
 watcher.start()
 print("bitchat-push-gateway listening on :\(port)")
-if let internalPort {
+if internalServer != nil, let internalPort {
     let hostLabel = (internalBindHost?.isEmpty == false ? internalBindHost! : "*")
     print("  Internal    : \(hostLabel):\(internalPort)")
 }
@@ -326,7 +332,10 @@ if let region, !region.isEmpty {
     print("  Region      : \(region)")
 }
 if let cluster {
-    print("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s)")
+    let authLabel = usingFallbackClusterSecret
+        ? "WARNING: .p8-derived fallback (set CLUSTER_SECRET + REQUIRE_EXPLICIT_CLUSTER_SECRET=1)"
+        : "explicit CLUSTER_SECRET"
+    print("  Cluster     : enabled (node=\(cluster.selfNodeID), sync=\(Int(clusterSyncInterval))s, auth=\(authLabel))")
 }
 
 do {
