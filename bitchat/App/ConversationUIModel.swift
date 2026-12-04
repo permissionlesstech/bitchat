@@ -125,23 +125,30 @@ final class ConversationUIModel {
     }
 
     func formatMessage(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageAsText(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatMessageHeader(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatMessageBody(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatMessageBody(message, colorScheme: colorScheme, theme: theme)
     }
 
     func formatModernSenderName(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
-        _ = verifiedRenderRevision
+        readFormattedRowInputs()
         return chatViewModel.formatModernSenderName(message, colorScheme: colorScheme, theme: theme)
+    }
+
+    /// Tracked inputs of a formatted row: the verified seal, and my nickname,
+    /// which decides the mention highlight.
+    private func readFormattedRowInputs() {
+        _ = verifiedRenderRevision
+        _ = currentNickname
     }
 
     func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {
@@ -198,6 +205,30 @@ final class ConversationUIModel {
             }
         }
         return true
+    }
+
+    /// Whether a row shows the verified seal before the sender name. Only
+    /// group chats show it: a group holds many senders, so its header cannot
+    /// say who is verified. A 1:1 chat shows verification in its header, and
+    /// a public row gets the formatter's inline ✓.
+    func showsVerifiedSeal(for message: BitchatMessage, in privatePeer: PeerID?) -> Bool {
+        _ = verifiedRenderRevision
+        guard let privatePeer, privatePeer.isGroup,
+              message.sender != "system",
+              !isSentByCurrentUser(message),
+              let peerID = message.senderPeerID,
+              let fingerprint = groupMemberFingerprint(for: peerID, in: privatePeer) else { return false }
+        return chatViewModel.peerIdentityStore.isVerified(fingerprint)
+    }
+
+    /// A group row holds only the first 16 characters of the sender's
+    /// fingerprint. The saved roster has the full value, also when the sender
+    /// is offline. A sender who left the group needs a live lookup.
+    private func groupMemberFingerprint(for peerID: PeerID, in group: PeerID) -> String? {
+        let member = chatViewModel.groupStore.group(for: group)?.members.first {
+            $0.fingerprint.prefix(16) == peerID.id
+        }
+        return member?.fingerprint ?? chatViewModel.getFingerprint(for: peerID)
     }
 
     /// My geochat sender ID in the location channel on screen (nil on #mesh),

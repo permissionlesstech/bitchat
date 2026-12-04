@@ -140,9 +140,11 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.reachability.stopCallCount, 1)
         XCTAssertEqual(context.torController.autoStartAllowedValues.last, false)
         // Must remain fail-closed (true) when userTorEnabled is true so no
-        // in-flight request can leak over clearnet during panic teardown.
+        // in-flight request can leak over clearnet during panic teardown, and
+        // must still rebuild TorURLSession to cancel active sessions and rotate epoch.
         XCTAssertEqual(context.proxyController.proxyModes.last, true)
         XCTAssertFalse(context.proxyController.proxyModes.contains(false))
+        XCTAssertEqual(context.proxyController.rebuildCallCount, 1)
         XCTAssertGreaterThanOrEqual(
             context.torController.shutdownCompletelyCallCount,
             1
@@ -228,6 +230,33 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.hasNostrGroups)
     }
 
+    func test_hasFeedActivity_enablesNetworkWithoutPermissionOrMutualFavorites() async {
+        var hasFeedActivity = false
+        let feedActivitySubject = PassthroughSubject<Void, Never>()
+        let context = makeService(
+            permission: .denied,
+            favorites: [],
+            hasFeedActivityPublisher: feedActivitySubject.eraseToAnyPublisher(),
+            hasFeedActivityProvider: { hasFeedActivity },
+            torEnabled: true
+        )
+
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+
+        hasFeedActivity = true
+        feedActivitySubject.send(())
+        let activated = await waitUntil { context.service.activationAllowed }
+        XCTAssertTrue(activated)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertGreaterThanOrEqual(context.relayController.connectCallCount, 1)
+
+        hasFeedActivity = false
+        feedActivitySubject.send(())
+        let deactivated = await waitUntil { !context.service.activationAllowed }
+        XCTAssertTrue(deactivated)
+    }
+
     func test_selectedChannelPublisher_activatesOnEnteringALocationChannel() async {
         let channelSubject = CurrentValueSubject<ChannelID, Never>(.mesh)
         let context = makeService(
@@ -301,11 +330,41 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.userTorEnabled)
     }
 
+    func test_applyModeStealth_removesDeliveredNearbyNotifications() {
+        let context = makeService(permission: .authorized, favorites: [], torEnabled: nil)
+        var removedIDs: [[String]] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { removedIDs.append($0) }
+        let notifications = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { false }
+        )
+
+        PrivacyModeSettings.applyMode(
+            .everyday,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertTrue(removedIDs.isEmpty)
+
+        PrivacyModeSettings.applyMode(
+            .stealth,
+            in: context.storage,
+            networkActivation: context.service,
+            notificationService: notifications
+        )
+        XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,
         selectedChannel: ChannelID = .mesh,
         selectedChannelSubject: CurrentValueSubject<ChannelID, Never>? = nil,
+        hasFeedActivityPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        hasFeedActivityProvider: @escaping () -> Bool = { false },
         torEnabled: Bool? = nil
     ) -> NetworkActivationTestContext {
         let suiteName = "NetworkActivationServiceTests-\(UUID().uuidString)"
@@ -335,6 +394,8 @@ final class NetworkActivationServiceTests: XCTestCase {
                 if case .location = channelSubject.value { return true }
                 return false
             },
+            hasFeedActivityPublisher: hasFeedActivityPublisher,
+            hasFeedActivityProvider: hasFeedActivityProvider,
             reachabilityMonitor: reachability,
             torController: torController,
             relayController: relayController,
@@ -450,8 +511,13 @@ private final class MockNetworkActivationRelayController: NetworkActivationRelay
 
 private final class MockNetworkActivationProxyController: NetworkActivationProxyControlling {
     private(set) var proxyModes: [Bool] = []
+    private(set) var rebuildCallCount = 0
 
     func setProxyMode(useTor: Bool) {
         proxyModes.append(useTor)
+    }
+
+    func rebuild() {
+        rebuildCallCount += 1
     }
 }

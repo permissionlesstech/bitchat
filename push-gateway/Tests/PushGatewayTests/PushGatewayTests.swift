@@ -3007,6 +3007,22 @@ struct PushGatewayTests {
         // Terminal 410 Unregistered pruned tokenDead immediately with 0 retries!
         #expect(deadAttempts.value == 1)
     }
+
+    @Test func lowercaseHexCoversEveryByteAndEmptyInput() {
+        #expect(NIP98Verifier.lowercaseHex(Data()) == "")
+        let bytes = Data((0...255).map { UInt8($0) })
+        let hex = NIP98Verifier.lowercaseHex(bytes)
+        #expect(hex.count == 512)
+        #expect(hex == bytes.map { String(format: "%02x", $0) }.joined())
+    }
+
+    @Test func collapseIDHashesEventIDsLongerThan64Bytes() {
+        let eventID = String(repeating: "ab", count: 40)
+        #expect(eventID.utf8.count == 80)
+        let digest = SHA256.hash(data: Data(eventID.utf8))
+        #expect(APNSClient.collapseID(forEventID: eventID) == NIP98Verifier.lowercaseHex(digest))
+        #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

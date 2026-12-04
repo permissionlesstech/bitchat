@@ -125,4 +125,8 @@ final class LocalWebOfTrustService {
     func blockNostrAuthor(_ nostrPubkeyHex: String) {
         identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: true)
     }
+
+    func unblockNostrAuthor(_ nostrPubkeyHex: String) {
+        identityManager?.setNostrBlocked(nostrPubkeyHex, isBlocked: false)
+    }
 }

@@ -15,6 +15,7 @@
 import BitLogger
 import Combine
 import Foundation
+import Tor
 
 struct HomeFeedDependencies {
     typealias AcquirePlaceManager = @MainActor (_ geohash: String) -> LocationNotesManager
@@ -22,6 +23,8 @@ struct HomeFeedDependencies {
     typealias SubscribeDefaultRelays = @MainActor (_ filter: NostrFilter, _ id: String, _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
     typealias Unsubscribe = @MainActor (_ id: String) -> Void
     typealias SendDefaultRelays = @MainActor (_ event: NostrEvent) -> Void
+    typealias GeoRelayLookup = @MainActor (_ geohash: String, _ count: Int) -> [String]
+    typealias SubscribeGeoRelays = @MainActor (_ filter: NostrFilter, _ id: String, _ relays: [String], _ isolationContext: TorURLSession.IsolationContext, _ handler: @escaping (NostrEvent) -> Void, _ onEOSE: (() -> Void)?) -> Void
 
     var acquirePlaceManager: AcquirePlaceManager
     var releasePlaceManager: ReleasePlaceManager
@@ -33,6 +36,14 @@ struct HomeFeedDependencies {
     var isNetworkActivationAllowed: @MainActor () -> Bool = { true }
     var isLocationNotesEnabled: () -> Bool = { LocationNotesSettings.enabled }
     var now: () -> Date
+    var isPublicHandleEnabled: @MainActor () -> Bool = { false }
+    var geoRelayLookup: GeoRelayLookup = { _, _ in [] }
+    var subscribeGeoRelays: SubscribeGeoRelays = { _, _, _, _, _, onEOSE in onEOSE?() }
+    var hasRegisteredSubscription: @MainActor (_ id: String) -> Bool = { _ in true }
+    var networkBecameAvailable: @MainActor () -> AnyPublisher<Void, Never> = {
+        Empty(completeImmediately: false).eraseToAnyPublisher()
+    }
+    var relayDirectoryUpdates: AnyPublisher<Void, Never> = Empty(completeImmediately: false).eraseToAnyPublisher()
 
     @MainActor
     static let live = HomeFeedDependencies(
@@ -50,11 +61,52 @@ struct HomeFeedDependencies {
             )
         },
         unsubscribe: { NostrRelayManager.shared.unsubscribe(id: $0) },
-        sendDefaultRelays: { NostrRelayManager.shared.sendEvent($0) },
+        sendDefaultRelays: { NostrRelayManager.shared.sendEvent($0, isolationContext: .nostrDM) },
         publicIdentity: { try NostrIdentityBridge.shared.getCurrentNostrIdentity() },
         ensureProfiles: { NostrProfileStore.shared.ensureProfiles(for: $0) },
         isNetworkActivationAllowed: { NetworkActivationService.shared.activationAllowed },
-        now: Date.init
+        now: Date.init,
+        isPublicHandleEnabled: { NostrProfileStore.shared.isPublicHandleEnabled },
+        geoRelayLookup: { geohash, count in
+            GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
+        },
+        subscribeGeoRelays: { filter, id, relays, isolationContext, handler, onEOSE in
+            NostrRelayManager.shared.subscribe(
+                filter: filter,
+                id: id,
+                relayUrls: relays,
+                isolationContext: isolationContext,
+                allowsEOSEGrace: true,
+                handler: handler,
+                onEOSE: onEOSE
+            )
+        },
+        hasRegisteredSubscription: { id in
+            NostrRelayManager.shared.hasRegisteredSubscription(id: id)
+        },
+        networkBecameAvailable: {
+            Publishers.Merge4(
+                NetworkActivationService.shared.$activationAllowed
+                    .removeDuplicates()
+                    .filter { $0 }
+                    .map { _ in () },
+                NostrRelayManager.shared.defaultRelayPolicyPublisher
+                    .filter { $0 }
+                    .map { _ in () },
+                NostrRelayManager.shared.$isDMRelayConnected
+                    .removeDuplicates()
+                    .filter { $0 }
+                    .map { _ in () },
+                NostrRelayManager.shared.$isConnected
+                    .removeDuplicates()
+                    .filter { $0 }
+                    .map { _ in () }
+            ).eraseToAnyPublisher()
+        },
+        relayDirectoryUpdates: NotificationCenter.default
+            .publisher(for: .geoRelayDirectoryDidRefresh)
+            .map { _ in () }
+            .eraseToAnyPublisher()
     )
 }
 
@@ -79,6 +131,8 @@ final class HomeFeedManager: ObservableObject {
 
     /// Cap concurrently subscribed Saved Places to keep Tor circuit/socket load bounded.
     static let maxSubscribedPlaces = 12
+    /// Cap concurrently subscribed per-place geo-follow relay sets for Tor circuit hygiene.
+    static let maxSubscribedFollowedPlaces = 12
     private static let maxFollowingNotesInMemory = 300
     private static let maxFollowingReplyThreads = 300
     private static let maxFollowingRepliesPerThread = 100
@@ -94,14 +148,20 @@ final class HomeFeedManager: ObservableObject {
     private var placeManagers: [String: LocationNotesManager] = [:]
     private var placeCancellables: [String: AnyCancellable] = [:]
     private var settingsCancellable: AnyCancellable?
+    private var networkAvailableCancellable: AnyCancellable?
+    private var relayDirectoryCancellable: AnyCancellable?
     private var followingNotes: [LocationNotesManager.Note] = []
     private var followingRepliesByRootID: [String: [LocationNotesManager.Note]] = [:]
     private var followingNoteIDs = Set<String>()
     private var deletedFollowingIDs = Set<String>()
     private var followingSubscriptionID: String?
+    private var geoFollowingSubscriptionIDs: [String: String] = [:]
+    private var pendingFollowingEOSEIDs = Set<String>()
     private var requestedBookmarks: [String] = []
     private var subscribedBookmarks: [String] = []
     private var subscribedFollows: [String] = []
+    private var subscribedFollowsByGeohash: [String: [String]] = [:]
+    private var subscribedOwnPublicHex: String?
     private nonisolated(unsafe) var expiryPruneTimer: Timer?
     private var isActive = false
     private var rebuildScheduled = false
@@ -118,21 +178,43 @@ final class HomeFeedManager: ObservableObject {
                 if !notesEnabled {
                     self.releaseAllPlaceManagers()
                     self.subscribedBookmarks = []
+                    self.closeGeoFollowingSubscriptions()
                     self.rebuildItems()
-                } else if self.requestedBookmarks != self.subscribedBookmarks {
-                    self.reconcilePlaceManagers(targetBookmarks: self.requestedBookmarks)
-                    self.subscribedBookmarks = self.requestedBookmarks
+                } else {
+                    if self.requestedBookmarks != self.subscribedBookmarks {
+                        self.reconcilePlaceManagers(targetBookmarks: self.requestedBookmarks)
+                        self.subscribedBookmarks = self.requestedBookmarks
+                    }
+                    self.subscribeMissingGeoFollows()
                     self.rebuildItems()
                 }
+            }
+        self.networkAvailableCancellable = dependencies.networkBecameAvailable()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isActive else { return }
+                self.recoverUnregisteredFollowingSubscriptions()
+            }
+        self.relayDirectoryCancellable = dependencies.relayDirectoryUpdates
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isActive else { return }
+                self.subscribeMissingGeoFollows()
             }
     }
 
     deinit {
         expiryPruneTimer?.invalidate()
+        var subIDs = Array(geoFollowingSubscriptionIDs.values)
         if let sub = followingSubscriptionID {
+            subIDs.append(sub)
+        }
+        if !subIDs.isEmpty {
             let unsubscribe = dependencies.unsubscribe
             Task { @MainActor in
-                unsubscribe(sub)
+                for sub in subIDs {
+                    unsubscribe(sub)
+                }
             }
         }
         let managers = Array(placeManagers.values)
@@ -148,12 +230,27 @@ final class HomeFeedManager: ObservableObject {
 
     // MARK: - Lifecycle
 
-    func activate(bookmarks: [String], followedPubkeys: [String]) {
+    func activate(
+        bookmarks: [String],
+        followedPubkeys: [String],
+        followedPubkeysByGeohash: [String: [String]] = [:]
+    ) {
+        let wasActive = isActive
         isActive = true
-        updateSources(bookmarks: bookmarks, followedPubkeys: followedPubkeys)
+        updateSources(
+            bookmarks: bookmarks,
+            followedPubkeys: followedPubkeys,
+            followedPubkeysByGeohash: followedPubkeysByGeohash,
+            forceResubscribeFollowing: !wasActive
+        )
     }
 
-    func updateSources(bookmarks: [String], followedPubkeys: [String]) {
+    func updateSources(
+        bookmarks: [String],
+        followedPubkeys: [String],
+        followedPubkeysByGeohash: [String: [String]] = [:],
+        forceResubscribeFollowing: Bool = false
+    ) {
         guard isActive else { return }
 
         let validBookmarks = Array(
@@ -172,15 +269,49 @@ final class HomeFeedManager: ObservableObject {
             NSOrderedSet(array: followedPubkeys.compactMap { NostrProtocol.normalizePubkeyHex($0) })
                 .compactMap { $0 as? String }
         )
+        let followedSet = Set(normalizedFollows)
+        var normalizedGeoFollows: [String: [String]] = [:]
+        for gh in followedPubkeysByGeohash.keys.sorted() {
+            let normGeo = gh.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Geohash.isValidGeohash(normGeo),
+                  normalizedGeoFollows.count < Self.maxSubscribedFollowedPlaces else {
+                continue
+            }
+            var seen = Set<String>()
+            var authors: [String] = []
+            for raw in followedPubkeysByGeohash[gh] ?? [] {
+                guard let hex = NostrProtocol.normalizePubkeyHex(raw),
+                      followedSet.contains(hex),
+                      seen.insert(hex).inserted else {
+                    continue
+                }
+                authors.append(hex)
+            }
+            if !authors.isEmpty {
+                normalizedGeoFollows[normGeo] = authors
+            }
+        }
+        let targetOwnPublicHex: String? = dependencies.isPublicHandleEnabled()
+            ? (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+            : nil
 
         if normalizedBookmarks != subscribedBookmarks {
             reconcilePlaceManagers(targetBookmarks: normalizedBookmarks)
             subscribedBookmarks = normalizedBookmarks
         }
 
-        if normalizedFollows != subscribedFollows {
+        if forceResubscribeFollowing
+            || normalizedFollows != subscribedFollows
+            || normalizedGeoFollows != subscribedFollowsByGeohash
+            || targetOwnPublicHex != subscribedOwnPublicHex {
             subscribedFollows = normalizedFollows
-            resubscribeFollowing(pubkeys: normalizedFollows)
+            subscribedFollowsByGeohash = normalizedGeoFollows
+            subscribedOwnPublicHex = targetOwnPublicHex
+            resubscribeFollowing(
+                pubkeys: normalizedFollows,
+                pubkeysByGeohash: normalizedGeoFollows,
+                ownPublicHex: targetOwnPublicHex
+            )
         }
 
         rebuildItems()
@@ -195,6 +326,8 @@ final class HomeFeedManager: ObservableObject {
         requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
+        subscribedFollowsByGeohash = [:]
+        subscribedOwnPublicHex = nil
         requestedProfilePubkeys.removeAll(keepingCapacity: false)
     }
 
@@ -213,7 +346,15 @@ final class HomeFeedManager: ObservableObject {
                 manager.refresh()
             }
         }
-        resubscribeFollowing(pubkeys: subscribedFollows)
+        let ownPublicHex: String? = dependencies.isPublicHandleEnabled()
+            ? (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+            : nil
+        subscribedOwnPublicHex = ownPublicHex
+        resubscribeFollowing(
+            pubkeys: subscribedFollows,
+            pubkeysByGeohash: subscribedFollowsByGeohash,
+            ownPublicHex: ownPublicHex
+        )
         rebuildItems()
     }
 
@@ -386,6 +527,8 @@ final class HomeFeedManager: ObservableObject {
         requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
+        subscribedFollowsByGeohash = [:]
+        subscribedOwnPublicHex = nil
         requestedProfilePubkeys.removeAll(keepingCapacity: false)
         items.removeAll(keepingCapacity: false)
         isLoadingFollowing = false
@@ -425,41 +568,167 @@ final class HomeFeedManager: ObservableObject {
         }
     }
 
+    private func closeGeoFollowingSubscriptions() {
+        for sub in geoFollowingSubscriptionIDs.values {
+            pendingFollowingEOSEIDs.remove(sub)
+            dependencies.unsubscribe(sub)
+        }
+        geoFollowingSubscriptionIDs.removeAll()
+        isLoadingFollowing = !pendingFollowingEOSEIDs.isEmpty
+    }
+
     private func closeFollowingSubscription() {
         if let sub = followingSubscriptionID {
             dependencies.unsubscribe(sub)
             followingSubscriptionID = nil
         }
+        for sub in geoFollowingSubscriptionIDs.values {
+            dependencies.unsubscribe(sub)
+        }
+        geoFollowingSubscriptionIDs.removeAll()
+        pendingFollowingEOSEIDs.removeAll()
         isLoadingFollowing = false
     }
 
-    private func resubscribeFollowing(pubkeys: [String]) {
+    private func effectiveFollowingAuthors(
+        pubkeys: [String],
+        ownPublicHex: String?
+    ) -> [String] {
+        var authors = pubkeys
+        if let ownHex = ownPublicHex, !authors.contains(ownHex) {
+            authors.append(ownHex)
+        }
+        return authors
+    }
+
+    private func resubscribeFollowing(
+        pubkeys: [String],
+        pubkeysByGeohash: [String: [String]],
+        ownPublicHex: String?
+    ) {
         closeFollowingSubscription()
         followingNotes.removeAll()
         followingRepliesByRootID.removeAll()
         followingNoteIDs.removeAll()
 
-        var authors = pubkeys
-        if let ownHex = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased(),
-           NostrProfileStore.shared.isPublicHandleEnabled,
-           !authors.contains(ownHex) {
-            authors.append(ownHex)
-        }
+        let authors = effectiveFollowingAuthors(pubkeys: pubkeys, ownPublicHex: ownPublicHex)
         guard !authors.isEmpty else { return }
 
-        dependencies.ensureProfiles(authors)
-        isLoadingFollowing = true
+        let batchSize = 64
+        var start = 0
+        while start < authors.count {
+            let end = min(start + batchSize, authors.count)
+            dependencies.ensureProfiles(Array(authors[start..<end]))
+            start = end
+        }
+
         let subID = "homefeed-following-\(UUID().uuidString.prefix(8))"
         followingSubscriptionID = subID
-        let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+        pendingFollowingEOSEIDs.insert(subID)
+        isLoadingFollowing = true
+        let filter = NostrFilter.authorNotes(authors, since: nil, limit: 200)
 
         dependencies.subscribeDefaultRelays(filter, subID, { [weak self] event in
             guard let self, self.followingSubscriptionID == subID else { return }
             self.ingestFollowingEvent(event)
         }, { [weak self] in
             guard let self, self.followingSubscriptionID == subID else { return }
-            self.isLoadingFollowing = false
+            self.pendingFollowingEOSEIDs.remove(subID)
+            self.isLoadingFollowing = !self.pendingFollowingEOSEIDs.isEmpty
         })
+        if !dependencies.hasRegisteredSubscription(subID) {
+            pendingFollowingEOSEIDs.remove(subID)
+            isLoadingFollowing = !pendingFollowingEOSEIDs.isEmpty
+        }
+
+        subscribeGeoFollows(pubkeysByGeohash)
+    }
+
+    /// Subscribes on each followed author's source place geo relays under
+    /// `.nostrGeo(geohash)` stream isolation so per-place posts (`.placePersona`)
+    /// that are never sent to default relays still appear in Home Feed.
+    private func subscribeGeoFollows(_ pubkeysByGeohash: [String: [String]]) {
+        guard dependencies.isLocationNotesEnabled(), !pubkeysByGeohash.isEmpty else { return }
+        for gh in pubkeysByGeohash.keys.sorted().prefix(Self.maxSubscribedFollowedPlaces) {
+            guard let ghAuthors = pubkeysByGeohash[gh], !ghAuthors.isEmpty else { continue }
+            subscribeGeoFollow(geohash: gh, authors: ghAuthors)
+        }
+    }
+
+    private func subscribeMissingGeoFollows() {
+        guard dependencies.isLocationNotesEnabled(), !subscribedFollowsByGeohash.isEmpty else { return }
+        for gh in subscribedFollowsByGeohash.keys.sorted().prefix(Self.maxSubscribedFollowedPlaces) {
+            guard let ghAuthors = subscribedFollowsByGeohash[gh], !ghAuthors.isEmpty else { continue }
+            if let existingID = geoFollowingSubscriptionIDs[gh],
+               dependencies.hasRegisteredSubscription(existingID) {
+                continue
+            }
+            subscribeGeoFollow(geohash: gh, authors: ghAuthors)
+        }
+    }
+
+    private func subscribeGeoFollow(geohash gh: String, authors: [String]) {
+        let relays = dependencies.geoRelayLookup(gh, TransportConfig.nostrGeoRelayCount)
+        guard !relays.isEmpty else { return }
+        if let oldSub = geoFollowingSubscriptionIDs.removeValue(forKey: gh) {
+            pendingFollowingEOSEIDs.remove(oldSub)
+            dependencies.unsubscribe(oldSub)
+        }
+        let subID = "homefeed-geofollow-\(UUID().uuidString.prefix(8))"
+        geoFollowingSubscriptionIDs[gh] = subID
+        pendingFollowingEOSEIDs.insert(subID)
+        isLoadingFollowing = true
+        let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+
+        dependencies.subscribeGeoRelays(filter, subID, relays, .nostrGeo(gh), { [weak self] event in
+            guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
+            self.ingestFollowingEvent(event)
+        }, { [weak self] in
+            guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
+            self.pendingFollowingEOSEIDs.remove(subID)
+            self.isLoadingFollowing = !self.pendingFollowingEOSEIDs.isEmpty
+        })
+        if !dependencies.hasRegisteredSubscription(subID) {
+            pendingFollowingEOSEIDs.remove(subID)
+            isLoadingFollowing = !pendingFollowingEOSEIDs.isEmpty
+        }
+    }
+
+    /// Re-establishes any following subscription that was dropped earlier
+    /// because network activation or default-relay policy had not opened yet.
+    private func recoverUnregisteredFollowingSubscriptions() {
+        guard dependencies.isNetworkActivationAllowed() else { return }
+        let authors = effectiveFollowingAuthors(
+            pubkeys: subscribedFollows,
+            ownPublicHex: subscribedOwnPublicHex
+        )
+        guard !authors.isEmpty else { return }
+
+        let defaultMissing = followingSubscriptionID.map { !dependencies.hasRegisteredSubscription($0) } ?? true
+        if defaultMissing {
+            if let old = followingSubscriptionID {
+                pendingFollowingEOSEIDs.remove(old)
+                dependencies.unsubscribe(old)
+            }
+            let subID = "homefeed-following-\(UUID().uuidString.prefix(8))"
+            followingSubscriptionID = subID
+            pendingFollowingEOSEIDs.insert(subID)
+            isLoadingFollowing = true
+            let filter = NostrFilter.authorNotes(authors, since: nil, limit: 200)
+            dependencies.subscribeDefaultRelays(filter, subID, { [weak self] event in
+                guard let self, self.followingSubscriptionID == subID else { return }
+                self.ingestFollowingEvent(event)
+            }, { [weak self] in
+                guard let self, self.followingSubscriptionID == subID else { return }
+                self.pendingFollowingEOSEIDs.remove(subID)
+                self.isLoadingFollowing = !self.pendingFollowingEOSEIDs.isEmpty
+            })
+            if !dependencies.hasRegisteredSubscription(subID) {
+                pendingFollowingEOSEIDs.remove(subID)
+                isLoadingFollowing = !pendingFollowingEOSEIDs.isEmpty
+            }
+        }
+        subscribeMissingGeoFollows()
     }
 
     private func ingestFollowingEvent(_ event: NostrEvent) {
@@ -480,8 +749,8 @@ final class HomeFeedManager: ObservableObject {
             case "n":
                 if nick == nil { nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty }
             case "expiration":
-                if expiresAt == nil, let secs = TimeInterval(tag[1]) {
-                    expiresAt = Date(timeIntervalSince1970: secs)
+                if expiresAt == nil {
+                    expiresAt = NostrProtocol.parseExpirationDate(from: tag[1])
                 }
             case "t":
                 let val = tag[1].lowercased()

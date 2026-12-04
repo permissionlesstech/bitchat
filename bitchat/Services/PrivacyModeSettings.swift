@@ -226,6 +226,7 @@ enum PrivacyModeSettings {
         _ newMode: PrivacyMode,
         in defaults: UserDefaults = .standard,
         networkActivation: NetworkActivationService? = nil,
+        notificationService: NotificationService = .shared,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
@@ -238,6 +239,7 @@ enum PrivacyModeSettings {
         case .stealth:
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
+            notificationService.clearNearbyNotificationsForStealth()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             Task { await PushWakeupService.shared.handleStealthModeActivated() }

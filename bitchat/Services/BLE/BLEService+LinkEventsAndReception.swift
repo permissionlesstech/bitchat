@@ -218,7 +218,6 @@ extension BLEService {
     }
 
     func applyRouteIfAvailable(_ packet: BitchatPacket, to recipient: PeerID) -> BitchatPacket {
-        let now = Date()
         let route = BLESourceRouteOriginationPolicy.route(
             for: packet,
             to: recipient,
@@ -226,7 +225,7 @@ extension BLEService {
             isRecipientConnected: { self.isPeerConnected($0) },
             shouldAttemptRoute: { peer in
                 onEngine {
-                    self.sourceRouteFailures.shouldAttemptRoute(to: peer, now: now)
+                    self.sourceRouteFailures.shouldAttemptRoute(to: peer)
                 }
             },
             computeRoute: { self.computeRoute(to: $0) }
@@ -258,7 +257,7 @@ extension BLEService {
             finalPacket = routedPacket
         }
         onEngine {
-            sourceRouteFailures.noteRoutedSend(to: recipient, now: now)
+            sourceRouteFailures.noteRoutedSend(to: recipient)
         }
         return finalPacket
     }
@@ -881,10 +880,12 @@ extension BLEService {
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
-            // Fragments, live voice frames (not gossip-synced), and directed
-            // packets are excluded.
+            // Fragments, directed packets, and live types that gossip sync
+            // never stores (voice frames, gateway/bridge carriers) are
+            // excluded: a leaf behind this node has no other way to get them.
             if packet.type != MessageType.fragment.rawValue,
                packet.type != MessageType.voiceFrame.rawValue,
+               packet.type != MessageType.nostrCarrier.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
@@ -1071,7 +1072,8 @@ extension BLEService {
             // Invalid or deleted posts must not spread; skip the relay step.
             guard handleBoardPost(packet, from: senderID) else { return }
         case .nostrCarrier:
-            handleNostrCarrier(packet, from: peerID)
+            // Rejected broadcast carriers must not spread, like voice frames.
+            guard handleNostrCarrier(packet, from: peerID) else { return }
 
         case .voiceFrame:
             // Rejected frames (unsigned/stale/spoofed) must not spread; skip

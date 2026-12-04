@@ -23,9 +23,11 @@ int arti_start(const char *data_dir, uint16_t socks_port);
 /**
  * Stop Arti gracefully.
  *
- * Signals the active Arti task to shut down and waits (bounded by
- * `STOP_WAIT_TIMEOUT`) for it to unwind and release its state locks and SOCKS
- * listener before releasing `IS_RUNNING`.
+ * Signals the active Arti task to shut down, waits (bounded by
+ * `STOP_WAIT_TIMEOUT`) for it to cancel/drain active SOCKS tasks and unwind,
+ * and shuts down the per-run Tokio runtime so all `arti-client` background
+ * tasks release `state/state/state.lock`, `cache/dir.lock`, and open FDs
+ * before `IS_RUNNING` clears.
  *
  * # Returns
  * * 0 on success
@@ -34,11 +36,11 @@ int arti_start(const char *data_dir, uint16_t socks_port);
 int arti_stop(void);
 
 /**
- * Check if Arti is currently running.
+ * Check if Arti is currently running or still reaping a prior runtime.
  *
  * # Returns
- * * 1 if running
- * * 0 if not running
+ * * 1 if running or stopping
+ * * 0 if stopped
  */
 int arti_is_running(void);
 

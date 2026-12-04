@@ -170,11 +170,16 @@ extension ChatViewModel {
     }
 
     /// Deletes a chat from the Chats inbox: leaves the group (for groups) or
-    /// removes all matching direct conversation history, timer, pin, and
-    /// favorite entry (for 1:1 DMs), then flushes encrypted history to disk.
+    /// removes all matching direct conversation history, timer, pin, mute,
+    /// favorite entry, and learned Nostr route (for 1:1 DMs), then flushes
+    /// encrypted history to disk.
     func deleteInboxConversation(peerID: PeerID, pinKey: String, isGroup: Bool) {
         InboxPinnedChats.unpin(pinKey)
         InboxMutedChats.unmute(pinKey)
+        if peerID.id != pinKey {
+            InboxPinnedChats.unpin(peerID.id)
+            InboxMutedChats.unmute(peerID.id)
+        }
 
         if isGroup {
             let groupMessages = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
@@ -185,16 +190,86 @@ extension ChatViewModel {
             return
         }
 
-        let targetFingerprint = getFingerprint(for: peerID) ?? (pinKey != peerID.id ? pinKey : nil)
+        let targetFingerprint: String? = getFingerprint(for: peerID)
+            ?? peerID.noiseKey?.sha256Fingerprint()
+            ?? (pinKey != peerID.id ? pinKey : nil)
+            ?? (peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
+            ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint()
+
+        var matchingNoiseKeys: Set<Data> = []
+        if let directNoiseKey = peerID.noiseKey,
+           directNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            matchingNoiseKeys.insert(directNoiseKey)
+        }
+
+        var matchingFavorites: [(noiseKey: Data, relationship: FavoritesPersistenceService.FavoriteRelationship)] = []
+        var knownNostrPubkeyHexes: Set<String> = []
+
+        if let targetFingerprint {
+            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+            where noiseKey.sha256Fingerprint() == targetFingerprint {
+                matchingNoiseKeys.insert(noiseKey)
+                matchingFavorites.append((noiseKey, rel))
+                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+                    knownNostrPubkeyHexes.insert(nostrHex)
+                }
+            }
+            for (noiseKey, route) in nostrPeerRouteStore.routes
+            where noiseKey.sha256Fingerprint() == targetFingerprint {
+                matchingNoiseKeys.insert(noiseKey)
+                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex) {
+                    knownNostrPubkeyHexes.insert(nostrHex)
+                }
+            }
+        }
+        if let mapped = nostrKeyMapping[peerID],
+           let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
+            knownNostrPubkeyHexes.insert(nostrHex)
+        }
+
         var peerIDsToRemove: Set<PeerID> = [peerID]
+        for noiseKey in matchingNoiseKeys {
+            peerIDsToRemove.insert(PeerID(hexData: noiseKey))
+            peerIDsToRemove.insert(PeerID(publicKey: noiseKey))
+        }
+        for nostrHex in knownNostrPubkeyHexes {
+            let accountPeerID = PeerID(nostr_: nostrHex)
+            if geoDMGeohashByPeerID[accountPeerID] == nil {
+                peerIDsToRemove.insert(accountPeerID)
+            }
+        }
         for (id, _) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let candidate = handle.routingPeerID
+            guard !candidate.isGroup else { continue }
             if candidate == peerID {
                 peerIDsToRemove.insert(candidate)
-            } else if let targetFingerprint, getFingerprint(for: candidate) == targetFingerprint {
-                peerIDsToRemove.insert(candidate)
+            } else if let targetFingerprint {
+                let candidateFP = getFingerprint(for: candidate) ?? candidate.noiseKey?.sha256Fingerprint()
+                if candidateFP == targetFingerprint {
+                    peerIDsToRemove.insert(candidate)
+                } else if candidate.isShort && targetFingerprint.lowercased().hasPrefix(candidate.id.lowercased()) {
+                    peerIDsToRemove.insert(candidate)
+                } else if candidate.isGeoDM,
+                          geoDMGeohashByPeerID[candidate] == nil,
+                          let mapped = nostrKeyMapping[candidate],
+                          let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
+                          knownNostrPubkeyHexes.contains(nostrHex) {
+                    peerIDsToRemove.insert(candidate)
+                }
             }
+        }
+
+        var keysToClearPrefs: Set<String> = [pinKey, peerID.id, canonicalMuteKey(for: peerID)]
+        if let targetFingerprint {
+            keysToClearPrefs.insert(targetFingerprint)
+        }
+        for id in peerIDsToRemove {
+            keysToClearPrefs.insert(id.id)
+        }
+        for key in keysToClearPrefs {
+            InboxPinnedChats.unpin(key)
+            InboxMutedChats.unmute(key)
         }
 
         if let selected = selectedPrivateChatPeer, peerIDsToRemove.contains(selected) {
@@ -202,7 +277,14 @@ extension ChatViewModel {
         }
 
         var deletedIDs: [String] = []
-        var deletedKeys: [String] = [peerID.id, pinKey]
+        var deletedKeys: Set<String> = [peerID.id, pinKey]
+        if let targetFingerprint {
+            deletedKeys.insert(targetFingerprint)
+        }
+        for nostrHex in knownNostrPubkeyHexes {
+            deletedKeys.insert(nostrHex)
+            deletedKeys.insert(PeerID(nostr_: nostrHex).id)
+        }
         var latestTimestamp = Date()
         var allRemovedMessages: [BitchatMessage] = []
         for id in peerIDsToRemove {
@@ -214,34 +296,52 @@ extension ChatViewModel {
                     latestTimestamp = msg.timestamp
                 }
             }
-            deletedKeys.append(id.id)
+            deletedKeys.insert(id.id)
             if let mappedNostr = nostrKeyMapping[id] {
-                deletedKeys.append(mappedNostr)
+                deletedKeys.insert(mappedNostr)
+                if let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: mappedNostr) {
+                    deletedKeys.insert(normalized)
+                }
             }
             conversations.removeConversation(.directPeer(id))
             encryptedHistoryStore.setTimer(.off, for: id)
             removeGeoDMGeohash(for: id)
+            if !id.isGeoChat {
+                removeNostrKeyMapping(for: id)
+            }
+        }
+        if !deletedIDs.isEmpty {
+            let removedAliases = Array(peerIDsToRemove)
+            for messageID in deletedIDs {
+                _ = messageRouter.markDelivered(messageID, for: removedAliases)
+            }
         }
         invalidateEncryptedRemoteMedia(in: allRemovedMessages)
         encryptedHistoryStore.recordDeletedPrivateMessages(
             messageIDs: deletedIDs,
-            keys: deletedKeys,
+            keys: Array(deletedKeys),
             deletedAt: latestTimestamp
         )
         _ = pruneSentReadReceipts(keeping: conversations.directMessageIDs())
 
-        // Remove any favorite entry for this contact so the deleted chat
-        // doesn't immediately reappear as an empty favorite row in the inbox.
-        // Notify the peer first so they don't keep treating the relationship
-        // as mutual.
+        // Remove any favorite entry and learned Nostr route for this contact so
+        // the deleted chat doesn't immediately reappear as an empty row in the
+        // inbox. Notify the peer first so they don't keep treating the
+        // relationship as mutual.
+        for (noiseKey, rel) in matchingFavorites where rel.isFavorite {
+            messageRouter.sendFavoriteNotification(to: PeerID(hexData: noiseKey), isFavorite: false)
+            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+        }
+        for noiseKey in matchingNoiseKeys {
+            privateConversationCoordinator.clearNostrRouteExchangeSent(for: noiseKey)
+        }
+        let hadNostrRoute = targetFingerprint.flatMap { nostrPeerRouteStore.route(forFingerprint: $0) } != nil
         if let targetFingerprint {
-            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
-            where noiseKey.sha256Fingerprint() == targetFingerprint {
-                if rel.isFavorite {
-                    messageRouter.sendFavoriteNotification(to: PeerID(hexData: noiseKey), isFavorite: false)
-                    FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
-                }
-            }
+            nostrPeerRouteStore.removeRoute(forFingerprint: targetFingerprint)
+        }
+        if hadNostrRoute || !matchingFavorites.isEmpty || peerIDsToRemove.contains(where: \.isGeoDM) {
+            syncDirectNostrRoutes()
+            unifiedPeerService.refreshPeers()
         }
 
         flushPersistedPrivateHistorySynchronously()

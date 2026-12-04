@@ -91,7 +91,7 @@ extension BLEService {
             return
         }
         let allowed = onEngine {
-            meshPings.shouldRespond(toLink: linkPeerID, now: Date())
+            meshPings.shouldRespond(toLink: linkPeerID, now: ContinuousClock.now)
         }
         guard allowed else {
             if logRateLimiter.shouldLog(key: "ping-limit:\(linkPeerID.id)") {

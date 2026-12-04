@@ -17,7 +17,10 @@ enum TransportConfig {
     // Bounded wait for the session-authenticated capability proof used by
     // private-media migration. Expiry never auto-sends clear bytes; it only
     // resolves to the existing one-shot consent or downgrade-blocked path.
-    static let privateMediaCapabilityProofTimeoutSeconds: TimeInterval = 5
+    static let privateMediaCapabilityProofTimeoutSeconds: TimeInterval = 8
+    static let privateMediaCapabilityProofRetryDelaySeconds: TimeInterval = 1.8
+    static let privateMediaCapabilityProofProbeMinIntervalSeconds: TimeInterval = 1.0
+    static let privateMediaCapabilityProofMaxProbesPerGeneration: Int = 3
     static let privateMediaCapabilityProofPendingPeerCap: Int = 64
     static let privateMediaCapabilityProofWaitersPerPeerCap: Int = 16
     /// Accepted private-media receipts and explicit-deletion tombstones each

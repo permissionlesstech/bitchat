@@ -147,9 +147,13 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool
     /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
+    /// Absorbs a finalized remote voice-note descriptor into an already-streamed
+    /// live voice bubble for the same burst, avoiding duplicate rows.
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool
 }
 
 extension ChatPrivateConversationContext {
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
@@ -240,6 +244,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+    }
+
+    func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool {
+        liveVoiceCoordinator.absorbFinalizedVoiceNote(message)
     }
 
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {

@@ -279,6 +279,9 @@ extension BLEService {
         privateMediaSessions.clearOutboundDeferredUntilConvergence(peerID)
         if sendInitialStateAndAnnounce {
             sendAuthenticatedPeerState(to: peerID, echo: false)
+            if let generation = privateMediaSessions.currentGeneration(for: peerID) {
+                scheduleAuthenticatedPeerStateProbeRetry(for: peerID, generation: generation)
+            }
         }
         #if DEBUG
         _test_onPrivateMediaSessionReconciled?(peerID)
@@ -301,7 +304,72 @@ extension BLEService {
     private func sendAuthenticatedPeerState(to peerID: PeerID, echo: Bool) {
         let normalizedPeerID = peerID.toShort()
         guard privateMediaSessions.markPeerStateSend(for: normalizedPeerID, echo: echo) else { return }
+        emitAuthenticatedPeerStatePacket(to: normalizedPeerID)
+    }
 
+    private func sendAuthenticatedPeerStateEcho(to peerID: PeerID) {
+        let normalizedPeerID = peerID.toShort()
+        guard privateMediaSessions.markPeerStateEchoReply(for: normalizedPeerID) else { return }
+        emitAuthenticatedPeerStatePacket(to: normalizedPeerID)
+    }
+
+    func probeAuthenticatedPeerStateIfNeeded(
+        to peerID: PeerID,
+        expectedGeneration: UUID? = nil,
+        scheduleDeferredIfThrottled: Bool = false
+    ) {
+        let normalizedPeerID = peerID.toShort()
+        guard noiseService.hasEstablishedSession(with: normalizedPeerID) else { return }
+        switch privateMediaSessions.markPeerStateProbe(
+            for: normalizedPeerID,
+            expectedGeneration: expectedGeneration
+        ) {
+        case .sendNow:
+            SecureLogger.debug(
+                "🔄 Re-probing authenticated peer state for \(normalizedPeerID.id.prefix(8))…",
+                category: .security
+            )
+            emitAuthenticatedPeerStatePacket(to: normalizedPeerID)
+        case .retryAfter(let delay):
+            guard scheduleDeferredIfThrottled,
+                  let liveGeneration = expectedGeneration
+                    ?? privateMediaSessions.currentGeneration(for: normalizedPeerID) else {
+                return
+            }
+            scheduleAuthenticatedPeerStateProbeRetry(
+                for: normalizedPeerID,
+                generation: liveGeneration,
+                delay: delay
+            )
+        case .skip:
+            return
+        }
+    }
+
+    func scheduleAuthenticatedPeerStateProbeRetry(
+        for peerID: PeerID,
+        generation: UUID,
+        delay: TimeInterval = TransportConfig.privateMediaCapabilityProofRetryDelaySeconds
+    ) {
+        let normalizedPeerID = peerID.toShort()
+        engineScheduler.schedule(after: delay) { [weak self] in
+            guard let self,
+                  !self.isPanicSuspended,
+                  self.noiseService.sessionGeneration(for: normalizedPeerID) == generation,
+                  self.privateMediaSessions.currentGeneration(for: normalizedPeerID) == generation,
+                  !self.privateMediaSessions.hasAuthenticatedState(for: normalizedPeerID, generation: generation),
+                  self.isPeerReachable(normalizedPeerID) else {
+                return
+            }
+            self.probeAuthenticatedPeerStateIfNeeded(
+                to: normalizedPeerID,
+                expectedGeneration: generation,
+                scheduleDeferredIfThrottled: false
+            )
+        }
+    }
+
+    private func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
         let capabilities = localIdentityState.snapshot().advertisedCapabilities
         let state = AuthenticatedPeerStatePacket(
             capabilities: capabilities,
@@ -380,9 +448,9 @@ extension BLEService {
             }
         ), application.accepted else { return }
 
-        // One bounded echo makes initiator/responder proof ordering converge
-        // even when message 3 and the first proof take different mesh links.
-        sendAuthenticatedPeerState(to: normalizedPeerID, echo: true)
+        // Bounded echo lets initiator/responder converge even when message 3,
+        // the initial proof, or an earlier echo was dropped on BLE.
+        sendAuthenticatedPeerStateEcho(to: normalizedPeerID)
         // Purge any prekey bundle cached under a different/legacy signing key
         // and verify any pending bundle that arrived before Noise auth landed.
         prekeyBundleStore.invalidate(forNoiseKey: publicKey, unlessSignedBy: state.signingPublicKey)

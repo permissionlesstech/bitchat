@@ -67,6 +67,9 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// Whether `peerID`'s conversation still contains a message with `messageID`
     /// (used to avoid resurrecting rows cleared while a remote upgrade downloaded).
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool
+    /// Resolves the current direct conversation key holding `messageID` (e.g.
+    /// after a short-ID chat migrated to a 64-hex Noise key on disconnect).
+    func directConversationPeerID(containingMessageID messageID: String) -> PeerID?
 }
 
 extension ChatLiveVoiceContext {
@@ -76,6 +79,7 @@ extension ChatLiveVoiceContext {
     func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
+    func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -141,6 +145,10 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool {
         privateMessages(for: peerID).contains { $0.id == messageID }
+    }
+
+    func directConversationPeerID(containingMessageID messageID: String) -> PeerID? {
+        conversations.directPeerID(forMessageID: messageID)
     }
 }
 
@@ -538,7 +546,7 @@ final class ChatLiveVoiceCoordinator {
                 scopeMatches = message.isPrivate == (key.scope == .directMessage)
             }
             return key.burstID == burstID
-                && (message.senderPeerID == nil || key.peerID == message.senderPeerID)
+                && Self.senderMatches(key.peerID, messageSender: message.senderPeerID)
                 && scopeMatches
         }
 
@@ -578,6 +586,9 @@ final class ChatLiveVoiceCoordinator {
         let replacementContent = preserveLocalCapture
             ? "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)"
             : message.content
+        let directTargetPeerID: PeerID? = finished.scope == .directMessage
+            ? (context.directConversationPeerID(containingMessageID: finished.messageID) ?? finished.peerID)
+            : nil
         let replacement = BitchatMessage(
             id: replacementID,
             sender: message.sender,
@@ -587,24 +598,27 @@ final class ChatLiveVoiceCoordinator {
             originalSender: nil,
             isPrivate: isPrivateScope,
             recipientNickname: message.recipientNickname ?? (finished.scope == .directMessage ? context.nickname : nil),
-            senderPeerID: finished.peerID,
+            senderPeerID: directTargetPeerID ?? finished.peerID,
             mentions: nil,
             deliveryStatus: message.deliveryStatus
         )
         switch finished.scope {
         case .directMessage:
+            let targetPeerID = directTargetPeerID ?? finished.peerID
             // Capture read state before rekeying. The user may have read the
             // live bubble and navigated away before the finalized .m4a lands.
             // Never emit a read receipt while backgrounded/locked or when read
             // receipts are disabled.
+            let isViewingTarget = context.isAppActive
+                && (context.selectedPrivateChatPeer == targetPeerID
+                    || context.selectedPrivateChatPeer?.toShort() == finished.peerID.toShort())
             let shouldSendAdoptedReadReceipt = context.sendReadReceiptsEnabled
-                && (context.hasSentReadReceipt(finished.messageID)
-                    || (context.isAppActive && context.selectedPrivateChatPeer == finished.peerID))
+                && (context.hasSentReadReceipt(finished.messageID) || isViewingTarget)
 
             // Insert first so replacing the only row in a DM never
             // transiently deletes its conversation, unread state, or current
             // selection. Then remove the receiver-local live-bubble alias.
-            context.upsertPrivateMessage(replacement, in: finished.peerID)
+            context.upsertPrivateMessage(replacement, in: targetPeerID)
             if replacementID != finished.messageID {
                 context.removePrivateMessage(withID: finished.messageID)
             }
@@ -618,7 +632,7 @@ final class ChatLiveVoiceCoordinator {
                     readerID: context.myPeerID,
                     readerNickname: context.nickname
                 )
-                if context.routeReadReceipt(receipt, to: finished.peerID) {
+                if context.routeReadReceipt(receipt, to: targetPeerID) {
                     context.markReadReceiptSent(replacementID)
                 }
             }
@@ -647,12 +661,12 @@ final class ChatLiveVoiceCoordinator {
                     originalSender: nil,
                     isPrivate: isPrivateScope,
                     recipientNickname: replacement.recipientNickname,
-                    senderPeerID: finished.peerID,
+                    senderPeerID: directTargetPeerID ?? finished.peerID,
                     mentions: nil,
                     deliveryStatus: message.deliveryStatus
                 ),
                 scope: finished.scope,
-                peerID: finished.peerID,
+                peerID: directTargetPeerID ?? finished.peerID,
                 liveFileURL: finished.fileURL
             )
         }
@@ -1077,6 +1091,9 @@ final class ChatLiveVoiceCoordinator {
         case .directMessage, .group: true
         case .publicMesh: false
         }
+        let targetPeerID: PeerID? = assembly.scope == .directMessage
+            ? (context.directConversationPeerID(containingMessageID: assembly.messageID) ?? assembly.peerID)
+            : nil
         let message = BitchatMessage(
             id: assembly.messageID,
             sender: assembly.nickname,
@@ -1085,12 +1102,12 @@ final class ChatLiveVoiceCoordinator {
             isRelay: false,
             isPrivate: isPrivate,
             recipientNickname: isPrivate ? context.nickname : nil,
-            senderPeerID: assembly.peerID,
+            senderPeerID: targetPeerID ?? assembly.peerID,
             deliveryStatus: assembly.message.deliveryStatus
         )
         switch assembly.scope {
         case .directMessage:
-            context.upsertPrivateMessage(message, in: assembly.peerID)
+            context.upsertPrivateMessage(message, in: targetPeerID ?? assembly.peerID)
         case .group(let groupPeerID):
             context.upsertPrivateMessage(message, in: groupPeerID)
         case .publicMesh:
@@ -1184,13 +1201,41 @@ final class ChatLiveVoiceCoordinator {
         }
     }
 
+    private static func senderMatches(_ assemblyPeerID: PeerID, messageSender: PeerID?) -> Bool {
+        guard let messageSender else { return true }
+        if assemblyPeerID == messageSender { return true }
+        guard !assemblyPeerID.isGeoDM, !assemblyPeerID.isGeoChat, !assemblyPeerID.isGroup,
+              !messageSender.isGeoDM, !messageSender.isGeoChat, !messageSender.isGroup else {
+            return false
+        }
+        return assemblyPeerID.toShort() == messageSender.toShort()
+    }
+
     /// Extracts the 8-byte burst ID from a finalized note's file name
-    /// (`voice_<16 hex>.m4a`, possibly uniquified by the incoming file store).
+    /// (`voice_<16 hex>.m4a`, including `BLEIncomingFileStore`'s
+    /// `<UUID>_voice_<16 hex>.m4a` prefix and legacy collision suffixes).
     static func burstID(fromVoiceFileName fileName: String) -> Data? {
-        guard fileName.hasPrefix("voice_") else { return nil }
-        let afterPrefix = fileName.dropFirst("voice_".count)
+        guard !fileName.contains("/"), !fileName.contains("\\") else { return nil }
+        var normalized = Substring(fileName)
+        // `BLEIncomingFileStore.uniqueFileURL` prefixes every saved file with
+        // `"<36-char UUID>_"`. Strip that exact prefix when present so live
+        // bursts absorb finalized BLE transfers without duplicating bubbles.
+        if normalized.count > 37 {
+            let uuidEnd = normalized.index(normalized.startIndex, offsetBy: 36)
+            if normalized[uuidEnd] == "_",
+               UUID(uuidString: String(normalized[..<uuidEnd])) != nil {
+                normalized = normalized[normalized.index(after: uuidEnd)...]
+            }
+        }
+        guard normalized.hasPrefix("voice_") else { return nil }
+        let afterPrefix = normalized.dropFirst("voice_".count)
         let hex = String(afterPrefix.prefix(16))
         guard hex.count == 16, hex.allSatisfy(\.isHexDigit) else { return nil }
+        let lowerSuffix = afterPrefix.dropFirst(16).lowercased()
+        guard lowerSuffix == ".m4a"
+            || (lowerSuffix.hasSuffix(".m4a") && (lowerSuffix.hasPrefix(" ") || lowerSuffix.hasPrefix("_"))) else {
+            return nil
+        }
         return Data(hexString: hex)
     }
 

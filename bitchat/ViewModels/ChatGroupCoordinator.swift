@@ -473,13 +473,16 @@ final class ChatGroupCoordinator {
     // MARK: - Direct UI Intents
 
     /// Creates a group and invites initial members in one step for native UI flows.
+    /// The create sheet closes on success, so a failed invite is shown in the new group chat.
     func createGroup(named rawName: String, initialMemberPeerIDs: [PeerID]) -> CommandResult {
         let createResult = createGroup(named: rawName)
         guard case .success = createResult, let group = selectedGroup() else {
             return createResult
         }
         for peerID in initialMemberPeerIDs {
-            _ = inviteMember(peerID: peerID, into: group.peerID)
+            if case .error(let message) = inviteMember(peerID: peerID, into: group.peerID) {
+                context.addLocalPrivateSystemMessage(message, to: group.peerID)
+            }
         }
         return createResult
     }

@@ -135,7 +135,7 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
 /// Only populated when opt-in push wake-ups are enabled in Everyday Mode, and wiped
 /// immediately when push is disabled, Stealth Mode activates, or Panic Wipe runs.
 enum PushNotificationExtensionBridge {
-    static let appGroupSuiteName = "group.\(BitchatApp.bundleID)"
+    static let appGroupSuiteName = BitchatApp.groupID
     #if os(iOS)
     static let keychainService = "\(BitchatApp.bundleID).pushExt"
     static let keychainAccount = "nostrPrivateKey"
@@ -154,12 +154,38 @@ enum PushNotificationExtensionBridge {
     static let sealedMetadataKey = NotificationServiceProcessor.sealedMetadataKey
     private static let handoffTTLSeconds = 24 * 60 * 60
     private static let maxSeenEventIDs = 256
+    private static let clearedStoreKeys: [String] = [
+        hidePreviewsKey,
+        persistHistoryKey,
+        peerNamesKey,
+        peerIDsKey,
+        blockedPubkeysKey,
+        mutedPubkeysKey,
+        deliveredEventIDsKey,
+        seenEventIDsKey,
+        pendingHandoffsKey,
+        sealedMetadataKey,
+        SharedContentStore.ephemeralPrivacyModeKey
+    ]
 
     private static var sharedDefaults: UserDefaults? {
         #if DEBUG
         if TestEnvironment.isRunningTests { return nil }
         #endif
-        return UserDefaults(suiteName: appGroupSuiteName)
+        return BitchatApp.sharedUserDefaults(groupID: appGroupSuiteName)
+    }
+
+    private static func resolvedLockFileURL(
+        for explicitDefaults: UserDefaults?,
+        explicitLockFileURL: URL?
+    ) -> URL? {
+        if let explicitLockFileURL {
+            return explicitLockFileURL
+        }
+        guard explicitDefaults == nil else {
+            return nil
+        }
+        return NotificationServiceProcessor.defaultLockFileURL(appGroupID: appGroupSuiteName)
     }
 
     #if os(iOS)
@@ -180,53 +206,66 @@ enum PushNotificationExtensionBridge {
         peerIDs: [String: String]? = nil,
         blockedPubkeys: [String]? = nil,
         mutedPubkeys: [String]? = nil,
-        in defaults: UserDefaults? = nil
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
     ) {
-        if defaults == nil {
+        let isDefaultContainer = defaults == nil
+        if isDefaultContainer {
             #if DEBUG
             if TestEnvironment.isRunningTests { return }
             #endif
-            savePrivateKeyToSharedKeychain(nostrPrivateKey)
         }
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.set(hideMessagePreviews, forKey: hidePreviewsKey)
-        store.set(persistPrivateHistory, forKey: persistHistoryKey)
-        if !persistPrivateHistory {
-            pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
-            SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
-        } else {
-            store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
-        }
-        let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
-            || store.object(forKey: peerIDsKey) != nil
-            || store.object(forKey: blockedPubkeysKey) != nil
-            || store.object(forKey: mutedPubkeysKey) != nil
-        if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || hasLegacyPlaintext {
-            var metadata = NotificationServiceProcessor.loadMetadata(
-                from: store,
-                nostrPrivateKey: nostrPrivateKey
-            )
-            if let peerNames {
-                metadata.peerNames = peerNames
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        let store = defaults ?? sharedDefaults
+        _ = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ in
+            if isDefaultContainer {
+                savePrivateKeyToSharedKeychain(nostrPrivateKey)
             }
-            if let peerIDs {
-                metadata.peerIDs = peerIDs
+            guard let store else { return }
+            _ = store.synchronize()
+            store.set(hideMessagePreviews, forKey: hidePreviewsKey)
+            store.set(persistPrivateHistory, forKey: persistHistoryKey)
+            if !persistPrivateHistory {
+                pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
+                SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
+            } else {
+                store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
             }
-            if let blockedPubkeys {
-                metadata.blockedPubkeys = blockedPubkeys
+            let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
+                || store.object(forKey: peerIDsKey) != nil
+                || store.object(forKey: blockedPubkeysKey) != nil
+                || store.object(forKey: mutedPubkeysKey) != nil
+            if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || hasLegacyPlaintext {
+                var metadata = NotificationServiceProcessor.loadMetadata(
+                    from: store,
+                    nostrPrivateKey: nostrPrivateKey
+                )
+                if let peerNames {
+                    metadata.peerNames = peerNames
+                }
+                if let peerIDs {
+                    metadata.peerIDs = peerIDs
+                }
+                if let blockedPubkeys {
+                    metadata.blockedPubkeys = blockedPubkeys
+                }
+                if let mutedPubkeys {
+                    metadata.mutedPubkeys = mutedPubkeys
+                }
+                if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
+                    store.set(sealed, forKey: sealedMetadataKey)
+                }
+                // Always remove legacy plaintext social-graph keys so no unencrypted
+                // contact names, peer IDs, or block/mute lists remain in App Group defaults.
+                store.removeObject(forKey: peerNamesKey)
+                store.removeObject(forKey: peerIDsKey)
+                store.removeObject(forKey: blockedPubkeysKey)
+                store.removeObject(forKey: mutedPubkeysKey)
             }
-            if let mutedPubkeys {
-                metadata.mutedPubkeys = mutedPubkeys
-            }
-            if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
-                store.set(sealed, forKey: sealedMetadataKey)
-            }
-            // Always remove legacy plaintext social-graph keys so no unencrypted
-            // contact names, peer IDs, or block/mute lists remain in App Group defaults.
-            store.removeObject(forKey: peerNamesKey)
-            store.removeObject(forKey: peerIDsKey)
-            store.removeObject(forKey: blockedPubkeysKey)
-            store.removeObject(forKey: mutedPubkeysKey)
+            _ = store.synchronize()
         }
     }
 
@@ -269,38 +308,77 @@ enum PushNotificationExtensionBridge {
         }
     }
 
-    static func syncHideMessagePreviews(_ hide: Bool) {
-        sharedDefaults?.set(hide, forKey: hidePreviewsKey)
-    }
-
-    static func syncPersistPrivateHistory(_ persist: Bool, in defaults: UserDefaults? = nil) {
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.set(persist, forKey: persistHistoryKey)
-        SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
-        if !persist {
-            store.removeObject(forKey: pendingHandoffsKey)
+    static func syncHideMessagePreviews(
+        _ hide: Bool,
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        guard let store else { return }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        _ = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ in
+            _ = store.synchronize()
+            store.set(hide, forKey: hidePreviewsKey)
+            _ = store.synchronize()
         }
     }
 
-    static func clearAll(in defaults: UserDefaults? = nil) {
-        if defaults == nil {
+    static func syncPersistPrivateHistory(
+        _ persist: Bool,
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        guard let store else { return }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        _ = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ in
+            _ = store.synchronize()
+            store.set(persist, forKey: persistHistoryKey)
+            SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
+            if !persist {
+                store.removeObject(forKey: pendingHandoffsKey)
+            }
+            _ = store.synchronize()
+        }
+    }
+
+    static func clearAll(in defaults: UserDefaults? = nil, lockFileURL: URL? = nil) {
+        let isDefaultContainer = defaults == nil
+        if isDefaultContainer {
             #if DEBUG
             if TestEnvironment.isRunningTests { return }
             #endif
-            deletePrivateKeyFromSharedKeychain()
         }
-        guard let store = defaults ?? sharedDefaults else { return }
-        store.removeObject(forKey: hidePreviewsKey)
-        store.removeObject(forKey: persistHistoryKey)
-        store.removeObject(forKey: peerNamesKey)
-        store.removeObject(forKey: peerIDsKey)
-        store.removeObject(forKey: blockedPubkeysKey)
-        store.removeObject(forKey: mutedPubkeysKey)
-        store.removeObject(forKey: deliveredEventIDsKey)
-        store.removeObject(forKey: seenEventIDsKey)
-        store.removeObject(forKey: pendingHandoffsKey)
-        store.removeObject(forKey: sealedMetadataKey)
-        store.removeObject(forKey: SharedContentStore.ephemeralPrivacyModeKey)
+        let store = defaults ?? sharedDefaults
+        if store == nil && !isDefaultContainer { return }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        // Panic wipe must remain fail-safe even if the lock file cannot be opened
+        // or locked: still advance UserDefaults panic generation and wipe state.
+        NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { lockFD in
+            _ = store?.synchronize()
+            _ = NotificationServiceProcessor.advancePanicGenerationLocked(
+                in: store,
+                lockFileFD: lockFD ?? -1
+            )
+            if isDefaultContainer {
+                deletePrivateKeyFromSharedKeychain()
+            }
+            if let store {
+                for key in clearedStoreKeys {
+                    store.removeObject(forKey: key)
+                }
+                _ = store.synchronize()
+            }
+        }
     }
 
     /// Derives the ChaCha20-Poly1305 sealing key for `pendingHandoffs` from the
@@ -342,49 +420,66 @@ enum PushNotificationExtensionBridge {
         expectedRecipientPubkeyHex: String,
         nostrPrivateKey: Data,
         now: Date = Date(),
-        in defaults: UserDefaults? = nil
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
     ) -> PushAuthenticatedHandoff? {
         let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
         guard !id.isEmpty,
               normalizedRecipient.count == 64,
-              nostrPrivateKey.count == 32,
-              let store = defaults ?? sharedDefaults,
-              let raw = store.data(forKey: pendingHandoffsKey) else {
+              nostrPrivateKey.count == 32 else {
             return nil
         }
 
-        let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-        guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-              var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
-            return nil
-        }
-        defer { zeroize(&plaintext) }
-        guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
-            return nil
-        }
-
-        let nowSeconds = Int(now.timeIntervalSince1970)
-        let originalCount = handoffs.count
-        handoffs.removeAll { entry in
-            let age = nowSeconds - entry.storedAt
-            return age > handoffTTLSeconds || age < -900
-        }
-
-        var matched: PushAuthenticatedHandoff?
-        if let idx = handoffs.firstIndex(where: { $0.id == id }) {
-            let candidate = handoffs.remove(at: idx)
-            if candidate.recipientPubkeyHex.lowercased() == normalizedRecipient,
-               candidate.senderPubkeyHex.count == 64 {
-                matched = candidate
+        let store = defaults ?? sharedDefaults
+        guard let store else { return nil }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        let result = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ -> PushAuthenticatedHandoff? in
+            _ = store.synchronize()
+            guard let raw = store.data(forKey: pendingHandoffsKey) else {
+                return nil
             }
-        }
 
-        if matched != nil || handoffs.count != originalCount {
-            if handoffs.isEmpty {
-                store.removeObject(forKey: pendingHandoffsKey)
-            } else if let sealed = sealAuthenticatedHandoffs(handoffs, nostrPrivateKey: nostrPrivateKey) {
-                store.set(sealed, forKey: pendingHandoffsKey)
+            let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
+                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
+                return nil
             }
+            defer { zeroize(&plaintext) }
+            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+                return nil
+            }
+
+            let nowSeconds = Int(now.timeIntervalSince1970)
+            let originalCount = handoffs.count
+            handoffs.removeAll { entry in
+                let age = nowSeconds - entry.storedAt
+                return age > handoffTTLSeconds || age < -900
+            }
+
+            var matched: PushAuthenticatedHandoff?
+            if let idx = handoffs.firstIndex(where: { $0.id == id }) {
+                let candidate = handoffs.remove(at: idx)
+                if candidate.recipientPubkeyHex.lowercased() == normalizedRecipient,
+                   candidate.senderPubkeyHex.count == 64 {
+                    matched = candidate
+                }
+            }
+
+            if matched != nil || handoffs.count != originalCount {
+                if handoffs.isEmpty {
+                    store.removeObject(forKey: pendingHandoffsKey)
+                } else if let sealed = sealAuthenticatedHandoffs(handoffs, nostrPrivateKey: nostrPrivateKey) {
+                    store.set(sealed, forKey: pendingHandoffsKey)
+                }
+                _ = store.synchronize()
+            }
+            return matched
+        }
+        guard case .acquired(let matched) = result else {
+            return nil
         }
         return matched
     }
@@ -393,38 +488,73 @@ enum PushNotificationExtensionBridge {
     /// `bitchatNotificationServiceExtension` already decrypted and displayed a
     /// notification for any of the given IDs (outer gift-wrap ID, rumor ID, or
     /// embedded BitChat message ID).
-    static func consumeDeliveredEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) -> Bool {
+    static func consumeDeliveredEventIDs(
+        _ eventIDs: [String],
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) -> Bool {
         let candidates = Set(eventIDs.filter { !$0.isEmpty })
-        guard !candidates.isEmpty, let store = defaults ?? sharedDefaults else { return false }
-        var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
-        let originalCount = ids.count
-        ids.removeAll { candidates.contains($0) }
-        guard ids.count != originalCount else { return false }
-        store.set(ids, forKey: deliveredEventIDsKey)
-        return true
+        guard !candidates.isEmpty else { return false }
+        let store = defaults ?? sharedDefaults
+        guard let store else { return false }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        let result = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ in
+            _ = store.synchronize()
+            var ids = store.stringArray(forKey: deliveredEventIDsKey) ?? []
+            let originalCount = ids.count
+            ids.removeAll { candidates.contains($0) }
+            guard ids.count != originalCount else { return false }
+            store.set(ids, forKey: deliveredEventIDsKey)
+            _ = store.synchronize()
+            return true
+        }
+        guard case .acquired(let consumed) = result else {
+            return false
+        }
+        return consumed
     }
 
     /// Records event/message IDs already processed by the main app into the shared
     /// App Group ring buffer so `bitchatNotificationServiceExtension` suppresses
     /// duplicate alerts if a relay/gateway delivers the same DM late.
-    static func recordSeenEventIDs(_ eventIDs: [String], in defaults: UserDefaults? = nil) {
+    static func recordSeenEventIDs(
+        _ eventIDs: [String],
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) {
         let nonEmpty = eventIDs.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return }
-        if defaults == nil {
+        let isDefaultContainer = defaults == nil
+        if isDefaultContainer {
             guard PushWakeupSettings.isEnabled() else { return }
         }
-        guard let store = defaults ?? sharedDefaults else { return }
-        var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
-        var mutated = false
-        for id in nonEmpty where !seen.contains(id) {
-            seen.append(id)
-            mutated = true
+        let store = defaults ?? sharedDefaults
+        guard let store else { return }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        _ = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ in
+            if isDefaultContainer {
+                guard PushWakeupSettings.isEnabled() else { return }
+            }
+            _ = store.synchronize()
+            var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
+            var mutated = false
+            for id in nonEmpty where !seen.contains(id) {
+                seen.append(id)
+                mutated = true
+            }
+            guard mutated else { return }
+            if seen.count > maxSeenEventIDs {
+                seen.removeFirst(seen.count - maxSeenEventIDs)
+            }
+            store.set(seen, forKey: seenEventIDsKey)
+            _ = store.synchronize()
         }
-        guard mutated else { return }
-        if seen.count > maxSeenEventIDs {
-            seen.removeFirst(seen.count - maxSeenEventIDs)
-        }
-        store.set(seen, forKey: seenEventIDsKey)
     }
 
     private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {

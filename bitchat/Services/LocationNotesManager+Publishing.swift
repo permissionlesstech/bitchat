@@ -112,7 +112,7 @@ extension LocationNotesManager {
             let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
             let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
             let uplinked = !hasConnectedRelays
-                && dependencies.uplinkViaMesh(event, geohash)
+                && dependencies.uplinkViaMesh(event, geohash, mirrorToDefaultRelays)
             guard canSendToRelays || uplinked else {
                 state = relays.isEmpty ? .noRelays : .connecting
                 errorMessage = Strings.noRelays
@@ -249,7 +249,8 @@ extension LocationNotesManager {
                 )
                 let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
                 let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
-                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash)
+                // Reactions are signed per geohash and never mirrored.
+                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash, false)
                 guard canSendToRelays || uplinked else {
                     state = relays.isEmpty ? .noRelays : .connecting
                     errorMessage = Strings.noRelays

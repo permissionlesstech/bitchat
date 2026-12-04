@@ -29,6 +29,7 @@ protocol NetworkActivationRelayControlling: AnyObject {
 
 protocol NetworkActivationProxyControlling: AnyObject {
     func setProxyMode(useTor: Bool)
+    func rebuild()
 }
 
 extension TorManager: NetworkActivationTorControlling {}
@@ -67,10 +68,12 @@ final class NetworkActivationService: ObservableObject {
     private let mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
     private let selectedChannelPublisher: AnyPublisher<ChannelID, Never>
     private let hasNostrGroupsPublisher: AnyPublisher<Bool, Never>
+    private let hasFeedActivityPublisher: AnyPublisher<Void, Never>
     private let permissionProvider: () -> LocationChannelManager.PermissionState
     private let mutualFavoritesProvider: () -> Set<Data>
     private let locationChannelSelectedProvider: () -> Bool
     private let externalHasNostrGroupsProvider: () -> Bool
+    private let hasFeedActivityProvider: () -> Bool
     private let reachabilityMonitor: NetworkReachabilityMonitoring
     private let torController: NetworkActivationTorControlling
     // Resolved lazily: NostrRelayManager.init() reads NetworkActivationService.shared
@@ -87,6 +90,22 @@ final class NetworkActivationService: ObservableObject {
         mutualFavoritesPublisher = FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher()
         selectedChannelPublisher = LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
         hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
+        hasFeedActivityPublisher = Publishers.Merge(
+            NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .compactMap { note -> Void? in
+                    MainActor.assumeIsolated {
+                        (note.object as AnyObject? === NostrFollowsStore.shared) ? () : nil
+                    }
+                },
+            NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .compactMap { note -> Void? in
+                    MainActor.assumeIsolated {
+                        (note.object as AnyObject? === NostrProfileStore.shared) ? () : nil
+                    }
+                }
+        ).eraseToAnyPublisher()
         permissionProvider = { LocationChannelManager.shared.permissionState }
         mutualFavoritesProvider = { FavoritesPersistenceService.shared.mutualFavorites }
         locationChannelSelectedProvider = {
@@ -94,6 +113,10 @@ final class NetworkActivationService: ObservableObject {
             return false
         }
         externalHasNostrGroupsProvider = { false }
+        hasFeedActivityProvider = {
+            !NostrFollowsStore.shared.explicitFollows.isEmpty
+                || NostrProfileStore.shared.isPublicHandleEnabled
+        }
         reachabilityMonitor = NWPathReachabilityMonitor()
         torController = TorManager.shared
         relayControllerProvider = { NostrRelayManager.shared }
@@ -111,6 +134,8 @@ final class NetworkActivationService: ObservableObject {
         locationChannelSelectedProvider: @escaping () -> Bool = { false },
         hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         hasNostrGroupsProvider: @escaping () -> Bool = { false },
+        hasFeedActivityPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        hasFeedActivityProvider: @escaping () -> Bool = { false },
         reachabilityMonitor: NetworkReachabilityMonitoring,
         torController: NetworkActivationTorControlling,
         relayController: NetworkActivationRelayControlling,
@@ -127,6 +152,8 @@ final class NetworkActivationService: ObservableObject {
         self.hasNostrGroupsPublisher = hasNostrGroupsPublisher
         self.externalHasNostrGroupsProvider = hasNostrGroupsProvider
         self.hasNostrGroups = hasNostrGroupsProvider()
+        self.hasFeedActivityPublisher = hasFeedActivityPublisher
+        self.hasFeedActivityProvider = hasFeedActivityProvider
         self.reachabilityMonitor = reachabilityMonitor
         self.torController = torController
         self.relayControllerProvider = { relayController }
@@ -158,6 +185,7 @@ final class NetworkActivationService: ObservableObject {
     }
 
     func start() {
+        guard self !== Self.shared || !TestEnvironment.isRunningTests else { return }
         guard !started else { return }
         started = true
 
@@ -214,6 +242,15 @@ final class NetworkActivationService: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // React to explicit Nostr follows or opt-in Public Handle changes so
+        // Home Feed can connect without requiring location permission or DMs.
+        hasFeedActivityPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.reevaluate()
+            }
+            .store(in: &cancellables)
+
         // React to network reachability changes (debounced, unsatisfied-only).
         reachabilityMonitor.reachabilityPublisher
             .receive(on: DispatchQueue.main)
@@ -267,6 +304,7 @@ final class NetworkActivationService: ObservableObject {
         relayController.disconnect()
         torController.setAutoStartAllowed(false)
         proxyController.setProxyMode(useTor: true)
+        proxyController.rebuild()
         applyTorLifecycle(torDesired: false)
     }
 
@@ -342,7 +380,8 @@ final class NetworkActivationService: ObservableObject {
         // this gate is meant to detect.
         let inLocationChannel = locationChannelSelectedProvider()
         let inHybridGroup = hasNostrGroups || externalHasNostrGroupsProvider()
-        return permOK || hasMutual || inLocationChannel || inHybridGroup
+        let hasFeedActivity = hasFeedActivityProvider()
+        return permOK || hasMutual || inLocationChannel || inHybridGroup || hasFeedActivity
     }
 
     /// Effective gate: base policy AND a usable network path. When there is

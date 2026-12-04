@@ -155,7 +155,8 @@ final class NotificationServiceTests: XCTestCase {
         deps.deliver = { requests.append($0) }
         let service = NotificationService(
             isRunningTestsProvider: { false },
-            dependencies: deps
+            dependencies: deps,
+            isStealthModeProvider: { false }
         )
 
         service.sendGeohashActivityNotification(geohash: "87yv", bodyPreview: "Someone is here")
@@ -281,6 +282,57 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(center.added, ["dm-1"])
         XCTAssertEqual(center.removedDelivered, ["dm-1"])
         XCTAssertEqual(center.removedPending, ["dm-1"])
+    }
+
+    func test_clearNearbyNotificationsForStealth_invalidatesGenerationBeforeRemovingFixedID() {
+        let nearbyGeneration = NotificationPostGeneration()
+        let postedBefore = nearbyGeneration.current
+        var stillCurrentAtRemoval: Bool?
+        var removedIDs: [[String]] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { ids in
+            stillCurrentAtRemoval = nearbyGeneration.isCurrent(postedBefore)
+            removedIDs.append(ids)
+        }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            nearbyGeneration: nearbyGeneration
+        )
+
+        service.clearNearbyNotificationsForStealth()
+
+        XCTAssertEqual(stillCurrentAtRemoval, false)
+        XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
+    }
+
+    func test_deliver_takesBackNearbyRequestWhenStealthActivationOvertakesInFlight() async {
+        let center = FakeNotificationCenter()
+        let addStarted = expectation(description: "the center started taking the nearby request")
+        center.holdAdds { addStarted.fulfill() }
+        let generation = NotificationPostGeneration()
+        let nearbyGeneration = NotificationPostGeneration()
+        let postedIn = generation.current
+        let nearbyPostedIn = nearbyGeneration.current
+
+        let delivery = Task {
+            await NotificationService.deliver(
+                Self.request(NotificationService.nearbyNotificationID),
+                postedIn: postedIn,
+                to: center,
+                generation: generation,
+                nearbyPostedIn: nearbyPostedIn,
+                nearbyGeneration: nearbyGeneration
+            )
+        }
+        await fulfillment(of: [addStarted], timeout: TestConstants.settleTimeout)
+        nearbyGeneration.invalidate()
+        center.releaseHeldAdd()
+        await delivery.value
+
+        XCTAssertEqual(center.added, [NotificationService.nearbyNotificationID])
+        XCTAssertEqual(center.removedDelivered, [NotificationService.nearbyNotificationID])
+        XCTAssertEqual(center.removedPending, [NotificationService.nearbyNotificationID])
     }
 
     func test_groupAndGroupInviteNotifications_populateGroupCopyRedactionAndThread() {
@@ -422,6 +474,49 @@ final class NotificationServiceTests: XCTestCase {
         let req = requests.singleValue
         XCTAssertEqual(req?.content.userInfo["peerID"] as? String, peerID.id)
         XCTAssertEqual(req?.content.threadIdentifier, NotificationService.verificationThreadID(for: peerID))
+    }
+
+    func test_sendNetworkAvailableNotification_suppressedInStealthModeWhileMessagesStillNotify() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { true },
+            isStealthModeProvider: { true }
+        )
+
+        service.sendNetworkAvailableNotification(peerCount: 3)
+        XCTAssertTrue(requests.isEmpty)
+
+        // Direct messages still deliver (redacted) when someone actually writes.
+        service.sendPrivateMessageNotification(
+            from: "Alice",
+            message: "here",
+            peerID: PeerID(str: "0011223344556677")
+        )
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertFalse(requests[0].content.title.contains("Alice"))
+    }
+
+    func test_sendNetworkAvailableNotification_deliversInEverydayModeEvenWithHiddenPreviews() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { true },
+            isStealthModeProvider: { false }
+        )
+
+        service.sendNetworkAvailableNotification(peerCount: 1)
+
+        let req = requests.singleValue
+        XCTAssertEqual(req?.identifier, "network-available")
+        XCTAssertEqual(req?.content.threadIdentifier, NotificationService.nearbyThreadID)
+        XCTAssertEqual(req?.content.body, "1 person around")
     }
 
     private static func request(_ identifier: String) -> UNNotificationRequest {

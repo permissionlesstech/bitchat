@@ -302,9 +302,9 @@ final class InboundFrameRouter: @unchecked Sendable {
         return .recorded
     }
 
-    /// Clears dedup entries for an unsubscribed ID in O(|subKeys|) and bumps
-    /// its generation so in-flight pre-unsubscribe verifications cannot
-    /// poison a future re-subscription with the same ID.
+    /// Clears dedup entries for an unsubscribed ID from the set and the order
+    /// list, and bumps its generation so in-flight pre-unsubscribe
+    /// verifications cannot poison a future re-subscription with the same ID.
     func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -336,6 +336,11 @@ final class InboundFrameRouter: @unchecked Sendable {
         for key in removedKeys {
             recentInboundEventKeys.remove(key)
         }
+        // If this ID records the same event again, a stale order entry would
+        // later trim the new key early.
+        recentInboundEventKeyOrder = recentInboundEventKeyOrder[recentInboundEventKeyHead...]
+            .filter { !removedKeys.contains($0) }
+        recentInboundEventKeyHead = 0
     }
 
     func resetInboundTracking(clearReceivedCounts: Bool) {

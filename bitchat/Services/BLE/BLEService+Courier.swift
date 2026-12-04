@@ -577,12 +577,16 @@ extension BLEService {
     /// Transport-level handling for a received nostrCarrier packet; policy
     /// (verification of the carried event, quotas, loop prevention) lives in
     /// `GatewayService` behind `onNostrCarrierPacket`.
-    func handleNostrCarrier(_ packet: BitchatPacket, from _: PeerID) {
+    /// Returns false for a rejected broadcast carrier, which must not be
+    /// relayed. Directed carriers always return true.
+    @discardableResult
+    func handleNostrCarrier(_ packet: BitchatPacket, from _: PeerID) -> Bool {
         let senderID = PeerID(hexData: packet.senderID)
         let directedToUs: Bool
-        if let recipientID = packet.recipientID {
+        if let recipientID = packet.recipientID,
+           !BLEPacketFreshnessPolicy.isBroadcastRecipient(recipientID) {
             // Carriers addressed elsewhere ride the generic relay path untouched.
-            guard recipientID == myPeerIDData else { return }
+            guard recipientID == myPeerIDData else { return true }
             // Uplink deposit: quotas are keyed by the depositor, so the
             // packet signature must verify against the sender's announced
             // signing key. Unlike courier deposits the depositor may be
@@ -591,15 +595,17 @@ extension BLEService {
             guard let signingKey,
                   noiseService.verifyPacketSignature(packet, publicKey: signingKey) else {
                 SecureLogger.debug("🌐 nostrCarrier uplink from \(senderID.id.prefix(8))… rejected (missing/invalid packet signature)", category: .security)
-                return
+                return true
             }
             directedToUs = true
         } else {
+            guard carrierRelayGate.accepts(packet.payload) else { return false }
             directedToUs = false
         }
         let payload = packet.payload
         notifyUI { [weak self] in
             self?.onNostrCarrierPacket?(payload, senderID, directedToUs)
         }
+        return true
     }
 }

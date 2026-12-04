@@ -51,7 +51,7 @@ After rebuilding, verify that:
 
 ## Audited Rebuild
 
-The November 2026 artifact below was rebuilt from source on this host with:
+The December 2026 artifact below was rebuilt from source on this host (incorporating `#2163`'s SOCKS5 task cancellation and per-run Tokio runtime reaper) with:
 
 ```text
 rustc 1.102.0-nightly (c82ce1563 2026-11-27)
@@ -78,12 +78,12 @@ Current hashes:
 
 ```text
 cac99db408280bbef15cae8ce64c8ccdbf2e8863c205168d59f83fe8ab680f94  localPackages/Arti/Frameworks/arti.xcframework/Info.plist
-e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
-0a16504f00fca1ac097d2c16489c2ff8fb574b1fb5f9f33f7724bee3b06b0c45  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
-e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
-ee25a351f899a3dc709569eefd3d2de75ebe8dde52fcc33134ddc6667810ff26  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
-e8d4191895f21ca3281e06eeed3f7e4b315fd66572b1dd9372e3ca6cdb29b419  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
-7e46663ace6ed88294d110e16cf4c7026d692198ebf2de64ea20444fe7faca9c  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
+05be4e8eb4f11dc682dbd7669cb43ad936aa427dfd43a550a0f38f46552d944e  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h
+c82e75b5a8770faa42919c0ae26a9aa98c3add7f38bc3c345f4549eb7a4c3296  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a
+05be4e8eb4f11dc682dbd7669cb43ad936aa427dfd43a550a0f38f46552d944e  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/Headers/arti.h
+8281b34a4ef8121e95a840ee8b90faa0a855d47ba717639c2969c2a9cb8820ca  localPackages/Arti/Frameworks/arti.xcframework/ios-arm64_x86_64-simulator/libarti_bitchat.a
+05be4e8eb4f11dc682dbd7669cb43ad936aa427dfd43a550a0f38f46552d944e  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/Headers/arti.h
+b38c977beea8ffc31b3d6ee918306fb63bf987804f13e3940d7242584c241ff8  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
 ```
 
 ## Review Checklist

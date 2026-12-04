@@ -1430,9 +1430,12 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
     var onSend: (() -> Void)?
     var connectedPeers: [PeerID] = []
     var syncTargetsAvailable = true
-    private(set) var lastPacket: BitchatPacket?
-    private(set) var lastTarget: PeerID?
-    private(set) var packets: [BitchatPacket] = []
+    // The sync queue records while a test polls, so reads take the lock too.
+    var lastPacket: BitchatPacket? { packets.last }
+    var lastTarget: PeerID? { lock.withLock { recordedTarget } }
+    var packets: [BitchatPacket] { lock.withLock { recordedPackets } }
+    private var recordedTarget: PeerID?
+    private var recordedPackets: [BitchatPacket] = []
     private let lock = NSLock()
 
     func sendPacket(_ packet: BitchatPacket) {
@@ -1441,16 +1444,11 @@ private final class RecordingDelegate: GossipSyncManager.Delegate {
         // concurrentPacketIntakeAndSyncRequest's waitFor win the race and
         // close its confirmation before the hook confirmed it.
         onSend?()
-        lock.lock()
-        lastPacket = packet
-        packets.append(packet)
-        lock.unlock()
+        lock.withLock { recordedPackets.append(packet) }
     }
 
     func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
-        lock.lock()
-        lastTarget = peerID
-        lock.unlock()
+        lock.withLock { recordedTarget = peerID }
         sendPacket(packet)
     }
 
