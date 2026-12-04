@@ -173,6 +173,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
     private var deletedMessageIDs: [String] = []
+    private var deletedMessageHead = 0
     private var deletedMessageIDSet: Set<String> = []
     private var deletedBeforeByKey: [String: Date] = [:]
 
@@ -311,6 +312,21 @@ final class EncryptedHistoryStore: ObservableObject {
 
     // MARK: - Deletion Tombstones (Prevent Nostr Replay Resurrection)
 
+    private func trimDeletedMessageIDs() {
+        let live = deletedMessageIDs.count &- deletedMessageHead
+        guard live > Self.maxDeletedMessageIDs else { return }
+        let overflow = live &- Self.maxDeletedMessageIDs
+        let end = deletedMessageHead &+ overflow
+        for id in deletedMessageIDs[deletedMessageHead..<end] {
+            deletedMessageIDSet.remove(id)
+        }
+        deletedMessageHead = end
+        if deletedMessageHead &* 2 >= deletedMessageIDs.count {
+            deletedMessageIDs.removeFirst(deletedMessageHead)
+            deletedMessageHead = 0
+        }
+    }
+
     func recordDeletedPrivateMessages(
         messageIDs: [String],
         keys: [String],
@@ -321,14 +337,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDs.append(id)
             }
         }
-        if deletedMessageIDs.count > Self.maxDeletedMessageIDs {
-            let overflow = deletedMessageIDs.count - Self.maxDeletedMessageIDs
-            let removed = deletedMessageIDs.prefix(overflow)
-            deletedMessageIDs.removeFirst(overflow)
-            for id in removed {
-                deletedMessageIDSet.remove(id)
-            }
-        }
+        trimDeletedMessageIDs()
         for rawKey in keys {
             let key = rawKey.lowercased()
             guard !key.isEmpty else { continue }
@@ -706,7 +715,7 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: mappedGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
-            deletedMessageIDs: deletedMessageIDs,
+            deletedMessageIDs: Array(deletedMessageIDs.dropFirst(deletedMessageHead)),
             deletedBeforeByKey: activeDeletedBefore
         )
     }
@@ -734,6 +743,7 @@ final class EncryptedHistoryStore: ObservableObject {
         pendingUnavailableSnapshot = nil
         loadUnavailable = false
         deletedMessageIDs.removeAll()
+        deletedMessageHead = 0
         deletedMessageIDSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
@@ -750,6 +760,7 @@ final class EncryptedHistoryStore: ObservableObject {
         cachedKey = nil
         timers.removeAll()
         deletedMessageIDs.removeAll()
+        deletedMessageHead = 0
         deletedMessageIDSet.removeAll()
         deletedBeforeByKey.removeAll()
         fileStore.removeIgnoringErrors()
@@ -762,14 +773,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDs.append(id)
             }
         }
-        if deletedMessageIDs.count > Self.maxDeletedMessageIDs {
-            let overflow = deletedMessageIDs.count - Self.maxDeletedMessageIDs
-            let removed = deletedMessageIDs.prefix(overflow)
-            deletedMessageIDs.removeFirst(overflow)
-            for id in removed {
-                deletedMessageIDSet.remove(id)
-            }
-        }
+        trimDeletedMessageIDs()
         for (key, date) in beforeByKey {
             let normalized = key.lowercased()
             if let existing = deletedBeforeByKey[normalized] {
