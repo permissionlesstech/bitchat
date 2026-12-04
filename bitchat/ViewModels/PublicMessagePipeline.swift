@@ -52,6 +52,7 @@ final class PublicMessagePipeline {
     private let baseFlushInterval: TimeInterval
     private var dynamicFlushInterval: TimeInterval
     private var recentBatchSizes: [Int] = []
+    private var recentBatchHead = 0
     private let maxRecentBatchSamples: Int
     private let dedupWindow: TimeInterval
 
@@ -104,6 +105,7 @@ final class PublicMessagePipeline {
         timer = nil
         buffer.removeAll(keepingCapacity: false)
         recentBatchSizes.removeAll(keepingCapacity: false)
+        recentBatchHead = 0
         dynamicFlushInterval = baseFlushInterval
     }
 }
@@ -223,12 +225,14 @@ private extension PublicMessagePipeline {
 
     func updateFlushInterval(withBatchSize size: Int) {
         recentBatchSizes.append(size)
-        if recentBatchSizes.count > maxRecentBatchSamples {
-            recentBatchSizes.removeFirst(recentBatchSizes.count - maxRecentBatchSamples)
+        let liveCount = recentBatchSizes.count &- recentBatchHead
+        if liveCount > maxRecentBatchSamples {
+            recentBatchHead += liveCount &- maxRecentBatchSamples
         }
-        let avg = recentBatchSizes.isEmpty
+        let live = recentBatchSizes.dropFirst(recentBatchHead)
+        let avg = live.isEmpty
             ? 0.0
-            : Double(recentBatchSizes.reduce(0, +)) / Double(recentBatchSizes.count)
+            : Double(live.reduce(0, +)) / Double(live.count)
         dynamicFlushInterval = avg > 100.0 ? 0.12 : baseFlushInterval
     }
 }
