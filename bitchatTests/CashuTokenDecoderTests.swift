@@ -79,6 +79,9 @@ struct CashuTokenDecoderTests {
         static func map(_ pairs: [(String, [UInt8])]) -> [UInt8] {
             head(5, UInt64(pairs.count)) + pairs.flatMap { text($0.0) + $0.1 }
         }
+        static func tag(_ number: UInt64, _ body: [UInt8]) -> [UInt8] {
+            head(6, number) + body
+        }
     }
 
     private func makeV4Token(
@@ -352,11 +355,31 @@ struct CashuTokenDecoderTests {
         }
     }
 
-    @Test func v3AcceptsIntegerAmountBoundaries() {
+    @Test func v3AcceptsIntegerAmountBoundaries() throws {
+        let validC = "02" + String(repeating: "ab", count: 32)
         for amount in [1, 255, 256, 2_100_000_000_000_000] {
-            let token = makeV3Token(entries: [("https://mint.example.com", [amount])])
+            let json = #"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":\#(amount),"secret":"s","C":"\#(validC)"}]}],"unit":"sat"}"#
+            let token = "cashuA" + base64URL(Data(json.utf8))
             #expect(CashuTokenDecoder.decode(token)?.amount == amount)
             #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == amount)
+            #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == amount)
+        }
+    }
+
+    @Test func v3WalletRejectsBooleanFloatAndRoundedAmounts() {
+        let validC = "02" + String(repeating: "ab", count: 32)
+        for amount in [
+            "true", "1.0", "1e0", "1e2", "1.5", "1.0000000000000001",
+            "2100000000000000.1", "2100000000000000.5", "2100000000000001",
+            "9223372036854775807", "9223372036854775808", "18446744073709551617"
+        ] {
+            let json = #"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":\#(amount),"secret":"s","C":"\#(validC)"}]}],"unit":"sat"}"#
+            let token = "cashuA" + base64URL(Data(json.utf8))
+            #expect(CashuTokenDecoder.decode(token)?.amount == nil, "chat display accepted \(amount)")
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil, "chat strict accepted \(amount)")
+            #expect(throws: Error.self, "wallet accepted \(amount)") {
+                _ = try CashuProtocol.decodeTokens(from: token)
+            }
         }
     }
 
@@ -379,6 +402,52 @@ struct CashuTokenDecoderTests {
         #expect(CashuTokenDecoder.decode(token)?.amount == 5)
         #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == 5)
         #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 5)
+    }
+
+    @Test func base64URLPaddingIsValidatedConsistentlyAcrossChatAndWallet() throws {
+        let validC = "02" + String(repeating: "ab", count: 32)
+        // Choose secret lengths so payload.count % 3 hits 1 (unpadded mod 4 == 2, needs "==")
+        // and 0 (unpadded mod 4 == 0, needs no padding).
+        func v3Payload(secret: String) -> Data {
+            Data(#"{"token":[{"mint":"https://mint.example.com","proofs":[{"id":"009a1f293253e41e","amount":7,"secret":"\#(secret)","C":"\#(validC)"}]}],"unit":"sat"}"#.utf8)
+        }
+        let mod2Secret = try #require(["s", "ss", "sss"].first { v3Payload(secret: $0).count % 3 == 1 })
+        let mod0Secret = try #require(["s", "ss", "sss"].first { v3Payload(secret: $0).count % 3 == 0 })
+
+        let unpaddedMod2 = base64URL(v3Payload(secret: mod2Secret))
+        #expect(unpaddedMod2.count % 4 == 2)
+        let unpaddedMod0 = base64URL(v3Payload(secret: mod0Secret))
+        #expect(unpaddedMod0.count % 4 == 0)
+
+        // Valid forms: unpadded and canonical RFC 4648 padded.
+        for validBody in [unpaddedMod2, unpaddedMod2 + "==", unpaddedMod0] {
+            let token = "cashuA" + validBody
+            #expect(CashuTokenDecoder.decode(token)?.amount == 7)
+            #expect(CashuTokenDecoder.decode(token, strict: true)?.amount == 7)
+            #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 7)
+        }
+
+        // Invalid forms: incomplete padding, excess padding, and embedded '='.
+        let embeddedIdx = unpaddedMod0.index(unpaddedMod0.startIndex, offsetBy: 4)
+        var embeddedBody = unpaddedMod0
+        embeddedBody.replaceSubrange(embeddedIdx...embeddedIdx, with: "=")
+        #expect(embeddedBody.count % 4 == 0)
+        for invalidBody in [
+            unpaddedMod2 + "=",
+            unpaddedMod2 + "===",
+            unpaddedMod2 + "====",
+            unpaddedMod0 + "=",
+            unpaddedMod0 + "==",
+            unpaddedMod0 + "====",
+            embeddedBody
+        ] {
+            let token = "cashuA" + invalidBody
+            #expect(CashuTokenDecoder.decode(token) == nil, "chat display accepted \(invalidBody)")
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil, "chat strict accepted \(invalidBody)")
+            #expect(throws: CashuProtocolError.invalidToken, "wallet accepted \(invalidBody)") {
+                _ = try CashuProtocol.decodeTokens(from: token)
+            }
+        }
     }
 
     @Test func v4RejectsDuplicateKeysAtEveryDepth() {
@@ -408,6 +477,52 @@ struct CashuTokenDecoderTests {
         ])
         let token = "cashuB" + base64URL(Data(payload))
         #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+    }
+
+    @Test func v4DoesNotUnwrapCBORTagsIntoProtocolFields() throws {
+        let validC = CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32))
+        let taggedAmountProof = CBOREncode.map([
+            ("a", CBOREncode.tag(3, CBOREncode.uint(7))),
+            ("s", CBOREncode.text("secret")),
+            ("c", validC)
+        ])
+        let taggedKeyProof = CBOREncode.head(5, 3)
+            + CBOREncode.tag(0, CBOREncode.text("a")) + CBOREncode.uint(7)
+            + CBOREncode.text("s") + CBOREncode.text("secret")
+            + CBOREncode.text("c") + validC
+        for proof in [taggedAmountProof, taggedKeyProof] {
+            let group = CBOREncode.map([
+                ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+                ("p", CBOREncode.array([proof]))
+            ])
+            let payload = CBOREncode.map([
+                ("m", CBOREncode.text("https://mint.example.com")),
+                ("u", CBOREncode.text("sat")),
+                ("t", CBOREncode.array([group]))
+            ])
+            let token = "cashuB" + base64URL(Data(payload))
+            #expect(CashuTokenDecoder.decode(token)?.amount == nil)
+            #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            #expect(throws: Error.self) {
+                _ = try CashuProtocol.decodeTokens(from: token)
+            }
+        }
+
+        // Tagged unknown extensions remain tolerated when well-formed, and fail closed when invalid.
+        let validTaggedExt = "cashuB" + base64URL(
+            makeV4Payload(extensions: [("ext_ts", CBOREncode.tag(1, CBOREncode.uint(1_700_000_000)))])
+        )
+        #expect(CashuTokenDecoder.decode(validTaggedExt)?.amount == 5)
+        #expect(CashuTokenDecoder.decode(validTaggedExt, strict: true)?.amount == 5)
+        #expect(try CashuProtocol.decodeTokens(from: validTaggedExt).first?.totalAmount == 5)
+
+        let badTaggedExt = "cashuB" + base64URL(
+            makeV4Payload(extensions: [("ext_bad", CBOREncode.tag(0, [0x61, 0xFF]))])
+        )
+        #expect(CashuTokenDecoder.decode(badTaggedExt, strict: true) == nil)
+        #expect(throws: CashuProtocolError.invalidToken) {
+            _ = try CashuProtocol.decodeTokens(from: badTaggedExt)
+        }
     }
 
     @Test func strictV3RejectsMalformedNeighboringProofs() {
@@ -470,6 +585,38 @@ struct CashuTokenDecoderTests {
                 let token = "cashuB" + base64URL(Data(payload))
                 #expect(CashuTokenDecoder.decode(token)?.amount == 7)
                 #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+            }
+        }
+    }
+
+    @Test func v4WalletRejectsMalformedNeighboringProofGroups() {
+        let validProof = CBOREncode.map([
+            ("a", CBOREncode.uint(7)),
+            ("s", CBOREncode.text("secret")),
+            ("c", CBOREncode.bytes([0x02] + Array(repeating: 0xAB, count: 32)))
+        ])
+        let validGroup = CBOREncode.map([
+            ("i", CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8C])),
+            ("p", CBOREncode.array([validProof]))
+        ])
+        let otherKeyset = CBOREncode.bytes([0x00, 0xAD, 0x26, 0x8D])
+        let malformedGroups = [
+            CBOREncode.map([("i", otherKeyset)]),
+            CBOREncode.map([("i", otherKeyset), ("p", CBOREncode.uint(1))]),
+            CBOREncode.map([("i", otherKeyset), ("p", CBOREncode.array([]))])
+        ]
+        for malformed in malformedGroups {
+            for groups in [[validGroup, malformed], [malformed, validGroup]] {
+                let payload = CBOREncode.map([
+                    ("m", CBOREncode.text("https://mint.example.com")),
+                    ("u", CBOREncode.text("sat")),
+                    ("t", CBOREncode.array(groups))
+                ])
+                let token = "cashuB" + base64URL(Data(payload))
+                #expect(CashuTokenDecoder.decode(token, strict: true) == nil)
+                #expect(throws: CashuProtocolError.invalidToken) {
+                    _ = try CashuProtocol.decodeTokens(from: token)
+                }
             }
         }
     }

@@ -380,7 +380,7 @@ enum CashuProtocol {
             throw CashuProtocolError.invalidToken
         }
         let body = String(bare.dropFirst(6))
-        guard let data = decodeBase64URL(body) else {
+        guard let data = CashuTokenDecoder.decodeBase64URL(body) else {
             throw CashuProtocolError.invalidToken
         }
         if bare.hasPrefix("cashuA") {
@@ -553,7 +553,8 @@ enum CashuProtocol {
                     throw CashuProtocolError.invalidToken
                 }
                 guard let id = raw["id"] as? String, !id.isEmpty,
-                      let amount = raw["amount"] as? Int, amount > 0,
+                      let parsedAmount = CashuTokenDecoder.parseJSONIntegerAmount(raw["amount"]),
+                      let amount = Int(exactly: parsedAmount),
                       let secret = raw["secret"] as? String, !secret.isEmpty,
                       let cHex = raw["C"] as? String, Data(hexString: cHex)?.count == 33 else {
                     throw CashuProtocolError.invalidProofData
@@ -609,17 +610,19 @@ enum CashuProtocol {
                 for entry in entries {
                     guard case .map(let entryPairs) = entry else { throw CashuProtocolError.invalidToken }
                     var keysetID: String?
-                    var rawProofs: [CashuCBORReader.Value] = []
+                    var rawProofs: [CashuCBORReader.Value]?
                     for (ek, ev) in entryPairs {
                         guard case .text(let eKey, _) = ek else { continue }
                         if eKey == "i" {
                             if case .bytes(let b) = ev { keysetID = b.hexEncodedString() }
                             else if case .text(let t, _) = ev { keysetID = t }
-                        } else if eKey == "p", case .array(let pArr) = ev {
+                        } else if eKey == "p" {
+                            guard case .array(let pArr) = ev else { throw CashuProtocolError.invalidToken }
                             rawProofs = pArr
                         }
                     }
                     guard let keysetID, !keysetID.isEmpty else { throw CashuProtocolError.invalidProofData }
+                    guard let rawProofs, !rawProofs.isEmpty else { throw CashuProtocolError.invalidToken }
                     for rp in rawProofs {
                         guard proofs.count < maxProofsPerToken,
                               case .map(let pPairs) = rp else { throw CashuProtocolError.invalidProofData }
@@ -689,16 +692,6 @@ enum CashuProtocol {
             throw CashuProtocolError.invalidToken
         }
         return CashuToken(mintURL: mintURL, unit: unit, memo: memo, proofs: proofs)
-    }
-
-    private static func decodeBase64URL(_ input: String) -> Data? {
-        var b64 = input
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem == 1 { return nil }
-        if rem > 0 { b64.append(String(repeating: "=", count: 4 - rem)) }
-        return Data(base64Encoded: b64)
     }
 
     private static func generateValidScalar() throws -> Data {
