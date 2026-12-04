@@ -40,63 +40,69 @@ struct BlossomEncryptedMediaServiceTests {
 
     @Test("uploadEncryptedBlob seals locally, attaches BUD-02 auth, sanitizes filename, and round-trips through downloadAndDecryptBlob")
     func encryptedUploadAndDownloadRoundTripAndCacheHit() async throws {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-enc-roundtrip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-        let sender = try NostrIdentity.generate()
-        let plaintext = Data("secret-voice-note-\(UUID().uuidString)".utf8)
-        let uploadedCiphertext = Box<Data?>(nil)
-        let requestCount = Box<Int>(0)
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (defaults, suiteName) = makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let service = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { request, _ in
-                    requestCount.withLock { $0 += 1 }
-                    if request.httpMethod == "PUT" {
-                        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
-                        let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
-                        #expect(auth.hasPrefix("Nostr "))
-                        let body = try #require(request.httpBody)
-                        #expect(body != plaintext)
-                        uploadedCiphertext.withLock { $0 = body }
-                        let hash = Data(SHA256.hash(data: body)).hexEncodedString()
-                        let resp = #"{"url":"https://cdn.example.com/\#(hash).bin","sha256":"\#(hash)"}"#
-                        return (Data(resp.utf8), 200)
-                    } else {
-                        #expect(request.httpMethod == "GET")
-                        let cipher = try #require(uploadedCiphertext.withLock { $0 })
-                        return (cipher, 200)
-                    }
-                },
-                now: { Date() }
+            let sender = try NostrIdentity.generate()
+            let plaintext = Data("secret-voice-note-\(UUID().uuidString)".utf8)
+            let uploadedCiphertext = Box<Data?>(nil)
+            let requestCount = Box<Int>(0)
+
+            let service = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { request, _ in
+                        requestCount.withLock { $0 += 1 }
+                        if request.httpMethod == "PUT" {
+                            #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+                            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                            #expect(auth.hasPrefix("Nostr "))
+                            let body = try #require(request.httpBody)
+                            #expect(body != plaintext)
+                            uploadedCiphertext.withLock { $0 = body }
+                            let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                            let resp = #"{"url":"https://cdn.example.com/\#(hash).bin","sha256":"\#(hash)"}"#
+                            return (Data(resp.utf8), 200)
+                        } else {
+                            #expect(request.httpMethod == "GET")
+                            let cipher = try #require(uploadedCiphertext.withLock { $0 })
+                            return (cipher, 200)
+                        }
+                    },
+                    now: { Date() }
+                )
             )
-        )
 
-        let descriptor = try await service.uploadEncryptedBlob(
-            plaintext: plaintext,
-            mimeType: "audio/mp4",
-            fileName: "../../evil/voice.m4a",
-            senderIdentity: sender
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+            let descriptor = try await service.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "../../evil/voice.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
 
-        #expect(descriptor.n == "voice.m4a")
-        #expect(descriptor.s == plaintext.count)
-        #expect(descriptor.u.hasPrefix("https://cdn.example.com/"))
+            #expect(descriptor.n == "voice.m4a")
+            #expect(descriptor.s == plaintext.count)
+            #expect(descriptor.u.hasPrefix("https://cdn.example.com/"))
 
-        // First download hits network, verifies hashes, decrypts, and caches locally.
-        try await SharedStateTestGate.shared.withSharedAccess {
-            let localURL = try await service.downloadAndDecryptBlob(descriptor)
-            #expect(try Data(contentsOf: localURL) == plaintext)
-            #expect(requestCount.withLock { $0 } == 2)
+            // First download hits network, verifies hashes, decrypts, and caches locally.
+            try await SharedStateTestGate.shared.withSharedAccess {
+                let localURL = try await service.downloadAndDecryptBlob(descriptor)
+                #expect(try Data(contentsOf: localURL) == plaintext)
+                #expect(requestCount.withLock { $0 } == 2)
 
-            // Second download hits disk cache without a network request.
-            let cachedURL = try await service.downloadAndDecryptBlob(descriptor)
-            #expect(cachedURL == localURL)
-            #expect(requestCount.withLock { $0 } == 2)
+                // Second download hits disk cache without a network request.
+                let cachedURL = try await service.downloadAndDecryptBlob(descriptor)
+                #expect(cachedURL == localURL)
+                #expect(requestCount.withLock { $0 } == 2)
+            }
         }
     }
 
@@ -194,100 +200,106 @@ struct BlossomEncryptedMediaServiceTests {
 
     @Test("downloadAndDecryptBlob validates images, rejects corrupt image payloads, and enforces cache invalidation")
     func downloadAndDecryptBlobImageValidationAndInvalidation() async throws {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-enc-validation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-        // 1. Valid PNG image succeeds.
-        let png = makeMinimalValidPNG()
-        let sealedPNG = try EncryptedRemoteMedia.seal(plaintext: png)
-        let pngDesc = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://cdn.example.com/ok.png",
-            k: Base64URLCoding.encode(sealedPNG.keyData),
-            h: sealedPNG.cipherSha256Hex,
-            p: sealedPNG.plainSha256Hex,
-            m: "image/png",
-            n: "ok.png",
-            s: png.count
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: pngDesc) }
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (defaults, suiteName) = makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let okService = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (sealedPNG.ciphertext, 200) },
-                now: { Date() }
+            // 1. Valid PNG image succeeds.
+            let png = makeMinimalValidPNG()
+            let sealedPNG = try EncryptedRemoteMedia.seal(plaintext: png)
+            let pngDesc = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://cdn.example.com/ok.png",
+                k: Base64URLCoding.encode(sealedPNG.keyData),
+                h: sealedPNG.cipherSha256Hex,
+                p: sealedPNG.plainSha256Hex,
+                m: "image/png",
+                n: "ok.png",
+                s: png.count
             )
-        )
-        let pngURL = try await SharedStateTestGate.shared.withSharedAccess {
-            try await okService.downloadAndDecryptBlob(pngDesc)
-        }
-        #expect(try Data(contentsOf: pngURL) == png)
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: pngDesc) }
 
-        // 2. Non-image bytes disguised as image/png -> .invalidImage.
-        let bogus = Data("not-actually-a-png-\(UUID().uuidString)".utf8)
-        let sealedBogus = try EncryptedRemoteMedia.seal(plaintext: bogus)
-        let bogusDesc = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://cdn.example.com/fake.png",
-            k: Base64URLCoding.encode(sealedBogus.keyData),
-            h: sealedBogus.cipherSha256Hex,
-            p: sealedBogus.plainSha256Hex,
-            m: "image/png",
-            n: "fake.png",
-            s: bogus.count
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: bogusDesc) }
-
-        let bogusService = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (sealedBogus.ciphertext, 200) },
-                now: { Date() }
+            let okService = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in (sealedPNG.ciphertext, 200) },
+                    now: { Date() }
+                )
             )
-        )
-        await #expect(throws: BlossomMediaError.invalidImage) {
-            _ = try await bogusService.downloadAndDecryptBlob(bogusDesc)
-        }
+            let pngURL = try await SharedStateTestGate.shared.withSharedAccess {
+                try await okService.downloadAndDecryptBlob(pngDesc)
+            }
+            #expect(try Data(contentsOf: pngURL) == png)
 
-        // 3. Invalidating cache mid-download aborts with CancellationError.
-        let audioPlain = Data("audio-cancel-\(UUID().uuidString)".utf8)
-        let sealedAudio = try EncryptedRemoteMedia.seal(plaintext: audioPlain)
-        let audioDesc = EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: "https://cdn.example.com/cancel.m4a",
-            k: Base64URLCoding.encode(sealedAudio.keyData),
-            h: sealedAudio.cipherSha256Hex,
-            p: sealedAudio.plainSha256Hex,
-            m: "audio/mp4",
-            n: "cancel.m4a",
-            s: audioPlain.count
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: audioDesc) }
-
-        var cancelServiceRef: BlossomMediaService?
-        let cancelService = BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
-                    await MainActor.run { cancelServiceRef?.invalidateEncryptedMediaCache(for: audioDesc) }
-                    return (sealedAudio.ciphertext, 200)
-                },
-                now: { Date() }
+            // 2. Non-image bytes disguised as image/png -> .invalidImage.
+            let bogus = Data("not-actually-a-png-\(UUID().uuidString)".utf8)
+            let sealedBogus = try EncryptedRemoteMedia.seal(plaintext: bogus)
+            let bogusDesc = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://cdn.example.com/fake.png",
+                k: Base64URLCoding.encode(sealedBogus.keyData),
+                h: sealedBogus.cipherSha256Hex,
+                p: sealedBogus.plainSha256Hex,
+                m: "image/png",
+                n: "fake.png",
+                s: bogus.count
             )
-        )
-        cancelServiceRef = cancelService
-        do {
-            _ = try await cancelService.downloadAndDecryptBlob(audioDesc)
-            Issue.record("Expected CancellationError after cache invalidation mid-download")
-        } catch is CancellationError {
-            // Expected
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: bogusDesc) }
+
+            let bogusService = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in (sealedBogus.ciphertext, 200) },
+                    now: { Date() }
+                )
+            )
+            await #expect(throws: BlossomMediaError.invalidImage) {
+                _ = try await bogusService.downloadAndDecryptBlob(bogusDesc)
+            }
+
+            // 3. Invalidating cache mid-download aborts with CancellationError.
+            let audioPlain = Data("audio-cancel-\(UUID().uuidString)".utf8)
+            let sealedAudio = try EncryptedRemoteMedia.seal(plaintext: audioPlain)
+            let audioDesc = EncryptedRemoteMediaDescriptor(
+                v: EncryptedRemoteMediaDescriptor.currentVersion,
+                u: "https://cdn.example.com/cancel.m4a",
+                k: Base64URLCoding.encode(sealedAudio.keyData),
+                h: sealedAudio.cipherSha256Hex,
+                p: sealedAudio.plainSha256Hex,
+                m: "audio/mp4",
+                n: "cancel.m4a",
+                s: audioPlain.count
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: audioDesc) }
+
+            var cancelServiceRef: BlossomMediaService?
+            let cancelService = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        await MainActor.run { cancelServiceRef?.invalidateEncryptedMediaCache(for: audioDesc) }
+                        return (sealedAudio.ciphertext, 200)
+                    },
+                    now: { Date() }
+                )
+            )
+            cancelServiceRef = cancelService
+            do {
+                _ = try await cancelService.downloadAndDecryptBlob(audioDesc)
+                Issue.record("Expected CancellationError after cache invalidation mid-download")
+            } catch is CancellationError {
+                // Expected
+            }
         }
     }
 
