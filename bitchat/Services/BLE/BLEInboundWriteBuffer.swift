@@ -24,15 +24,20 @@ struct BLEInboundWriteBuffer {
 
     private var buffersByCentralID: [String: Data] = [:]
     private var centralOrder: [String] = []
+    private var centralHead: Int = 0
+    /// Index of the live order entry for a central. Older entries are tombstones.
+    private var liveOrderIndex: [String: Int] = [:]
 
     mutating func removeAll() {
         buffersByCentralID.removeAll()
         centralOrder.removeAll()
+        centralHead = 0
+        liveOrderIndex.removeAll()
     }
 
     mutating func remove(for centralID: String) {
         buffersByCentralID.removeValue(forKey: centralID)
-        centralOrder.removeAll { $0 == centralID }
+        liveOrderIndex.removeValue(forKey: centralID)
     }
 
     mutating func append(
@@ -53,9 +58,6 @@ struct BLEInboundWriteBuffer {
             let (end, overflow) = chunk.offset.addingReportingOverflow(chunk.data.count)
 
             guard chunk.offset >= 0, !overflow, end <= capBytes else {
-                if existed {
-                    centralOrder.removeAll { $0 == centralID }
-                }
                 let reportedAccumulated = (chunk.offset < 0 || overflow)
                     ? max(combined.count, capBytes + 1)
                     : max(combined.count, end)
@@ -94,25 +96,25 @@ struct BLEInboundWriteBuffer {
         )
 
         if Self.hasCompleteFrame(combined), let packet = BinaryProtocol.decode(combined) {
-            if existed {
-                centralOrder.removeAll { $0 == centralID }
-            }
             return .decoded(packet: packet, metadata: metadata)
         }
 
         guard combined.count <= capBytes else {
-            if existed {
-                centralOrder.removeAll { $0 == centralID }
-            }
             return .oversized(metadata: metadata)
         }
 
         if !existed {
             let cap = max(1, maxTrackedCentrals)
-            while buffersByCentralID.count >= cap, !centralOrder.isEmpty {
-                let oldest = centralOrder.removeFirst()
-                buffersByCentralID.removeValue(forKey: oldest)
+            while buffersByCentralID.count >= cap, centralHead < centralOrder.count {
+                let oldest = centralOrder[centralHead]
+                let index = centralHead
+                centralHead += 1
+                if liveOrderIndex[oldest] == index {
+                    buffersByCentralID.removeValue(forKey: oldest)
+                    liveOrderIndex.removeValue(forKey: oldest)
+                }
             }
+            liveOrderIndex[centralID] = centralOrder.count
             centralOrder.append(centralID)
         }
         buffersByCentralID[centralID] = combined
