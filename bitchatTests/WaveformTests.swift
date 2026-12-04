@@ -192,6 +192,84 @@ struct WaveformTests {
         #expect(controlledCache.cachedDuration(for: m4aURL) == nil)
     }
 
+    @Test("purge via symlinked parent after unlinking evicts cached waveform and discards in-flight completion")
+    func purgeViaSymlinkedParentAfterUnlinkEvictsCachedWaveformAndDiscardsInFlightCompletion() async throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("waveform-parent-symlink-\(UUID().uuidString)", isDirectory: true)
+        let realDir = baseDir.appendingPathComponent("real", isDirectory: true)
+        let symlinkDir = baseDir.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+
+        let sourceM4A = try makeValidM4A(durationSeconds: 0.4)
+        let m4aURL = realDir.appendingPathComponent("voice-\(UUID().uuidString).m4a")
+        let aliasURL = symlinkDir.appendingPathComponent(m4aURL.lastPathComponent)
+        try FileManager.default.moveItem(at: sourceM4A, to: m4aURL)
+        defer {
+            WaveformCache.shared.purge(url: m4aURL)
+            try? FileManager.default.removeItem(at: baseDir)
+        }
+
+        let sharedLoaded = await withCheckedContinuation { continuation in
+            WaveformCache.shared.waveformAndDuration(for: m4aURL, bins: 16) { samples, duration in
+                continuation.resume(returning: !samples.isEmpty && duration > 0)
+            }
+        }
+        #expect(sharedLoaded)
+        #expect(WaveformCache.shared.cachedWaveform(for: m4aURL) != nil)
+
+        try FileManager.default.removeItem(at: m4aURL)
+        WaveformCache.shared.purge(url: aliasURL)
+        #expect(WaveformCache.shared.cachedWaveform(for: m4aURL) == nil)
+        #expect(WaveformCache.shared.cachedDuration(for: m4aURL) == nil)
+
+        // Recreate file for the deterministic in-flight race, unlink mid-flight,
+        // and purge via symlinked parent before compute finishes.
+        let secondM4A = try makeValidM4A(durationSeconds: 0.4)
+        try FileManager.default.moveItem(at: secondM4A, to: m4aURL)
+
+        let (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
+        let (settledStream, settledCont) = AsyncStream.makeStream(of: Void.self)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let controlledCache = WaveformCache(
+            computeHandler: { _, _ in
+                startedCont.yield()
+                releaseGate.wait()
+                return ([0.25, 0.75, 0.5], 0.5)
+            },
+            onPostComputeBarrier: {
+                settledCont.finish()
+            }
+        )
+
+        var completionTask: Task<[Float], Never>?
+        let started = await withCheckedContinuation { continuation in
+            Task {
+                var iter = startedStream.makeAsyncIterator()
+                _ = await iter.next()
+                continuation.resume(returning: true)
+            }
+            completionTask = Task {
+                await withCheckedContinuation { inner in
+                    controlledCache.waveformAndDuration(for: m4aURL, bins: 3) { samples, _ in
+                        inner.resume(returning: samples)
+                    }
+                }
+            }
+        }
+        #expect(started)
+
+        try FileManager.default.removeItem(at: m4aURL)
+        controlledCache.purge(url: aliasURL)
+        let completionSamples = await completionTask?.value ?? [1.0]
+        #expect(completionSamples.isEmpty)
+
+        releaseGate.signal()
+        for await _ in settledStream {}
+        #expect(controlledCache.cachedWaveform(for: m4aURL) == nil)
+        #expect(controlledCache.cachedDuration(for: m4aURL) == nil)
+    }
+
     // MARK: - Fixtures
 
     /// Minimal Apple CAF header (big-endian) with a Linear PCM `desc` chunk and a `data` chunk

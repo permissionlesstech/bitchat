@@ -31,7 +31,7 @@ final class WaveformCache: @unchecked Sendable {
     private let onPostComputeBarrier: (@Sendable () -> Void)?
 
     private static func canonicalURL(_ url: URL) -> URL {
-        url.standardizedFileURL.resolvingSymlinksInPath()
+        ImageDownsampler.canonicalFileURL(for: url)
     }
 
     init(

@@ -315,6 +315,7 @@ final class ChatMediaTransferCoordinator {
                     guard let self,
                           context != nil,
                           barrier.isCurrent(generation) else {
+                        purgeImageCache(prepared.outputURL)
                         try? FileManager.default.removeItem(at: prepared.outputURL)
                         purgeImageCache(prepared.outputURL)
                         return
@@ -886,6 +887,7 @@ final class ChatMediaTransferCoordinator {
                 continue
             }
             do {
+                purgeImageCache(target)
                 try FileManager.default.removeItem(at: target)
                 purgeImageCache(target)
             } catch CocoaError.fileNoSuchFile {

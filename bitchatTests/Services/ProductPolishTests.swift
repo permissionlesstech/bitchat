@@ -348,6 +348,108 @@ struct ProductPolishTests {
         }
     }
 
+    @Test @MainActor func clearEncryptedRemoteMediaCacheDirectCallCancelsInFlightDownloadAndPurgesCaches() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-polish-direct-wipe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                for allowDiskCache in [true, false] {
+                    let plaintext = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                    let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                    let descriptor = EncryptedRemoteMediaDescriptor(
+                        v: EncryptedRemoteMediaDescriptor.currentVersion,
+                        u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+                        k: Base64URLCoding.encode(sealed.keyData),
+                        h: sealed.cipherSha256Hex,
+                        p: sealed.plainSha256Hex,
+                        m: "image/jpeg",
+                        n: "direct-wipe.jpg",
+                        s: plaintext.count
+                    )
+
+                    let suite = "ProductPolishTests.DirectWipe.\(UUID().uuidString)"
+                    let defaults = UserDefaults(suiteName: suite)!
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(allowDiskCache, in: defaults)
+                    defer {
+                        defaults.removePersistentDomain(forName: suite)
+                    }
+
+                    let service = BlossomMediaService(
+                        defaults: defaults,
+                        dependencies: BlossomMediaDependencies(
+                            awaitTorReady: { true },
+                            isNetworkActivationAllowed: { true },
+                            performRequest: { _, _ in
+                                BlossomMediaService.clearEncryptedRemoteMediaCache()
+                                return (sealed.ciphertext, 200)
+                            },
+                            now: { Date() }
+                        )
+                    )
+
+                    await #expect(throws: CancellationError.self) {
+                        _ = try await service.downloadAndDecryptData(descriptor, allowDiskCache: allowDiskCache)
+                    }
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                    #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
+                }
+            }
+        }
+    }
+
+    @Test @MainActor func removeCachedDecryptedFileDirectCallCancelsInFlightDownloadForDescriptor() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-polish-direct-remove-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "direct-remove.jpg",
+                    s: plaintext.count
+                )
+
+                let suite = "ProductPolishTests.DirectRemove.\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suite)!
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                }
+
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                await #expect(throws: CancellationError.self) {
+                    _ = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                }
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
+            }
+        }
+    }
+
     @Test @MainActor func classicGroupVoiceNoteIsNotMistakenForLiveBurst() {
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_20261129_201500_ABCDEF.m4a") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_0102030405060708.m4a") != nil)
