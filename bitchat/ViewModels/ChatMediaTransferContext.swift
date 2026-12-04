@@ -102,6 +102,7 @@ protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
     func requiresPrivateMediaTombstone(messageID: String) -> Bool
 
     // MARK: Encrypted remote media (Blossom over Nostr for remote DMs & groups)
+    func isActiveGroup(_ peerID: PeerID) -> Bool
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity?
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
@@ -214,6 +215,11 @@ extension ChatViewModel: ChatMediaTransferContext {
         // over an available remote media route.
         return meshService.isPeerConnected(peerID)
             || (meshService.isPeerReachable(peerID) && meshService.canDeliverSecurely(to: peerID))
+    }
+
+    func isActiveGroup(_ peerID: PeerID) -> Bool {
+        guard let group = groupStore.group(for: peerID) else { return false }
+        return groupStore.key(forGroupID: group.groupID) != nil
     }
 
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? {
