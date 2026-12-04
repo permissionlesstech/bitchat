@@ -563,7 +563,7 @@ enum NotificationServiceProcessor {
                     delivered.append(id)
                 }
                 if delivered.count > maxDeliveredEventIDs {
-                    delivered.removeFirst(delivered.count - maxDeliveredEventIDs)
+                    delivered = Array(delivered.suffix(maxDeliveredEventIDs))
                 }
                 sharedDefaults.set(delivered, forKey: deliveredEventIDsKey)
                 _ = sharedDefaults.synchronize()
@@ -1029,7 +1029,7 @@ enum NotificationServiceProcessor {
         }
         handoffs.append(handoff)
         if handoffs.count > maxPendingHandoffs {
-            handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
+            handoffs = Array(handoffs.suffix(maxPendingHandoffs))
         }
         guard var encoded = try? JSONEncoder().encode(handoffs) else {
             return false
