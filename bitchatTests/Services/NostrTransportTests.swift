@@ -601,6 +601,113 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Read receipts past the ack queue cap are all sent")
+    @MainActor
+    func readReceiptsPastAckCapAreAllSent() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((160..<192).map(UInt8.init))
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Frank"
+        )
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                sendEvent: { probe.record(event: $0) },
+                scheduleAfter: { delay, action in
+                    probe.enqueueScheduledAction(delay: delay, action: action)
+                }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // Opening a chat with many unread messages queues one READ per message.
+        let receiptCount = 300
+        for index in 0..<receiptCount {
+            let receipt = ReadReceipt(originalMessageID: "read-\(index)", readerID: transport.myPeerID, readerNickname: "Me")
+            transport.sendReadReceipt(receipt, to: fullPeerID)
+        }
+        for _ in 1..<receiptCount {
+            let scheduled = await TestHelpers.waitUntil({ probe.scheduledActionCount > 0 })
+            try #require(scheduled, "Expected the pacer to schedule the next queued READ")
+            probe.runNextScheduledAction()
+        }
+
+        let allSent = await TestHelpers.waitUntil({ probe.sentEvents.count == receiptCount })
+        #expect(allSent)
+        let sentIDs = try Set(probe.sentEvents.map { event in
+            let payload = try decodeEmbeddedPayload(from: event, recipient: recipient).payload
+            return String(data: payload.data, encoding: .utf8)
+        })
+        #expect(sentIDs == Set((0..<receiptCount).map { "read-\($0)" }))
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Ack pacer drops the oldest DELIVERED ack at the cap and keeps READ receipts")
+    func ackPacerEvictsDeliveredAcksBeforeReadReceipts() {
+        let order = ackSendOrder { enqueue in
+            enqueue(0, true)
+            for index in 1...200 { enqueue(index, false) }
+            for index in 201...299 { enqueue(index, true) }
+        }
+
+        // 256 acks wait behind the one in flight. The 43 extra DELIVERED acks
+        // evict the oldest DELIVERED ones (201...243), never a READ.
+        #expect(order == [0] + Array(1...200) + Array(244...299))
+    }
+
+    @Test("Ack pacer drops a new DELIVERED ack when only READ receipts wait at the cap")
+    func ackPacerDropsNewDeliveredAckWhenOnlyReadsWait() {
+        let order = ackSendOrder { enqueue in
+            enqueue(0, false)
+            for index in 1...256 { enqueue(index, false) }
+            enqueue(999, true)
+        }
+
+        #expect(order == Array(0...256))
+    }
+
+    @Test("Ack pacer holds at most 2048 waiting READ receipts")
+    func ackPacerCapsWaitingReadReceipts() {
+        let order = ackSendOrder { enqueue in
+            for index in 0...2100 { enqueue(index, false) }
+        }
+
+        // Ack 0 is in flight, so 1...2048 wait behind it.
+        #expect(order == Array(0...2048))
+    }
+
+    /// Enqueues `(index, evictable)` acks while the first one is in flight,
+    /// then steps the pacer until it is idle and returns the send order.
+    private func ackSendOrder(_ fill: ((Int, Bool) -> Void) -> Void) -> [Int] {
+        let probe = NostrTransportProbe()
+        let recorder = AckOrderRecorder()
+        let pacer = NostrTransport.AckPacer { delay, action in
+            probe.enqueueScheduledAction(delay: delay, action: action)
+        }
+
+        fill { index, evictable in
+            pacer.enqueue(evictable: evictable) { recorder.record(index) }
+        }
+        // currentGeneration() syncs on the pacer queue, so each call waits
+        // for the enqueue or scheduled step before it.
+        _ = pacer.currentGeneration()
+        while probe.runNextScheduledAction() {
+            _ = pacer.currentGeneration()
+        }
+        return recorder.order
+    }
+
     // These thread-safety tests must hammer from the dispatch pool
     // (concurrentPerform), NOT a task group: transport calls block in
     // queue.sync, and a 100-task group runs them on the Swift Concurrency
@@ -1206,5 +1313,22 @@ private final class NostrTransportProbe: @unchecked Sendable {
         guard let action else { return false }
         action()
         return true
+    }
+}
+
+private final class AckOrderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var orderStorage: [Int] = []
+
+    var order: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return orderStorage
+    }
+
+    func record(_ index: Int) {
+        lock.lock()
+        orderStorage.append(index)
+        lock.unlock()
     }
 }

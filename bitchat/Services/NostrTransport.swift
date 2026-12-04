@@ -200,6 +200,15 @@ final class NostrTransport: Transport, @unchecked Sendable {
         case deliveredDirect(messageID: String, peerID: PeerID)
         case deliveredGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
         case readGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
+
+        /// A READ is recorded as sent when it is queued, so the next read scan
+        /// never retries it. DELIVERED acks are dropped first.
+        var isEvictable: Bool {
+            switch self {
+            case .readDirect, .readGeohash: return false
+            case .deliveredDirect, .deliveredGeohash: return true
+            }
+        }
     }
 
     /// Ack pacing shared across transport instances. Geohash acks are sent
@@ -214,9 +223,16 @@ final class NostrTransport: Transport, @unchecked Sendable {
     final class AckPacer: @unchecked Sendable {
         typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
+        private struct PendingAck {
+            let send: () -> Void
+            let evictable: Bool
+        }
+
         private static let maxPendingAcks = 256
+        /// Above `TransportConfig.privateChatCap`, so one full chat of READs fits.
+        private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
-        private var pending: [() -> Void] = []
+        private var pending: [PendingAck] = []
         private var pendingHead: Int = 0
         private var isSending = false
         private var generation: UInt64 = 0
@@ -229,13 +245,21 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        func enqueue(_ send: @escaping @Sendable () -> Void) {
+        /// At the cap, the oldest evictable ack is dropped. With none queued, a
+        /// new evictable ack is dropped, and READs wait up to a higher limit.
+        func enqueue(evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
             queue.async {
-                if self.pending.count - self.pendingHead >= Self.maxPendingAcks {
-                    self.pendingHead += 1
-                    self.compactIfNeeded()
+                let waiting = self.pending.count - self.pendingHead
+                if waiting >= Self.maxPendingAcks {
+                    if let index = self.pending[self.pendingHead...].firstIndex(where: \.evictable) {
+                        self.pending.remove(at: index)
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped the oldest DELIVERED ack", category: .nostr)
+                    } else if evictable || waiting >= Self.maxPendingReadAcks {
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped a new ack", category: .nostr)
+                        return
+                    }
                 }
-                self.pending.append(send)
+                self.pending.append(PendingAck(send: send, evictable: evictable))
                 self.processNext()
             }
         }
@@ -273,7 +297,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             guard !isSending, pendingHead < pending.count else { return }
             isSending = true
             let currentGeneration = generation
-            let send = pending[pendingHead]
+            let send = pending[pendingHead].send
             pendingHead += 1
             compactIfNeeded()
             send()
@@ -577,7 +601,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue { self.sendAckItem(ack, generation: generation) }
+        dependencies.ackPacer.enqueue(evictable: ack.isEvictable) { self.sendAckItem(ack, generation: generation) }
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
