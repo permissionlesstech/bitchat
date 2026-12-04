@@ -86,6 +86,9 @@ final class SpamFilter: @unchecked Sendable {
         mutating func dropOldest() {
             guard head < values.count else { return }
             head += 1
+            guard head >= 32, head &* 2 >= values.count else { return }
+            values.removeFirst(head)
+            head = 0
         }
 
         var isEmpty: Bool { head >= values.count }
