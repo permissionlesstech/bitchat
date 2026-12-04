@@ -288,7 +288,20 @@ struct BLEOutboundFragmentTransferScheduler {
         if !blockedFront.isEmpty {
             pendingTransfers.insert(contentsOf: blockedFront, at: pendingHead)
         }
+        reclaimConsumedPending()
 
         return results
+    }
+
+    /// Started and dropped requests stay in the prefix until this runs.
+    /// Their packets hold the file bytes, and nothing else observes that prefix.
+    private mutating func reclaimConsumedPending() {
+        guard pendingHead > 0 else { return }
+        if pendingHead >= pendingTransfers.count {
+            pendingTransfers.removeAll(keepingCapacity: true)
+        } else {
+            pendingTransfers.removeFirst(pendingHead)
+        }
+        pendingHead = 0
     }
 }
