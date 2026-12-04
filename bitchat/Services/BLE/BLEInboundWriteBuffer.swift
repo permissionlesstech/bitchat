@@ -38,6 +38,7 @@ struct BLEInboundWriteBuffer {
     mutating func remove(for centralID: String) {
         buffersByCentralID.removeValue(forKey: centralID)
         liveOrderIndex.removeValue(forKey: centralID)
+        reclaimOrder()
     }
 
     mutating func append(
@@ -69,6 +70,8 @@ struct BLEInboundWriteBuffer {
                         ? combined[combined.startIndex + 1]
                         : (chunk.offset == 0 && chunk.data.count >= 2 ? chunk.data[chunk.data.startIndex + 1] : nil)
                 )
+                liveOrderIndex.removeValue(forKey: centralID)
+                reclaimOrder()
                 return .oversized(metadata: metadata)
             }
 
@@ -96,10 +99,14 @@ struct BLEInboundWriteBuffer {
         )
 
         if Self.hasCompleteFrame(combined), let packet = BinaryProtocol.decode(combined) {
+            liveOrderIndex.removeValue(forKey: centralID)
+            reclaimOrder()
             return .decoded(packet: packet, metadata: metadata)
         }
 
         guard combined.count <= capBytes else {
+            liveOrderIndex.removeValue(forKey: centralID)
+            reclaimOrder()
             return .oversized(metadata: metadata)
         }
 
@@ -114,21 +121,37 @@ struct BLEInboundWriteBuffer {
                     liveOrderIndex.removeValue(forKey: oldest)
                 }
             }
-            if centralHead >= 32, centralHead &* 2 >= centralOrder.count {
-                let drop = centralHead
-                centralOrder.removeFirst(drop)
-                centralHead = 0
-                for key in Array(liveOrderIndex.keys) {
-                    if let index = liveOrderIndex[key] {
-                        liveOrderIndex[key] = index &- drop
-                    }
-                }
-            }
+            reclaimOrder()
             liveOrderIndex[centralID] = centralOrder.count
             centralOrder.append(centralID)
         }
         buffersByCentralID[centralID] = combined
         return .waiting(metadata: metadata)
+    }
+
+    /// Finished and removed centrals leave order entries behind. Drop that
+    /// prefix even when the buffer is under the central cap, or the ring
+    /// grows for every completed write.
+    private mutating func reclaimOrder() {
+        while centralHead < centralOrder.count {
+            let oldest = centralOrder[centralHead]
+            if liveOrderIndex[oldest] == centralHead, buffersByCentralID[oldest] != nil {
+                break
+            }
+            if liveOrderIndex[oldest] == centralHead {
+                liveOrderIndex.removeValue(forKey: oldest)
+            }
+            centralHead += 1
+        }
+        guard centralHead > 0, centralHead &* 2 >= centralOrder.count else { return }
+        let drop = centralHead
+        centralOrder.removeFirst(drop)
+        centralHead = 0
+        for key in Array(liveOrderIndex.keys) {
+            if let index = liveOrderIndex[key] {
+                liveOrderIndex[key] = index &- drop
+            }
+        }
     }
 
     /// Cheap wire-header length pre-check so multi-chunk long writes avoid
