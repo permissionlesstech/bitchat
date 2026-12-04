@@ -226,6 +226,10 @@ final class EncryptedHistoryStore: ObservableObject {
     /// True while a cold-launch or unlock-recovery `loadAsync` is in flight so
     /// early saves never overwrite unread durable history before restoration completes.
     private var isLoadInFlight = false
+    /// True while durable disappearing timers have not finished loading (cold-launch
+    /// async read in flight or transient protected-data lock failure) so privacy
+    /// checks can fail closed until persisted timers are known.
+    var hasPendingTimerLoad: Bool { isLoadInFlight || loadUnavailable }
     /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
     /// caller can flush the merged/new state once `loadAsync` settles (even
     /// when the disk file did not exist yet).
@@ -313,7 +317,7 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Also `true` while persisted timers are not loaded yet: until then every
     /// timer reads `.off`, so this fails closed.
     func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
-        if isLoadInFlight || loadUnavailable {
+        if hasPendingTimerLoad {
             return true
         }
         if let selected = conversations.selectedPrivatePeerID,

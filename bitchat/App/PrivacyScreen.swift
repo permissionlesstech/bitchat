@@ -12,10 +12,11 @@ import BitLogger
 @preconcurrency import UIKit
 
 /// Covers the window while the app is backgrounded when app-switcher privacy
-/// is active (on by default, opt-out in Everyday Mode when local history is
-/// persisted, and always on in Stealth Mode or RAM-only history mode), so the
-/// snapshot iOS writes to disk for the app switcher shows a placeholder instead
-/// of an open conversation.
+/// is active (on by default, opt-out for standard persisted chats in Everyday
+/// Mode when local history is persisted, and always on in Stealth Mode,
+/// RAM-only history mode, while a per-conversation RAM-only chat is active, or
+/// while a sensitive sheet is presented), so the snapshot iOS writes to disk
+/// for the app switcher shows a placeholder instead of an open conversation.
 ///
 /// The cover is added synchronously on `didEnterBackground` (scene and app
 /// notifications) rather than `willResignActive`, and removed synchronously on
@@ -28,8 +29,9 @@ import BitLogger
 /// - Removing on `willEnterForeground` clears the cover before the foreground
 ///   transition settles so returning to bitchat does not stall on the cover.
 ///
-/// Panic wipe and privacy-tightening transitions also delete snapshots already
-/// stored on disk; this keeps new ones from containing anything worth deleting.
+/// Panic wipe, privacy-tightening transitions, and per-chat transitions to
+/// RAM-only also delete snapshots already stored on disk; this keeps new ones
+/// from containing anything worth deleting.
 @MainActor
 final class PrivacyScreen {
     static let shared = PrivacyScreen()
