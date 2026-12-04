@@ -381,4 +381,18 @@ struct BLEOutboundFragmentTransferSchedulerTests {
             requireDirectPeerLink: requireDirectPeerLink
         )
     }
+
+    @Test
+    func reserveStartsTheOldestPendingTransferFirst() {
+        var scheduler = BLEOutboundFragmentTransferScheduler()
+        let first = makeRequest(type: MessageType.fileTransfer.rawValue, transferId: "a")
+        let second = makeRequest(type: MessageType.fileTransfer.rawValue, transferId: "b")
+        _ = scheduler.submit(first, maxConcurrentTransfers: 0)
+        _ = scheduler.submit(second, maxConcurrentTransfers: 0)
+        #expect(scheduler.pendingCount == 2)
+        let started = scheduler.reservePendingStarts(maxConcurrentTransfers: 1)
+        #expect(started.count == 1)
+        #expect(scheduler.pendingCount == 1)
+        #expect(scheduler.activeCount == 1)
+    }
 }
