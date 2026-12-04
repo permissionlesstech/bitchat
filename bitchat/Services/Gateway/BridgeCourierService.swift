@@ -150,6 +150,7 @@ final class BridgeCourierService: ObservableObject {
         dedupKey: String?,
         operationID: UUID?
     )] = []
+    private var pendingDropHead = 0
     /// Opaque recipient/message keys already published as drops (sender-side
     /// dedup) and drop event IDs already handled (multi-relay dedup). Both
     /// persist across relaunches: relays hold drops for the full 24h NIP-40
@@ -404,13 +405,18 @@ final class BridgeCourierService: ObservableObject {
                 return
             }
             pendingDrops.append((envelope, dedupKey, operationID))
-            while pendingDrops.count > Limits.maxPendingDrops {
-                let evicted = pendingDrops.removeFirst()
+            while pendingDrops.count &- pendingDropHead > Limits.maxPendingDrops {
+                let evicted = pendingDrops[pendingDropHead]
+                pendingDropHead += 1
                 finishPublish(
                     dedupKey: evicted.dedupKey,
                     operationID: evicted.operationID,
                     succeeded: false
                 )
+            }
+            if pendingDropHead >= 32, pendingDropHead &* 2 >= pendingDrops.count {
+                pendingDrops.removeFirst(pendingDropHead)
+                pendingDropHead = 0
             }
             return
         }
@@ -483,9 +489,10 @@ final class BridgeCourierService: ObservableObject {
 
     /// Drops queued while relays were unreachable publish on reconnect.
     func flushPendingDrops() {
-        guard bridgeEnabled?() ?? false, relaysConnected?() ?? false, !pendingDrops.isEmpty else { return }
-        let queued = pendingDrops
+        guard bridgeEnabled?() ?? false, relaysConnected?() ?? false, pendingDropHead < pendingDrops.count else { return }
+        let queued = Array(pendingDrops.dropFirst(pendingDropHead))
         pendingDrops.removeAll()
+        pendingDropHead = 0
         for item in queued {
             publishDrop(
                 item.envelope,
@@ -651,6 +658,7 @@ final class BridgeCourierService: ObservableObject {
     private func cancelActivePublishes() {
         let invalidated = activeDropOperations.values.map(\.completion)
         pendingDrops.removeAll()
+        pendingDropHead = 0
         activeDropOperations.removeAll()
         // Untracked held publishes are invalidated too. Their late relay
         // callbacks compare operation IDs and no-op after this reset.
