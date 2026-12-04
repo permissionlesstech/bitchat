@@ -121,9 +121,14 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     var geoNicknames: [String: String] = [:]
     var isTeleported = false
     var nostrKeyMapping: [PeerID: String] = [:]
+    var geoDMGeohashes: [PeerID: String] = [:]
     var geoPeople: [GeoPerson] = []
     var geoParticipantCounts: [String: Int] = [:]
     private(set) var removedGeoParticipants: [String] = []
+
+    func geohashForGeoDM(_ peerID: PeerID) -> String? {
+        geoDMGeohashes[peerID]
+    }
 
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String) {
         for (key, value) in nostrKeyMapping where value.lowercased() == hex {
@@ -847,5 +852,71 @@ struct ChatPublicConversationCoordinatorContextTests {
         coordinator.sendPublicRaw("hello geo", to: .location(channel))
         try? await Task.sleep(nanoseconds: 30_000_000)
         #expect(context.sentMeshMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func blockAndUnblockGeoDM_routesNoticeToRegisteredGeohashInsteadOfMesh() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        let geohash = "u4pruy"
+        let hex = String(repeating: "ef", count: 32)
+        let senderPeerID = PeerID(nostr: hex)
+        let convKey = PeerID(nostr_: hex)
+        let geoMessage = makePublicMessage(id: "geo-dm-block-1", sender: "rude", senderPeerID: senderPeerID)
+
+        // Simulates blocking a GeoDM from PrivateMessageListView while the root
+        // active channel is .mesh (selectedPublicChannel == nil -> .privateChat(convKey, .mesh)).
+        context.activeChannel = .mesh
+        context.currentGeohash = nil
+        context.geoDMGeohashes[convKey] = geohash
+        context.conversations[.geohash(geohash)] = [geoMessage]
+        context.nostrKeyMapping = [senderPeerID: hex, convKey: hex]
+        context.privateChats[convKey] = [geoMessage]
+
+        let privateTarget = ConversationTarget.privateChat(peerID: convKey, channel: .mesh)
+        coordinator.blockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "rude#efef",
+            target: privateTarget
+        )
+
+        #expect(context.publicMessages(in: .mesh).isEmpty)
+        #expect(!context.publicMessages(in: .geohash(geohash)).contains(where: { $0.id == "geo-dm-block-1" }))
+        #expect(context.publicMessages(in: .geohash(geohash)).last?.sender == "system")
+
+        coordinator.unblockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "rude#efef",
+            target: privateTarget
+        )
+
+        #expect(context.publicMessages(in: .mesh).isEmpty)
+        #expect(context.publicMessages(in: .geohash(geohash)).count == 2)
+    }
+
+    @Test @MainActor
+    func blockGeoDM_withoutKnownGeohash_queuesNoticeInsteadOfPostingToMesh() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        let hex = String(repeating: "ab", count: 32)
+        let convKey = PeerID(nostr_: hex)
+
+        context.activeChannel = .mesh
+        context.currentGeohash = nil
+
+        let privateTarget = ConversationTarget.privateChat(peerID: convKey, channel: .mesh)
+        coordinator.blockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "anon#abab",
+            target: privateTarget
+        )
+        coordinator.unblockGeohashUser(
+            pubkeyHexLowercased: hex,
+            displayName: "anon#abab",
+            target: privateTarget
+        )
+
+        #expect(context.publicMessages(in: .mesh).isEmpty)
+        #expect(context.queuedGeohashSystemMessages.count == 2)
     }
 }
