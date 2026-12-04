@@ -421,6 +421,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor var queuedPrivateChatClears: [
         PendingPrivateChatClear
     ] = []
+    @MainActor var privateChatClearHead = 0
     @MainActor var privateChatClearInFlight = false
     @MainActor var privateChatClearGeneration: UInt64 = 0
     var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []

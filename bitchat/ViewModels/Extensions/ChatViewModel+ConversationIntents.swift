@@ -128,11 +128,16 @@ extension ChatViewModel {
     @MainActor
     private func startNextPrivateChatClearIfNeeded() {
         guard !privateChatClearInFlight,
-              !queuedPrivateChatClears.isEmpty else {
+              privateChatClearHead < queuedPrivateChatClears.count else {
             return
         }
         privateChatClearInFlight = true
-        let request = queuedPrivateChatClears.removeFirst()
+        let request = queuedPrivateChatClears[privateChatClearHead]
+        privateChatClearHead += 1
+        if privateChatClearHead &* 2 >= queuedPrivateChatClears.count {
+            queuedPrivateChatClears.removeFirst(privateChatClearHead)
+            privateChatClearHead = 0
+        }
         let generation = privateChatClearGeneration
         performPrivateChatClear(
             request,

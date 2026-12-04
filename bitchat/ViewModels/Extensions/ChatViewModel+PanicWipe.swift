@@ -58,6 +58,7 @@ extension ChatViewModel {
         liveVoiceCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
+        privateChatClearHead = 0
         privateChatClearInFlight = false
 
         // Remove delivered and pending local notifications from Notification Center.
