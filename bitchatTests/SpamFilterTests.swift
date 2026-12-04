@@ -673,6 +673,18 @@ import Testing
         #expect(filter.enabled)
         #expect(!filter.wasHidden(messageID: "6"))
     }
+
+    @Test func aRepeatFallsOutOfTheSenderHistory() {
+        var config = SpamFilterConfig()
+        config.repetition.historySize = 1
+        config.repetition.allowedRepeats = 0
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let filter = SpamFilter(config: config, clock: { now })
+        let phrase = "the mesh stays up overnight"
+        #expect(filter.check(senderKey: "a", messageID: "1", content: phrase, timestamp: now) == .allowed)
+        #expect(filter.check(senderKey: "a", messageID: "2", content: "unrelated note about weather", timestamp: now) == .allowed)
+        #expect(filter.check(senderKey: "a", messageID: "3", content: phrase, timestamp: now) == .allowed)
+    }
 }
 
 /// Small seeded generator so the synthetic prose is the same on every run.
