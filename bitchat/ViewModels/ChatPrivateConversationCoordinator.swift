@@ -40,6 +40,7 @@ final class ChatPrivateConversationCoordinator {
         var attempts: Int = 0
     }
     private var pendingGeohashDMs: [PendingGeoDM] = []
+    private var pendingGeohashDMHead = 0
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
@@ -60,6 +61,7 @@ final class ChatPrivateConversationCoordinator {
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
         pendingGeohashDMs.removeAll()
+        pendingGeohashDMHead = 0
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMIDs.removeAll()
@@ -368,8 +370,8 @@ final class ChatPrivateConversationCoordinator {
                 geohash: geohash,
                 createdAt: Date()
             ))
-            if pendingGeohashDMs.count > 100 {
-                _ = pendingGeohashDMs.removeFirst()
+            if pendingGeohashDMs.count &- pendingGeohashDMHead > 100 {
+                pendingGeohashDMHead += 1
             }
             flushPendingGeohashDMs()
         } catch {
@@ -475,8 +477,9 @@ final class ChatPrivateConversationCoordinator {
                 geohash: geohash,
                 createdAt: Date()
             ))
-            if pendingGeohashDMs.count > 100 {
-                let evicted = pendingGeohashDMs.removeFirst()
+            if pendingGeohashDMs.count &- pendingGeohashDMHead > 100 {
+                let evicted = pendingGeohashDMs[pendingGeohashDMHead]
+                pendingGeohashDMHead += 1
                 context.setPrivateDeliveryStatus(
                     .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
                     forMessageID: evicted.messageID,
@@ -498,11 +501,11 @@ final class ChatPrivateConversationCoordinator {
     /// Flushes queued GeoDMs over connected DM relays, advancing `.sending` → `.sent`
     /// only after a relay explicitly confirms NIP-01 `OK`.
     func flushPendingGeohashDMs(now: Date = Date()) {
-        guard !pendingGeohashDMs.isEmpty else { return }
+        guard pendingGeohashDMHead < pendingGeohashDMs.count else { return }
 
         // Expire items older than 24 hours.
         var fresh: [PendingGeoDM] = []
-        for item in pendingGeohashDMs {
+        for item in pendingGeohashDMs.dropFirst(pendingGeohashDMHead) {
             if now.timeIntervalSince(item.createdAt) > 24 * 60 * 60 {
                 context.setPrivateDeliveryStatus(
                     .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
@@ -514,6 +517,7 @@ final class ChatPrivateConversationCoordinator {
             }
         }
         pendingGeohashDMs = fresh
+        pendingGeohashDMHead = 0
 
         guard context.isNostrRelayConnected else { return }
         let generation = wipeGeneration
@@ -565,7 +569,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     private func scheduleGeoDMRetryIfNeeded(delaySeconds: TimeInterval = 15) {
-        guard geoDMRetryTask == nil, !pendingGeohashDMs.isEmpty else { return }
+        guard geoDMRetryTask == nil, pendingGeohashDMHead < pendingGeohashDMs.count else { return }
         let generation = wipeGeneration
         geoDMRetryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
