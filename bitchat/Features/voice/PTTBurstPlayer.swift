@@ -249,6 +249,7 @@ final class PTTBurstPlayer {
     /// been processed on the main actor. Keeping the buffers themselves lets
     /// a category-escalation rebuild replay the unfinished tail in order.
     private var scheduledBuffers: [ScheduledBuffer] = []
+    private var scheduledBufferHead = 0
     private var nextScheduledBufferID: UInt64 = 0
     /// Bumped on every engine rebuild or stop so completion tasks from a
     /// torn-down engine cannot mutate the current generation's pending list.
@@ -479,10 +480,11 @@ final class PTTBurstPlayer {
         // the claimed entries first makes those callbacks unambiguously stale.
         // A completion that fired just before this rebuild wins the latch and
         // is excluded even if its MainActor task has not run yet.
-        let buffersToReplay = scheduledBuffers.compactMap { scheduled in
+        let buffersToReplay = scheduledBuffers.dropFirst(scheduledBufferHead).compactMap { scheduled in
             scheduled.completionState.retireIfPending() ? scheduled.buffer : nil
         }
         scheduledBuffers = []
+        scheduledBufferHead = 0
         engineGeneration += 1
         engine.stop()
         engine = makeEngine()
@@ -543,10 +545,17 @@ final class PTTBurstPlayer {
             guard completionState.complete() else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.engineGeneration == generation else { return }
-                if self.scheduledBuffers.first?.id == id {
-                    self.scheduledBuffers.removeFirst()
+                if self.scheduledBufferHead < self.scheduledBuffers.count,
+                   self.scheduledBuffers[self.scheduledBufferHead].id == id {
+                    self.scheduledBufferHead += 1
+                    if self.scheduledBufferHead >= 32,
+                       self.scheduledBufferHead &* 2 >= self.scheduledBuffers.count {
+                        self.scheduledBuffers.removeFirst(self.scheduledBufferHead)
+                        self.scheduledBufferHead = 0
+                    }
                 } else {
-                    self.scheduledBuffers.removeAll { $0.id == id }
+                    self.scheduledBuffers = self.scheduledBuffers.dropFirst(self.scheduledBufferHead).filter { $0.id != id }
+                    self.scheduledBufferHead = 0
                 }
                 self.stopIfDrained()
             }
@@ -555,14 +564,15 @@ final class PTTBurstPlayer {
 
     private func retireScheduledBuffers() {
         engineGeneration += 1
-        for scheduled in scheduledBuffers {
+        for scheduled in scheduledBuffers.dropFirst(scheduledBufferHead) {
             _ = scheduled.completionState.retireIfPending()
         }
         scheduledBuffers = []
+        scheduledBufferHead = 0
     }
 
     private func stopIfDrained() {
-        guard finished, pendingDecodeCount == 0, scheduledBuffers.isEmpty else { return }
+        guard finished, pendingDecodeCount == 0, scheduledBufferHead >= scheduledBuffers.count else { return }
         // Started: everything scheduled has played out. Never started with
         // nothing queued or in flight (e.g. no decodable frames): nothing
         // will ever play. Otherwise the engine start is still pending (the
