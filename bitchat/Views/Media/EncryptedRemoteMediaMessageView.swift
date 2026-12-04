@@ -31,14 +31,59 @@ struct EncryptedRemoteMediaMessageView: View {
     let privatePeer: PeerID?
     let groupPosition: MessageGroupPosition
 
+    struct LoadState: Equatable {
+        var descriptorHash: String?
+        var localURL: URL?
+        var inMemoryData: Data?
+        var isInMemoryImageBlurred = true
+        var loadError: String?
+
+        @discardableResult
+        mutating func syncCachedState(
+            for descriptor: EncryptedRemoteMediaDescriptor,
+            isRAMOnly: Bool,
+            isFromMe: Bool,
+            lookupDiskURL: (EncryptedRemoteMediaDescriptor) -> URL? = BlossomMediaService.cachedDecryptedFileURL(for:),
+            lookupEphemeralData: (EncryptedRemoteMediaDescriptor) -> Data? = BlossomMediaService.cachedEphemeralPlaintext(for:)
+        ) -> Bool {
+            let descriptorChanged = descriptorHash != descriptor.h
+            if descriptorChanged {
+                descriptorHash = descriptor.h
+                localURL = nil
+                inMemoryData = nil
+                isInMemoryImageBlurred = !isFromMe
+                loadError = nil
+            }
+            if isRAMOnly {
+                localURL = nil
+                if inMemoryData == nil {
+                    inMemoryData = lookupEphemeralData(descriptor)
+                }
+                return descriptorChanged
+            }
+            if localURL == nil {
+                localURL = lookupDiskURL(descriptor)
+            }
+            if localURL != nil {
+                inMemoryData = nil
+                return descriptorChanged
+            }
+            if inMemoryData == nil {
+                inMemoryData = lookupEphemeralData(descriptor)
+            }
+            return descriptorChanged
+        }
+    }
+
     private let deliveryStatus: DeliveryStatus
-    @State private var localURL: URL?
-    @State private var inMemoryData: Data?
+    @State private var loadState = LoadState()
     @State private var inMemoryImage: ImageDownsampler.PlatformImage?
-    @State private var isInMemoryImageBlurred = true
-    @State private var isLoading = false
-    @State private var loadError: String?
+    @State private var loadingDescriptorHash: String?
     @State private var showDeliveryDetail = false
+
+    private var isLoadingCurrentDescriptor: Bool {
+        loadingDescriptorHash == descriptor.h
+    }
 
     init(
         message: BitchatMessage,
@@ -51,14 +96,6 @@ struct EncryptedRemoteMediaMessageView: View {
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
         self.deliveryStatus = message.deliveryStatus
-        if PrivacyModeSettings.persistPrivateHistory {
-            self._localURL = State(initialValue: BlossomMediaService.cachedDecryptedFileURL(for: descriptor))
-            self._inMemoryData = State(initialValue: nil)
-        } else {
-            self._localURL = State(initialValue: nil)
-            let ephemeral = BlossomMediaService.cachedEphemeralPlaintext(for: descriptor)
-            self._inMemoryData = State(initialValue: ephemeral)
-        }
     }
 
     private var isRAMOnlyConversation: Bool {
@@ -170,16 +207,27 @@ struct EncryptedRemoteMediaMessageView: View {
         }
         .padding(.vertical, theme.usesGlassChrome ? 0 : 4)
         .task(id: descriptor.h) {
-            if isRAMOnlyConversation, localURL != nil {
-                localURL = nil
+            let targetHash = descriptor.h
+            let ramOnly = isRAMOnlyConversation
+            let descriptorChanged = loadState.syncCachedState(
+                for: descriptor,
+                isRAMOnly: ramOnly,
+                isFromMe: isFromMe
+            )
+            if descriptorChanged {
+                inMemoryImage = nil
             }
-            if let existingMem = inMemoryData ?? BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) {
-                inMemoryData = existingMem
+            if !ramOnly, loadState.localURL != nil {
+                return
+            }
+            if let existingMem = loadState.inMemoryData {
                 if descriptor.isImage, inMemoryImage == nil {
-                    isInMemoryImageBlurred = !isFromMe
-                    inMemoryImage = await Task.detached(priority: .userInitiated) {
+                    loadState.isInMemoryImageBlurred = !isFromMe
+                    let decoded = await Task.detached(priority: .userInitiated) {
                         BlossomMediaService.decodeInMemoryImage(from: existingMem)
                     }.value
+                    guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
+                    inMemoryImage = decoded
                 }
                 return
             }
@@ -195,7 +243,7 @@ struct EncryptedRemoteMediaMessageView: View {
         }
         .onDisappear {
             if isRAMOnlyConversation {
-                inMemoryData = nil
+                loadState.inMemoryData = nil
                 inMemoryImage = nil
                 BlossomMediaService.clearEphemeralPlaintext(for: descriptor)
             }
@@ -209,7 +257,12 @@ struct EncryptedRemoteMediaMessageView: View {
 
     @ViewBuilder
     private func attachmentBody(isFromMe: Bool) -> some View {
-        if let localURL, !isRAMOnlyConversation {
+        let isCurrentDescriptor = loadState.descriptorHash == descriptor.h
+        let currentLocalURL = isCurrentDescriptor ? loadState.localURL : nil
+        let currentInMemoryData = isCurrentDescriptor ? loadState.inMemoryData : nil
+        let currentLoadError = isCurrentDescriptor ? loadState.loadError : nil
+
+        if let localURL = currentLocalURL, !isRAMOnlyConversation {
             if descriptor.isAudio {
                 VoiceNoteView(
                     url: localURL,
@@ -235,7 +288,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     label: descriptor.n
                 )
             }
-        } else if let inMemoryData {
+        } else if let inMemoryData = currentInMemoryData {
             if descriptor.isAudio {
                 EphemeralDataVoiceNoteView(data: inMemoryData)
             } else if descriptor.isImage, let image = inMemoryImage {
@@ -247,7 +300,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     label: descriptor.n
                 )
             }
-        } else if isLoading {
+        } else if isLoadingCurrentDescriptor {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
@@ -275,7 +328,7 @@ struct EncryptedRemoteMediaMessageView: View {
                 Task { await loadIfNeeded(force: true, isFromMe: isFromMe) }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: loadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
+                    Image(systemName: currentLoadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     VStack(alignment: .leading, spacing: 2) {
@@ -288,8 +341,8 @@ struct EncryptedRemoteMediaMessageView: View {
                         )
                         .bitchatFont(size: 13, weight: .medium)
                         .foregroundColor(palette.primary)
-                        if let loadError {
-                            Text(verbatim: loadError)
+                        if let currentLoadError {
+                            Text(verbatim: currentLoadError)
                                 .bitchatFont(size: 11)
                                 .foregroundColor(palette.secondary)
                                 .lineLimit(2)
@@ -313,17 +366,17 @@ struct EncryptedRemoteMediaMessageView: View {
     private func ephemeralImageView(image: ImageDownsampler.PlatformImage) -> some View {
         let aspectRatio = max(0.25, min(4.0, image.size.height > 0 ? image.size.width / image.size.height : 1.0))
         Button {
-            if isInMemoryImageBlurred {
-                isInMemoryImageBlurred = false
+            if loadState.isInMemoryImageBlurred {
+                loadState.isInMemoryImageBlurred = false
             }
         } label: {
             Image(platformImage: image)
                 .resizable()
                 .aspectRatio(aspectRatio, contentMode: .fit)
                 .background(palette.cardBackground)
-                .blur(radius: isInMemoryImageBlurred ? 24 : 0, opaque: true)
+                .blur(radius: loadState.isInMemoryImageBlurred ? 24 : 0, opaque: true)
                 .overlay {
-                    if isInMemoryImageBlurred {
+                    if loadState.isInMemoryImageBlurred {
                         ZStack {
                             Color.black.opacity(colorScheme == .dark ? 0.45 : 0.24)
                             VStack(spacing: 6) {
@@ -364,31 +417,48 @@ struct EncryptedRemoteMediaMessageView: View {
 
     @MainActor
     private func loadIfNeeded(force: Bool = false, isFromMe: Bool = false) async {
+        let targetHash = descriptor.h
         let ramOnly = isRAMOnlyConversation
-        if !force, (localURL != nil && !ramOnly) || inMemoryData != nil { return }
-        if isLoading { return }
-        isLoading = true
-        loadError = nil
-        defer { isLoading = false }
+        if loadState.descriptorHash != targetHash {
+            loadState.syncCachedState(
+                for: descriptor,
+                isRAMOnly: ramOnly,
+                isFromMe: isFromMe
+            )
+            inMemoryImage = nil
+        }
+        if !force, (loadState.localURL != nil && !ramOnly) || loadState.inMemoryData != nil { return }
+        if loadingDescriptorHash == targetHash { return }
+        loadingDescriptorHash = targetHash
+        loadState.loadError = nil
+        defer {
+            if loadingDescriptorHash == targetHash {
+                loadingDescriptorHash = nil
+            }
+        }
         do {
             let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
                 descriptor,
                 allowDiskCache: !ramOnly
             )
+            guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
             if ramOnly || cachedURL == nil {
-                localURL = nil
-                inMemoryData = plaintext
+                loadState.localURL = nil
+                loadState.inMemoryData = plaintext
                 if descriptor.isImage {
-                    isInMemoryImageBlurred = !isFromMe
-                    inMemoryImage = await Task.detached(priority: .userInitiated) {
+                    loadState.isInMemoryImageBlurred = !isFromMe
+                    let decoded = await Task.detached(priority: .userInitiated) {
                         BlossomMediaService.decodeInMemoryImage(from: plaintext)
                     }.value
+                    guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
+                    inMemoryImage = decoded
                 }
             } else {
-                localURL = cachedURL
+                loadState.localURL = cachedURL
             }
         } catch {
-            loadError = error.localizedDescription
+            guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
+            loadState.loadError = error.localizedDescription
         }
     }
 }

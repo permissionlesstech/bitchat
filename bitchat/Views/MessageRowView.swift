@@ -53,6 +53,19 @@ struct MessageRowView: View, Equatable {
         privatePeer == nil || privatePeer?.isGroup == true
     }
 
+    /// Returns the text eligible for clipboard copy, suppressing raw
+    /// `[bitchat-media:v1:...]` markers so encryption keys never reach the
+    /// system clipboard.
+    nonisolated static func copyableText(for message: BitchatMessage) -> String? {
+        let candidate = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard EncryptedRemoteMedia.parseMarker(from: candidate) == nil,
+              !trimmed.hasPrefix(EncryptedRemoteMedia.markerPrefix) else {
+            return nil
+        }
+        return candidate
+    }
+
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.messageIdentity == rhs.messageIdentity
             && lhs.deliveryStatus == rhs.deliveryStatus
@@ -125,9 +138,10 @@ struct MessageRowView: View, Equatable {
                         conversationUIModel.sendSlap(to: message.sender)
                     }
                 }
-                Button(String(localized: "content.message.copy")) {
-                    let copyText = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
-                    ClipboardHelper.copy(copyText)
+                if let copyText = Self.copyableText(for: message) {
+                    Button(String(localized: "content.message.copy")) {
+                        ClipboardHelper.copy(copyText)
+                    }
                 }
                 if isResendableFailedMessage(message) {
                     Button(String(localized: "content.actions.resend")) {
