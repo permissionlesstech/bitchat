@@ -550,7 +550,7 @@ final class BlossomMediaService {
 
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
 
-    nonisolated static let maxEncryptedMediaBytes = 2 * 1024 * 1024
+    nonisolated static let maxEncryptedMediaBytes = EncryptedRemoteMedia.maxPlaintextBytes
     nonisolated static let maxEncryptedMediaCacheTotalBytes = 50 * 1024 * 1024
 
     /// Bounded RAM-only cache for decrypted media in Stealth Mode and
@@ -635,7 +635,7 @@ final class BlossomMediaService {
         #endif
     }
 
-    nonisolated static func encryptedMediaCacheDirectory(create: Bool = false) throws -> URL {
+    nonisolated static func encryptedMediaCacheDirectory(create: Bool) throws -> URL {
         if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
             if create {
                 try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
@@ -885,7 +885,11 @@ final class BlossomMediaService {
             expectedPanicGeneration: generation
         )
 
-        let cleanName = URL(fileURLWithPath: fileName).lastPathComponent
+        let trimmedName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateName = trimmedName.isEmpty ? "" : URL(fileURLWithPath: trimmedName).lastPathComponent
+        let cleanName = (candidateName.isEmpty || candidateName == "/" || candidateName == "." || candidateName == "..")
+            ? "media.\(mimeType.lowercased().hasPrefix("audio/") ? "m4a" : "jpg")"
+            : candidateName
         return EncryptedRemoteMediaDescriptor(
             v: EncryptedRemoteMediaDescriptor.currentVersion,
             u: returnedURL.absoluteString,
@@ -893,7 +897,7 @@ final class BlossomMediaService {
             h: sealed.cipherSha256Hex,
             p: sealed.plainSha256Hex,
             m: mimeType,
-            n: cleanName.isEmpty ? "media.\(mimeType.hasPrefix("audio/") ? "m4a" : "jpg")" : cleanName,
+            n: cleanName,
             s: plaintext.count
         )
     }

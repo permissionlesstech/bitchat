@@ -141,6 +141,275 @@ struct ProductPolishTests {
         #expect(photoPreview.contains("alice:"))
     }
 
+    @Test func encryptedRemoteMediaRejectsNonHexDigestsOversizedAndSizeMismatch() throws {
+        let plaintext = Data("size-and-hex-validation-payload".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let baseURL = "https://nostr.download/\(sealed.cipherSha256Hex)"
+        let encodedKey = Base64URLCoding.encode(sealed.keyData)
+
+        // Non-hex and fullwidth Unicode hex digests must be rejected by parseMarker.
+        let nonHexH = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: String(repeating: "g", count: 64),
+            p: sealed.plainSha256Hex, m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+        )
+        #expect(EncryptedRemoteMedia.parseMarker(from: try EncryptedRemoteMedia.encodeMarker(nonHexH)) == nil)
+
+        let fullwidthHexH = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: String(repeating: "\u{FF21}", count: 64),
+            p: sealed.plainSha256Hex, m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+        )
+        #expect(EncryptedRemoteMedia.parseMarker(from: try EncryptedRemoteMedia.encodeMarker(fullwidthHexH)) == nil)
+
+        let nonHexP = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: sealed.cipherSha256Hex,
+            p: String(repeating: "z", count: 64),
+            m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+        )
+        #expect(EncryptedRemoteMedia.parseMarker(from: try EncryptedRemoteMedia.encodeMarker(nonHexP)) == nil)
+
+        // Oversized s (> maxPlaintextBytes) must be rejected by parseMarker and open().
+        let oversized = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: sealed.cipherSha256Hex, p: sealed.plainSha256Hex,
+            m: "image/jpeg", n: "photo.jpg", s: EncryptedRemoteMedia.maxPlaintextBytes + 1
+        )
+        #expect(EncryptedRemoteMedia.parseMarker(from: try EncryptedRemoteMedia.encodeMarker(oversized)) == nil)
+        #expect(throws: EncryptedRemoteMediaError.payloadTooLarge) {
+            _ = try EncryptedRemoteMedia.open(ciphertext: sealed.ciphertext, descriptor: oversized)
+        }
+
+        // Exact maxPlaintextBytes bound passes parseMarker.
+        let atLimit = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: sealed.cipherSha256Hex, p: sealed.plainSha256Hex,
+            m: "image/jpeg", n: "photo.jpg", s: EncryptedRemoteMedia.maxPlaintextBytes
+        )
+        #expect(EncryptedRemoteMedia.parseMarker(from: try EncryptedRemoteMedia.encodeMarker(atLimit)) == atLimit)
+
+        // Mismatched descriptor.s must fail open() even when ciphertext & plaintext hashes match.
+        let wrongSize = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: sealed.cipherSha256Hex, p: sealed.plainSha256Hex,
+            m: "image/jpeg", n: "photo.jpg", s: plaintext.count + 1
+        )
+        #expect(throws: EncryptedRemoteMediaError.sizeMismatch) {
+            _ = try EncryptedRemoteMedia.open(ciphertext: sealed.ciphertext, descriptor: wrongSize)
+        }
+
+        let zeroSize = EncryptedRemoteMediaDescriptor(
+            v: 1, u: baseURL, k: encodedKey,
+            h: sealed.cipherSha256Hex, p: sealed.plainSha256Hex,
+            m: "image/jpeg", n: "photo.jpg", s: 0
+        )
+        #expect(throws: EncryptedRemoteMediaError.sizeMismatch) {
+            _ = try EncryptedRemoteMedia.open(ciphertext: sealed.ciphertext, descriptor: zeroSize)
+        }
+
+        // seal() enforces the same plaintext size limit.
+        let oversizedPlaintext = Data(repeating: 0xAA, count: EncryptedRemoteMedia.maxPlaintextBytes + 1)
+        #expect(throws: EncryptedRemoteMediaError.payloadTooLarge) {
+            _ = try EncryptedRemoteMedia.seal(plaintext: oversizedPlaintext)
+        }
+    }
+
+    @Test func messageRowCopySuppressesEncryptedRemoteMediaMarkers() throws {
+        let plaintext = Data("private-photo-bytes".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: 1,
+            u: "https://nostr.download/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: plaintext.count
+        )
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+
+        let markerMessage = BitchatMessage(
+            sender: "alice",
+            content: marker,
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        #expect(MessageRowView.copyableText(for: markerMessage) == nil)
+
+        // Malformed markers carrying the prefix must also stay off the clipboard.
+        let malformedMarkerMessage = BitchatMessage(
+            sender: "alice",
+            content: "\(EncryptedRemoteMedia.markerPrefix)eyJrIjoic2VjcmV0In0]",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        #expect(MessageRowView.copyableText(for: malformedMarkerMessage) == nil)
+
+        // Quoted replies whose body is a remote media marker must also be suppressed.
+        let replyWithMarker = MessageInteractionCodec.encodeReply(
+            to: MessageReplyTarget(messageID: "abc12345", sender: "bob", content: "hi"),
+            body: marker
+        )
+        let replyMarkerMessage = BitchatMessage(
+            sender: "alice",
+            content: replyWithMarker,
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        #expect(MessageRowView.copyableText(for: replyMarkerMessage) == nil)
+
+        // Regular messages and normal replies keep their copyable text unchanged.
+        let plainMessage = BitchatMessage(
+            sender: "alice",
+            content: "hello world",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        #expect(MessageRowView.copyableText(for: plainMessage) == "hello world")
+
+        let plainReply = MessageInteractionCodec.encodeReply(
+            to: MessageReplyTarget(messageID: "abc12345", sender: "bob", content: "hi"),
+            body: "see you soon"
+        )
+        let plainReplyMessage = BitchatMessage(
+            sender: "alice",
+            content: plainReply,
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true
+        )
+        #expect(MessageRowView.copyableText(for: plainReplyMessage) == "see you soon")
+    }
+
+    @Test func encryptedRemoteMediaViewLoadStateResetsAcrossDescriptorReuse() {
+        let descriptorA = EncryptedRemoteMediaDescriptor(
+            v: 1,
+            u: "https://nostr.download/\(String(repeating: "a", count: 64))",
+            k: Base64URLCoding.encode(Data(repeating: 0x01, count: 32)),
+            h: String(repeating: "a", count: 64),
+            p: String(repeating: "1", count: 64),
+            m: "image/jpeg",
+            n: "a.jpg",
+            s: 128
+        )
+        let descriptorB = EncryptedRemoteMediaDescriptor(
+            v: 1,
+            u: "https://nostr.download/\(String(repeating: "b", count: 64))",
+            k: Base64URLCoding.encode(Data(repeating: 0x02, count: 32)),
+            h: String(repeating: "b", count: 64),
+            p: String(repeating: "2", count: 64),
+            m: "image/jpeg",
+            n: "b.jpg",
+            s: 256
+        )
+        let urlA = URL(fileURLWithPath: "/tmp/a.jpg")
+        let ramBytesA = Data("ephemeral-a".utf8)
+
+        var state = EncryptedRemoteMediaMessageView.LoadState()
+        #expect(state.localURL == nil)
+        #expect(state.descriptorHash == nil)
+
+        // First descriptor resolves from disk cache.
+        let changedA = state.syncCachedState(
+            for: descriptorA,
+            isRAMOnly: false,
+            isFromMe: false,
+            lookupDiskURL: { $0.h == descriptorA.h ? urlA : nil },
+            lookupEphemeralData: { _ in nil }
+        )
+        #expect(changedA)
+        #expect(state.descriptorHash == descriptorA.h)
+        #expect(state.localURL == urlA)
+        state.loadError = "previous error"
+        state.isInMemoryImageBlurred = false
+
+        // Reusing view state for an uncached descriptor B must clear A's URL, error, and blur state.
+        let changedB = state.syncCachedState(
+            for: descriptorB,
+            isRAMOnly: false,
+            isFromMe: false,
+            lookupDiskURL: { $0.h == descriptorA.h ? urlA : nil },
+            lookupEphemeralData: { _ in nil }
+        )
+        #expect(changedB)
+        #expect(state.descriptorHash == descriptorB.h)
+        #expect(state.localURL == nil)
+        #expect(state.inMemoryData == nil)
+        #expect(state.loadError == nil)
+        #expect(state.isInMemoryImageBlurred)
+
+        // RAM-only mode must clear disk URLs without touching disk lookup, and reset across reuse.
+        var diskLookupCalls = 0
+        state.localURL = urlA
+        let changedRAM = state.syncCachedState(
+            for: descriptorA,
+            isRAMOnly: true,
+            isFromMe: true,
+            lookupDiskURL: { _ in
+                diskLookupCalls += 1
+                return urlA
+            },
+            lookupEphemeralData: { $0.h == descriptorA.h ? ramBytesA : nil }
+        )
+        #expect(changedRAM)
+        #expect(diskLookupCalls == 0)
+        #expect(state.localURL == nil)
+        #expect(state.inMemoryData == ramBytesA)
+        #expect(!state.isInMemoryImageBlurred)
+
+        let changedRAMB = state.syncCachedState(
+            for: descriptorB,
+            isRAMOnly: true,
+            isFromMe: false,
+            lookupDiskURL: { _ in
+                diskLookupCalls += 1
+                return urlA
+            },
+            lookupEphemeralData: { $0.h == descriptorA.h ? ramBytesA : nil }
+        )
+        #expect(changedRAMB)
+        #expect(diskLookupCalls == 0)
+        #expect(state.inMemoryData == nil)
+        #expect(state.isInMemoryImageBlurred)
+    }
+
+    @Test @MainActor func uploadEncryptedBlobFallbackNameHandlesUppercaseAudioMIME() async throws {
+        let suite = "ProductPolishTests.AudioMIME.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let identity = try NostrIdentity.generate()
+        let service = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { request, _ in
+                    let body = try #require(request.httpBody)
+                    let hash = body.sha256Fingerprint()
+                    let payload = #"{"url":"https://nostr.download/\#(hash)","sha256":"\#(hash)"}"#
+                    return (Data(payload.utf8), 200)
+                },
+                now: { Date() }
+            )
+        )
+
+        let descriptor = try await service.uploadEncryptedBlob(
+            plaintext: Data("voice-note-bytes".utf8),
+            mimeType: "AUDIO/MP4",
+            fileName: "",
+            senderIdentity: identity
+        )
+        #expect(descriptor.n == "media.m4a")
+        #expect(descriptor.safeFileExtension == "m4a")
+    }
+
     @Test func encryptedRemoteMediaAutoFetchRestrictedToPrivateContexts() {
         let publicMsg = BitchatMessage(
             sender: "stranger",
