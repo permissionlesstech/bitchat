@@ -46,6 +46,10 @@ final class NostrPeerRouteStore: ObservableObject {
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
 
+    var isInitialLoadSettled: Bool {
+        !isInitialLoadPending
+    }
+
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,

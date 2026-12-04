@@ -284,14 +284,12 @@ final class MessageDeduplicationService {
         }
     }
 
-    #if os(iOS)
     /// Awaits completion of the initial asynchronous `NostrProcessedEventStore`
     /// preload before a background silent-push wake connects to relays, preventing
     /// cold-start replays of already processed kind-1059 DMs.
     func waitForPersistedNostrEventsLoaded() async {
         await waitForNostrEventPreload()
     }
-    #endif
 
     // MARK: - Content Deduplication
 
