@@ -96,6 +96,34 @@ final class ContentSplitLayoutTests: XCTestCase {
         XCTAssertNil(layout)
     }
 
+    func test_zeroOrNegativeHeightNeverSplits() {
+        let verticalDivision = CGRect(x: 455.5, y: 0, width: 40, height: 669)
+        XCTAssertNil(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 951,
+            height: 0,
+            leadingInset: 0,
+            trailingInset: 0,
+            division: nil
+        ))
+        XCTAssertNil(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 951,
+            height: -10,
+            leadingInset: 0,
+            trailingInset: 0,
+            division: nil
+        ))
+        XCTAssertNil(ContentSplitLayout.resolve(
+            isRegularWidth: true,
+            width: 951,
+            height: 0,
+            leadingInset: 0,
+            trailingInset: 0,
+            division: verticalDivision
+        ))
+    }
+
     func test_narrowRegularWidthRejectsColumnsBelowMinimum() {
         let layout = ContentSplitLayout.resolve(
             isRegularWidth: true,
