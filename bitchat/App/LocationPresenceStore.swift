@@ -9,8 +9,10 @@ final class LocationPresenceStore: ObservableObject {
 
     private let teleportedGeoCapacity: Int
     private var teleportedGeoOrder: [String] = []
+    private var teleportedGeoHead: Int = 0
     private let geoNicknameCapacity: Int
     private var geoNicknameOrder: [String] = []
+    private var geoNicknameHead: Int = 0
 
     init(
         teleportedGeoCapacity: Int = TransportConfig.geoTeleportedParticipantsCap,
@@ -47,12 +49,14 @@ final class LocationPresenceStore: ObservableObject {
             return true
         }
 
-        if geoNicknameOrder.count >= geoNicknameCapacity {
+        if geoNicknames.count >= geoNicknameCapacity {
             var updated = geoNicknames
-            while geoNicknameOrder.count >= geoNicknameCapacity, let oldest = geoNicknameOrder.first {
-                geoNicknameOrder.removeFirst()
+            while updated.count >= geoNicknameCapacity, geoNicknameHead < geoNicknameOrder.count {
+                let oldest = geoNicknameOrder[geoNicknameHead]
+                geoNicknameHead += 1
                 updated.removeValue(forKey: oldest)
             }
+            compactGeoNicknames()
             updated[key] = nickname
             geoNicknameOrder.append(key)
             geoNicknames = updated
@@ -86,6 +90,7 @@ final class LocationPresenceStore: ObservableObject {
             })
         }
         geoNicknameOrder = ordered
+        geoNicknameHead = 0
         geoNicknames = normalized
     }
 
@@ -94,6 +99,7 @@ final class LocationPresenceStore: ObservableObject {
             geoNicknames.removeAll()
         }
         geoNicknameOrder.removeAll()
+        geoNicknameHead = 0
     }
 
     func markTeleported(_ pubkeyHex: String) {
@@ -105,12 +111,14 @@ final class LocationPresenceStore: ObservableObject {
         let key = pubkeyHex.lowercased()
         guard !teleportedGeo.contains(key) else { return }
 
-        if teleportedGeoOrder.count >= teleportedGeoCapacity {
+        if teleportedGeo.count >= teleportedGeoCapacity {
             var updated = teleportedGeo
-            while teleportedGeoOrder.count >= teleportedGeoCapacity, let oldest = teleportedGeoOrder.first {
-                teleportedGeoOrder.removeFirst()
+            while updated.count >= teleportedGeoCapacity, teleportedGeoHead < teleportedGeoOrder.count {
+                let oldest = teleportedGeoOrder[teleportedGeoHead]
+                teleportedGeoHead += 1
                 updated.remove(oldest)
             }
+            compactTeleportedGeo()
             updated.insert(key)
             teleportedGeoOrder.append(key)
             teleportedGeo = updated
@@ -124,7 +132,8 @@ final class LocationPresenceStore: ObservableObject {
         let key = pubkeyHex.lowercased()
         guard teleportedGeo.contains(key) else { return }
         teleportedGeo.remove(key)
-        teleportedGeoOrder.removeAll { $0 == key }
+        teleportedGeoOrder = Array(teleportedGeoOrder.dropFirst(teleportedGeoHead)).filter { $0 != key }
+        teleportedGeoHead = 0
     }
 
     func replaceTeleportedGeo(_ pubkeys: Set<String>) {
@@ -143,6 +152,7 @@ final class LocationPresenceStore: ObservableObject {
             ordered = Array(ordered.suffix(teleportedGeoCapacity))
         }
         teleportedGeoOrder = ordered
+        teleportedGeoHead = 0
         teleportedGeo = Set(ordered)
     }
 
@@ -151,7 +161,8 @@ final class LocationPresenceStore: ObservableObject {
     func retainTeleportedGeo(keeping pubkeys: Set<String>) {
         let allowed = Set(pubkeys.map { $0.lowercased() })
         guard !teleportedGeo.isSubset(of: allowed) else { return }
-        teleportedGeoOrder = teleportedGeoOrder.filter { allowed.contains($0) }
+        teleportedGeoOrder = Array(teleportedGeoOrder.dropFirst(teleportedGeoHead)).filter { allowed.contains($0) }
+        teleportedGeoHead = 0
         teleportedGeo = teleportedGeo.intersection(allowed)
     }
 
@@ -160,6 +171,23 @@ final class LocationPresenceStore: ObservableObject {
             teleportedGeo.removeAll()
         }
         teleportedGeoOrder.removeAll()
+        teleportedGeoHead = 0
+    }
+
+    private func compactGeoNicknames() {
+        guard geoNicknameHead >= 32, geoNicknameHead &* 2 >= geoNicknameOrder.count else { return }
+        geoNicknameOrder.removeFirst(geoNicknameHead)
+        geoNicknameHead = 0
+    }
+
+    private func compactTeleportedGeo() {
+        guard teleportedHeadReady else { return }
+        teleportedGeoOrder.removeFirst(teleportedGeoHead)
+        teleportedGeoHead = 0
+    }
+
+    private var teleportedHeadReady: Bool {
+        teleportedGeoHead >= 32 && teleportedGeoHead &* 2 >= teleportedGeoOrder.count
     }
 
     func reset() {
