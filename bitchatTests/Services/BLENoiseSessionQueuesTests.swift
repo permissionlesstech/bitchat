@@ -118,4 +118,19 @@ struct BLENoiseSessionQueuesTests {
             BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-\($0)")
         })
     }
+
+    @Test func aFullMediaQueueDropsTheOldestTransfer() {
+        let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        var queues = BLENoiseSessionQueues()
+        let cap = BLENoiseSessionQueues.maxTypedPayloadsPerPeer
+        for index in 0..<cap {
+            #expect(queues.appendTypedPayload(Data([UInt8(index & 0xFF)]), transferId: "m-\(index)", for: peerID) == nil)
+        }
+        let evicted = queues.appendTypedPayload(Data([0xFF]), transferId: "m-new", for: peerID)
+        #expect(evicted?.transferId == "m-0")
+        let drained = queues.takeTypedPayloads(for: peerID)
+        #expect(drained.count == cap)
+        #expect(drained.contains(where: { $0.transferId == "m-0" }) == false)
+        #expect(drained.last?.transferId == "m-new")
+    }
 }
