@@ -133,4 +133,16 @@ struct BLENoiseSessionQueuesTests {
         #expect(drained.contains(where: { $0.transferId == "m-0" }) == false)
         #expect(drained.last?.transferId == "m-new")
     }
+
+    @Test func aRepeatedControlPayloadDoesNotEvictMedia() {
+        let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        var queues = BLENoiseSessionQueues()
+        let receipt = BLENoisePayloadFactory.readReceipt(originalMessageID: "same")
+        #expect(queues.appendTypedPayload(Data([0x01]), transferId: "media", for: peerID) == nil)
+        #expect(queues.appendTypedPayload(receipt, for: peerID) == nil)
+        #expect(queues.appendTypedPayload(receipt, for: peerID) == nil)
+        let drained = queues.takeTypedPayloads(for: peerID)
+        #expect(drained.count == 2)
+        #expect(drained.contains(where: { $0.transferId == "media" }))
+    }
 }
