@@ -232,4 +232,38 @@ struct NostrProfileStoreTests {
         #expect(store.displayName(for: String(format: "%064x", 500), fallbackNickname: nil) == "n500")
         #expect(store.profiles.count == 500)
     }
+
+    @Test func ingestOfTheSamePubkeyDoesNotEvictAnotherProfile() throws {
+        let store = NostrProfileStore(
+            keychain: MockKeychain(),
+            dependencies: NostrProfileStoreDependencies(
+                subscribe: { _, _, _, _ in },
+                unsubscribe: { _ in },
+                sendEvent: { _ in },
+                currentIdentity: { nil },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+        func event(pubkey: String, name: String, createdAt: Int) throws -> NostrEvent {
+            let body = try JSONSerialization.data(withJSONObject: ["name": name])
+            let content = String(data: body, encoding: .utf8)!
+            let eventJSON = try JSONSerialization.data(withJSONObject: [
+                "id": String(repeating: "a", count: 64),
+                "pubkey": pubkey,
+                "created_at": createdAt,
+                "kind": 0,
+                "tags": [] as [[String]],
+                "content": content,
+                "sig": String(repeating: "b", count: 128)
+            ])
+            return try JSONDecoder().decode(NostrEvent.self, from: eventJSON)
+        }
+        let first = String(repeating: "1", count: 64)
+        let second = String(repeating: "2", count: 64)
+        store.ingestMetadataEvent(try event(pubkey: first, name: "one", createdAt: 10))
+        store.ingestMetadataEvent(try event(pubkey: second, name: "two", createdAt: 11))
+        store.ingestMetadataEvent(try event(pubkey: first, name: "one-b", createdAt: 12))
+        #expect(store.profiles[second] != nil)
+        #expect(store.displayName(for: first, fallbackNickname: nil) == "one-b")
+    }
 }
