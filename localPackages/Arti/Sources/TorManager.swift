@@ -39,6 +39,7 @@ struct ArtiRuntime: Sendable {
     var pollIntervalNanoseconds: UInt64
     var stopPollIntervalNanoseconds: UInt64
     var rebuildURLSession: @Sendable () -> Void = {}
+    var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
 
     static let live = ArtiRuntime(
         start: { path, port in
@@ -142,6 +143,10 @@ public final class TorManager: ObservableObject {
     }
 
     private var didStart = false
+    /// Tracks whether this manager has ever attempted to start Arti so cold
+    /// foreground shortcuts do not bypass `restartArti()` after a failed start,
+    /// early exit, or timed-out runtime reap.
+    private var hasAttemptedStart = false
     /// Set by `goDormantOnBackground()` because Arti has no real dormant/wake
     /// path and must be restarted once the app returns to foreground.
     private var isDormant = false
@@ -179,6 +184,8 @@ public final class TorManager: ObservableObject {
         let timeoutTask: Task<Void, Never>
     }
     private var readyWaiters: [UUID: ReadyWaiter] = [:]
+    private var readyWaiterEpoch: Int = 0
+    var readyWaiterCount: Int { readyWaiters.count }
 
     private convenience init() {
         self.init(runtime: .live, notificationCenter: .default)
@@ -226,6 +233,7 @@ public final class TorManager: ObservableObject {
         }
         guard !isStarting else { return }
         didStart = true
+        hasAttemptedStart = true
         isDormant = false
         wipeDataDirectoryOnShutdown = false
         isStarting = true
@@ -274,12 +282,15 @@ public final class TorManager: ObservableObject {
     // Default matches the bootstrap monitor deadline (75s); a shorter wait here
     // reports "not ready" while Arti is still legitimately bootstrapping.
     public func awaitReady(timeout: TimeInterval = TorManager.defaultBootstrapTimeout) async -> Bool {
-        let alreadyPermitted: Bool = await MainActor.run {
+        let (alreadyPermitted, startEpoch): (Bool, Int) = await MainActor.run {
             if self.isAppForeground { self.startIfNeeded() }
-            return self.networkPermitted
+            return (self.networkPermitted, self.readyWaiterEpoch)
         }
         if alreadyPermitted { return true }
         guard timeout > 0 else { return false }
+        if let hook = runtime.beforeRegisterReadyWaiter {
+            await hook()
+        }
 
         let waiterID = UUID()
         let cancellationFlag = AtomicOnceFlag()
@@ -298,6 +309,10 @@ public final class TorManager: ObservableObject {
                     }
                     if self.networkPermitted {
                         continuation.resume(returning: true)
+                        return
+                    }
+                    if self.readyWaiterEpoch != startEpoch {
+                        continuation.resume(returning: false)
                         return
                     }
                     let timeoutTask = Task { @MainActor [weak self] in
@@ -327,13 +342,16 @@ public final class TorManager: ObservableObject {
         pending.continuation.resume(returning: false)
     }
 
-    private func resumeAllReadyWaiters() {
+    private func drainReadyWaiters(returning ready: Bool) {
+        if !ready {
+            readyWaiterEpoch &+= 1
+        }
         guard !readyWaiters.isEmpty else { return }
         let waiters = readyWaiters
         readyWaiters.removeAll()
         for waiter in waiters.values {
             waiter.timeoutTask.cancel()
-            waiter.continuation.resume(returning: true)
+            waiter.continuation.resume(returning: ready)
         }
     }
 
@@ -702,6 +720,10 @@ public final class TorManager: ObservableObject {
             startPendingAfterShutdown = true
             return
         }
+        if !forceRestart && !hasAttemptedStart && !didStart && !isDormant {
+            startIfNeeded()
+            return
+        }
         restarting = true
         let expectedGeneration = bootstrapGeneration
         SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
@@ -727,6 +749,7 @@ public final class TorManager: ObservableObject {
         socksReady = false
         isStarting = false
         restarting = false
+        drainReadyWaiters(returning: false)
     }
 
     public func shutdownCompletely() {
@@ -743,6 +766,7 @@ public final class TorManager: ObservableObject {
         let wasActive = didStart || isStarting || restarting || bootstrapMonitorStarted || shutdownsInFlight > 0
         isStarting = false
         restarting = false
+        drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
         guard wasActive else {
             if wipeDataDirectoryOnShutdown {
@@ -801,11 +825,6 @@ public final class TorManager: ObservableObject {
     public func wipeStateDirectoryForPanic() -> Bool {
         startPendingAfterShutdown = false
         isDormant = false
-        for (_, waiter) in readyWaiters {
-            waiter.timeoutTask.cancel()
-            waiter.continuation.resume(returning: false)
-        }
-        readyWaiters.removeAll()
         isReady = false
         socksReady = false
         bootstrapProgress = 0
@@ -815,6 +834,7 @@ public final class TorManager: ObservableObject {
         restarting = false
         bootstrapMonitorStarted = false
         didAttemptCorruptStateRecovery = false
+        drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
 
         // Always invoke `runtime.stop()` before unlinking on-disk state so any
@@ -929,7 +949,7 @@ public final class TorManager: ObservableObject {
                     bootstrapDidStall = false
                 }
                 didAttemptCorruptStateRecovery = false
-                resumeAllReadyWaiters()
+                drainReadyWaiters(returning: true)
                 notificationCenter.post(name: .TorDidBecomeReady, object: nil)
             }
         }
