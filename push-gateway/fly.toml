@@ -29,7 +29,12 @@ primary_region = "sjc"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
   CLUSTER_SYNC_INTERVAL_SECONDS = "15"
   # Two-step secret hardening (do not enable before setting CLUSTER_SECRET in Fly secrets):
-  #   1. fly secrets set --app bitchat-push CLUSTER_SECRET="$(openssl rand -hex 32)"
+  #   1. fly secrets set --app bitchat-push \
+  #        CLUSTER_SECRET="$(openssl rand -hex 32)" \
+  #        STORE_DIGEST_KEY="$(openssl rand -hex 32)"
+  #      (Existing .p8-derived digests stay verifiable automatically via fallback keys;
+  #       for future STORE_DIGEST_KEY rotations, set STORE_DIGEST_KEY_PREVIOUS to the old key
+  #       for PUSH_TTL_DAYS before removing it.)
   #   2. Uncomment REQUIRE_EXPLICIT_CLUSTER_SECRET = "1" below and redeploy.
   # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 

@@ -3168,7 +3168,7 @@ struct PushGatewayTests {
 
     @Test func legacyPlaintextTombstonesAndDeliveryKeysAreScrubbedOnStartupAndRollingSync() throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
-        let now = baseDate.addingTimeInterval(2 * 60 * 60) // +2h
+        let now = baseDate.addingTimeInterval(31 * 24 * 60 * 60) // +31d
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("push-gateway-legacy-scrub-\(UUID().uuidString)", isDirectory: true)
         let persistURL = tempDir.appendingPathComponent("registrations.json")
@@ -3185,8 +3185,8 @@ struct PushGatewayTests {
         let event1 = String(repeating: "e1", count: 32)
         let event2 = String(repeating: "e2", count: 32)
 
-        // Legacy on-disk volume containing plaintext `pubkey:token` tombstones (one <1h, one 2h old)
-        // and a legacy `<eventID>:<deviceToken>` entry in `seenEventIDs`.
+        // Legacy on-disk volume containing plaintext `pubkey:token` tombstones (one 10d old <30d,
+        // one 31d old >30d) and a legacy `<eventID>:<deviceToken>` entry in `seenEventIDs`.
         let legacyOnDisk = RegistrationSnapshot(
             devicesByPubkey: [
                 pubRolling: [
@@ -3196,13 +3196,13 @@ struct PushGatewayTests {
                         bundleID: "chat.bitchat",
                         sandbox: false,
                         silentOnly: false,
-                        updatedAt: baseDate
+                        updatedAt: now.addingTimeInterval(-600)
                     )
                 ]
             ],
             tombstones: [
-                "\(pubFresh):\(tokFresh)": now.addingTimeInterval(-600), // 10m old (<1h -> hash & keep)
-                "\(pubExpired):\(tokExpired)": baseDate                  // 2h old (>1h -> drop)
+                "\(pubFresh):\(tokFresh)": now.addingTimeInterval(-10 * 24 * 60 * 60), // 10d old (<30d -> hash & keep)
+                "\(pubExpired):\(tokExpired)": baseDate                                // 31d old (>30d -> drop)
             ],
             seenEventIDs: [
                 "\(event1):\(tokFresh)": now.addingTimeInterval(-300)
@@ -3247,15 +3247,23 @@ struct PushGatewayTests {
         #expect(!diskAfterMerge.localizedCaseInsensitiveContains(tokRolling))
     }
 
-    @Test func hashedTombstonesExpireAfterOneHourAndConvergeAcrossClusterSync() async throws {
+    @Test func hashedTombstonesPreventOfflinePeerResurrectionUntilRegistrationTTLAndPruneAfter() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
         let secret = "cluster-convergence-secret-key"
         let keyMaterial = Data(secret.utf8)
 
-        let storeA = RegistrationStore(recordTombstones: true, digestKeyMaterial: keyMaterial, now: { clock.value })
+        // Passing a tombstoneTTL shorter than registrationTTL must clamp up to registrationTTL.
+        let storeA = RegistrationStore(
+            registrationTTL: RegistrationStore.defaultRegistrationTTL,
+            tombstoneTTL: 3600,
+            recordTombstones: true,
+            digestKeyMaterial: keyMaterial,
+            now: { clock.value }
+        )
         let storeB = RegistrationStore(recordTombstones: true, digestKeyMaterial: keyMaterial, now: { clock.value })
-        #expect(storeA.tombstoneTTL == 3600)
+        #expect(storeA.tombstoneTTL == RegistrationStore.defaultRegistrationTTL)
+        #expect(storeB.tombstoneTTL == RegistrationStore.defaultRegistrationTTL)
 
         let pubkey = String(repeating: "4d", count: 32)
         let token = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
@@ -3271,8 +3279,8 @@ struct PushGatewayTests {
         #expect(storeB.merge(snapshot: storeA.snapshot(now: baseDate), now: baseDate))
         #expect(storeB.pubkeyCount == 1)
 
-        // Capture a stale snapshot from Node A before unregistration on Node B.
-        let staleSnapshotA = storeA.snapshot(now: baseDate)
+        // Capture a stale snapshot from an offline peer before unregistration on Node B.
+        let offlinePeerSnapshot = storeA.snapshot(now: baseDate)
 
         // Unregister on Node B at t+60s and converge into Node A via snapshot merge.
         let tUnreg = baseDate.addingTimeInterval(60)
@@ -3285,19 +3293,236 @@ struct PushGatewayTests {
         #expect(storeA.pubkeyCount == 0)
         #expect(storeA.snapshot(now: tUnreg).tombstones[hashedKey] == tUnreg)
 
-        // Within the 1-hour convergence window (+59m), stale pre-unregister snapshot cannot resurrect.
-        let beforeExpiry = tUnreg.addingTimeInterval(59 * 60)
-        clock.value = beforeExpiry
-        #expect(!storeA.merge(snapshot: staleSnapshotA, now: beforeExpiry))
+        // Peer offline for 10 days (>1h) rejoins with a still-unexpired registration:
+        // the 30-day hashed tombstone MUST prevent token resurrection.
+        let tenDaysLater = tUnreg.addingTimeInterval(10 * 24 * 60 * 60)
+        clock.value = tenDaysLater
+        #expect(!storeA.merge(snapshot: offlinePeerSnapshot, now: tenDaysLater))
         #expect(storeA.pubkeyCount == 0)
+        #expect(storeA.snapshot(now: tenDaysLater).tombstones[hashedKey] == tUnreg)
 
-        // After 1 hour (+61m), the hashed tombstone expires cleanly.
-        let afterExpiry = tUnreg.addingTimeInterval(61 * 60)
-        clock.value = afterExpiry
-        _ = storeA.pruneExpired(now: afterExpiry)
-        _ = storeB.pruneExpired(now: afterExpiry)
-        #expect(storeA.snapshot(now: afterExpiry).tombstones.isEmpty)
-        #expect(storeB.snapshot(now: afterExpiry).tombstones.isEmpty)
+        // Once registrationTTL (30 days) elapses past tUnreg, both the stale registration and
+        // the hashed tombstone expire and prune cleanly.
+        let afterTTL = tUnreg.addingTimeInterval(RegistrationStore.defaultRegistrationTTL + 1)
+        clock.value = afterTTL
+        _ = storeA.pruneExpired(now: afterTTL)
+        _ = storeB.pruneExpired(now: afterTTL)
+        #expect(storeA.snapshot(now: afterTTL).tombstones.isEmpty)
+        #expect(storeB.snapshot(now: afterTTL).tombstones.isEmpty)
+        #expect(!storeA.merge(snapshot: offlinePeerSnapshot, now: afterTTL))
+        #expect(storeA.pubkeyCount == 0)
+    }
+
+    @Test func digestKeyRotationAndClusterSecretRolloutPreserveTombstonesAndDeliveryDedup() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-key-rotation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let p256Old = P256.Signing.PrivateKey()
+        let p256New = P256.Signing.PrivateKey()
+        let pemOld = p256Old.pemRepresentation
+        let pemNew = p256New.pemRepresentation
+        let pub1 = String(repeating: "7a", count: 32)
+        let tok1 = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+        let ev1 = String(repeating: "8b", count: 32)
+
+        // --- A. Fly cluster migrates from APNs .p8 fallback -> explicit CLUSTER_SECRET ---
+        let clusterPersistURL = tempDir.appendingPathComponent("cluster-registrations.json")
+        let fallbackToken = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemOld)
+        let initialClusterKeys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: nil,
+            previousDigestKey: nil,
+            clusterAuthToken: fallbackToken,
+            privateKeyPEM: pemOld,
+            clusterEnabled: true,
+            stateDirectoryURL: tempDir
+        )
+        let beforeRollout = RegistrationStore(
+            persistenceURL: clusterPersistURL,
+            recordTombstones: true,
+            digestKey: initialClusterKeys.primary,
+            fallbackDigestKeys: initialClusterKeys.fallbacks,
+            now: { baseDate }
+        )
+        let initialDevice = DeviceRegistration(
+            token: tok1,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: baseDate
+        )
+        beforeRollout.register(pubkeyHex: pub1, device: initialDevice, now: baseDate)
+        beforeRollout.markDelivered(eventID: ev1, deviceToken: tok1, now: baseDate)
+        #expect(beforeRollout.unregister(pubkeyHex: pub1, token: tok1, now: baseDate.addingTimeInterval(30)))
+        beforeRollout.flush()
+
+        // Operator sets explicit CLUSTER_SECRET (step 1 of Fly rollout) and restarts.
+        let explicitClusterSecret = "newly-provisioned-fly-cluster-secret-v1"
+        let afterRolloutKeys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: nil,
+            previousDigestKey: nil,
+            clusterAuthToken: explicitClusterSecret,
+            privateKeyPEM: pemOld,
+            clusterEnabled: true,
+            stateDirectoryURL: tempDir
+        )
+        let afterRollout = RegistrationStore(
+            persistenceURL: clusterPersistURL,
+            recordTombstones: true,
+            digestKey: afterRolloutKeys.primary,
+            fallbackDigestKeys: afterRolloutKeys.fallbacks,
+            now: { baseDate.addingTimeInterval(60) }
+        )
+        // 1. Previously delivered event still matches via fallback key (no duplicate push).
+        #expect(afterRollout.hasDelivered(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
+        #expect(!afterRollout.tryBeginDelivery(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
+
+        // 2. Stale pre-unregister registration cannot resurrect deleted token.
+        #expect(!afterRollout.applyRemoteRegister(pubkeyHex: pub1, device: initialDevice, now: baseDate.addingTimeInterval(60)))
+        #expect(afterRollout.pubkeyCount == 0)
+
+        // 3. Peer holding the stale registration deletes it when merging the rotated store's snapshot.
+        let peerHoldingStale = RegistrationStore(
+            recordTombstones: true,
+            digestKey: afterRolloutKeys.primary,
+            fallbackDigestKeys: afterRolloutKeys.fallbacks,
+            now: { baseDate.addingTimeInterval(60) }
+        )
+        peerHoldingStale.register(pubkeyHex: pub1, device: initialDevice, now: baseDate)
+        #expect(peerHoldingStale.merge(snapshot: afterRollout.snapshot(now: baseDate.addingTimeInterval(60)), now: baseDate.addingTimeInterval(60)))
+        #expect(peerHoldingStale.pubkeyCount == 0)
+
+        // 4. Local re-registration beats and clears the prior fallback-keyed tombstone cleanly.
+        let reRegResult = afterRollout.registerChecked(
+            pubkeyHex: pub1,
+            device: DeviceRegistration(
+                token: tok1,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate.addingTimeInterval(30) // equal to old tombstone -> must bump > deletedAt
+            ),
+            now: baseDate.addingTimeInterval(60)
+        )
+        if case .registered(_, let effectiveDevice) = reRegResult {
+            #expect(effectiveDevice.updatedAt > baseDate.addingTimeInterval(30))
+        } else {
+            Issue.record("Expected local re-registration to succeed over fallback tombstone")
+        }
+        #expect(afterRollout.snapshot(now: baseDate.addingTimeInterval(60)).tombstones.isEmpty)
+
+        // --- B. Dedicated STORE_DIGEST_KEY rotation via STORE_DIGEST_KEY_PREVIOUS ---
+        let rotatedPersistURL = tempDir.appendingPathComponent("rotated-registrations.json")
+        let pub2 = String(repeating: "9c", count: 32)
+        let tok2 = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321"
+        let ev2 = String(repeating: "ad", count: 32)
+        let ev3 = String(repeating: "be", count: 32)
+
+        let v1Keys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: "dedicated-store-digest-key-v1",
+            previousDigestKey: nil,
+            clusterAuthToken: explicitClusterSecret,
+            privateKeyPEM: pemOld,
+            clusterEnabled: true,
+            stateDirectoryURL: tempDir
+        )
+        let storeV1 = RegistrationStore(
+            persistenceURL: rotatedPersistURL,
+            recordTombstones: true,
+            digestKey: v1Keys.primary,
+            fallbackDigestKeys: v1Keys.fallbacks,
+            now: { baseDate }
+        )
+        let dev2 = DeviceRegistration(
+            token: tok2,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: baseDate
+        )
+        storeV1.register(pubkeyHex: pub2, device: dev2, now: baseDate)
+        storeV1.markDelivered(eventID: ev2, deviceToken: tok2, now: baseDate)
+        #expect(storeV1.unregister(pubkeyHex: pub2, token: tok2, now: baseDate.addingTimeInterval(15)))
+        storeV1.flush()
+
+        let v2Keys = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: "dedicated-store-digest-key-v2",
+            previousDigestKey: "dedicated-store-digest-key-v1",
+            clusterAuthToken: "rotated-cluster-secret-v2",
+            privateKeyPEM: pemNew,
+            clusterEnabled: true,
+            stateDirectoryURL: tempDir
+        )
+        let storeV2 = RegistrationStore(
+            persistenceURL: rotatedPersistURL,
+            recordTombstones: true,
+            digestKey: v2Keys.primary,
+            fallbackDigestKeys: v2Keys.fallbacks,
+            now: { baseDate.addingTimeInterval(60) }
+        )
+        #expect(storeV2.hasDelivered(eventID: ev2, deviceToken: tok2, now: baseDate.addingTimeInterval(60)))
+        #expect(!storeV2.tryBeginDelivery(eventID: ev2, deviceToken: tok2, now: baseDate.addingTimeInterval(60)))
+        #expect(!storeV2.applyRemoteRegister(pubkeyHex: pub2, device: dev2, now: baseDate.addingTimeInterval(60)))
+        #expect(storeV2.pubkeyCount == 0)
+
+        // New deliveries are written using the primary v2 key, distinct from v1.
+        storeV2.markDelivered(eventID: ev3, deviceToken: tok2, now: baseDate.addingTimeInterval(60))
+        let v2Digest = storeV2.deliveryKey(eventID: ev3, deviceToken: tok2)
+        let v1Digest = storeV1.deliveryKey(eventID: ev3, deviceToken: tok2)
+        #expect(v2Digest != v1Digest)
+        #expect(storeV2.snapshot(now: baseDate.addingTimeInterval(60)).seenEventIDs[v2Digest] != nil)
+
+        // --- C. Standalone persisted `.digest-key` survives APNs `.p8` rotation with 0600 perms ---
+        let standaloneDir = tempDir.appendingPathComponent("standalone-state", isDirectory: true)
+        let standalonePersistURL = standaloneDir.appendingPathComponent("registrations.json")
+        let standaloneKeysBefore = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: nil,
+            previousDigestKey: nil,
+            clusterAuthToken: nil,
+            privateKeyPEM: pemOld,
+            clusterEnabled: false,
+            stateDirectoryURL: standaloneDir
+        )
+        let keyFileURL = standaloneDir.appendingPathComponent(RegistrationStore.standaloneDigestKeyFilename)
+        #expect(FileManager.default.fileExists(atPath: keyFileURL.path))
+        let keyAttrs = try FileManager.default.attributesOfItem(atPath: keyFileURL.path)
+        let keyPerms = (keyAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(keyPerms == 0o600)
+
+        let standaloneBefore = RegistrationStore(
+            persistenceURL: standalonePersistURL,
+            recordTombstones: false,
+            digestKey: standaloneKeysBefore.primary,
+            fallbackDigestKeys: standaloneKeysBefore.fallbacks,
+            now: { baseDate }
+        )
+        standaloneBefore.markDelivered(eventID: ev1, deviceToken: tok1, now: baseDate)
+        standaloneBefore.flush()
+
+        // Rotate APNs .p8 completely -> standalone still resolves the exact same `.digest-key`.
+        let standaloneKeysAfter = RegistrationStore.resolveDigestKeys(
+            explicitDigestKey: nil,
+            previousDigestKey: nil,
+            clusterAuthToken: nil,
+            privateKeyPEM: pemNew,
+            clusterEnabled: false,
+            stateDirectoryURL: standaloneDir
+        )
+        #expect(standaloneKeysAfter.primary == standaloneKeysBefore.primary)
+        let standaloneAfter = RegistrationStore(
+            persistenceURL: standalonePersistURL,
+            recordTombstones: false,
+            digestKey: standaloneKeysAfter.primary,
+            fallbackDigestKeys: standaloneKeysAfter.fallbacks,
+            now: { baseDate.addingTimeInterval(60) }
+        )
+        #expect(standaloneAfter.hasDelivered(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
+        #expect(!standaloneAfter.tryBeginDelivery(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(60)))
     }
 
     @Test func internalPortIsolationRoutesClusterSyncOffPublicPortAndFly6PNDialsInternalPort() async throws {

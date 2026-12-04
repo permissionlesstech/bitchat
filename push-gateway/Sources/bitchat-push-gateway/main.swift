@@ -186,15 +186,25 @@ let clusterConfig: ClusterConfiguration? = {
     return nil
 }()
 
-// Derive keyed HMAC secrets for opaque tombstones and per-device delivery dedup keys from
-// the shared cluster secret (or local .p8 PEM when standalone), and skip tombstones entirely
-// when clustering is disabled so /v1/unregister leaves zero deletion record on disk.
-let storeDigestKeyMaterial = Data((clusterAuthToken ?? pem).utf8)
+// Derive keyed HMAC secrets for opaque tombstones and per-device delivery dedup keys.
+// Prefer dedicated STORE_DIGEST_KEY (with optional STORE_DIGEST_KEY_PREVIOUS for zero-downtime
+// rotation), persist a local 0600 `.digest-key` in standalone mode, and retain multi-key
+// fallbacks so adding CLUSTER_SECRET or rotating keys preserves existing digests.
+let dataURL = URL(fileURLWithPath: dataPath)
+let storeDigestKeys = RegistrationStore.resolveDigestKeys(
+    explicitDigestKey: env["STORE_DIGEST_KEY"],
+    previousDigestKey: env["STORE_DIGEST_KEY_PREVIOUS"],
+    clusterAuthToken: clusterAuthToken,
+    privateKeyPEM: pem,
+    clusterEnabled: clusterConfig != nil,
+    stateDirectoryURL: dataURL.deletingLastPathComponent()
+)
 let store = RegistrationStore(
-    persistenceURL: URL(fileURLWithPath: dataPath),
+    persistenceURL: dataURL,
     registrationTTL: registrationTTL,
     recordTombstones: clusterConfig != nil,
-    digestKeyMaterial: storeDigestKeyMaterial
+    digestKey: storeDigestKeys.primary,
+    fallbackDigestKeys: storeDigestKeys.fallbacks
 )
 
 final class WatcherBox: @unchecked Sendable {
@@ -327,6 +337,7 @@ print("  Team ID     : \(teamID)")
 print("  Bundle ID   : \(bundleID)")
 print("  Relays      : \(relays.joined(separator: ", "))")
 print("  TTL         : \(ttlDays) day(s)")
+print("  Digest key  : \(storeDigestKeys.sourceDescription) (\(storeDigestKeys.fallbacks.count) fallback(s))")
 print("  Registered  : \(store.pubkeyCount) pubkey(s)")
 if let region, !region.isEmpty {
     print("  Region      : \(region)")
