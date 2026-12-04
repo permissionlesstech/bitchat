@@ -553,6 +553,82 @@ final class PrivacyScreenTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: modernSnapshot.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
     }
+
+    func test_privacyScreen_coversInEverydayModeWhenSensitiveSurfaceProviderIsActive() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var hasEphemeralSurface = true
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            hasSensitiveSurface: { hasEphemeralSurface },
+            windowsProvider: { [window] },
+            onClearSnapshots: { true }
+        )
+        screen.install()
+
+        // Opted-out Everyday Mode still covers while an ephemeral conversation is active.
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Switching to Everyday Mode while an ephemeral surface is active must not strip the cover.
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Uncovering on foreground and leaving the ephemeral surface restores opted-out Everyday behavior.
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        hasEphemeralSurface = false
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_privacyScreen_coversInEverydayModeWhileSensitiveSurfaceTokenIsActive() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: { true }
+        )
+        screen.install()
+
+        let tokenA = screen.beginSensitiveSurface()
+        let tokenB = screen.beginSensitiveSurface()
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        // Ending one overlapping surface keeps the cover active for the other.
+        screen.endSensitiveSurface(tokenA)
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+
+        // Ending the last surface restores opted-out Everyday behavior.
+        screen.endSensitiveSurface(tokenB)
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
 }
 #endif
 
@@ -763,6 +839,199 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         store.migrateTimer(from: aliasA, to: aliasB)
         XCTAssertEqual(store.timer(for: aliasA), .off)
         XCTAssertEqual(store.timer(for: aliasB), .hours24)
+    }
+
+    func test_ramOnlyTimerTransitionNotifiesForDirectAndAliasUpdates() {
+        var transitionCount = 0
+        let store = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            onTimerBecameEphemeral: { transitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let source = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let reconciled = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let migrated = PeerID(str: "cccccccccccccccc")
+        let alreadyEphemeral = PeerID(str: "dddddddddddddddd")
+
+        store.setTimer(.ephemeral, for: source)
+        XCTAssertEqual(transitionCount, 1)
+
+        // Repeating `.ephemeral` on the same peer does not trigger duplicate cleanup.
+        store.setTimer(.ephemeral, for: source)
+        XCTAssertEqual(transitionCount, 1)
+
+        // Reconciling into a non-ephemeral alias notifies once.
+        store.setTimer(.hours24, for: reconciled)
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(store.timer(for: reconciled), .ephemeral)
+        XCTAssertEqual(transitionCount, 2)
+
+        // Reconciling again when destination is already ephemeral does not re-notify.
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(transitionCount, 2)
+
+        // Migrating into a non-ephemeral alias notifies once.
+        store.migrateTimer(from: source, to: migrated)
+        XCTAssertEqual(store.timer(for: migrated), .ephemeral)
+        XCTAssertEqual(transitionCount, 3)
+
+        // Migrating into an already-ephemeral destination does not re-notify.
+        store.setTimer(.ephemeral, for: alreadyEphemeral)
+        XCTAssertEqual(transitionCount, 4)
+        store.migrateTimer(from: migrated, to: alreadyEphemeral)
+        XCTAssertEqual(transitionCount, 4)
+    }
+
+    func test_restoringPersistedEphemeralTimersNotifiesOnAsyncLoadAndProtectedDataRecovery() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let alice = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bob = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let carol = PeerID(str: "cccccccccccccccc")
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: alice)
+        writer.setTimer(.ephemeral, for: bob)
+        writer.setTimer(.hours24, for: carol)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // 1. Cold-launch async load restoring multiple persisted `.ephemeral` timers notifies once.
+        var asyncTransitionCount = 0
+        let asyncReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            onTimerBecameEphemeral: { asyncTransitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let asyncLoaded = expectation(description: "loadAsync restores ephemeral timers")
+        asyncReader.loadAsync { _ in
+            asyncLoaded.fulfill()
+        }
+        await fulfillment(of: [asyncLoaded], timeout: 5.0)
+        XCTAssertEqual(asyncReader.timer(for: alice), .ephemeral)
+        XCTAssertEqual(asyncReader.timer(for: bob), .ephemeral)
+        XCTAssertEqual(asyncReader.timer(for: carol), .hours24)
+        XCTAssertEqual(asyncTransitionCount, 1)
+
+        // Re-loading when those peers are already `.ephemeral` in memory does not re-notify.
+        _ = asyncReader.load()
+        XCTAssertEqual(asyncTransitionCount, 1)
+
+        // 2. Protected-data recovery notifies once when unlocking restores persisted `.ephemeral` timers.
+        let center = NotificationCenter()
+        let fileLocked = OSAllocatedUnfairLock(initialState: true)
+        var recoveryTransitionCount = 0
+        let lockedReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            onTimerBecameEphemeral: { recoveryTransitionCount += 1 },
+            persistenceEnabledProvider: { true },
+            notificationCenter: center,
+            readData: { url in
+                if fileLocked.withLock({ $0 }) {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        let initialLockedLoad = expectation(description: "locked loadAsync marks store unavailable")
+        lockedReader.loadAsync { _ in
+            initialLockedLoad.fulfill()
+        }
+        await fulfillment(of: [initialLockedLoad], timeout: 5.0)
+        XCTAssertTrue(lockedReader.isLoadUnavailable)
+        XCTAssertEqual(recoveryTransitionCount, 0)
+
+        let recovered = expectation(description: "protected-data unlock restores ephemeral timers")
+        lockedReader.onProtectedDataRecovery = { _, _ in
+            recovered.fulfill()
+        }
+        fileLocked.withLock { $0 = false }
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await fulfillment(of: [recovered], timeout: 5.0)
+        XCTAssertEqual(lockedReader.timer(for: alice), .ephemeral)
+        XCTAssertEqual(lockedReader.timer(for: bob), .ephemeral)
+        XCTAssertEqual(recoveryTransitionCount, 1)
+
+        // 3. Restoring only non-ephemeral timers does not trigger snapshot cleanup.
+        let nonEphemeralURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: nonEphemeralURL.deletingLastPathComponent()) }
+        let nonEphemeralWriter = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: nonEphemeralURL,
+            persistenceEnabledProvider: { true }
+        )
+        nonEphemeralWriter.setTimer(.hours24, for: carol)
+        nonEphemeralWriter.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        var nonEphemeralTransitionCount = 0
+        let nonEphemeralReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: nonEphemeralURL,
+            onTimerBecameEphemeral: { nonEphemeralTransitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let nonEphemeralLoaded = expectation(description: "loadAsync restores non-ephemeral timers")
+        nonEphemeralReader.loadAsync { _ in
+            nonEphemeralLoaded.fulfill()
+        }
+        await fulfillment(of: [nonEphemeralLoaded], timeout: 5.0)
+        XCTAssertEqual(nonEphemeralReader.timer(for: carol), .hours24)
+        XCTAssertEqual(nonEphemeralTransitionCount, 0)
+    }
+
+    func test_hasActiveEphemeralChat_coversSelectedAndInMemoryEphemeralConversations() {
+        let store = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            persistenceEnabledProvider: { true }
+        )
+        let conversations = ConversationStore()
+        let dmPeer = PeerID(str: "1122334455667788")
+        let groupPeer = PeerID(groupID: Data(repeating: 0x33, count: 16))
+        let persistedPeer = PeerID(str: "8877665544332211")
+
+        store.setTimer(.hours24, for: persistedPeer)
+        conversations.setSelectedPrivatePeer(persistedPeer)
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+
+        // Open ephemeral DM covers even before any message is sent.
+        store.setTimer(.ephemeral, for: dmPeer)
+        conversations.setSelectedPrivatePeer(dmPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Open ephemeral group covers even before any message is sent.
+        store.setTimer(.ephemeral, for: groupPeer)
+        conversations.setSelectedPrivatePeer(groupPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Closing empty ephemeral chats turns the cover predicate back off.
+        conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+
+        // An ephemeral chat holding in-memory messages (shown in the Chats inbox)
+        // still keeps the cover active even after closing the chat sheet.
+        conversations.append(
+            BitchatMessage(id: "ephem-1", sender: "alice", content: "burn after reading", timestamp: Date(), isRelay: false, isPrivate: true),
+            to: .directPeer(dmPeer)
+        )
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Removing the ephemeral conversation clears the active-surface flag.
+        conversations.removeConversation(.directPeer(dmPeer))
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
     }
 }
 

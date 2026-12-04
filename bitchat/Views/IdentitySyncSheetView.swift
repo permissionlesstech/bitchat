@@ -110,6 +110,7 @@ struct IdentitySyncSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .privacySensitiveSurface()
         .onDisappear {
             cryptoTask?.cancel()
             cryptoTask = nil
