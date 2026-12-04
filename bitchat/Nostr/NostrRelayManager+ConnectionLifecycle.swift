@@ -284,7 +284,6 @@ extension NostrRelayManager {
                       self.connections[poolKey] === task else { return }
                 self.connectTimeoutTasks.removeValue(forKey: poolKey)
                 SecureLogger.warning("⏱️ Timed out connecting to Nostr relay \(poolKey.pipelineKey)", category: .nostr)
-                task.cancel(with: .goingAway, reason: nil)
                 let timeoutError = URLError(.timedOut)
                 self.updateRelayStatus(poolKey, isConnected: false, error: timeoutError)
                 self.handleDisconnection(
@@ -703,7 +702,8 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
-        connections.removeValue(forKey: poolKey)
+        let removedConnection = connections.removeValue(forKey: poolKey)
+        removedConnection?.cancel(with: .goingAway, reason: nil)
         syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
         cancelConnectTimeoutTask(for: poolKey)

@@ -161,7 +161,7 @@ struct AppFlowSmokeTests {
         #expect(PrivacyModeSettings.currentMode(in: defaults) == .everyday)
         #expect(PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) == true)
         #expect(PrivacyModeSettings.shouldSendReadReceipts(in: defaults) == true)
-        #expect(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) == false)
+        #expect(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) == true)
         #expect(PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) == false)
 
         // Switch to Stealth Mode: enforces ephemeral history, no read receipts, app-switcher cover, and triple-tap panic.

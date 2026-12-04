@@ -109,7 +109,7 @@ struct BLEFragmentAssemblyBuffer {
     enum AppendResult: Equatable {
         case stored(header: BLEFragmentHeader, started: Bool)
         case complete(header: BLEFragmentHeader, reassembledData: Data, started: Bool)
-        case oversized(header: BLEFragmentHeader, projectedSize: Int, limit: Int, started: Bool)
+        case oversized(header: BLEFragmentHeader, projectedSize: Int, limit: Int)
         case mismatched(header: BLEFragmentHeader, expectedTotal: Int, expectedOriginalType: UInt8)
     }
 
@@ -191,23 +191,6 @@ struct BLEFragmentAssemblyBuffer {
             }
             assembly = existing
         } else {
-            // Reject a first fragment that can never fit before evicting
-            // anyone else. Otherwise one oversized frame deletes the oldest
-            // honest assembly and then is discarded itself.
-            let limit = min(Self.assemblyLimit(for: header.originalType), maxTotalBufferedBytes)
-            if header.fragmentData.count > limit {
-                return .oversized(
-                    header: header,
-                    projectedSize: header.fragmentData.count,
-                    limit: limit,
-                    started: false
-                )
-            }
-            if assembliesByKey.count >= maxInFlightAssemblies,
-               let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
-               let evicted = assembliesByKey.removeValue(forKey: oldest) {
-                totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
-            }
             assembly = Assembly(
                 total: header.total,
                 originalType: header.originalType,
@@ -235,8 +218,7 @@ struct BLEFragmentAssemblyBuffer {
                 return .oversized(
                     header: header,
                     projectedSize: header.fragmentData.count,
-                    limit: limit,
-                    started: false
+                    limit: limit
                 )
             }
             let canUpgradeRSR = header.isRSR && (
@@ -261,7 +243,7 @@ struct BLEFragmentAssemblyBuffer {
                 assembliesByKey[header.key] = existing
                 totalBufferedBytes += existing.totalBytes
             }
-            return .oversized(header: header, projectedSize: projectedSize, limit: limit, started: started)
+            return .oversized(header: header, projectedSize: projectedSize, limit: limit)
         }
 
         assembly.receivedCount &+= 1
@@ -274,14 +256,13 @@ struct BLEFragmentAssemblyBuffer {
         assembly.totalBytes = projectedSize
 
         guard assembly.receivedCount == assembly.total else {
-            // Enforce global byte cap by evicting oldest assemblies before storing.
-            while totalBufferedBytes + assembly.totalBytes > maxTotalBufferedBytes,
-                  let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
-                  let evicted = assembliesByKey.removeValue(forKey: oldest) {
-                totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
-            }
-            assembliesByKey[header.key] = assembly
-            totalBufferedBytes += assembly.totalBytes
+            storeIncomplete(
+                assembly,
+                for: header.key,
+                started: started,
+                maxInFlightAssemblies: maxInFlightAssemblies,
+                maxTotalBufferedBytes: maxTotalBufferedBytes
+            )
             return .stored(header: header, started: started)
         }
 
@@ -299,8 +280,13 @@ struct BLEFragmentAssemblyBuffer {
         var seenBoundResponders: Set<PeerID> = []
         for index in 0..<assembly.total {
             guard let chunk = assembly.chunks[index] else {
-                assembliesByKey[header.key] = assembly
-                totalBufferedBytes += assembly.totalBytes
+                storeIncomplete(
+                    assembly,
+                    for: header.key,
+                    started: started,
+                    maxInFlightAssemblies: maxInFlightAssemblies,
+                    maxTotalBufferedBytes: maxTotalBufferedBytes
+                )
                 return .stored(header: header, started: started)
             }
             reassembled.append(chunk.data)
@@ -330,6 +316,31 @@ struct BLEFragmentAssemblyBuffer {
         )
 
         return .complete(header: completedHeader, reassembledData: reassembled, started: started)
+    }
+
+    private mutating func storeIncomplete(
+        _ assembly: Assembly,
+        for key: BLEFragmentKey,
+        started: Bool,
+        maxInFlightAssemblies: Int,
+        maxTotalBufferedBytes: Int
+    ) {
+        // Enforce assembly-count and global-byte caps only when storing an
+        // incomplete assembly, so rejected or single-fragment (`total == 1`)
+        // frames never evict an in-flight assembly.
+        if started,
+           assembliesByKey.count >= maxInFlightAssemblies,
+           let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
+           let evicted = assembliesByKey.removeValue(forKey: oldest) {
+            totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
+        }
+        while totalBufferedBytes + assembly.totalBytes > maxTotalBufferedBytes,
+              let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
+              let evicted = assembliesByKey.removeValue(forKey: oldest) {
+            totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
+        }
+        assembliesByKey[key] = assembly
+        totalBufferedBytes += assembly.totalBytes
     }
 
     /// Fragment stream IDs (8-byte, big-endian) of incomplete broadcast
