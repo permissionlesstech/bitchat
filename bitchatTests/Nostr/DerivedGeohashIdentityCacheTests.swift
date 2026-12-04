@@ -28,4 +28,14 @@ struct DerivedGeohashIdentityCacheTests {
         cache.record(pubkeyHex: "aa", geohash: " ")
         #expect(cache.count == 0)
     }
+
+    @Test func compactionKeepsTheLiveTail() {
+        var cache = DerivedGeohashIdentityCache(capacity: 2)
+        for index in 0..<40 {
+            cache.record(pubkeyHex: String(format: "%02x", index), geohash: "g\(index)")
+        }
+        #expect(cache.count == 2)
+        #expect(cache.geohash(forPubkeyHex: String(format: "%02x", 38)) == "g38")
+        #expect(cache.geohash(forPubkeyHex: String(format: "%02x", 39)) == "g39")
+    }
 }
