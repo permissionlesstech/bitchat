@@ -158,6 +158,163 @@ struct GroupStoreTests {
         #expect(store.group(withID: group.groupID)?.epoch == 2)
     }
 
+    // MARK: - Retired keys
+
+    /// A store that keeps history (Everyday Mode), independent of the test host's defaults.
+    private func persistingStore(keychain: MockKeychain) -> (GroupStore, cleanUp: () -> Void) {
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        let store = GroupStore(keychain: keychain, persistsToDisk: false, defaults: defaults, notificationCenter: notificationCenter)
+        return (store, { defaults.removePersistentDomain(forName: suiteName) })
+    }
+
+    @Test func newerEpochRetiresTheOldKeyForOneOutboxLifetime() throws {
+        let keychain = MockKeychain()
+        let (store, cleanUp) = persistingStore(keychain: keychain)
+        defer { cleanUp() }
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        let rotated = try #require(store.rotateKey(groupID: group.groupID, members: [creator]))
+        let now = Date()
+
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: rotated.group.epoch, at: now) == nil)
+        // Kept in the keychain like the current key, so it survives a restart.
+        let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
+        defer { cleanUpRestarted() }
+        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
+        let expired = now.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
+        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: expired) == nil)
+    }
+
+    @Test func sameEpochKeyReplacementRetiresNothing() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+
+        #expect(store.upsert(group, key: Data(repeating: 0x77, count: 32)))
+
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == nil)
+    }
+
+    @Test func retiredKeysAreCappedAtOnePerPossibleMember() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let rotations = BitchatGroup.maxMembers + 2
+        for _ in 0..<rotations {
+            #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        }
+        let now = Date()
+
+        // Epochs 1...(maxMembers + 2) were retired; the two oldest are dropped.
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: 2, at: now) == nil)
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: 3, at: now) != nil)
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: UInt32(rotations), at: now) != nil)
+    }
+
+    @Test func removalAndWipeDeleteRetiredKeys() throws {
+        let keychain = MockKeychain()
+        let (store, cleanUp) = persistingStore(keychain: keychain)
+        defer { cleanUp() }
+        let creator = makeMember(seed: 0xC1)
+        let left = try #require(store.createGroup(named: "left", creator: creator))
+        let wiped = try #require(store.createGroup(named: "wiped", creator: creator))
+        for group in [left, wiped] {
+            #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        }
+        let now = Date()
+        func storedRetiredKey(_ group: BitchatGroup) -> Data? {
+            let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
+            defer { cleanUpRestarted() }
+            return restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now)
+        }
+
+        store.removeGroup(withID: left.groupID)
+        #expect(storedRetiredKey(left) == nil)
+        #expect(storedRetiredKey(wiped) != nil)
+
+        store.wipe()
+        #expect(storedRetiredKey(wiped) == nil)
+    }
+
+    @Test func stealthDeletesStoredRetiredKeysAndEverydayStoresThemAgain() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        // A disk-backed store, so it follows privacy-mode changes.
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        let now = Date()
+        func storedRetiredKey() -> Data? {
+            let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
+            defer { cleanUpRestarted() }
+            return restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now)
+        }
+        #expect(storedRetiredKey() == firstKey)
+
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
+        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == nil }, timeout: TestConstants.longTimeout))
+        // The live session can still open copies sealed before the rotation.
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
+
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
+        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == firstKey }, timeout: TestConstants.longTimeout))
+    }
+
+    @Test func unreadableRetiredKeysAreNotOverwritten() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "crew", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        AppSupportFileStore.drainPendingWrites()
+
+        // After a relaunch the retired-key item cannot be read for a moment.
+        keychain.simulatedReadErrorKeys = ["groupRetiredKeys-\(group.groupID.hexEncodedString())"]
+        keychain.simulatedReadError = .deviceLocked
+        let relaunched = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(relaunched.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        keychain.simulatedReadError = nil
+
+        let (later, cleanUpLater) = persistingStore(keychain: keychain)
+        defer { cleanUpLater() }
+        #expect(later.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == firstKey)
+    }
+
+    @Test func retiredKeysStayInMemoryWhenHistoryIsNotPersisted() throws {
+        let keychain = MockKeychain()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
+        let store = GroupStore(keychain: keychain, persistsToDisk: false, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "stealth", creator: creator))
+        let firstKey = try #require(store.key(forGroupID: group.groupID))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        let now = Date()
+
+        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
+        // Nothing reached the keychain: a store that does keep history finds nothing.
+        let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
+        defer { cleanUpRestarted() }
+        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == nil)
+    }
+
     // MARK: - Persistence
 
     @Test func persistsAcrossInstances() throws {
@@ -686,162 +843,5 @@ struct GroupStoreTests {
         ))
         #expect(r2.group.adminFingerprints == [creator.fingerprint])
         #expect(!r2.group.crewModeEnabled)
-    }
-
-    // MARK: - Retired keys
-
-    /// A store that keeps history (Everyday Mode), independent of the test host's defaults.
-    private func persistingStore(keychain: MockKeychain) -> (GroupStore, cleanUp: () -> Void) {
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        let store = GroupStore(keychain: keychain, persistsToDisk: false, defaults: defaults, notificationCenter: notificationCenter)
-        return (store, { defaults.removePersistentDomain(forName: suiteName) })
-    }
-
-    @Test func newerEpochRetiresTheOldKeyForOneOutboxLifetime() throws {
-        let keychain = MockKeychain()
-        let (store, cleanUp) = persistingStore(keychain: keychain)
-        defer { cleanUp() }
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "crew", creator: creator))
-        let firstKey = try #require(store.key(forGroupID: group.groupID))
-        let rotated = try #require(store.rotateKey(groupID: group.groupID, members: [creator]))
-        let now = Date()
-
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: rotated.group.epoch, at: now) == nil)
-        // Kept in the keychain like the current key, so it survives a restart.
-        let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
-        defer { cleanUpRestarted() }
-        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
-        let expired = now.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
-        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: expired) == nil)
-    }
-
-    @Test func sameEpochKeyReplacementRetiresNothing() throws {
-        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "crew", creator: creator))
-
-        #expect(store.upsert(group, key: Data(repeating: 0x77, count: 32)))
-
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == nil)
-    }
-
-    @Test func retiredKeysAreCappedAtOnePerPossibleMember() throws {
-        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "crew", creator: creator))
-        let rotations = BitchatGroup.maxMembers + 2
-        for _ in 0..<rotations {
-            #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        }
-        let now = Date()
-
-        // Epochs 1...(maxMembers + 2) were retired; the two oldest are dropped.
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: 2, at: now) == nil)
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: 3, at: now) != nil)
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: UInt32(rotations), at: now) != nil)
-    }
-
-    @Test func removalAndWipeDeleteRetiredKeys() throws {
-        let keychain = MockKeychain()
-        let (store, cleanUp) = persistingStore(keychain: keychain)
-        defer { cleanUp() }
-        let creator = makeMember(seed: 0xC1)
-        let left = try #require(store.createGroup(named: "left", creator: creator))
-        let wiped = try #require(store.createGroup(named: "wiped", creator: creator))
-        for group in [left, wiped] {
-            #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        }
-        let now = Date()
-        func storedRetiredKey(_ group: BitchatGroup) -> Data? {
-            let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
-            defer { cleanUpRestarted() }
-            return restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now)
-        }
-
-        store.removeGroup(withID: left.groupID)
-        #expect(storedRetiredKey(left) == nil)
-        #expect(storedRetiredKey(wiped) != nil)
-
-        store.wipe()
-        #expect(storedRetiredKey(wiped) == nil)
-    }
-
-    @Test func stealthDeletesStoredRetiredKeysAndEverydayStoresThemAgain() async throws {
-        let keychain = MockKeychain()
-        let fileURL = tempFileURL()
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
-        }
-        // A disk-backed store, so it follows privacy-mode changes.
-        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "crew", creator: creator))
-        let firstKey = try #require(store.key(forGroupID: group.groupID))
-        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        let now = Date()
-        func storedRetiredKey() -> Data? {
-            let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
-            defer { cleanUpRestarted() }
-            return restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now)
-        }
-        #expect(storedRetiredKey() == firstKey)
-
-        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
-        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == nil }, timeout: TestConstants.longTimeout))
-        // The live session can still open copies sealed before the rotation.
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
-
-        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
-        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == firstKey }, timeout: TestConstants.longTimeout))
-    }
-
-    @Test func unreadableRetiredKeysAreNotOverwritten() throws {
-        let keychain = MockKeychain()
-        let fileURL = tempFileURL()
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
-        }
-        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "crew", creator: creator))
-        let firstKey = try #require(store.key(forGroupID: group.groupID))
-        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        AppSupportFileStore.drainPendingWrites()
-
-        // After a relaunch the retired-key item cannot be read for a moment.
-        keychain.simulatedReadErrorKeys = ["groupRetiredKeys-\(group.groupID.hexEncodedString())"]
-        keychain.simulatedReadError = .deviceLocked
-        let relaunched = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
-        #expect(relaunched.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        keychain.simulatedReadError = nil
-
-        let (later, cleanUpLater) = persistingStore(keychain: keychain)
-        defer { cleanUpLater() }
-        #expect(later.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == firstKey)
-    }
-
-    @Test func retiredKeysStayInMemoryWhenHistoryIsNotPersisted() throws {
-        let keychain = MockKeychain()
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
-        let store = GroupStore(keychain: keychain, persistsToDisk: false, defaults: defaults, notificationCenter: notificationCenter)
-        let creator = makeMember(seed: 0xC1)
-        let group = try #require(store.createGroup(named: "stealth", creator: creator))
-        let firstKey = try #require(store.key(forGroupID: group.groupID))
-        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
-        let now = Date()
-
-        #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
-        // Nothing reached the keychain: a store that does keep history finds nothing.
-        let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
-        defer { cleanUpRestarted() }
-        #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == nil)
     }
 }
