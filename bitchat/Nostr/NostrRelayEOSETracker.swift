@@ -20,6 +20,14 @@ struct NostrRelayEOSETracker {
     /// Opt-in for the post-first-EOSE grace deadline; without it, completion
     /// waits for every relay that got the REQ, or the fallback timer.
     let allowsGrace: Bool
+    /// Set for a callback parked until Tor was ready: its tracker starts
+    /// before any relay connects. Until one REQ write succeeds, a relay that
+    /// fails or drops stays a target, because it may reconnect and get the
+    /// REQ. The fallback timer limits the wait.
+    var keepsTargetsUntilFirstSend = false
+    /// True once a REQ write succeeded or a relay answered with EOSE.
+    /// `didSend` is already true while a write is still pending.
+    var hasSentREQ = false
     var callback: () -> Void
     let epoch: Int
 
@@ -69,6 +77,7 @@ struct NostrRelayEOSETracker {
         awaitingEOSE.remove(relayURL)
         didSend = true
         receivedEOSE = true
+        hasSentREQ = true
     }
 
     /// Returns `true` once when at least one relay answered with EOSE while
@@ -85,6 +94,7 @@ struct NostrRelayEOSETracker {
     /// `didSend` if no other relay has an in-flight REQ or answered EOSE so
     /// remaining connecting targets still get a chance to reply.
     mutating func markSendFailed(relayURL: String) {
+        if holdsTargets { return awaitSendAgain(relayURL: relayURL) }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
         if awaitingEOSE.isEmpty && !receivedEOSE {
@@ -95,7 +105,19 @@ struct NostrRelayEOSETracker {
     /// Drops a relay that disconnected or failed before sending EOSE so it
     /// cannot stall initial-load callbacks.
     mutating func dropRelay(_ relayURL: String) {
+        if holdsTargets { return awaitSendAgain(relayURL: relayURL) }
         awaitingSend.remove(relayURL)
         awaitingEOSE.remove(relayURL)
+    }
+
+    private var holdsTargets: Bool {
+        keepsTargetsUntilFirstSend && !hasSentREQ
+    }
+
+    /// Takes back the mark of a REQ write that did not succeed.
+    private mutating func awaitSendAgain(relayURL: String) {
+        guard awaitingEOSE.remove(relayURL) != nil else { return }
+        awaitingSend.insert(relayURL)
+        didSend = !awaitingEOSE.isEmpty
     }
 }

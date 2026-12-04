@@ -1299,7 +1299,13 @@ final class NostrRelayManager: ObservableObject {
                 } else if shouldWaitForTorBeforeConnecting {
                     parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
                 } else {
-                    startEOSETracking(id: id, relayURLs: targetSet, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
+                    startEOSETracking(
+                        id: id,
+                        relayURLs: targetSet,
+                        allowsEOSEGrace: allowsEOSEGrace,
+                        keepsTargetsUntilFirstSend: false,
+                        callback: onEOSE
+                    )
                 }
             }
             SecureLogger.debug("📋 Queued subscription id=\(id) context=\(resolvedContext.rawValue) for \(urls.count) relay(s)", category: .nostr)

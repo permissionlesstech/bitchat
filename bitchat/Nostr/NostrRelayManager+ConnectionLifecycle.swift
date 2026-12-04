@@ -177,15 +177,23 @@ extension NostrRelayManager {
         }
     }
 
-    func startEOSETracking(id: String, relayURLs: Set<String>, allowsEOSEGrace: Bool, callback: @escaping () -> Void) {
+    func startEOSETracking(
+        id: String,
+        relayURLs: Set<String>,
+        allowsEOSEGrace: Bool,
+        keepsTargetsUntilFirstSend: Bool,
+        callback: @escaping () -> Void
+    ) {
         eoseTrackerEpoch += 1
         let epoch = eoseTrackerEpoch
-        eoseTrackers[id] = NostrRelayEOSETracker(
+        var tracker = NostrRelayEOSETracker(
             relayURLs: relayURLs,
             epoch: epoch,
             allowsGrace: allowsEOSEGrace,
             callback: callback
         )
+        tracker.keepsTargetsUntilFirstSend = keepsTargetsUntilFirstSend
+        eoseTrackers[id] = tracker
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -218,6 +226,7 @@ extension NostrRelayManager {
                 id: id,
                 relayURLs: requestState.relayURLs,
                 allowsEOSEGrace: parked.allowsEOSEGrace,
+                keepsTargetsUntilFirstSend: true,
                 callback: parked.callback
             )
         }
@@ -491,6 +500,9 @@ extension NostrRelayManager {
                                 self.eoseTrackers[id] = tracker
                             }
                         }
+                    } else if let connection, self.connections[poolKey] === connection,
+                              self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
+                        self.eoseTrackers[id]?.hasSentREQ = true
                     }
                 }
             }
