@@ -557,7 +557,8 @@ extension ChatViewModel {
             nostrKeyMapping: nostrKeyMapping,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
-            sentReadReceipts: sentReadReceipts
+            sentReadReceipts: sentReadReceipts,
+            withheldReadReceipts: withheldReadReceipts
         )
     }
 

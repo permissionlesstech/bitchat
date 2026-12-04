@@ -378,6 +378,91 @@ struct HistoryUnreadAndCommandFixTests {
         #expect(writer.load()?.withheldReadReceipts == expected)
     }
 
+    @Test("ChatViewModel unlock recovery keeps withheld reads on disk")
+    func viewModelUnlockRecoveryKeepsWithheldReadsOnDisk() async throws {
+        let keychain = MockKeychain()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audit-withheld-vm-\(UUID().uuidString)", isDirectory: true)
+        let historyURL = tempDir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let peer = PeerID(str: String(repeating: "dd", count: 32))
+        func message(_ id: String) -> BitchatMessage {
+            BitchatMessage(
+                id: id,
+                sender: "Dave",
+                content: id,
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            )
+        }
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: historyURL,
+            persistenceEnabledProvider: { true }
+        )
+        let diskConversations = ConversationStore()
+        _ = diskConversations.append(message("held-on-disk"), to: .directPeer(peer))
+        writer.save(
+            from: diskConversations,
+            nostrKeyMapping: [:],
+            sentReadReceipts: ["held-on-disk"],
+            withheldReadReceipts: ["held-on-disk"],
+            synchronous: true
+        )
+
+        let fileLocked = OSAllocatedUnfairLock(initialState: true)
+        let notificationCenter = NotificationCenter()
+        let historyStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: historyURL,
+            persistenceEnabledProvider: { true },
+            notificationCenter: notificationCenter,
+            readData: { url in
+                if fileLocked.withLock({ $0 }) {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        let suiteName = "audit.withheld.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: historyStore
+        )
+        #expect(await TestHelpers.waitUntil(
+            { historyStore.isLoadUnavailable },
+            timeout: TestConstants.settleTimeout
+        ))
+        _ = viewModel.conversations.append(message("held-while-locked"), to: .directPeer(peer))
+        viewModel.markReadReceiptWithheld("held-while-locked")
+
+        fileLocked.withLock { $0 = false }
+        notificationCenter.post(
+            name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
+
+        #expect(await TestHelpers.waitUntil({
+            AppSupportFileStore.drainPendingWrites()
+            return writer.load()?.sentReadReceipts == ["held-on-disk", "held-while-locked"]
+        }, timeout: TestConstants.settleTimeout))
+        #expect(writer.load()?.withheldReadReceipts == ["held-on-disk", "held-while-locked"])
+    }
+
     @Test("H3 / #27-C-M1: EncryptedHistoryStore.prunedSnapshot and pruneExpiredIfIncomingDirectChange remove expired Blossom decrypted cache files")
     func expiredMessagesPurgeBlossomCachedDecryptedFiles() throws {
         let now = Date()
