@@ -133,11 +133,27 @@ struct BoundedCacheTests {
 
     @Test func duplicateHitsStayCheapUntilTheOutOfOrderEntryCanExpire() {
         var cache = BoundedCache<String, Int>(capacity: 8, ttl: 10)
-        cache.containsOrInsert("a", value: 1, nowSeconds: 1005)
-        cache.containsOrInsert("b", value: 2, nowSeconds: 1000)
-        #expect(cache.containsOrInsert("a", value: 9, nowSeconds: 1010))
+        let insertedA = cache.containsOrInsert("a", value: 1, nowSeconds: 1005)
+        let insertedB = cache.containsOrInsert("b", value: 2, nowSeconds: 1000)
+        let duplicateA = cache.containsOrInsert("a", value: 9, nowSeconds: 1010)
+        #expect(!insertedA)
+        #expect(!insertedB)
+        #expect(duplicateA)
         #expect(cache.contains("b", nowSeconds: 1010))
         #expect(!cache.contains("b", nowSeconds: 1011))
         #expect(cache.contains("a", nowSeconds: 1011))
+    }
+
+    @Test func midQueueInversionExpiresBehindANewerLiveEntry() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1000))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1008))
+        cache.set("c", value: 3, now: Date(timeIntervalSinceReferenceDate: 1003))
+
+        let now = Date(timeIntervalSinceReferenceDate: 1014)
+        cache.pruneExpired(now: now)
+        #expect(cache.value(for: "a", now: now) == nil)
+        #expect(cache.value(for: "c", now: now) == nil)
+        #expect(cache.value(for: "b", now: now) == 2)
     }
 }

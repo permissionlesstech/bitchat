@@ -34,10 +34,12 @@ struct BoundedCache<Key: Hashable, Value> {
     private var order: [OrderItem] = []
     private var head: Int = 0
     private var nextSeq: UInt64 = 0
-    /// Earliest timestamp of an insert that landed behind a newer head.
-    /// Nothing queued out of order can expire while `now - earliest <= ttl`,
-    /// so duplicate checks stay O(1) until that bound. Cleared once every
-    /// live timestamp is monotonic from `head` again.
+    /// Highest timestamp among entries currently in `order`. An insert below
+    /// this is an inversion and sets `earliestOutOfOrder`.
+    private var maxQueueTimestamp: TimeInterval?
+    /// Earliest live timestamp that broke monotonic order. Nil iff every live
+    /// entry from `head` is non-decreasing, so `now - headTs <= ttl` is enough
+    /// to skip the scan, including when `head` is in the future.
     private var earliestOutOfOrder: TimeInterval?
 
     init(capacity: Int, ttl: TimeInterval? = nil) {
@@ -168,6 +170,7 @@ struct BoundedCache<Key: Hashable, Value> {
         storage.removeAll(keepingCapacity: keepingCapacity)
         order.removeAll(keepingCapacity: keepingCapacity)
         head = 0
+        maxQueueTimestamp = nil
         earliestOutOfOrder = nil
     }
 
@@ -181,27 +184,17 @@ struct BoundedCache<Key: Hashable, Value> {
         // Fast path: 0 dictionary lookups when the oldest item has not expired.
         // A head stamped in the future is not "still fresh": the clock stepped
         // backward, and older entries behind it still have to expire.
-        if let headTs = order[head].timestamp {
-            let elapsed = nowSeconds - headTs
-            if elapsed < 0,
-               let entry = storage[order[head].key], entry.seq == order[head].seq {
-                if let earliest = earliestOutOfOrder, nowSeconds - earliest <= ttl {
-                    return
-                }
-                earliestOutOfOrder = dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+        if let headTs = order[head].timestamp,
+           let entry = storage[order[head].key], entry.seq == order[head].seq {
+            let headFresh = nowSeconds - headTs <= ttl
+            if earliestOutOfOrder == nil {
+                // Monotonic from head, so a future head is the oldest entry too.
+                if headFresh { return }
+            } else if let earliest = earliestOutOfOrder,
+                      headFresh, nowSeconds - earliest <= ttl {
                 return
-            }
-            // Head is within TTL, but a small step backward can leave an older
-            // entry behind it. Stay on the fast path until that entry can expire.
-            if let earliest = earliestOutOfOrder {
-                if nowSeconds - earliest <= ttl, elapsed >= 0, elapsed <= ttl {
-                    return
-                }
-                earliestOutOfOrder = dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
-                if elapsed >= 0, elapsed <= ttl {
-                    return
-                }
-            } else if elapsed >= 0, elapsed <= ttl {
+            } else {
+                sweepOutOfOrder(nowSeconds: nowSeconds, ttl: ttl)
                 return
             }
         }
@@ -211,7 +204,7 @@ struct BoundedCache<Key: Hashable, Value> {
                 // Only stop if this item is still live; otherwise skip stale tombstone.
                 if let entry = storage[item.key], entry.seq == item.seq {
                     if nowSeconds - itemTs < 0 {
-                        earliestOutOfOrder = dropExpiredEntriesBehindFutureHead(nowSeconds: nowSeconds, ttl: ttl)
+                        sweepOutOfOrder(nowSeconds: nowSeconds, ttl: ttl)
                     }
                     break
                 }
@@ -232,35 +225,48 @@ struct BoundedCache<Key: Hashable, Value> {
         compactIfNeeded()
     }
 
-    /// `head` is a live entry whose timestamp is ahead of `now`. Leave it in
-    /// place (moving `head` past a live entry would drop it from the eviction
-    /// order) and delete the expired entries queued behind it.
-    /// Deletes expired entries queued behind a newer head. Returns the earliest
-    /// live timestamp that is still older than `head`, or nil once order is
-    /// monotonic again.
-    private mutating func dropExpiredEntriesBehindFutureHead(nowSeconds: TimeInterval, ttl: TimeInterval) -> TimeInterval? {
-        guard head < order.count, let headTs = order[head].timestamp else { return nil }
+    /// Drops every expired live entry, then rebuilds both watermarks from
+    /// whoever is still live. `head` stays on the first survivor so a newer
+    /// entry in front of an older one is not skipped.
+    private mutating func sweepOutOfOrder(nowSeconds: TimeInterval, ttl: TimeInterval) {
+        var index = head
+        var maxTs: TimeInterval?
         var earliest: TimeInterval?
-        var index = head &+ 1
+        var monotonic = true
         while index < order.count {
             let item = order[index]
             if let entry = storage[item.key], entry.seq == item.seq,
                let recorded = entry.timestamp {
                 if nowSeconds - recorded > ttl {
                     storage.removeValue(forKey: item.key)
-                } else if recorded < headTs {
-                    earliest = min(earliest ?? recorded, recorded)
+                } else {
+                    if let maxTs, recorded < maxTs {
+                        monotonic = false
+                        earliest = min(earliest ?? recorded, recorded)
+                    }
+                    maxTs = max(maxTs ?? recorded, recorded)
                 }
             }
             index &+= 1
         }
-        return earliest
+        while head < order.count {
+            let item = order[head]
+            if let entry = storage[item.key], entry.seq == item.seq {
+                break
+            }
+            head &+= 1
+        }
+        maxQueueTimestamp = maxTs
+        earliestOutOfOrder = monotonic ? nil : earliest
+        compactIfNeeded()
     }
 
     private mutating func noteOutOfOrderInsert(_ timestamp: TimeInterval?) {
-        guard let timestamp, ttl != nil, head < order.count else { return }
-        guard let headTs = order[head].timestamp, timestamp < headTs else { return }
-        earliestOutOfOrder = min(earliestOutOfOrder ?? timestamp, timestamp)
+        guard let timestamp, ttl != nil else { return }
+        if let maxQueueTimestamp, timestamp < maxQueueTimestamp {
+            earliestOutOfOrder = min(earliestOutOfOrder ?? timestamp, timestamp)
+        }
+        maxQueueTimestamp = max(maxQueueTimestamp ?? timestamp, timestamp)
     }
 
     mutating func shrinkIfOversized() {
