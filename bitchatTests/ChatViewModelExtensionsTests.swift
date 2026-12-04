@@ -985,6 +985,66 @@ struct ChatViewModelIntentOperationTests {
     }
 
     @Test @MainActor
+    func markReadReceiptWithheld_recordsHandledReadButNeverRelabelsASentRead() async {
+        let (viewModel, _) = makeTestableViewModel()
+
+        #expect(viewModel.markReadReceiptSent("sent-1"))
+        #expect(!viewModel.markReadReceiptWithheld("sent-1"))
+        #expect(!viewModel.hasWithheldReadReceipt("sent-1"))
+
+        #expect(viewModel.markReadReceiptWithheld("held-1"))
+        #expect(!viewModel.markReadReceiptWithheld("held-1"))
+        #expect(!viewModel.markReadReceiptSent("held-1"))
+        #expect(viewModel.hasSentReadReceipt("held-1"))
+        #expect(viewModel.hasWithheldReadReceipt("held-1"))
+    }
+
+    @Test @MainActor
+    func unmarkReadReceiptsSent_keepsWithheldReads() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.markReadReceiptSent("sent-1")
+        viewModel.markReadReceiptWithheld("held-1")
+
+        viewModel.unmarkReadReceiptsSent(["sent-1", "held-1"])
+
+        #expect(!viewModel.hasSentReadReceipt("sent-1"))
+        #expect(viewModel.hasSentReadReceipt("held-1"))
+        #expect(viewModel.hasWithheldReadReceipt("held-1"))
+    }
+
+    @Test @MainActor
+    func pruneAndPanicClear_dropWithheldReadsWithTheirMessages() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let peerID = PeerID(str: "1122334455667799")
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "held-kept",
+                sender: "Alice",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: viewModel.nickname,
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+        viewModel.markReadReceiptWithheld("held-kept")
+        viewModel.markReadReceiptWithheld("held-pruned")
+        viewModel.markReadReceiptWithheld("held-stale")
+
+        #expect(viewModel.pruneSentReadReceipts(keeping: ["held-kept", "held-stale"]) == 1)
+        #expect(!viewModel.hasWithheldReadReceipt("held-pruned"))
+
+        #expect(viewModel.pruneStaleSentReadReceipts() == 1)
+        #expect(!viewModel.hasWithheldReadReceipt("held-stale"))
+        #expect(viewModel.hasWithheldReadReceipt("held-kept"))
+
+        viewModel.clearReadReceiptsForPanic()
+        #expect(viewModel.sentReadReceipts.isEmpty)
+        #expect(viewModel.withheldReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
     func registerNostrKeyMapping_isVisibleToNostrCoordinatorLookups() async {
         let (viewModel, _) = makeTestableViewModel()
         let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"

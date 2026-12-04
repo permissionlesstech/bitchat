@@ -1345,6 +1345,186 @@ struct ChatViewModelPrivateChatTests {
     }
 
     @Test @MainActor
+    func leavingStealthMode_doesNotSendReadForMessagesReadInStealth() async throws {
+        let suiteName = "read-receipt-leave-stealth-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "0011223344556699")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "read-in-stealth",
+                sender: "Alice",
+                content: "secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // Read in Stealth Mode: no READ goes out.
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+
+        // Back in Everyday Mode in the same run, the next read pass must not
+        // send READ for the message that was read in Stealth Mode.
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        #expect(viewModel.sendReadReceiptsEnabled)
+        viewModel.markPrivateMessagesAsRead(from: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func bleDisconnect_keepsWithheldReadSoReceiptsOnNeverSendsIt() async throws {
+        let suiteName = "read-receipt-withheld-disconnect-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "00112233445566aa")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "read-with-receipts-off",
+                sender: "Alice",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+        #expect(viewModel.hasWithheldReadReceipt("read-with-receipts-off"))
+
+        // A BLE disconnect unmarks recent reads so a lost READ is sent again.
+        // No READ was sent for a withheld read, so it stays recorded.
+        viewModel.didReceiveTransportEvent(.peerDisconnected(peerID))
+        #expect(viewModel.hasSentReadReceipt("read-with-receipts-off"))
+
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        viewModel.didReceiveTransportEvent(.peerConnected(peerID))
+        viewModel.markPrivateMessagesAsRead(from: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func withheldRead_staysWithheldAfterRestartAndDisconnect() async throws {
+        let suiteName = "read-receipt-withheld-restart-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rr-withheld-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: historyURL) }
+
+        let keychain = MockKeychain()
+        let peerID = PeerID(str: "00112233445566bb")
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "withheld-before-restart",
+                sender: "Alice",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(viewModel.hasWithheldReadReceipt("withheld-before-restart"))
+        #expect(await TestHelpers.waitUntil({
+            viewModel.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: historyURL.path)
+        }))
+
+        // Relaunch with receipts on. The sealed history restores the read as
+        // withheld, so a disconnect does not make it eligible for a READ.
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        let transport2 = MockTransport()
+        transport2.connectedPeers.insert(peerID)
+        transport2.reachablePeers.insert(peerID)
+        let viewModel2 = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport2,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+        )
+        #expect(await TestHelpers.waitUntil({ viewModel2.hasSentReadReceipt("withheld-before-restart") }))
+        #expect(viewModel2.hasWithheldReadReceipt("withheld-before-restart"))
+        viewModel2.didReceiveTransportEvent(.peerDisconnected(peerID))
+        viewModel2.didReceiveTransportEvent(.peerConnected(peerID))
+        viewModel2.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport2.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
     func evictedReadReceipt_unmarksAndRetriesWhenPeerAuthenticatesWhileViewing() async {
         let (viewModel, transport) = makeTestableViewModel()
         let noiseKey = Data(repeating: 0xAA, count: 32)

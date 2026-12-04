@@ -480,9 +480,22 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     var isRestoringPersistedHistory = false
 
+    // Holds every message ID whose read is handled: the READ was sent, or it
+    // was withheld because receipts were off (see `withheldReadReceipts`).
     var sentReadReceipts: Set<String> = [] {  // messageID set
         didSet {
             guard !isRestoringPersistedHistory, oldValue != sentReadReceipts else { return }
+            schedulePersistPrivateHistory()
+        }
+    }
+
+    // The subset of `sentReadReceipts` whose READ was withheld, never sent.
+    // The retry unmarks (BLE disconnect, read-receipt queue eviction) skip
+    // these IDs, so a READ the user chose not to send never goes out later.
+    // Persisted next to `sentReadReceipts` in the sealed history snapshot.
+    private(set) var withheldReadReceipts: Set<String> = [] {
+        didSet {
+            guard !isRestoringPersistedHistory, oldValue != withheldReadReceipts else { return }
             schedulePersistPrivateHistory()
         }
     }
@@ -609,6 +622,38 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         sentReadReceipts.insert(messageID).inserted
     }
 
+    /// Whether the read of `messageID` was recorded with its READ withheld.
+    @MainActor
+    func hasWithheldReadReceipt(_ messageID: String) -> Bool {
+        withheldReadReceipts.contains(messageID)
+    }
+
+    /// Records the read of `messageID` as handled without a READ, because
+    /// receipts are off. Returns `false` when the read was already recorded
+    /// (sent or withheld); a sent READ then stays a sent READ.
+    @MainActor
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard sentReadReceipts.insert(messageID).inserted else { return false }
+        withheldReadReceipts.insert(messageID)
+        return true
+    }
+
+    /// Restores withheld IDs from the sealed history snapshot.
+    @MainActor
+    func restoreWithheldReadReceipts(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        sentReadReceipts.formUnion(ids)
+        withheldReadReceipts.formUnion(ids)
+    }
+
+    /// Clears all read tracking (panic wipe).
+    @MainActor
+    func clearReadReceiptsForPanic() {
+        sentReadReceipts.removeAll()
+        withheldReadReceipts.removeAll()
+    }
+
     /// Records that a GeoDM delivery ACK is being sent for `messageID`.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @MainActor
@@ -618,10 +663,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     /// Forgets that read receipts were sent for `ids` so READ acks can be
-    /// re-sent after the peer reconnects.
+    /// re-sent after the peer reconnects. Withheld IDs stay recorded: no
+    /// READ was sent for them, so there is nothing to re-send.
     @MainActor
     func unmarkReadReceiptsSent(_ ids: [String]) {
-        sentReadReceipts.subtract(ids)
+        sentReadReceipts.subtract(ids.filter { !withheldReadReceipts.contains($0) })
     }
 
     /// Drops every recorded read receipt whose message ID is no longer valid.
@@ -633,8 +679,16 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let removed = sentReadReceipts.count - kept.count
         if removed > 0 {
             sentReadReceipts = kept
+            withheldReadReceipts.formIntersection(kept)
         }
         return removed
+    }
+
+    /// Drops `ids` from both read sets (stale-receipt pruning).
+    @MainActor
+    func removeReadReceipts(_ ids: [String]) {
+        sentReadReceipts.subtract(ids)
+        withheldReadReceipts.subtract(ids)
     }
 
     @MainActor

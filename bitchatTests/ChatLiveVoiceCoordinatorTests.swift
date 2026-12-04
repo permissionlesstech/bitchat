@@ -82,6 +82,16 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     func markReadReceiptSent(_ messageID: String) -> Bool {
         readReceiptMessageIDs.insert(messageID).inserted
     }
+    private(set) var withheldReadReceiptIDs: Set<String> = []
+    func hasWithheldReadReceipt(_ messageID: String) -> Bool {
+        withheldReadReceiptIDs.contains(messageID)
+    }
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard readReceiptMessageIDs.insert(messageID).inserted else { return false }
+        withheldReadReceiptIDs.insert(messageID)
+        return true
+    }
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         sentReadReceipts.append((receipt, peerID))
@@ -299,7 +309,73 @@ struct ChatLiveVoiceCoordinatorTests {
         )
         #expect(coordinator.absorbFinalizedVoiceNote(note2))
         #expect(context.sentReadReceipts.isEmpty)
-        #expect(!context.hasSentReadReceipt("stable-disabled-voice"))
+        // The read is recorded as withheld, so turning receipts on later never sends it.
+        #expect(context.hasWithheldReadReceipt("stable-disabled-voice"))
+    }
+
+    @Test func absorbKeepsWithheldBubbleReadWithheldAfterReceiptsTurnOn() throws {
+        let context = MockChatLiveVoiceContext()
+        context.selectedPrivateChatPeer = peer
+        let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+        let burstID = makeBurstID(0xC3)
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        // The user read the live bubble with receipts off, left the chat, and
+        // turned receipts on before the finalized file arrived.
+        #expect(context.markReadReceiptWithheld(bubble.id))
+        context.selectedPrivateChatPeer = nil
+        context.sendReadReceiptsEnabled = true
+
+        let note = BitchatMessage(
+            id: "stable-withheld-voice",
+            sender: "alice",
+            content: "[voice] voice_\(burstID.hexEncodedString()).m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peer
+        )
+        #expect(coordinator.absorbFinalizedVoiceNote(note))
+
+        // The adopted ID keeps the withheld state: no READ now, and none on a
+        // later read pass.
+        #expect(context.sentReadReceipts.isEmpty)
+        #expect(context.hasWithheldReadReceipt("stable-withheld-voice"))
+    }
+
+    @Test func absorbSendsReadForWithheldBubbleWhenUserViewsFinishedNote() throws {
+        let context = MockChatLiveVoiceContext()
+        context.selectedPrivateChatPeer = peer
+        let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+        coordinator.liveVoiceEnabled = { true }
+        let burstID = makeBurstID(0xC4)
+
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
+        send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+        let bubble = try #require(context.handledPrivateMessages.first)
+        #expect(context.markReadReceiptWithheld(bubble.id))
+        // Receipts are on again and the chat is open when the note arrives:
+        // the user reads the finished note now, so its READ goes out.
+        context.sendReadReceiptsEnabled = true
+
+        let note = BitchatMessage(
+            id: "stable-viewed-voice",
+            sender: "alice",
+            content: "[voice] voice_\(burstID.hexEncodedString()).m4a",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peer
+        )
+        #expect(coordinator.absorbFinalizedVoiceNote(note))
+
+        #expect(context.sentReadReceipts.map(\.receipt.originalMessageID) == ["stable-viewed-voice"])
+        #expect(!context.hasWithheldReadReceipt("stable-viewed-voice"))
     }
 
     @Test func absorbIgnoresUnrelatedVoiceNotes() throws {

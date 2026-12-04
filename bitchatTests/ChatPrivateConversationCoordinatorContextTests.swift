@@ -35,6 +35,15 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         sentReadReceipts.insert(messageID).inserted
     }
 
+    private(set) var withheldReadReceipts: Set<String> = []
+
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String) -> Bool {
+        guard sentReadReceipts.insert(messageID).inserted else { return false }
+        withheldReadReceipts.insert(messageID)
+        return true
+    }
+
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String) -> Bool {
         sentGeoDeliveryAcks.insert(messageID).inserted
@@ -1341,6 +1350,27 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func handleNostrPrivateMessage_receiptsOffWhileViewingRecordsReadWithoutSending() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let geoConvKey = PeerID(str: "nostr_abcdef12")
+        context.selectedPrivateChatPeer = geoConvKey
+        context.sendReadReceiptsEnabled = false
+
+        let payloadData = PrivateMessagePacket(messageID: "geo-muted-rr", content: "hi").encode()!
+        coordinator.handlePrivateMessage(
+            NoisePayload(type: .privateMessage, data: payloadData),
+            senderPubkey: "feedface00112233",
+            convKey: geoConvKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date()
+        )
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(context.withheldReadReceipts.contains("geo-muted-rr"))
+        #expect(!context.unreadPrivateMessages.contains(geoConvKey))
+    }
+
+    @Test @MainActor
     func nostrReceipts_rejectBlockedSenderAndNonOutgoingMessagesAndPreferFavoriteNickname() async {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
@@ -1406,11 +1436,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let peerID = PeerID(str: "0102030405060708")
         context.selectedPrivateChatPeer = peerID
 
-        // Disabled read receipts: viewing suppresses unread/notification, sends no receipt.
+        // Disabled read receipts: viewing suppresses unread/notification, sends no
+        // receipt, and records the read so turning receipts on later never sends it.
         context.sendReadReceiptsEnabled = false
         coordinator.handlePrivateMessage(makeIncomingMessage(id: "pm-muted-rr", senderPeerID: peerID))
         #expect(context.meshReadReceipts.isEmpty)
-        #expect(!context.sentReadReceipts.contains("pm-muted-rr"))
+        #expect(context.withheldReadReceipts.contains("pm-muted-rr"))
         #expect(!context.unreadPrivateMessages.contains(peerID))
 
         // Enabled read receipts but router reports unroutable (e.g. courier mail with peer offline):
