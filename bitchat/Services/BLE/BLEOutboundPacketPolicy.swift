@@ -2,7 +2,10 @@ import BitFoundation
 import Foundation
 
 enum BLEOutboundPacketPolicy {
-    private static let fragmentFrameOverhead = 13 + 8 + 8 + 13
+    /// Directed v1 frame: 14-byte header (`BinaryProtocol.v1HeaderSize`), 8-byte
+    /// sender, 8-byte recipient, 13-byte fragment header. A 13-byte packet
+    /// header leaves every full fragment one byte over the link limit.
+    private static let fragmentFrameOverhead = BinaryProtocol.v1HeaderSize + BinaryProtocol.senderIDSize + BinaryProtocol.recipientIDSize + 13
 
     static func messageID(for packet: BitchatPacket) -> String {
         BLEIngressLinkRegistry.messageID(for: packet)
