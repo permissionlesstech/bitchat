@@ -73,9 +73,27 @@ final class SpamFilter: @unchecked Sendable {
     private var recentTexts: [SharedEntry] = []
     /// Sequence number of `recentTexts[0]`; entries are numbered in arrival order.
     private var recentTextsStart = 0
+    /// Dead prefix of `recentTexts`. Live entries start here.
+    private var recentHead = 0
     /// Trigram hash to the sequence numbers of the recent texts containing it,
     /// oldest first, so a message only meets the texts it shares trigrams with.
-    private var recentTrigrams: [Int: [Int]] = [:]
+    private struct SequenceList {
+        var values: [Int] = []
+        var head = 0
+
+        mutating func append(_ sequence: Int) { values.append(sequence) }
+
+        mutating func dropOldest() {
+            guard head < values.count else { return }
+            head += 1
+        }
+
+        var isEmpty: Bool { head >= values.count }
+
+        func live() -> ArraySlice<Int> { values[head...] }
+    }
+
+    private var recentTrigrams: [Int: SequenceList] = [:]
     private var verdicts: [String: SpamVerdict] = [:]
     private var verdictOrder: [String] = []
     private var verdictHead = 0
@@ -217,6 +235,7 @@ final class SpamFilter: @unchecked Sendable {
         senders.removeAll()
         recentTexts.removeAll()
         recentTextsStart = 0
+        recentHead = 0
         recentTrigrams.removeAll()
         verdicts.removeAll()
         verdictOrder.removeAll()
@@ -265,11 +284,17 @@ final class SpamFilter: @unchecked Sendable {
         shared.withUnsafeMutableBufferPointer { shared in
             for trigram in message.trigrams {
                 guard let sequences = recentTrigrams[trigram] else { continue }
-                for sequence in sequences { shared[sequence - recentTextsStart] += 1 }
+                for sequence in sequences.live() {
+                    let index = sequence &- recentTextsStart
+                    if index >= recentHead, index < shared.count {
+                        shared[index] += 1
+                    }
+                }
             }
         }
         // Newest first. A zero threshold admits texts that share nothing.
-        for index in shared.indices.reversed() where shared[index] > 0 || config.minSharedTrigrams <= 0 {
+        guard recentHead < recentTexts.count else { return false }
+        for index in stride(from: recentTexts.count &- 1, through: recentHead, by: -1) where shared[index] > 0 || config.minSharedTrigrams <= 0 {
             let entry = recentTexts[index]
             guard entry.senderKey != senderKey else { continue }
             guard !budget.isSpent else { break }
@@ -285,16 +310,23 @@ final class SpamFilter: @unchecked Sendable {
     private func rememberRecentText(_ entry: SharedEntry, limit: Int) {
         let sequence = recentTextsStart + recentTexts.count
         recentTexts.append(entry)
-        for trigram in entry.fingerprint.trigrams { recentTrigrams[trigram, default: []].append(sequence) }
-        while recentTexts.count > limit {
-            let oldest = recentTexts.removeFirst()
+        for trigram in entry.fingerprint.trigrams {
+            recentTrigrams[trigram, default: SequenceList()].append(sequence)
+        }
+        while recentTexts.count &- recentHead > limit {
+            let oldest = recentTexts[recentHead]
+            recentHead += 1
             // The oldest text holds the smallest sequence number in each of its lists.
             for trigram in oldest.fingerprint.trigrams {
                 guard var sequences = recentTrigrams[trigram] else { continue }
-                sequences.removeFirst()
+                sequences.dropOldest()
                 recentTrigrams[trigram] = sequences.isEmpty ? nil : sequences
             }
-            recentTextsStart += 1
+        }
+        if recentHead >= 32, recentHead &* 2 >= recentTexts.count {
+            recentTexts.removeFirst(recentHead)
+            recentTextsStart += recentHead
+            recentHead = 0
         }
     }
 
