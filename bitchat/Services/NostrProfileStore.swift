@@ -109,6 +109,8 @@ final class NostrProfileStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private nonisolated(unsafe) let dependencies: NostrProfileStoreDependencies
     @ObservationIgnored private var fetchOrder: [String] = []
+    @ObservationIgnored private var fetchMembers = Set<String>()
+    @ObservationIgnored private var fetchHead = 0
     @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
     @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
     @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
@@ -313,12 +315,18 @@ final class NostrProfileStore {
             return
         }
         profiles[pubkey] = CachedProfile(metadata: metadata, createdAt: event.created_at)
-        if !fetchOrder.contains(pubkey) {
+        if fetchMembers.insert(pubkey).inserted {
             fetchOrder.append(pubkey)
-            if fetchOrder.count > Self.maxCachedProfiles {
-                let evicted = fetchOrder.removeFirst()
+            while fetchMembers.count > Self.maxCachedProfiles, fetchHead < fetchOrder.count {
+                let evicted = fetchOrder[fetchHead]
+                fetchHead += 1
+                fetchMembers.remove(evicted)
                 profiles.removeValue(forKey: evicted)
                 lastRequestedAt.removeValue(forKey: evicted)
+            }
+            if fetchHead >= 32, fetchHead &* 2 >= fetchOrder.count {
+                fetchOrder.removeFirst(fetchHead)
+                fetchHead = 0
             }
         }
         // Keep `lastRequestedAt` bounded even for pubkeys that never returned a kind-0 profile.
@@ -341,6 +349,8 @@ final class NostrProfileStore {
         activeSubscriptionIDs.removeAll(keepingCapacity: false)
         profiles.removeAll(keepingCapacity: false)
         fetchOrder.removeAll(keepingCapacity: false)
+        fetchMembers.removeAll(keepingCapacity: false)
+        fetchHead = 0
         lastRequestedAt.removeAll(keepingCapacity: false)
         ownProfile = OwnPublicProfile()
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
