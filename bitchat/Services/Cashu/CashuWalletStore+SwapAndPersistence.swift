@@ -143,7 +143,7 @@ extension CashuWalletStore {
     ) {
         let mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
         let targetState: CashuWalletTransaction.State = succeeded ? .confirmed : .failed
-        let claimedSet = Set(claimedInputProofIDs)
+        let claimedSet = Set(liveClaimedInputProofIDs)
         let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID)).union(extraTxIDs)
         for txID in taggedTxIDs {
             guard !hasPendingClaimWork(forTxID: txID) else {
@@ -198,7 +198,7 @@ extension CashuWalletStore {
             return origin == .claim
         }
         let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
-        let claimedSet = Set(claimedInputProofIDs)
+        let claimedSet = Set(liveClaimedInputProofIDs)
         return intent.inputProofs.contains { p in
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
             guard let existing = proofs.first(where: { $0.id == pid }) else {
@@ -575,7 +575,7 @@ extension CashuWalletStore {
                 }
 
                 let isClaim = isClaimOriginIntent(intent)
-                let claimedSet = Set(claimedInputProofIDs)
+                let claimedSet = Set(liveClaimedInputProofIDs)
 
                 if spentInputs.isEmpty {
                     // Every input is `.unspent` (and none `.pending`): the mint definitely never
@@ -1046,15 +1046,20 @@ extension CashuWalletStore {
 
     func recordClaimedInputProofs(_ inputProofs: [CashuProof], mintURL: String) {
         let canonicalMint = CashuProtocol.canonicalMintURL(mintURL)
-        var existing = Set(claimedInputProofIDs)
+        var existing = Set(liveClaimedInputProofIDs)
         for proof in inputProofs {
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: proof.id, secret: proof.secret)
             if existing.insert(pid).inserted {
                 claimedInputProofIDs.append(pid)
             }
         }
-        if claimedInputProofIDs.count > Self.maxClaimedInputProofIDs {
-            claimedInputProofIDs.removeFirst(claimedInputProofIDs.count - Self.maxClaimedInputProofIDs)
+        let live = claimedInputProofIDs.count &- claimedInputProofHead
+        if live > Self.maxClaimedInputProofIDs {
+            claimedInputProofHead += live &- Self.maxClaimedInputProofIDs
+            if claimedInputProofHead &* 2 >= claimedInputProofIDs.count {
+                claimedInputProofIDs.removeFirst(claimedInputProofHead)
+                claimedInputProofHead = 0
+            }
         }
     }
 
@@ -1203,6 +1208,7 @@ extension CashuWalletStore {
             self.transactions = snapshot.transactions
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
+            self.claimedInputProofHead = 0
             self.loadUnavailable = false
             self.canRetryProtectedLoad = false
         } catch {
@@ -1233,7 +1239,7 @@ extension CashuWalletStore {
             cachedKeysetFees: cachedKeysetFees,
             transactions: transactions,
             pendingSwaps: pendingSwaps,
-            claimedInputProofIDs: claimedInputProofIDs
+            claimedInputProofIDs: Array(liveClaimedInputProofIDs)
         )
         do {
             let plaintext = try JSONEncoder().encode(snapshot)

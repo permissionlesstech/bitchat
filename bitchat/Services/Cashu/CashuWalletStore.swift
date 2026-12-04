@@ -181,6 +181,11 @@ final class CashuWalletStore: ObservableObject {
     var claimedInputProofIDs: [String] = [] {
         didSet { invalidateClaimLookupCache() }
     }
+    var claimedInputProofHead = 0
+
+    var liveClaimedInputProofIDs: ArraySlice<String> {
+        claimedInputProofIDs.dropFirst(claimedInputProofHead)
+    }
     /// Lazily rebuilt O(1) lookup indexes backing `isTokenClaimed(_:)` so
     /// SwiftUI `PaymentChipView` renders never re-decode CBOR/JSON on scroll.
     var claimLookupVersion: UInt64 = 0
@@ -343,7 +348,7 @@ final class CashuWalletStore: ObservableObject {
             return cached.claimed
         }
         if claimIndexBuiltVersion != claimLookupVersion {
-            let claimedInputSet = Set(claimedInputProofIDs)
+            let claimedInputSet = Set(liveClaimedInputProofIDs)
             var outboundOrUnclaimedIDs = Set<String>()
             var known = Set<String>()
             let pendingIDs = pendingSwapInputIDs
@@ -437,7 +442,7 @@ final class CashuWalletStore: ObservableObject {
         // incoming token). Unlocked outbound `.pendingSend` proofs are intentionally NOT
         // pre-inserted into `knownIDs` so pasting back an unsent outbound token self-reclaims it.
         let lockedIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
-        let claimedInputSet = Set(claimedInputProofIDs)
+        let claimedInputSet = Set(liveClaimedInputProofIDs)
         var knownIDs = Set<String>()
         var seenSecrets = Set<String>()
         var knownSpentUnclaimedIDs = Set<String>()
@@ -1264,6 +1269,7 @@ final class CashuWalletStore: ObservableObject {
         transactions.removeAll(keepingCapacity: false)
         pendingSwaps.removeAll(keepingCapacity: false)
         claimedInputProofIDs.removeAll(keepingCapacity: false)
+        claimedInputProofHead = 0
         reservedProofIDs.removeAll(keepingCapacity: false)
         inFlightClaimProofIDs.removeAll(keepingCapacity: false)
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
