@@ -41,4 +41,23 @@ struct LocationPresenceStoreTests {
         #expect(store.teleportedGeo.isEmpty)
         _ = cancellable
     }
+
+    @Test func nicknameCapDropsTheOldestPubkey() {
+        let store = LocationPresenceStore(geoNicknameCapacity: 2)
+        store.setNickname("ann", for: "aa")
+        store.setNickname("bob", for: "bb")
+        store.setNickname("cat", for: "cc")
+        #expect(store.geoNicknames["aa"] == nil)
+        #expect(store.geoNicknames["bb"] == "bob")
+        #expect(store.geoNicknames["cc"] == "cat")
+    }
+
+    @Test func clearingOneTeleportedPubkeyDoesNotDropTheOther() {
+        let store = LocationPresenceStore(teleportedGeoCapacity: 2)
+        store.markTeleported("aa")
+        store.markTeleported("bb")
+        store.clearTeleported("aa")
+        store.markTeleported("cc")
+        #expect(store.teleportedGeo == Set(["bb", "cc"]))
+    }
 }
