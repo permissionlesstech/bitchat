@@ -83,43 +83,77 @@ struct BLEFragmentAssemblyBufferTests {
     @Test
     func oversizedFirstFragmentDoesNotEvictAnotherAssembly() throws {
         var buffer = BLEFragmentAssemblyBuffer()
-        let kept = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
-            fragmentID: Data(repeating: 0x21, count: 8),
-            index: 0,
-            total: 2,
-            originalType: MessageType.message.rawValue,
-            fragmentData: Data([0x01])
-        )))
+        let keptID = Data(repeating: 0x21, count: 8)
         let limit = PacketPayloadLimits.maxFrameBytes(forType: MessageType.message.rawValue)
-        let oversized = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+
+        _ = buffer.append(try makeFragmentHeader(fragmentID: keptID, index: 0, total: 2, fragmentData: Data([0x01])), maxInFlightAssemblies: 1)
+        let oversized = try makeFragmentHeader(
             fragmentID: Data(repeating: 0x22, count: 8),
             index: 0,
             total: 1,
-            originalType: MessageType.message.rawValue,
             fragmentData: Data(repeating: 0x02, count: limit + 1)
-        )))
-
-        _ = buffer.append(kept, maxInFlightAssemblies: 1)
-        if case let .oversized(_, projectedSize, reportedLimit, started) = buffer.append(oversized, maxInFlightAssemblies: 1) {
-            #expect(projectedSize == limit + 1)
-            #expect(reportedLimit == limit)
-            #expect(!started)
-        } else {
+        )
+        guard case .oversized = buffer.append(oversized, maxInFlightAssemblies: 1) else {
             Issue.record("Expected the oversized first fragment to be rejected")
+            return
         }
 
-        let rest = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
-            fragmentID: Data(repeating: 0x21, count: 8),
-            index: 1,
-            total: 2,
-            originalType: MessageType.message.rawValue,
-            fragmentData: Data([0x03])
-        )))
+        let rest = try makeFragmentHeader(fragmentID: keptID, index: 1, total: 2, fragmentData: Data([0x03]))
         if case let .complete(_, data, started) = buffer.append(rest, maxInFlightAssemblies: 1) {
             #expect(data == Data([0x01, 0x03]))
             #expect(!started)
         } else {
             Issue.record("Expected the earlier assembly to still complete")
+        }
+    }
+
+    @Test
+    func oversizedFirstFragmentPastByteCapDoesNotEvictAnotherAssembly() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let keptID = Data(repeating: 0x23, count: 8)
+        let keptFirst = try makeFragmentHeader(fragmentID: keptID, index: 0, total: 2, fragmentData: Data(repeating: 0x01, count: 16))
+        let pastByteCap = try makeFragmentHeader(fragmentID: Data(repeating: 0x24, count: 8), index: 0, total: 2, fragmentData: Data(repeating: 0x02, count: 65))
+        let keptSecond = try makeFragmentHeader(fragmentID: keptID, index: 1, total: 2, fragmentData: Data(repeating: 0x03, count: 16))
+
+        _ = buffer.append(keptFirst, maxInFlightAssemblies: 1, maxTotalBufferedBytes: 64)
+        if case let .oversized(_, projectedSize, reportedLimit) = buffer.append(pastByteCap, maxInFlightAssemblies: 1, maxTotalBufferedBytes: 64) {
+            #expect(projectedSize == 65)
+            #expect(reportedLimit == 64)
+        } else {
+            Issue.record("Expected first fragment exceeding maxTotalBufferedBytes to be rejected")
+        }
+        #expect(buffer.totalBufferedBytes == 16)
+
+        if case let .complete(_, data, started) = buffer.append(keptSecond, maxInFlightAssemblies: 1, maxTotalBufferedBytes: 64) {
+            #expect(data.count == 32)
+            #expect(!started)
+        } else {
+            Issue.record("Expected earlier assembly to survive byte-cap rejection and complete")
+        }
+    }
+
+    @Test
+    func singleFragmentCompletionDoesNotEvictAnotherAssembly() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let keptID = Data(repeating: 0x25, count: 8)
+        let keptFirst = try makeFragmentHeader(fragmentID: keptID, index: 0, total: 2, fragmentData: Data([0x01, 0x02]))
+        let single = try makeFragmentHeader(fragmentID: Data(repeating: 0x26, count: 8), index: 0, total: 1, fragmentData: Data([0xAA]))
+        let keptSecond = try makeFragmentHeader(fragmentID: keptID, index: 1, total: 2, fragmentData: Data([0x03, 0x04]))
+
+        _ = buffer.append(keptFirst, maxInFlightAssemblies: 1)
+        if case let .complete(_, data, started) = buffer.append(single, maxInFlightAssemblies: 1) {
+            #expect(data == Data([0xAA]))
+            #expect(started)
+        } else {
+            Issue.record("Expected single-fragment stream to complete immediately")
+        }
+        #expect(buffer.totalBufferedBytes == 2)
+
+        if case let .complete(_, data, started) = buffer.append(keptSecond, maxInFlightAssemblies: 1) {
+            #expect(data == Data([0x01, 0x02, 0x03, 0x04]))
+            #expect(!started)
+        } else {
+            Issue.record("Expected earlier assembly to survive single-fragment completion")
         }
     }
 
@@ -153,10 +187,9 @@ struct BLEFragmentAssemblyBufferTests {
         _ = buffer.append(first, maxInFlightAssemblies: 8)
         let result = buffer.append(oversized, maxInFlightAssemblies: 8)
 
-        if case let .oversized(_, projectedSize, reportedLimit, started) = result {
+        if case let .oversized(_, projectedSize, reportedLimit) = result {
             #expect(projectedSize == limit + 1)
             #expect(reportedLimit == limit)
-            #expect(!started)
         } else {
             Issue.record("Expected oversized subsequent fragment to be rejected")
         }
@@ -233,10 +266,10 @@ struct BLEFragmentAssemblyBufferTests {
                 originalType: claim.type.rawValue,
                 fragmentData: Data(repeating: 0x01, count: limit + 1)
             )))
-            if case let .oversized(_, _, reportedLimit, _) = buffer.append(pastLimit, maxInFlightAssemblies: 8) {
+            if case let .oversized(_, _, reportedLimit) = buffer.append(pastLimit, maxInFlightAssemblies: 8) {
                 #expect(reportedLimit == limit)
             } else {
-                Issue.record("Expected a \(claim.type.description) assembly past its frame ceiling to be evicted")
+                Issue.record("Expected a \(claim.type.description) assembly past its frame ceiling to be rejected")
             }
         }
     }
@@ -478,6 +511,22 @@ struct BLEFragmentAssemblyBufferTests {
                 timestamp: packet.timestamp
             )
         }
+    }
+
+    private func makeFragmentHeader(
+        fragmentID: Data,
+        index: Int,
+        total: Int,
+        originalType: UInt8 = MessageType.message.rawValue,
+        fragmentData: Data
+    ) throws -> BLEFragmentHeader {
+        try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: index,
+            total: total,
+            originalType: originalType,
+            fragmentData: fragmentData
+        )))
     }
 
     private func makeFragmentPacket(

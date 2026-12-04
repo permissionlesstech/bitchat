@@ -3016,6 +3016,20 @@ struct PushGatewayTests {
         #expect(hex == bytes.map { String(format: "%02x", $0) }.joined())
     }
 
+    @Test func hexDataReadsEveryByteAndRejectsBadInput() {
+        #expect(NIP98Verifier.hexData("") == Data())
+        #expect(NIP98Verifier.hexData("abc") == nil)
+        #expect(NIP98Verifier.hexData("zz") == nil)
+        var expected = Data()
+        var hex = ""
+        for value in 0...255 {
+            expected.append(UInt8(value))
+            hex += String(format: "%02x", value)
+        }
+        #expect(NIP98Verifier.hexData(hex) == expected)
+        #expect(NIP98Verifier.hexData("0A0b") == Data([0x0A, 0x0B]))
+    }
+
     @Test func collapseIDHashesEventIDsLongerThan64Bytes() {
         let eventID = String(repeating: "ab", count: 40)
         #expect(eventID.utf8.count == 80)

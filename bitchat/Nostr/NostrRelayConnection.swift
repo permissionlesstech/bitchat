@@ -8,6 +8,9 @@ protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
     func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    /// Invokes `pongReceiveHandler` at most once on an arbitrary queue; may
+    /// invoke it zero times on cancellation, session invalidation, or a
+    /// blackholed stream, so callers must bound waits with their own timeout.
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
 }
 
@@ -15,7 +18,7 @@ protocol NostrRelaySessionProtocol {
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol
 }
 
-private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
+final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let base: URLSessionWebSocketTask
 
     init(base: URLSessionWebSocketTask) {
@@ -38,11 +41,14 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
         base.receive(completionHandler: completionHandler)
     }
 
-    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
-        // Guard against URLSessionWebSocketTask invoking pongReceiveHandler more
-        // than once (e.g. concurrent pong and socket teardown/cancellation).
+    /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
+    /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
+    /// the downstream handler at most once.
+    static func makeOneShotPingHandler(
+        _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
+    ) -> @Sendable (Error?) -> Void {
         let completed = OSAllocatedUnfairLock(initialState: false)
-        base.sendPing { error in
+        return { error in
             let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
                 if alreadyCompleted { return false }
                 alreadyCompleted = true
@@ -51,6 +57,10 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
             guard shouldInvoke else { return }
             pongReceiveHandler(error)
         }
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        base.sendPing(pongReceiveHandler: Self.makeOneShotPingHandler(pongReceiveHandler))
     }
 }
 

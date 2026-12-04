@@ -279,7 +279,7 @@ struct BLEFragmentHandlerTests {
     func broadcastFragmentRejectedByTheAssemblyIsTrackedAndRelayable() {
         let rejections: [(BLEFragmentHeader) -> BLEFragmentAssemblyBuffer.AppendResult] = [
             { .mismatched(header: $0, expectedTotal: 2, expectedOriginalType: MessageType.message.rawValue) },
-            { .oversized(header: $0, projectedSize: 2_000_000, limit: 1_000_000, started: false) }
+            { .oversized(header: $0, projectedSize: 2_000_000, limit: 1_000_000) }
         ]
         for rejection in rejections {
             let recorder = Recorder()

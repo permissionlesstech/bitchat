@@ -181,7 +181,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 - **Panic wipe:** Trigger Panic Wipe in Settings (or triple-tap the top header bar in Stealth Mode) to synchronously cancel in-flight media work, clear local keys, encrypted private history, sessions, preferences, groups, Crew pins, queues, carried mail, public archives, board data, Cashu wallet data, linked-device records, shared notification extension data, and media managed by the app, unregister APNs locally, and send a best-effort push gateway revocation.
 - **Notification previews:** Hidden by default, so lock-screen alerts do not show message text, sender names, or geohashes. Full previews can be turned on in settings.
-- **App-switcher privacy cover:** Always active in Stealth Mode and whenever private history is RAM-only; opt-in in Everyday Mode.
+- **App-switcher privacy cover (iOS):** On by default. You can turn it off in Everyday Mode when private history is enabled; it is always active in Stealth Mode and whenever private history is RAM-only.
 - **Clearing a conversation:** Clearing the mesh timeline also deletes the recent public gossip this device had stored on disk.
 - **Feature controls:** Background Notifications, Offline Crew Mode location sharing, Tor routing, location channels, mesh bridge, internet gateway, and related internet behaviors can be disabled in the app. Some already-published relay data cannot be recalled.
 - **System permissions:** Bluetooth, location, microphone, camera, photo-library, and notification permissions can be revoked in system settings.

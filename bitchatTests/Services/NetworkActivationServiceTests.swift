@@ -358,6 +358,68 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(removedIDs, [[NotificationService.nearbyNotificationID]])
     }
 
+    func test_temporaryPanicRevocationTorHold_startsTorWithoutLocationPermissionAndStopsOnRelease() throws {
+        let context = makeService(permission: .denied, favorites: [], torEnabled: true)
+        context.service.start()
+
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertEqual(context.torController.autoStartAllowedValues, [false])
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 0)
+        XCTAssertEqual(context.relayController.connectCallCount, 0)
+
+        let holdID = try XCTUnwrap(context.service.beginTemporaryTorForPanicRevocation())
+
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertEqual(context.relayController.connectCallCount, 0)
+        XCTAssertEqual(context.torController.autoStartAllowedValues.last, true)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+
+        let shutdownsBeforeRelease = context.torController.shutdownCompletelyCallCount
+        context.service.endTemporaryTorForPanicRevocation(holdID)
+
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertEqual(context.relayController.connectCallCount, 0)
+        XCTAssertEqual(context.torController.autoStartAllowedValues.last, false)
+        XCTAssertEqual(context.torController.shutdownCompletelyCallCount, shutdownsBeforeRelease + 1)
+    }
+
+    func test_temporaryPanicRevocationTorHold_gatesUnstartedOfflineDirectAndStalePanicHolds() async throws {
+        let torContext = makeService(permission: .denied, favorites: [], torEnabled: true)
+        // Before `start()` or after `stopForPanic()`, temporary Tor holds are rejected.
+        XCTAssertNil(torContext.service.beginTemporaryTorForPanicRevocation())
+        torContext.service.start()
+
+        let staleHold = try XCTUnwrap(torContext.service.beginTemporaryTorForPanicRevocation())
+        torContext.service.stopForPanic()
+        XCTAssertNil(torContext.service.beginTemporaryTorForPanicRevocation())
+
+        // After restarting on the next cycle, releasing a pre-panic stale hold must not
+        // disrupt a new cycle's hold, and opening the normal gate keeps Tor alive.
+        torContext.service.start()
+        let activeHold = try XCTUnwrap(torContext.service.beginTemporaryTorForPanicRevocation())
+        torContext.service.endTemporaryTorForPanicRevocation(staleHold)
+        XCTAssertEqual(torContext.torController.autoStartAllowedValues.last, true)
+
+        torContext.favoritesSubject.send([Data([0x01])])
+        let becameActive = await waitUntil { torContext.service.activationAllowed }
+        XCTAssertTrue(becameActive)
+        torContext.service.endTemporaryTorForPanicRevocation(activeHold)
+        XCTAssertEqual(torContext.torController.autoStartAllowedValues.last, true)
+
+        // Provably offline devices must not bootstrap Tor for revocation.
+        let offlineContext = makeService(permission: .denied, favorites: [], torEnabled: true)
+        offlineContext.service.start()
+        offlineContext.reachability.set(false)
+        XCTAssertNil(offlineContext.service.beginTemporaryTorForPanicRevocation())
+        XCTAssertEqual(offlineContext.torController.startIfNeededCallCount, 0)
+
+        // Direct mode (Tor explicitly disabled) must never start Tor or switch proxy.
+        let directContext = makeService(permission: .denied, favorites: [], torEnabled: false)
+        directContext.service.start()
+        XCTAssertNil(directContext.service.beginTemporaryTorForPanicRevocation())
+        XCTAssertEqual(directContext.torController.startIfNeededCallCount, 0)
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,

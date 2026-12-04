@@ -14,6 +14,37 @@ enum ImageDownsampler {
     static let inlineMaxPixelSize = 1_024
     static let fullScreenMaxPixelSize = 2_048
 
+    private static let maxTrackedPathGenerations = 1_024
+
+    /// Resolves symlinks on the URL when it exists, or on its deepest existing
+    /// ancestor directory when the leaf (or parent) has already been unlinked,
+    /// so post-unlink cache purges compute the same canonical key as live loads.
+    nonisolated static func canonicalFileURL(for url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        guard standardized.isFileURL else { return standardized }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var current = standardized
+        var trailingComponents: [String] = []
+        while current.path != "/" {
+            let component = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(component)
+            current = parent
+            if fm.fileExists(atPath: current.path) {
+                var resolved = current.resolvingSymlinksInPath()
+                for trailing in trailingComponents.reversed() {
+                    resolved.appendPathComponent(trailing)
+                }
+                return resolved.standardizedFileURL
+            }
+        }
+        return standardized.resolvingSymlinksInPath().standardizedFileURL
+    }
+
     #if os(iOS)
     typealias PlatformImage = UIImage
     #else
@@ -53,6 +84,8 @@ enum ImageDownsampler {
         // callbacks invoked synchronously inside NSCache never re-enter `lock`.
         private let keysLock = NSLock()
         private var wipeGeneration: UInt64 = 0
+        private var generationByPath: [String: UInt64] = [:]
+        private var generationOrder: [String] = []
         private var nextEntryToken: UInt64 = 0
         private var keysByPath: [String: Set<NSString>] = [:]
         private var activeTokenByKey: [NSString: UInt64] = [:]
@@ -95,9 +128,13 @@ enum ImageDownsampler {
             removeTrackedKeyLocked(entry.key, forPath: entry.standardizedPath)
         }
 
+        private static func canonicalPath(for url: URL) -> String {
+            ImageDownsampler.canonicalFileURL(for: url).path
+        }
+
         func cachedImage(for url: URL, maxPixelSize: Int) -> PlatformImage? {
             guard maxPixelSize > 0 else { return nil }
-            let standardizedPath = url.standardizedFileURL.path
+            let standardizedPath = Self.canonicalPath(for: url)
             guard let identity = Self.fileIdentity(atPath: standardizedPath) else {
                 purge(standardizedPath: standardizedPath)
                 return nil
@@ -112,7 +149,7 @@ enum ImageDownsampler {
             onDecodedBeforeStore: (() -> Void)? = nil
         ) -> PlatformImage? {
             guard maxPixelSize > 0 else { return nil }
-            let standardizedURL = url.standardizedFileURL
+            let standardizedURL = ImageDownsampler.canonicalFileURL(for: url)
             let standardizedPath = standardizedURL.path
             guard let initialIdentity = Self.fileIdentity(atPath: standardizedPath) else {
                 purge(standardizedPath: standardizedPath)
@@ -124,6 +161,7 @@ enum ImageDownsampler {
                 return cached
             }
             let generation = initial.generation
+            let pathGeneration = initial.pathGeneration
             let sourceOptions: CFDictionary = [
                 kCGImageSourceShouldCache: false
             ] as CFDictionary
@@ -170,19 +208,22 @@ enum ImageDownsampler {
                 standardizedPath: standardizedPath,
                 fileIdentity: currentIdentity,
                 cost: cost,
-                expectedGeneration: generation
+                expectedGeneration: generation,
+                expectedPathGeneration: pathGeneration
             )
             return image
         }
 
         func purge(url: URL) {
-            purge(standardizedPath: url.standardizedFileURL.path)
+            purge(standardizedPath: Self.canonicalPath(for: url))
         }
 
         func reset() {
             lock.lock()
             defer { lock.unlock() }
             wipeGeneration &+= 1
+            generationByPath.removeAll(keepingCapacity: false)
+            generationOrder.removeAll(keepingCapacity: false)
             keysLock.lock()
             keysByPath.removeAll(keepingCapacity: false)
             activeTokenByKey.removeAll(keepingCapacity: false)
@@ -194,15 +235,16 @@ enum ImageDownsampler {
             _ key: NSString,
             standardizedPath: String,
             currentIdentity: FileIdentity
-        ) -> (image: PlatformImage?, generation: UInt64) {
+        ) -> (image: PlatformImage?, generation: UInt64, pathGeneration: UInt64) {
             lock.lock()
             defer { lock.unlock() }
             purgeStaleEntriesLocked(forPath: standardizedPath, matching: currentIdentity)
+            let pathGen = generationByPath[standardizedPath] ?? 0
             guard let entry = storage.object(forKey: key),
                   entry.fileIdentity == currentIdentity else {
-                return (nil, wipeGeneration)
+                return (nil, wipeGeneration, pathGen)
             }
-            return (entry.image, wipeGeneration)
+            return (entry.image, wipeGeneration, pathGen)
         }
 
         private func store(
@@ -211,11 +253,15 @@ enum ImageDownsampler {
             standardizedPath: String,
             fileIdentity: FileIdentity,
             cost: Int,
-            expectedGeneration: UInt64
+            expectedGeneration: UInt64,
+            expectedPathGeneration: UInt64
         ) {
             lock.lock()
             defer { lock.unlock() }
-            guard wipeGeneration == expectedGeneration else { return }
+            guard wipeGeneration == expectedGeneration,
+                  (generationByPath[standardizedPath] ?? 0) == expectedPathGeneration else {
+                return
+            }
             purgeStaleEntriesLocked(forPath: standardizedPath, matching: fileIdentity)
 
             keysLock.lock()
@@ -238,6 +284,15 @@ enum ImageDownsampler {
         private func purge(standardizedPath: String) {
             lock.lock()
             defer { lock.unlock() }
+            if generationByPath[standardizedPath] == nil {
+                while generationByPath.count >= ImageDownsampler.maxTrackedPathGenerations,
+                      !generationOrder.isEmpty {
+                    let oldestPath = generationOrder.removeFirst()
+                    generationByPath.removeValue(forKey: oldestPath)
+                }
+                generationOrder.append(standardizedPath)
+            }
+            generationByPath[standardizedPath, default: 0] &+= 1
             keysLock.lock()
             let keys = keysByPath.removeValue(forKey: standardizedPath)
             if let keys {

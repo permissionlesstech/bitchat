@@ -63,6 +63,7 @@ final class NetworkActivationService: ObservableObject {
     /// actor; see `persistedTorPreference(in:)`.
     nonisolated static let torPreferenceKey = "networkActivationService.userTorEnabled"
     private var torAutoStartDesired: Bool = false
+    private var temporaryTorHolds: Set<UUID> = []
     private let storage: UserDefaults
     private let locationPermissionPublisher: AnyPublisher<LocationChannelManager.PermissionState, Never>
     private let mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
@@ -188,6 +189,7 @@ final class NetworkActivationService: ObservableObject {
         guard self !== Self.shared || !TestEnvironment.isRunningTests else { return }
         guard !started else { return }
         started = true
+        temporaryTorHolds.removeAll()
 
         userTorEnabled = Self.persistedTorPreference(in: storage)
 
@@ -295,6 +297,7 @@ final class NetworkActivationService: ObservableObject {
     func stopForPanic() {
         cancellables.removeAll()
         started = false
+        temporaryTorHolds.removeAll()
         reachabilityMonitor.stop()
         activationAllowed = false
         hasNostrGroups = false
@@ -306,6 +309,26 @@ final class NetworkActivationService: ObservableObject {
         proxyController.setProxyMode(useTor: true)
         proxyController.rebuild()
         applyTorLifecycle(torDesired: false)
+    }
+
+    /// Temporarily permits Tor-only bootstrap while a post-panic `/v1/unregister`
+    /// revocation runs on a device whose normal network activation gate stays
+    /// closed (for example, no Location permission after favorites and groups
+    /// were wiped). Relays stay disconnected and clearnet is never enabled.
+    func beginTemporaryTorForPanicRevocation() -> UUID? {
+        guard started, userTorEnabled, reachabilityMonitor.isReachable else {
+            return nil
+        }
+        let holdID = UUID()
+        temporaryTorHolds.insert(holdID)
+        reevaluate()
+        return holdID
+    }
+
+    func endTemporaryTorForPanicRevocation(_ holdID: UUID) {
+        guard temporaryTorHolds.remove(holdID) != nil else { return }
+        guard started else { return }
+        reevaluate()
     }
 
     func setUserTorEnabled(_ enabled: Bool) {
@@ -332,7 +355,7 @@ final class NetworkActivationService: ObservableObject {
     private func reevaluate(proxyPreferenceChanged: Bool = false) {
         guard started else { return }
         let allowed = effectiveAllowed()
-        let torDesired = allowed && userTorEnabled
+        let torDesired = (allowed || !temporaryTorHolds.isEmpty) && userTorEnabled && reachabilityMonitor.isReachable
         let statusChanged = allowed != activationAllowed
         let torChanged = torDesired != torAutoStartDesired
         if statusChanged {

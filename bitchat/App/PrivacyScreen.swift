@@ -11,9 +11,10 @@ import BitLogger
 @preconcurrency import UIKit
 
 /// Covers the window while the app is backgrounded when app-switcher privacy
-/// is active (always in Stealth Mode or RAM-only history mode, opt-in in
-/// Everyday Mode), so the snapshot iOS writes to disk for the app switcher
-/// shows a placeholder instead of an open conversation.
+/// is active (on by default, opt-out in Everyday Mode when local history is
+/// persisted, and always on in Stealth Mode or RAM-only history mode), so the
+/// snapshot iOS writes to disk for the app switcher shows a placeholder instead
+/// of an open conversation.
 ///
 /// The cover is added synchronously on `didEnterBackground` (scene and app
 /// notifications) rather than `willResignActive`, and removed synchronously on
@@ -31,6 +32,7 @@ import BitLogger
 @MainActor
 final class PrivacyScreen {
     static let shared = PrivacyScreen()
+    static let preMigrationSnapshotCleanupKey = "bitchat.appSwitcherSnapshotCleanupV1Attempted"
 
     private nonisolated let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
@@ -65,6 +67,18 @@ final class PrivacyScreen {
 
     var coveredWindowCount: Int {
         covers.count
+    }
+
+    /// Clears cached app-switcher snapshots once after upgrading from builds
+    /// where Everyday Mode left the cover off by default. Skipped while the
+    /// user has an explicit Everyday opt-out (`shouldCover() == false`) so
+    /// their chosen switcher preview is left intact until covering becomes
+    /// active again.
+    func clearPreMigrationSnapshotsIfNeeded(in defaults: UserDefaults = .standard) {
+        guard shouldCover() else { return }
+        guard !defaults.bool(forKey: Self.preMigrationSnapshotCleanupKey) else { return }
+        onClearSnapshots()
+        defaults.set(true, forKey: Self.preMigrationSnapshotCleanupKey)
     }
 
     /// Idempotent: repeated calls do not stack observers.

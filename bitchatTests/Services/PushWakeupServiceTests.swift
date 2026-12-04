@@ -11,6 +11,7 @@ import BitFoundation
 import Combine
 import Foundation
 import Testing
+@testable import Tor
 @testable import bitchat
 
 struct PushWakeupServiceTests {
@@ -989,6 +990,156 @@ struct PushWakeupServiceTests {
         #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
     }
 
+    @Test @MainActor func refreshRegistrationIfNeededRefreshesWhenClockStepsBackward() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-clock-back-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableBox(baseDate)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { clock.value }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        await service.configure(enabled: true, gatewayURL: PushWakeupSettings.defaultGatewayURL)
+        #expect(requestBox.all.count == 1)
+
+        // Clock stepped backward: negative elapsed time must not suppress refresh.
+        let steppedBack = baseDate.addingTimeInterval(-3600)
+        clock.value = steppedBack
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 2)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == steppedBack)
+    }
+
+    @Test @MainActor func refreshRegistrationIfNeededCoalescesConcurrentCallsBeforeTorReady() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-coalesce-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let torGate = AsyncGate()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableBox(baseDate)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    await torGate.wait()
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { clock.value }
+            )
+        )
+
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        PushWakeupSettings.setGatewayURL(PushWakeupSettings.defaultGatewayURL, in: defaults)
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        let firstRefresh = Task { await service.refreshRegistrationIfNeeded() }
+        await torGate.waitUntilWaiting()
+        #expect(service.state != .registering)
+
+        // A second concurrent refresh (e.g., didBecomeActive right after start) must coalesce.
+        let secondRefresh = Task { await service.refreshRegistrationIfNeeded() }
+        await Task.yield()
+        await Task.yield()
+
+        await torGate.open()
+        await firstRefresh.value
+        await secondRefresh.value
+
+        #expect(requestBox.all.count == 1)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == baseDate)
+
+        // Once the first sync finishes, a later due refresh still runs normally.
+        let day7 = baseDate.addingTimeInterval(PushWakeupSettings.registrationRefreshInterval)
+        clock.value = day7
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.count == 2)
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == day7)
+    }
+
+    @Test @MainActor func refreshRegistrationIfNeededUnregistersPreviousGatewayOnMismatch() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-refresh-mismatch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { baseDate }
+            )
+        )
+
+        PushWakeupSettings.setEnabled(false, in: defaults)
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        PushWakeupSettings.setGatewayURL(PushWakeupSettings.defaultGatewayURL, in: defaults)
+        PushWakeupSettings.setRegisteredGatewayURL("https://old-gateway.example.com", in: defaults)
+        PushWakeupSettings.setLastSyncedAt(baseDate, in: defaults)
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        await service.refreshRegistrationIfNeeded()
+
+        #expect(requestBox.all.map { $0.url?.absoluteString } == [
+            "https://old-gateway.example.com/v1/unregister",
+            "\(PushWakeupSettings.defaultGatewayURL)/v1/register"
+        ])
+        #expect(PushWakeupSettings.registeredGatewayURL(in: defaults) == PushWakeupSettings.defaultGatewayURL)
+    }
+
     @Test("syncRegistrationWithGateway enforces Stealth, token, URL, network, Tor, identity, and HTTP failure states")
     @MainActor
     func syncRegistrationWithGatewayGuardsAndUnregister() async throws {
@@ -1271,6 +1422,460 @@ struct PushWakeupServiceTests {
         service.syncExtensionBridgeIfAvailable()
         #expect(syncedPayloads.value.count == countBeforeStealth)
     }
+
+    @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-noloc-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-panic-arti-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let artiState = FakeArtiRuntimeState()
+        let torManager = TorManager(
+            runtime: ArtiRuntime(
+                start: { path, _ in artiState.start(at: path) },
+                stop: { artiState.stop() },
+                isRunning: { artiState.isRunning() },
+                bootstrapProgress: { artiState.progress() },
+                bootstrapSummary: { "" },
+                probeSocks: { _ in artiState.isRunning() != 0 },
+                dataDirectoryURL: { tempDir },
+                bootstrapTimeout: 5.0,
+                socksProbeTimeout: 5.0,
+                pollIntervalNanoseconds: 5_000_000,
+                stopPollIntervalNanoseconds: 5_000_000
+            )
+        )
+        let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x01, count: 32)])
+        let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
+        let relayController = MockPushActivationRelayController()
+        let proxyController = MockPushActivationProxyController()
+        let reachability = MockPushReachabilityMonitor()
+        let networkActivation = NetworkActivationService(
+            storage: defaults,
+            locationPermissionPublisher: permissionSubject.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: favoritesSubject.eraseToAnyPublisher(),
+            permissionProvider: { permissionSubject.value },
+            mutualFavoritesProvider: { favoritesSubject.value },
+            reachabilityMonitor: reachability,
+            torController: torManager,
+            relayController: relayController,
+            proxyController: proxyController,
+            notificationCenter: NotificationCenter()
+        )
+
+        let keychain = PreviewKeychainManager()
+        let defaultsBox = MutableBox(defaults)
+        let activeIdentity = MutableBox<NostrIdentity?>(identity)
+        let requestBox = RequestRecorder()
+        let unregisterSentOverReadyTor = MutableFlag(false)
+        let unregisterArrived = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: {
+                    await MainActor.run { networkActivation.activationAllowed }
+                },
+                isTorEnabled: {
+                    NetworkActivationService.persistedTorPreference(in: defaultsBox.value)
+                },
+                awaitTorReady: {
+                    await torManager.awaitReady(timeout: 5.0)
+                },
+                awaitTorReadyForPanic: {
+                    await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        timeout: 5.0,
+                        isTorBootstrapActive: {
+                            await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
+                        },
+                        awaitReady: { timeout in
+                            await torManager.awaitReady(timeout: timeout)
+                        }
+                    )
+                },
+                withPanicTorSession: { work in
+                    await PushWakeupService.Dependencies.runWithPanicTorSession(
+                        beginHold: {
+                            await MainActor.run {
+                                networkActivation.beginTemporaryTorForPanicRevocation()
+                            }
+                        },
+                        endHold: { holdID in
+                            await MainActor.run {
+                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
+                            }
+                        },
+                        work: work
+                    )
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                performPanicRevocationRequest: { req, torEnabled in
+                    guard torEnabled else { throw URLError(.networkConnectionLost) }
+                    let torWasReady = await MainActor.run { torManager.isReady }
+                    unregisterSentOverReadyTor.value = torWasReady
+                    requestBox.record(req)
+                    await unregisterArrived.open()
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { activeIdentity.value },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        // 1. Register push while a mutual favorite enables network without Location permission.
+        networkActivation.start()
+        let initialTorReady = await TestHelpers.waitUntil { torManager.isReady }
+        #expect(initialTorReady)
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
+
+        // 2. Reproduce ChatViewModel.panicClearAllData(restartServices: true) ordering:
+        //    prepare revocation -> stop network -> wipe favorites/keychain/push/Tor dir -> restart network -> dispatch.
+        let plan = try #require(service.preparePanicRevocation())
+        networkActivation.stopForPanic()
+        favoritesSubject.send([])
+        _ = keychain.deleteAllKeychainData()
+        activeIdentity.value = nil
+        service.wipeLocalStateForPanic()
+        #expect(torManager.wipeStateDirectoryForPanic())
+        networkActivation.start()
+
+        #expect(!networkActivation.activationAllowed)
+        #expect(!torManager.isAutoStartAllowed())
+        let relayConnectsAtRestart = relayController.connectCount
+        let torStartsBeforeDispatch = artiState.snapshot().startCalls
+
+        service.dispatchPanicRevocation(plan)
+
+        await unregisterArrived.wait()
+        #expect(unregisterSentOverReadyTor.value)
+        #expect(artiState.snapshot().startCalls > torStartsBeforeDispatch)
+        #expect(!networkActivation.activationAllowed)
+        #expect(relayController.connectCount == relayConnectsAtRestart)
+
+        let unregReq = try #require(requestBox.all.first(where: { $0.url?.path == "/v1/unregister" }))
+        let authHeader = try #require(unregReq.value(forHTTPHeaderField: "Authorization"))
+        #expect(authHeader.hasPrefix("Nostr "))
+
+        // 3. Once revocation finishes, the temporary Tor hold releases and shuts Tor back down.
+        let torStoppedAfterRevocation = await TestHelpers.waitUntil {
+            !torManager.isAutoStartAllowed() && !torManager.isReadyOrStarting && artiState.isRunning() == 0
+        }
+        #expect(torStoppedAfterRevocation)
+        #expect(relayController.connectCount == relayConnectsAtRestart)
+    }
+
+    @Test @MainActor func panicWipeWithFailedWipeLeavesNetworkStoppedAndSkipsTorBootstrap() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-panic-failed-wipe-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-panic-fail-arti-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let artiState = FakeArtiRuntimeState()
+        let torManager = TorManager(
+            runtime: ArtiRuntime(
+                start: { path, _ in artiState.start(at: path) },
+                stop: { artiState.stop() },
+                isRunning: { artiState.isRunning() },
+                bootstrapProgress: { artiState.progress() },
+                bootstrapSummary: { "" },
+                probeSocks: { _ in artiState.isRunning() != 0 },
+                dataDirectoryURL: { tempDir },
+                bootstrapTimeout: 5.0,
+                socksProbeTimeout: 5.0,
+                pollIntervalNanoseconds: 5_000_000,
+                stopPollIntervalNanoseconds: 5_000_000
+            )
+        )
+        let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x02, count: 32)])
+        let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
+        let networkActivation = NetworkActivationService(
+            storage: defaults,
+            locationPermissionPublisher: permissionSubject.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: favoritesSubject.eraseToAnyPublisher(),
+            permissionProvider: { permissionSubject.value },
+            mutualFavoritesProvider: { favoritesSubject.value },
+            reachabilityMonitor: MockPushReachabilityMonitor(),
+            torController: torManager,
+            relayController: MockPushActivationRelayController(),
+            proxyController: MockPushActivationProxyController(),
+            notificationCenter: NotificationCenter()
+        )
+        let keychain = PreviewKeychainManager()
+        let defaultsBox = MutableBox(defaults)
+        let requestBox = RequestRecorder()
+        let sessionAttempted = AsyncGate()
+        let awaitTorReadyCalled = MutableFlag(false)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: {
+                    await MainActor.run { networkActivation.activationAllowed }
+                },
+                isTorEnabled: { NetworkActivationService.persistedTorPreference(in: defaultsBox.value) },
+                awaitTorReady: { await torManager.awaitReady(timeout: 5.0) },
+                awaitTorReadyForPanic: {
+                    awaitTorReadyCalled.value = true
+                    return await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        timeout: 5.0,
+                        isTorBootstrapActive: {
+                            await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
+                        },
+                        awaitReady: { timeout in
+                            await torManager.awaitReady(timeout: timeout)
+                        }
+                    )
+                },
+                withPanicTorSession: { work in
+                    await PushWakeupService.Dependencies.runWithPanicTorSession(
+                        beginHold: {
+                            let holdID = await MainActor.run {
+                                networkActivation.beginTemporaryTorForPanicRevocation()
+                            }
+                            await sessionAttempted.open()
+                            return holdID
+                        },
+                        endHold: { holdID in
+                            await MainActor.run {
+                                networkActivation.endTemporaryTorForPanicRevocation(holdID)
+                            }
+                        },
+                        work: work
+                    )
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                performPanicRevocationRequest: { req, torEnabled in
+                    guard torEnabled else { throw URLError(.networkConnectionLost) }
+                    requestBox.record(req)
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        networkActivation.start()
+        #expect(await TestHelpers.waitUntil { torManager.isReady })
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+
+        // Failed wipe stops network activation and does NOT call `networkActivation.start()`.
+        let plan = try #require(service.preparePanicRevocation())
+        networkActivation.stopForPanic()
+        favoritesSubject.send([])
+        service.wipeLocalStateForPanic()
+        _ = torManager.wipeStateDirectoryForPanic()
+        let startsBeforeDispatch = artiState.snapshot().startCalls
+
+        service.dispatchPanicRevocation(plan)
+        await sessionAttempted.wait()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        #expect(!awaitTorReadyCalled.value)
+        #expect(artiState.snapshot().startCalls == startsBeforeDispatch)
+        #expect(!torManager.isAutoStartAllowed())
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
+    @Test("Panic Tor wait uses full bootstrap timeout and keeps hold active until revocation finishes")
+    func panicTorWaitUsesFullBootstrapTimeoutAndHoldsLeaseUntilRevocationCompletes() async {
+        #expect(PushWakeupService.Dependencies.panicTorBootstrapTimeout == TorManager.defaultBootstrapTimeout)
+
+        let holdActive = MutableFlag(false)
+        let holdActiveDuringBootstrap = MutableFlag(false)
+        let holdActiveDuringRevocation = MutableFlag(false)
+        let observedTimeout = MutableBox<TimeInterval?>(nil)
+        let bootstrapStarted = AsyncGate()
+        let allowBootstrapFinish = AsyncGate()
+        let expectedHoldID = UUID()
+        let releasedHoldID = MutableBox<UUID?>(nil)
+
+        let sessionTask = Task {
+            await PushWakeupService.Dependencies.runWithPanicTorSession(
+                beginHold: {
+                    holdActive.value = true
+                    return expectedHoldID
+                },
+                endHold: { holdID in
+                    releasedHoldID.value = holdID
+                    holdActive.value = false
+                },
+                work: {
+                    let ready = await PushWakeupService.Dependencies.awaitPanicTorReady(
+                        isTorBootstrapActive: { holdActive.value },
+                        awaitReady: { timeout in
+                            observedTimeout.value = timeout
+                            holdActiveDuringBootstrap.value = holdActive.value
+                            await bootstrapStarted.open()
+                            await allowBootstrapFinish.wait()
+                            return true
+                        }
+                    )
+                    #expect(ready)
+                    holdActiveDuringRevocation.value = holdActive.value
+                }
+            )
+        }
+
+        await bootstrapStarted.wait()
+        // While cold bootstrap is still running, the temporary hold must remain active.
+        #expect(holdActive.value)
+        #expect(releasedHoldID.value == nil)
+        #expect(observedTimeout.value == TorManager.defaultBootstrapTimeout)
+
+        await allowBootstrapFinish.open()
+        await sessionTask.value
+
+        #expect(holdActiveDuringBootstrap.value)
+        #expect(holdActiveDuringRevocation.value)
+        #expect(releasedHoldID.value == expectedHoldID)
+        #expect(!holdActive.value)
+
+        // When no hold is acquired (failed wipe, offline, or direct mode), work is skipped immediately.
+        let skippedWorkCalled = MutableFlag(false)
+        await PushWakeupService.Dependencies.runWithPanicTorSession(
+            beginHold: { nil },
+            endHold: { _ in Issue.record("endHold must not run when beginHold returns nil") },
+            work: { skippedWorkCalled.value = true }
+        )
+        #expect(!skippedWorkCalled.value)
+
+        // Direct awaitPanicTorReady short-circuits when Tor is neither starting nor auto-start allowed.
+        let directAwaitCalled = MutableFlag(false)
+        let readyWhenInactive = await PushWakeupService.Dependencies.awaitPanicTorReady(
+            isTorBootstrapActive: { false },
+            awaitReady: { _ in
+                directAwaitCalled.value = true
+                return true
+            }
+        )
+        #expect(!readyWhenInactive)
+        #expect(!directAwaitCalled.value)
+    }
+
+    @MainActor
+    @Test("unregisterFromGateway rechecks activation after Tor readiness before issuing HTTP")
+    func unregisterFromGatewayAbortsWhenActivationClosesWhileAwaitingTor() async throws {
+        let suiteName = "PushWakeupServiceTests.unregisterPostWaitFence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = MockKeychain()
+        let identity = try NostrIdentity.generate()
+        let requestBox = RequestRecorder()
+        let networkAllowed = MutableFlag(true)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { networkAllowed.value },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    networkAllowed.value = false
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        await service.unregisterFromGateway(gatewayURL: "https://push.bitchat.free", identity: identity)
+
+        #expect(requestBox.all.isEmpty)
+    }
+}
+
+private final class FakeArtiRuntimeState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var startCount = 0
+
+    func start(at _: String) -> Int32 {
+        lock.withLock {
+            startCount += 1
+            running = true
+            return 0
+        }
+    }
+
+    func stop() -> Int32 {
+        lock.withLock {
+            let was = running
+            running = false
+            return was ? 0 : -1
+        }
+    }
+
+    func isRunning() -> Int32 {
+        lock.withLock { running ? 1 : 0 }
+    }
+
+    func progress() -> Int32 {
+        lock.withLock { running ? 100 : 0 }
+    }
+
+    func snapshot() -> (startCalls: Int, running: Bool) {
+        lock.withLock { (startCount, running) }
+    }
+}
+
+@MainActor
+private final class MockPushReachabilityMonitor: NetworkReachabilityMonitoring {
+    var isReachable: Bool { true }
+    var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
+    var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+    func start() {}
+    func stop() {}
+}
+
+@MainActor
+private final class MockPushActivationRelayController: NetworkActivationRelayControlling {
+    private(set) var connectCount = 0
+    private(set) var disconnectCount = 0
+    func connect() { connectCount += 1 }
+    func disconnect() { disconnectCount += 1 }
+    func resetForNetworkRecovery() { connectCount += 1 }
+    func recoverFailedRelays() {}
+}
+
+private final class MockPushActivationProxyController: NetworkActivationProxyControlling {
+    private(set) var proxyModes: [Bool] = []
+    func setProxyMode(useTor: Bool) { proxyModes.append(useTor) }
+    func rebuild() {}
 }
 
 private actor AsyncGate {

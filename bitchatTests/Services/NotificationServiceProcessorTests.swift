@@ -1581,6 +1581,20 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.seenEventIDsKey) == nil)
     }
+
+    @Test func hexDataReadsEveryByteAndRejectsBadInput() {
+        #expect(NotificationServiceProcessor.hexData("") == Data())
+        #expect(NotificationServiceProcessor.hexData("abc") == nil)
+        #expect(NotificationServiceProcessor.hexData("zz") == nil)
+        var expected = Data()
+        var hex = ""
+        for value in 0...255 {
+            expected.append(UInt8(value))
+            hex += String(format: "%02x", value)
+        }
+        #expect(NotificationServiceProcessor.hexData(hex) == expected)
+        #expect(NotificationServiceProcessor.hexData("0A0b") == Data([0x0A, 0x0B]))
+    }
 }
 
 private final class LockAsyncSignal: @unchecked Sendable {
