@@ -14,13 +14,11 @@
 import BitFoundation
 import BitLogger
 import Combine
-import CryptoKit
 import Foundation
-import Security
 
 @MainActor
 final class NostrPeerRouteStore: ObservableObject {
-    struct Route: Codable, Equatable {
+    struct Route: Codable, Equatable, Sendable {
         let peerNoisePublicKey: Data
         let nostrPubkeyHex: String
         var peerNickname: String
@@ -37,14 +35,8 @@ final class NostrPeerRouteStore: ObservableObject {
     private var noiseKeyByNostrHex: [String: Data] = [:]
     private var routeByFingerprint: [String: Route] = [:]
     private var routeByShortPeerID: [PeerID: Route] = [:]
-    private let keychain: KeychainManagerProtocol
-    private let fileStore: AppSupportFileStore
-    private var cachedKey: SymmetricKey?
-    private var loadUnavailable = false
-    private var isInitialLoadPending = false
-    private var needsPersistAfterLoad = false
+    private let sealedStore: SealedAppSupportStore<[Route]>
     private var removedFingerprintsDuringLoad: Set<String> = []
-    private var lifecycleGeneration: UInt64 = 0
 
     init(
         keychain: KeychainManagerProtocol,
@@ -52,13 +44,16 @@ final class NostrPeerRouteStore: ObservableObject {
         fileURL: URL? = nil,
         loadSynchronously: Bool = TestEnvironment.isRunningTests
     ) {
-        self.keychain = keychain
-        self.fileStore = AppSupportFileStore(
+        self.sealedStore = SealedAppSupportStore(
+            keychain: keychain,
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "nostr",
             fileName: "peer_routes.sealed",
-            protection: .untilFirstUserAuthentication
+            protection: .untilFirstUserAuthentication,
+            encryptionKeychainKey: Self.encryptionKeychainKey,
+            logLabel: "Nostr peer routes",
+            logCategory: .nostr
         )
         if persistsToDisk {
             if loadSynchronously {
@@ -109,7 +104,7 @@ final class NostrPeerRouteStore: ObservableObject {
               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else {
             return false
         }
-        if loadUnavailable {
+        if sealedStore.loadUnavailable {
             loadFromDisk()
         }
         // Prevent hijacking a Nostr pubkey already bound to another Noise key.
@@ -145,9 +140,9 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func removeRoute(forFingerprint fingerprint: String) {
-        if isInitialLoadPending {
+        if sealedStore.isInitialLoadPending {
             removedFingerprintsDuringLoad.insert(fingerprint)
-            needsPersistAfterLoad = true
+            sealedStore.markNeedsPersistAfterLoad()
         }
         let matching = routes.keys.filter { $0.sha256Fingerprint() == fingerprint }
         guard !matching.isEmpty else { return }
@@ -158,15 +153,9 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func wipe() {
-        lifecycleGeneration &+= 1
-        isInitialLoadPending = false
-        needsPersistAfterLoad = false
         removedFingerprintsDuringLoad.removeAll()
-        loadUnavailable = false
         routes.removeAll()
-        cachedKey = nil
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
-        fileStore.removeIgnoringErrors()
+        sealedStore.wipe()
     }
 
     private func rebuildReverseIndex() {
@@ -187,172 +176,48 @@ final class NostrPeerRouteStore: ObservableObject {
         routeByShortPeerID = byShortPeerID
     }
 
-    private func loadOrCreateEncryptionKey() -> SymmetricKey? {
-        if let cachedKey { return cachedKey }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedKey = key
-            return key
-        case .itemNotFound, .success:
-            var bytes = Data(count: 32)
-            let status = bytes.withUnsafeMutableBytes { buf -> OSStatus in
-                guard let base = buf.baseAddress else { return errSecParam }
-                return SecRandomCopyBytes(kSecRandomDefault, 32, base)
-            }
-            guard status == errSecSuccess,
-                  keychain.saveIdentityKey(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            return nil
-        }
-    }
-
     private func loadFromDisk() {
-        AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return
-        }
-        let sealedData: Data
-        do {
-            sealedData = try Data(contentsOf: fileURL)
-        } catch {
-            loadUnavailable = true
-            return
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedKey = key
-            do {
-                let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                let plaintext = try ChaChaPoly.open(box, using: key)
-                let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                loadUnavailable = false
-                var loaded = routes
-                for route in decoded where route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                    if loaded[route.peerNoisePublicKey] == nil {
-                        loaded[route.peerNoisePublicKey] = route
-                    }
-                }
-                routes = loaded
-            } catch {
-                loadUnavailable = false
-                fileStore.removeIgnoringErrors()
-            }
-        case .itemNotFound, .success:
-            loadUnavailable = false
-            fileStore.removeIgnoringErrors()
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-        }
+        guard let decoded = sealedStore.loadSynchronously() else { return }
+        mergeDecodedRoutes(decoded, excludingFingerprints: [])
     }
 
     private func loadFromDiskAsync() {
-        let generation = lifecycleGeneration
-        isInitialLoadPending = true
-        let keychainRef = keychain
-        let store = fileStore
-        fileStore.readRawAsync { [weak self] result in
-            enum Outcome {
-                case loaded([Route], SymmetricKey)
-                case empty
-                case corrupt
-                case unavailable
-            }
-            let outcome: Outcome = {
-                switch result {
-                case .success(nil):
-                    return .empty
-                case .success(let sealedData?):
-                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                    case .success(let keyData) where keyData.count == 32:
-                        let key = SymmetricKey(data: keyData)
-                        do {
-                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                            let plaintext = try ChaChaPoly.open(box, using: key)
-                            let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                            return .loaded(decoded, key)
-                        } catch {
-                            return .corrupt
-                        }
-                    case .itemNotFound, .success:
-                        return .corrupt
-                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                        return .unavailable
-                    }
-                case .failure(let error):
-                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
-                }
-            }()
-
-            Task { @MainActor [weak self] in
-                guard let self, self.lifecycleGeneration == generation else { return }
-                self.isInitialLoadPending = false
-                let removedFingerprints = self.removedFingerprintsDuringLoad
+        sealedStore.loadAsynchronously(
+            onLoaded: { [weak self] decoded in
+                guard let self else { return }
+                let removed = self.removedFingerprintsDuringLoad
                 self.removedFingerprintsDuringLoad.removeAll()
-                let shouldFlush = self.needsPersistAfterLoad
-                self.needsPersistAfterLoad = false
-                switch outcome {
-                case .loaded(let decoded, let key):
-                    self.cachedKey = key
-                    self.loadUnavailable = false
-                    var loaded = self.routes
-                    for route in decoded where route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                        if !removedFingerprints.isEmpty,
-                           removedFingerprints.contains(route.peerNoisePublicKey.sha256Fingerprint()) {
-                            continue
-                        }
-                        if loaded[route.peerNoisePublicKey] == nil {
-                            loaded[route.peerNoisePublicKey] = route
-                        }
-                    }
-                    self.routes = loaded
-                case .empty:
-                    self.loadUnavailable = false
-                case .corrupt:
-                    self.loadUnavailable = false
-                    if self.routes.isEmpty {
-                        store.removeOffMain()
-                    }
-                case .unavailable:
-                    self.loadUnavailable = true
-                }
-                if shouldFlush && !self.loadUnavailable {
-                    self.persist()
-                }
+                self.mergeDecodedRoutes(decoded, excludingFingerprints: removed)
+            },
+            isStoreEmpty: { [weak self] in
+                self?.routes.isEmpty ?? true
+            },
+            flushSnapshot: { [weak self] in
+                let snapshot = Array(self?.routes.values ?? [:].values)
+                return (snapshot, snapshot.isEmpty)
+            },
+            onSettled: { [weak self] _ in
+                self?.removedFingerprintsDuringLoad.removeAll()
+            }
+        )
+    }
+
+    private func mergeDecodedRoutes(_ decoded: [Route], excludingFingerprints: Set<String>) {
+        var loaded = routes
+        for route in decoded where route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            if !excludingFingerprints.isEmpty,
+               excludingFingerprints.contains(route.peerNoisePublicKey.sha256Fingerprint()) {
+                continue
+            }
+            if loaded[route.peerNoisePublicKey] == nil {
+                loaded[route.peerNoisePublicKey] = route
             }
         }
+        routes = loaded
     }
 
     private func persist() {
-        guard fileStore.fileURL != nil, !loadUnavailable else { return }
-        if isInitialLoadPending {
-            needsPersistAfterLoad = true
-            return
-        }
-        if routes.isEmpty {
-            fileStore.removeOffMain()
-            return
-        }
-        guard let key = loadOrCreateEncryptionKey() else { return }
         let snapshot = Array(routes.values)
-        let store = fileStore
-        AppSupportFileStore.performOffMain {
-            do {
-                let plaintext = try JSONEncoder().encode(snapshot)
-                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-                try store.writeRaw(sealed)
-            } catch {
-                SecureLogger.error("Failed to persist Nostr peer routes: \(error)", category: .nostr)
-            }
-        }
+        sealedStore.persist(snapshot, isEmpty: snapshot.isEmpty)
     }
 }
