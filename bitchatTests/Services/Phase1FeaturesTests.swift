@@ -916,7 +916,7 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         asyncReader.loadAsync { _ in
             asyncLoaded.fulfill()
         }
-        await fulfillment(of: [asyncLoaded], timeout: 5.0)
+        await fulfillment(of: [asyncLoaded], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(asyncReader.timer(for: alice), .ephemeral)
         XCTAssertEqual(asyncReader.timer(for: bob), .ephemeral)
         XCTAssertEqual(asyncReader.timer(for: carol), .hours24)
@@ -948,7 +948,7 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         lockedReader.loadAsync { _ in
             initialLockedLoad.fulfill()
         }
-        await fulfillment(of: [initialLockedLoad], timeout: 5.0)
+        await fulfillment(of: [initialLockedLoad], timeout: TestConstants.settleTimeout)
         XCTAssertTrue(lockedReader.isLoadUnavailable)
         XCTAssertEqual(recoveryTransitionCount, 0)
 
@@ -958,7 +958,7 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         }
         fileLocked.withLock { $0 = false }
         center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
-        await fulfillment(of: [recovered], timeout: 5.0)
+        await fulfillment(of: [recovered], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(lockedReader.timer(for: alice), .ephemeral)
         XCTAssertEqual(lockedReader.timer(for: bob), .ephemeral)
         XCTAssertEqual(recoveryTransitionCount, 1)
@@ -987,7 +987,7 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         nonEphemeralReader.loadAsync { _ in
             nonEphemeralLoaded.fulfill()
         }
-        await fulfillment(of: [nonEphemeralLoaded], timeout: 5.0)
+        await fulfillment(of: [nonEphemeralLoaded], timeout: TestConstants.settleTimeout)
         XCTAssertEqual(nonEphemeralReader.timer(for: carol), .hours24)
         XCTAssertEqual(nonEphemeralTransitionCount, 0)
     }
@@ -1017,6 +1017,13 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         conversations.setSelectedPrivatePeer(groupPeer)
         XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
 
+        // Open ephemeral Geo-DM covers too.
+        let geoDMPeer = PeerID(nostr_: String(repeating: "ab", count: 32))
+        XCTAssertTrue(geoDMPeer.isGeoDM)
+        store.setTimer(.ephemeral, for: geoDMPeer)
+        conversations.setSelectedPrivatePeer(geoDMPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
         // Closing empty ephemeral chats turns the cover predicate back off.
         conversations.setSelectedPrivatePeer(nil)
         XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
@@ -1032,6 +1039,54 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         // Removing the ephemeral conversation clears the active-surface flag.
         conversations.removeConversation(.directPeer(dmPeer))
         XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+    }
+
+    func test_hasActiveEphemeralChat_failsClosedWhileTimersLoad() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let alice = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: alice)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // Hold the cold-launch read. Until it finishes, every timer reads `.off`.
+        let readGate = DispatchSemaphore(value: 0)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true },
+            readData: { url in
+                readGate.wait()
+                return try Data(contentsOf: url)
+            }
+        )
+        let conversations = ConversationStore()
+        conversations.setSelectedPrivatePeer(alice)
+        let loaded = expectation(description: "loadAsync restores timers")
+        reader.loadAsync { _ in loaded.fulfill() }
+
+        XCTAssertEqual(reader.timer(for: alice), .off)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+        // The inbox is covered too: a live message can arrive before the timers load.
+        conversations.setSelectedPrivatePeer(nil)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+
+        readGate.signal()
+        await fulfillment(of: [loaded], timeout: TestConstants.settleTimeout)
+
+        // Timers are known now, so only a RAM-only chat keeps the cover.
+        XCTAssertEqual(reader.timer(for: alice), .ephemeral)
+        XCTAssertFalse(reader.hasActiveEphemeralChat(in: conversations))
+        conversations.setSelectedPrivatePeer(alice)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
     }
 }
 

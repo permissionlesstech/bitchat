@@ -304,7 +304,12 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Returns `true` when the currently selected private/group conversation is
     /// RAM-only (`.ephemeral`), or when any `.ephemeral` conversation currently
     /// holds in-memory messages (whose latest preview appears in the Chats inbox).
+    /// Also `true` while persisted timers are not loaded yet: until then every
+    /// timer reads `.off`, so this fails closed.
     func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+        if isLoadInFlight || loadUnavailable {
+            return true
+        }
         if let selected = conversations.selectedPrivatePeerID,
            timer(for: selected) == .ephemeral {
             return true
