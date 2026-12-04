@@ -1157,6 +1157,107 @@ struct TorManagerDiagnosticsTests {
         #expect(restartNotifications.withLock { $0 } == 1)
     }
 
+    @Test("ensureRunningOnForeground runs stop/restart recovery after a failed start while runtime is still reaping")
+    @MainActor
+    func foregroundRecoveryRestartsAfterFailedStartWithReapingRuntime() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-reaping-recovery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { attempt, _, state in
+            if attempt == 1 {
+                // Simulate a failed start while a prior Tokio runtime is still reaping.
+                state.set(running: true, progress: 0, summary: "Reaping", socksReachable: false)
+                return -1
+            }
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: TestConstants.settleTimeout,
+            socksProbeTimeout: TestConstants.settleTimeout,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+
+        #expect(await waitForCondition {
+            !manager.isStarting && manager.bootstrapDidStall && mock.snapshot().startCalls == 1
+        })
+        #expect(mock.snapshot().running)
+        #expect(!manager.isReady)
+
+        // Foreground recovery must not take the cold-start shortcut (`didStart == false`)
+        // because Arti previously attempted to start and `runtime.isRunning()` is still 1.
+        manager.ensureRunningOnForeground()
+        #expect(manager.restarting)
+        #expect(await waitForCondition {
+            manager.isReady && mock.snapshot().stopCalls == 1 && mock.snapshot().startCalls == 2
+        })
+    }
+
+    @Test("awaitReady rejects waiter registration when dormancy drains between start and registration")
+    @MainActor
+    func awaitReadyRejectsWaiterRegisteredAfterDormancyDrain() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-waiter-epoch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let center = NotificationCenter()
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 40, summary: "Bootstrapping", socksReachable: false)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: TestConstants.settleTimeout,
+            socksProbeTimeout: TestConstants.settleTimeout,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: center)
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+
+        let token = center.addObserver(forName: .TorWillStart, object: nil, queue: nil) { _ in
+            Task(priority: .userInitiated) { @MainActor in
+                manager.setAppForeground(false)
+                manager.goDormantOnBackground()
+            }
+        }
+        defer { center.removeObserver(token) }
+
+        let waiter = Task.detached(priority: .utility) {
+            await manager.awaitReady(timeout: TestConstants.unlosableInterval)
+        }
+
+        #expect(await waiter.value == false)
+        #expect(manager.readyWaiterCount == 0)
+        #expect(!manager.isReady)
+    }
+
     @Test("goDormantOnBackground and shutdownCompletely immediately unblock awaiting callers with false")
     @MainActor
     func dormancyAndShutdownDrainReadyWaiters() async {

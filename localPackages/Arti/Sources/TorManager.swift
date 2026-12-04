@@ -142,6 +142,10 @@ public final class TorManager: ObservableObject {
     }
 
     private var didStart = false
+    /// Tracks whether this manager has ever attempted to start Arti so cold
+    /// foreground shortcuts do not bypass `restartArti()` after a failed start,
+    /// early exit, or timed-out runtime reap.
+    private var hasAttemptedStart = false
     /// Set by `goDormantOnBackground()` because Arti has no real dormant/wake
     /// path and must be restarted once the app returns to foreground.
     private var isDormant = false
@@ -179,6 +183,7 @@ public final class TorManager: ObservableObject {
         let timeoutTask: Task<Void, Never>
     }
     private var readyWaiters: [UUID: ReadyWaiter] = [:]
+    private var readyWaiterEpoch: Int = 0
     var readyWaiterCount: Int { readyWaiters.count }
 
     private convenience init() {
@@ -227,6 +232,7 @@ public final class TorManager: ObservableObject {
         }
         guard !isStarting else { return }
         didStart = true
+        hasAttemptedStart = true
         isDormant = false
         wipeDataDirectoryOnShutdown = false
         isStarting = true
@@ -275,9 +281,9 @@ public final class TorManager: ObservableObject {
     // Default matches the bootstrap monitor deadline (75s); a shorter wait here
     // reports "not ready" while Arti is still legitimately bootstrapping.
     public func awaitReady(timeout: TimeInterval = TorManager.defaultBootstrapTimeout) async -> Bool {
-        let alreadyPermitted: Bool = await MainActor.run {
+        let (alreadyPermitted, startEpoch): (Bool, Int) = await MainActor.run {
             if self.isAppForeground { self.startIfNeeded() }
-            return self.networkPermitted
+            return (self.networkPermitted, self.readyWaiterEpoch)
         }
         if alreadyPermitted { return true }
         guard timeout > 0 else { return false }
@@ -294,6 +300,10 @@ public final class TorManager: ObservableObject {
                         return
                     }
                     if cancellationFlag.isSet {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if self.readyWaiterEpoch != startEpoch {
                         continuation.resume(returning: false)
                         return
                     }
@@ -329,6 +339,9 @@ public final class TorManager: ObservableObject {
     }
 
     private func drainReadyWaiters(returning ready: Bool) {
+        if !ready {
+            readyWaiterEpoch &+= 1
+        }
         guard !readyWaiters.isEmpty else { return }
         let waiters = readyWaiters
         readyWaiters.removeAll()
@@ -703,7 +716,7 @@ public final class TorManager: ObservableObject {
             startPendingAfterShutdown = true
             return
         }
-        if !forceRestart && !didStart && !isDormant {
+        if !forceRestart && !hasAttemptedStart && !didStart && !isDormant {
             startIfNeeded()
             return
         }
