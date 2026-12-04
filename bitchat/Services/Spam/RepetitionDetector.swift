@@ -20,16 +20,31 @@ enum RepetitionDetector {
     /// are dropped, whitespace runs become one space and the result is
     /// lowercased and capped to `maxLength` scalars.
     static func normalize(_ text: String, maxLength: Int) -> [Int] {
+        guard maxLength > 0 else { return [] }
+        let prefixLimit = maxLength <= Int.max / 4 ? maxLength * 4 : Int.max
+        // Pure-ASCII prefixes are unchanged by NFKD and need no Foundation
+        // decomposition or per-scalar String allocations.
+        if let asciiResult = text.utf8.withContiguousStorageIfAvailable({
+            normalizeASCIIPrefix($0, maxLength: maxLength, prefixLimit: prefixLimit)
+        }), let out = asciiResult {
+            return out
+        }
+
         // Disguises add at most a few scalars per visible character; bound the work up front.
         let scalars = text.unicodeScalars
-        let head = scalars.count > maxLength * 4
-            ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
+        let head = scalars.count > prefixLimit
+            ? String(String.UnicodeScalarView(scalars.prefix(prefixLimit)))
             : text
         var out: [Int] = []
         out.reserveCapacity(min(maxLength, head.unicodeScalars.count))
         var pendingSpace = false
         for scalar in head.decomposedStringWithCompatibilityMapping.unicodeScalars {
             if out.count >= maxLength { break }
+            let value = scalar.value
+            if value < 0x80 {
+                appendASCIIScalar(UInt8(value), maxLength: maxLength, pendingSpace: &pendingSpace, to: &out)
+                continue
+            }
             if isMark(scalar) || isInvisible(scalar) { continue }
             if isWhitespace(scalar) {
                 pendingSpace = !out.isEmpty
@@ -40,6 +55,51 @@ enum RepetitionDetector {
             out.append(lowercase(scalar))
         }
         return out
+    }
+
+    private static func normalizeASCIIPrefix(
+        _ utf8: UnsafeBufferPointer<UInt8>,
+        maxLength: Int,
+        prefixLimit: Int
+    ) -> [Int]? {
+        let scanCount = min(utf8.count, prefixLimit)
+        var i = 0
+        while i < scanCount {
+            if utf8[i] >= 0x80 { return nil }
+            i &+= 1
+        }
+        var out: [Int] = []
+        out.reserveCapacity(min(maxLength, scanCount))
+        var pendingSpace = false
+        i = 0
+        while i < scanCount {
+            if out.count >= maxLength { break }
+            appendASCIIScalar(utf8[i], maxLength: maxLength, pendingSpace: &pendingSpace, to: &out)
+            i &+= 1
+        }
+        return out
+    }
+
+    @inline(__always)
+    private static func appendASCIIScalar(
+        _ byte: UInt8,
+        maxLength: Int,
+        pendingSpace: inout Bool,
+        to out: inout [Int]
+    ) {
+        if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+            pendingSpace = !out.isEmpty
+            return
+        }
+        if byte < 0x20 || byte == 0x7F {
+            return
+        }
+        if pendingSpace && out.count < maxLength - 1 {
+            out.append(0x20)
+        }
+        pendingSpace = false
+        let lowered = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+        out.append(Int(lowered))
     }
 
     private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
