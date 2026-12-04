@@ -60,6 +60,7 @@ final class SpamFilter: @unchecked Sendable {
     private struct SenderState {
         var rate: TokenBucketSchedule
         var history: [Fingerprint] = []
+        var historyHead = 0
         var lastActive: UInt64
     }
 
@@ -176,8 +177,13 @@ final class SpamFilter: @unchecked Sendable {
                 verdict = admitRate(&state, content: content, time: time, isText: isText)
             }
             state.history.append(fingerprint)
-            if state.history.count > repetition.historySize {
-                state.history.removeFirst(state.history.count - repetition.historySize)
+            let liveHistory = state.history.count &- state.historyHead
+            if liveHistory > repetition.historySize {
+                state.historyHead += liveHistory &- repetition.historySize
+                if state.historyHead &* 2 >= state.history.count {
+                    state.history.removeFirst(state.historyHead)
+                    state.historyHead = 0
+                }
             }
             if text.count >= repetition.crossUserMinLength {
                 rememberRecentText(SharedEntry(senderKey: senderKey, fingerprint: fingerprint), limit: repetition.crossUserHistorySize)
@@ -242,7 +248,7 @@ final class SpamFilter: @unchecked Sendable {
         guard length >= config.minRepeatedMessageLength else { return false }
         // At most `historySize` comparisons, so no budget is needed.
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
-        let copies = state.history.filter { earlier in
+        let copies = state.history.dropFirst(state.historyHead).filter { earlier in
             let overlap = RepetitionDetector.trigramOverlap(earlier.trigrams, message.trigrams)
             return isNearCopy(earlier, message, sharedTrigrams: overlap, config: config, budget: &budget)
         }.count
