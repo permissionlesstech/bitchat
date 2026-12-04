@@ -182,6 +182,7 @@ final class MessageDeduplicationService {
     private var needsNostrPreloadRetry = false
     private var lastNostrPreloadRetryAt: Date?
     private var prePreloadSessionEventIDs: [String] = []
+    private var prePreloadHead = 0
 
     /// Creates a new deduplication service with specified capacities.
     /// - Parameters:
@@ -261,8 +262,9 @@ final class MessageDeduplicationService {
         needsNostrPreloadRetry = false
         isNostrPreloadSettled = true
 
-        let sessionIDs = prePreloadSessionEventIDs
+        let sessionIDs = Array(prePreloadSessionEventIDs.dropFirst(prePreloadHead))
         prePreloadSessionEventIDs.removeAll()
+        prePreloadHead = 0
         guard !outcome.eventIDs.isEmpty else { return }
 
         if sessionIDs.isEmpty {
@@ -361,8 +363,13 @@ final class MessageDeduplicationService {
             if !isNostrPreloadSettled, !nostrEventCache.contains(eventId) {
                 prePreloadSessionEventIDs.append(eventId)
                 let maxKeep = max(0, nostrEventCapacity)
-                if prePreloadSessionEventIDs.count > maxKeep {
-                    prePreloadSessionEventIDs.removeFirst(prePreloadSessionEventIDs.count - maxKeep)
+                let live = prePreloadSessionEventIDs.count &- prePreloadHead
+                if live > maxKeep {
+                    prePreloadHead += live &- maxKeep
+                    if prePreloadHead &* 2 >= prePreloadSessionEventIDs.count {
+                        prePreloadSessionEventIDs.removeFirst(prePreloadHead)
+                        prePreloadHead = 0
+                    }
                 }
             }
             nostrEventCache.record(eventId, value: true)
@@ -413,6 +420,7 @@ final class MessageDeduplicationService {
         needsNostrPreloadRetry = false
         lastNostrPreloadRetryAt = nil
         prePreloadSessionEventIDs.removeAll()
+        prePreloadHead = 0
         persistTask?.cancel()
         persistTask = nil
         persistScheduled = false
