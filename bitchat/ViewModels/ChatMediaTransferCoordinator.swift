@@ -528,7 +528,8 @@ final class ChatMediaTransferCoordinator {
                 // canceled uploads or `/clear` never leave orphaned files.
                 _ = blossomMediaService.precacheDecryptedFile(
                     plaintext: plaintext,
-                    descriptor: descriptor
+                    descriptor: descriptor,
+                    allowDiskCache: context.allowsEncryptedMediaDiskCache(for: peerID)
                 )
                 // Swap out the temporary local placeholder with the real
                 // encrypted marker message so it travels through NIP-17 /

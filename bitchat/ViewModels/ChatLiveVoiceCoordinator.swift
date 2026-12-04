@@ -74,6 +74,13 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// Resolves the current direct conversation key holding `messageID` (e.g.
     /// after a short-ID chat migrated to a 64-hex Noise key on disconnect).
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID?
+    /// Whether `peerID` (DM contact or private group) is trusted for automatic
+    /// encrypted remote-media upgrades without an explicit tap.
+    func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool
+    /// Whether decrypted remote media for `peerID` may be written to disk
+    /// (false in Stealth Mode, when local history is disabled, or in
+    /// `.ephemeral` `duration == 0` conversations).
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool
 }
 
 extension ChatLiveVoiceContext {
@@ -84,6 +91,8 @@ extension ChatLiveVoiceContext {
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
+    func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool { false }
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool { false }
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -154,6 +163,34 @@ extension ChatViewModel: ChatLiveVoiceContext {
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? {
         conversations.directPeerID(forMessageID: messageID)
     }
+
+    func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool {
+        if peerID.isGeoDM || peerID.isGeoChat {
+            return false
+        }
+        if peerID.isGroup {
+            guard let group = groupStore.group(for: peerID) else {
+                return false
+            }
+            if group.creatorFingerprint == myNoiseFingerprint()
+                || groupStore.isLocallyParticipated(groupID: group.groupID) {
+                return true
+            }
+            return FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true
+        }
+        if let noiseKey = peerID.noiseKey,
+           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+            return true
+        }
+        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true {
+            return true
+        }
+        if let fingerprint = getFingerprint(for: peerID),
+           isVerifiedFingerprint(fingerprint) {
+            return true
+        }
+        return false
+    }
 }
 
 /// Where a live voice burst lives: a Noise DM, a mesh group, or the public mesh timeline.
@@ -175,6 +212,9 @@ final class ChatLiveVoiceCoordinator {
     /// suites through the shared UserDefaults-backed preference (which now
     /// defaults OFF).
     var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+    /// Injectable so tests exercise Stealth Mode fetch gating without mutating
+    /// shared `UserDefaults.standard`.
+    var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
@@ -304,6 +344,7 @@ final class ChatLiveVoiceCoordinator {
 
     private unowned let context: any ChatLiveVoiceContext
     private let fileStore: BLEIncomingFileStore
+    private let blossomMediaService: BlossomMediaService
     private let idleTimeoutSeconds: TimeInterval
     private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
@@ -330,6 +371,12 @@ final class ChatLiveVoiceCoordinator {
     /// deinit backstop. Entries remove themselves via `onStopped`.
     private var drainingPlayers: [ObjectIdentifier: PTTBurstPlayer] = [:]
 
+    deinit {
+        for task in pendingRemoteUpgradeTasks.values {
+            task.cancel()
+        }
+    }
+
     /// `sweepsOnInit` exists for tests whose coordinator shares the real
     /// application-support directory: they pass `false` so parallel test
     /// runs never sweep each other's in-flight capture files.
@@ -338,6 +385,7 @@ final class ChatLiveVoiceCoordinator {
     init(
         context: any ChatLiveVoiceContext,
         fileStore: BLEIncomingFileStore = .shared,
+        blossomMediaService: BlossomMediaService? = nil,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
         idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
@@ -347,6 +395,7 @@ final class ChatLiveVoiceCoordinator {
     ) {
         self.context = context
         self.fileStore = fileStore
+        self.blossomMediaService = blossomMediaService ?? .shared
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.pinnedSystemPTTTargetProvider = pinnedSystemPTTTarget ?? {
             #if os(iOS)
@@ -580,19 +629,29 @@ final class ChatLiveVoiceCoordinator {
         let replacementID = isPrivateScope
             ? message.id
             : finished.messageID
+        let directTargetPeerID: PeerID? = finished.scope == .directMessage
+            ? (context.directConversationPeerID(containingMessageID: finished.messageID) ?? finished.peerID)
+            : nil
+        let targetConversationPeerID: PeerID?
+        switch finished.scope {
+        case .directMessage:
+            targetConversationPeerID = directTargetPeerID ?? finished.peerID
+        case .group(let targetGroupPeerID):
+            targetConversationPeerID = targetGroupPeerID
+        case .publicMesh:
+            targetConversationPeerID = nil
+        }
         // When an inbound remote-media marker arrives before its blob has been
-        // downloaded and verified locally, keep the replayable live capture so
-        // an offline BLE group member never loses playback while still adopting
-        // the finalized message ID and suppressing a duplicate bubble.
+        // downloaded and verified locally (or when disk caching is disallowed in
+        // Stealth / `.ephemeral` chats), keep the replayable live capture so
+        // playback never breaks while adopting the finalized message ID.
+        let canUseDiskCache = targetConversationPeerID.map { context.allowsEncryptedMediaDiskCache(for: $0) } ?? false
         let preserveLocalCapture = remoteDescriptor.map {
-            BlossomMediaService.cachedDecryptedFileURL(for: $0) == nil
+            !canUseDiskCache || BlossomMediaService.cachedDecryptedFileURL(for: $0) == nil
         } ?? false
         let replacementContent = preserveLocalCapture
             ? "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)"
             : message.content
-        let directTargetPeerID: PeerID? = finished.scope == .directMessage
-            ? (context.directConversationPeerID(containingMessageID: finished.messageID) ?? finished.peerID)
-            : nil
         let replacement = BitchatMessage(
             id: replacementID,
             sender: message.sender,
@@ -695,42 +754,55 @@ final class ChatLiveVoiceCoordinator {
         peerID: PeerID,
         liveFileURL: URL
     ) {
-        guard scope != .publicMesh, upgradedMessage.isPrivate else { return }
+        guard upgradedMessage.isPrivate else { return }
+        let targetPeerID: PeerID
+        switch scope {
+        case .directMessage:
+            targetPeerID = peerID
+        case .group(let targetGroupPeerID):
+            targetPeerID = targetGroupPeerID
+        case .publicMesh:
+            return
+        }
+        let allowDiskCache = context.allowsEncryptedMediaDiskCache(for: targetPeerID)
+        guard allowDiskCache,
+              EncryptedRemoteMedia.allowsAutomaticFetch(
+                  message: upgradedMessage,
+                  privatePeer: targetPeerID,
+                  isSentByCurrentUser: upgradedMessage.senderPeerID == context.myPeerID,
+                  isTrustedPeer: context.isTrustedRemoteMediaPeer(targetPeerID),
+                  isStealthMode: isStealthMode()
+              ) else {
+            return
+        }
         let messageID = upgradedMessage.id
         let gen = panicGeneration
+        let blossomMediaService = self.blossomMediaService
+        let fileManager = self.fileManager
         pendingRemoteUpgradeTasks[messageID]?.cancel()
-        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self] in
+        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self, weak context = self.context] in
             defer { self?.pendingRemoteUpgradeTasks.removeValue(forKey: messageID) }
             do {
-                _ = try await BlossomMediaService.shared.downloadAndDecryptBlob(descriptor)
+                _ = try await blossomMediaService.downloadAndDecryptBlob(
+                    descriptor,
+                    allowDiskCache: true
+                )
             } catch {
-                // Offline or unreachable Blossom: keep the replayable local live capture.
+                // Offline, unreachable Blossom, or disabled disk cache: keep the replayable local live capture.
                 return
             }
             guard let self,
+                  let context,
                   !Task.isCancelled,
-                  self.panicGeneration == gen else {
-                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                  self.panicGeneration == gen,
+                  context.allowsEncryptedMediaDiskCache(for: targetPeerID),
+                  context.containsPrivateMessage(withID: messageID, in: targetPeerID) else {
+                blossomMediaService.invalidateEncryptedMediaCache(for: descriptor)
                 return
             }
-            switch scope {
-            case .directMessage:
-                guard self.context.containsPrivateMessage(withID: messageID, in: peerID) else {
-                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
-                    return
-                }
-                self.context.upsertPrivateMessage(upgradedMessage, in: peerID)
-            case .group(let targetGroupPeerID):
-                guard self.context.containsPrivateMessage(withID: messageID, in: targetGroupPeerID) else {
-                    BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
-                    return
-                }
-                self.context.upsertPrivateMessage(upgradedMessage, in: targetGroupPeerID)
-            case .publicMesh:
-                return
-            }
+            context.upsertPrivateMessage(upgradedMessage, in: targetPeerID)
             WaveformCache.shared.purge(url: liveFileURL)
-            try? self.fileManager.removeItem(at: liveFileURL)
+            try? fileManager.removeItem(at: liveFileURL)
         }
     }
 

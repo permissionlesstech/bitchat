@@ -416,6 +416,151 @@ struct BlossomEncryptedMediaServiceTests {
         }
         #expect(panicAttempts.withLock { $0 } == 1)
     }
+
+    @Test("downloadAndDecryptBlob fails with diskCacheDisabled before any Tor wait or network request")
+    func downloadAndDecryptBlobFailsBeforeNetworkWhenDiskCacheDisabled() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-pre-net-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = Data("stealth-no-network-payload".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice.m4a",
+                    s: plaintext.count
+                )
+
+                let suite = "blossom-pre-net-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+
+                let torWaitCalls = Box<Int>(0)
+                let networkCalls = Box<Int>(0)
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: {
+                            torWaitCalls.withLock { $0 += 1 }
+                            return true
+                        },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            networkCalls.withLock { $0 += 1 }
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                // 1. Everyday mode with explicit allowDiskCache: false (e.g. .ephemeral chat).
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                await #expect(throws: BlossomMediaError.diskCacheDisabled) {
+                    _ = try await service.downloadAndDecryptBlob(descriptor, allowDiskCache: false)
+                }
+                #expect(torWaitCalls.withLock { $0 } == 0)
+                #expect(networkCalls.withLock { $0 } == 0)
+
+                // 2. Stealth mode with default allowDiskCache: true must also fail before network I/O.
+                PrivacyModeSettings.setMode(.stealth, in: defaults)
+                await #expect(throws: BlossomMediaError.diskCacheDisabled) {
+                    _ = try await service.downloadAndDecryptBlob(descriptor)
+                }
+                #expect(torWaitCalls.withLock { $0 } == 0)
+                #expect(networkCalls.withLock { $0 } == 0)
+            }
+        }
+    }
+
+    @Test("decrypted disk and RAM caches bind (h, p, k) via SHA-256 and reject forged descriptors")
+    func decryptedCacheKeyRejectsForgedDescriptorsAndHidesRawKey() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-cache-key-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let plaintext = Data("confidential-shared-plaintext-payload".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let genuine = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "photo.jpg",
+                    s: plaintext.count
+                )
+                let wrongKey = Base64URLCoding.encode(Data(repeating: 0x42, count: 32))
+                let wrongCipherHash = String(repeating: "f", count: 64)
+
+                // Forged descriptor with matching p but wrong h and k.
+                let forgedSameP = EncryptedRemoteMediaDescriptor(
+                    v: 1, u: "https://evil.example/\(wrongCipherHash).bin",
+                    k: wrongKey, h: wrongCipherHash, p: genuine.p,
+                    m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+                )
+                // Forged descriptor with matching h and p but wrong k.
+                let forgedSameHPWrongK = EncryptedRemoteMediaDescriptor(
+                    v: 1, u: genuine.u,
+                    k: wrongKey, h: genuine.h, p: genuine.p,
+                    m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+                )
+                // Forged descriptor with matching p and k but wrong h.
+                let forgedSamePKWrongH = EncryptedRemoteMediaDescriptor(
+                    v: 1, u: "https://evil.example/\(wrongCipherHash).bin",
+                    k: genuine.k, h: wrongCipherHash, p: genuine.p,
+                    m: "image/jpeg", n: "photo.jpg", s: plaintext.count
+                )
+
+                let suite = "blossom-cache-key-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                // 1. Disk cache lookup & filename privacy.
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                let cachedURL = try #require(
+                    BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: genuine,
+                        defaults: defaults,
+                        allowDiskCache: true
+                    )
+                )
+                #expect(!cachedURL.lastPathComponent.contains(genuine.k))
+                #expect(!cachedURL.lastPathComponent.contains(genuine.p))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: genuine) == cachedURL)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: forgedSameP) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: forgedSameHPWrongK) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: forgedSamePKWrongH) == nil)
+
+                // 2. Ephemeral RAM cache lookup.
+                _ = BlossomMediaService.precacheDecryptedFile(
+                    plaintext: plaintext,
+                    descriptor: genuine,
+                    defaults: defaults,
+                    allowDiskCache: false
+                )
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: genuine) == plaintext)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSameP) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSameHPWrongK) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: forgedSamePKWrongH) == nil)
+            }
+        }
+    }
 }
 
 private final class Box<T>: @unchecked Sendable {
