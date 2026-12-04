@@ -93,6 +93,12 @@ final class ChatMediaTransferCoordinator {
     let transferIDFactory: (String) -> String
 
     private(set) var transferIdToMessageIDs: [String: [String]] = [:]
+    private var transferMessageHead: [String: Int] = [:]
+
+    private func liveTransferMessages(_ transferID: String) -> ArraySlice<String> {
+        let queue = transferIdToMessageIDs[transferID] ?? []
+        return queue.dropFirst(transferMessageHead[transferID] ?? 0)
+    }
     private(set) var messageIDToTransferId: [String: String] = [:]
     private var deletionGeneration: UInt64 = 0
     var reconnectRetryRecords: [
@@ -628,7 +634,7 @@ final class ChatMediaTransferCoordinator {
                 // Consent belongs to this exact placeholder/transfer. A late
                 // dialog callback after cancel/delete must never resurrect it.
                 guard self.messageIDToTransferId[messageID] == transferId,
-                      self.transferIdToMessageIDs[transferId]?.contains(messageID) == true else {
+                      self.liveTransferMessages(transferId).contains(messageID) else {
                     return
                 }
                 guard approved else {
@@ -669,7 +675,7 @@ final class ChatMediaTransferCoordinator {
 
     func isRegisteredTransfer(_ transferId: String, messageID: String) -> Bool {
         messageIDToTransferId[messageID] == transferId
-            && transferIdToMessageIDs[transferId]?.contains(messageID) == true
+            && liveTransferMessages(transferId).contains(messageID)
     }
 
     func makeTransferID(messageID: String) -> String {
@@ -700,24 +706,34 @@ final class ChatMediaTransferCoordinator {
         )
         guard var queue = transferIdToMessageIDs[transferID] else { return }
 
-        if !queue.isEmpty {
-            if queue.first == messageID {
-                queue.removeFirst()
-            } else if let index = queue.firstIndex(of: messageID) {
-                queue.remove(at: index)
-            }
+        var head = transferMessageHead[transferID] ?? 0
+        if head < queue.count, queue[head] == messageID {
+            head += 1
+        } else if let index = queue.dropFirst(head).firstIndex(of: messageID) {
+            queue.remove(at: index)
         }
-
-        transferIdToMessageIDs[transferID] = queue.isEmpty ? nil : queue
+        if head >= queue.count {
+            transferIdToMessageIDs[transferID] = nil
+            transferMessageHead[transferID] = nil
+            return
+        }
+        if head > 0, head &* 2 >= queue.count {
+            queue.removeFirst(head)
+            head = 0
+        }
+        transferMessageHead[transferID] = head > 0 ? head : nil
+        transferIdToMessageIDs[transferID] = queue
     }
 
     /// Returns the message still owned by this exact transfer. Replacement
     /// retries can receive late callbacks from the cancelled predecessor;
     /// those callbacks may clear only their stale queue entry.
     private func currentMessageID(forTransferID transferID: String) -> String? {
-        guard let messageID = transferIdToMessageIDs[transferID]?.first else {
+        let head = transferMessageHead[transferID] ?? 0
+        guard let queue = transferIdToMessageIDs[transferID], head < queue.count else {
             return nil
         }
+        let messageID = queue[head]
         guard messageIDToTransferId[messageID] == transferID else {
             clearTransferMapping(
                 transferID: transferID,
@@ -975,7 +991,7 @@ final class ChatMediaTransferCoordinator {
         // mapping/consent owner is released.
         if let transferId = messageIDToTransferId[messageID] {
             remoteUploadTasks.removeValue(forKey: transferId)?.cancel()
-            if transferIdToMessageIDs[transferId]?.first == messageID {
+            if liveTransferMessages(transferId).first == messageID {
                 context.cancelTransfer(transferId)
             }
         }
@@ -1048,6 +1064,7 @@ final class ChatMediaTransferCoordinator {
         reconnectRetryRecords.removeAll(keepingCapacity: false)
         let transferIDs = Set(transferIdToMessageIDs.keys)
         transferIdToMessageIDs.removeAll(keepingCapacity: false)
+        transferMessageHead.removeAll(keepingCapacity: false)
         messageIDToTransferId.removeAll(keepingCapacity: false)
         for transferID in transferIDs {
             context.cancelTransfer(transferID)
