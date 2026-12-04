@@ -155,7 +155,10 @@ struct BLEFragmentAssemblyBuffer {
         let beforeCount = assembliesByKey.count
         var expiredBytes = 0
         assembliesByKey = assembliesByKey.filter { entry in
-            if entry.value.timestamp >= cutoff {
+            // `timestamp` is the first fragment. A transfer still receiving
+            // new indexes stays alive via `lastFragmentAt`; a 1 MiB file needs
+            // longer than 30s from the first byte just to finish.
+            if entry.value.lastFragmentAt >= cutoff {
                 return true
             }
             expiredBytes += entry.value.totalBytes
