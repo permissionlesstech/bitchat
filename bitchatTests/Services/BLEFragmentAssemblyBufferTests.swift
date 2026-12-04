@@ -322,6 +322,31 @@ struct BLEFragmentAssemblyBufferTests {
     }
 
     @Test
+    func removeExpiredKeepsAnAssemblyThatIsStillReceivingFragments() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x16, count: 8)
+        let first = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 3,
+            originalType: MessageType.fileTransfer.rawValue,
+            fragmentData: Data([0x01])
+        )))
+        let second = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 1,
+            total: 3,
+            originalType: MessageType.fileTransfer.rawValue,
+            fragmentData: Data([0x02])
+        )))
+
+        _ = buffer.append(first, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 0))
+        _ = buffer.append(second, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 40))
+        #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 30)) == 0)
+        #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 41)) == 1)
+    }
+
+    @Test
     func stalledBroadcastAssemblyReportsFragmentIDOnceUntilRetryLapses() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let fragmentID = Data((1...8).map { UInt8($0) })
