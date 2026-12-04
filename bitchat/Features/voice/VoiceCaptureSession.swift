@@ -98,6 +98,7 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
     private let sendPacket: (Data) -> Void
     private let capture: any PTTCapturing
     private let now: () -> Date
+    private let outputDirectory: URL?
     /// Capture-queue-confined stream state: packetizes frames and lazily
     /// emits START so packet order is guaranteed by queue serialization.
     private final class StreamState {
@@ -125,13 +126,15 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
         capture: (any PTTCapturing)? = nil,
         now: @escaping () -> Date = Date.init,
         burstID: Data? = nil,
-        groupID: Data? = nil
+        groupID: Data? = nil,
+        outputDirectory: URL? = nil
     ) {
         self.burstID = burstID ?? VoiceBurstPacket.makeBurstID()
         self.groupID = groupID
         self.sendPacket = sendPacket
         self.capture = capture ?? PTTCaptureEngine()
         self.now = now
+        self.outputDirectory = outputDirectory
         self.stream = StreamState(burstID: self.burstID, groupID: groupID)
     }
 
@@ -140,7 +143,7 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
     }
 
     func start() async throws {
-        let outputURL = try Self.makeOutputURL(burstID: burstID)
+        let outputURL = try Self.makeOutputURL(burstID: burstID, outputDirectory: outputDirectory)
         let sendPacket = sendPacket
         let stream = stream
         capture.onFrames = { frames in
@@ -251,9 +254,10 @@ final class PTTLiveVoiceSession: VoiceCaptureSession {
         sendPacket(packet.encode())
     }
 
-    private static func makeOutputURL(burstID: Data) throws -> URL {
+    private static func makeOutputURL(burstID: Data, outputDirectory: URL?) throws -> URL {
         try VoiceRecorder.makeOutgoingVoiceNoteURL(
-            fileName: "voice_\(burstID.hexEncodedString()).m4a"
+            fileName: "voice_\(burstID.hexEncodedString()).m4a",
+            outputDirectory: outputDirectory
         )
     }
 }

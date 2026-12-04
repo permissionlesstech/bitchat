@@ -96,6 +96,178 @@ private final class GatedVoiceCaptureSession: VoiceCaptureSession {
     }
 }
 
+private final class SessionTestAsyncEvent: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSignaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeImmediately = lock.withLock { () -> Bool in
+                guard !isSignaled else { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if resumeImmediately {
+                continuation.resume()
+            }
+        }
+    }
+
+    func signal() {
+        let continuations = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard !isSignaled else { return [] }
+            isSignaled = true
+            defer { waiters.removeAll() }
+            return waiters
+        }
+        continuations.forEach { $0.resume() }
+    }
+}
+
+private final class SessionTestPaddingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let entered = SessionTestAsyncEvent()
+    private var isOpen = false
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeImmediately = lock.withLock { () -> Bool in
+                guard !isOpen else { return true }
+                openWaiters.append(continuation)
+                return false
+            }
+            entered.signal()
+            if resumeImmediately {
+                continuation.resume()
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        await entered.wait()
+    }
+
+    func open() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            isOpen = true
+            defer { openWaiters.removeAll() }
+            return openWaiters
+        }
+        waiters.forEach { $0.resume() }
+    }
+}
+
+@MainActor
+private final class SpyPTTCapture: PTTCapturing {
+    var onFrames: (([Data]) -> Void)?
+    private let framesToEmit: [Data]
+    private let encodedFramesOnStop: Int
+    private let deleteOnCancel: Bool
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private(set) var cancelCount = 0
+    private(set) var startedURL: URL?
+
+    init(
+        framesToEmit: [Data] = [],
+        encodedFramesOnStop: Int = 60,
+        deleteOnCancel: Bool = true
+    ) {
+        self.framesToEmit = framesToEmit
+        self.encodedFramesOnStop = encodedFramesOnStop
+        self.deleteOnCancel = deleteOnCancel
+    }
+
+    func start(outputURL: URL) async throws {
+        startCount += 1
+        startedURL = outputURL
+        try Data([0x01, 0x02]).write(to: outputURL)
+        if !framesToEmit.isEmpty {
+            onFrames?(framesToEmit)
+        }
+    }
+
+    func stop() -> (url: URL?, encodedFrames: Int) {
+        stopCount += 1
+        return (startedURL, encodedFramesOnStop)
+    }
+
+    func cancel() {
+        cancelCount += 1
+        if deleteOnCancel, let url = startedURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+private final class CaptureTestAudioRecorder: VoiceAudioRecording, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isRecording = false
+    private var _stopCallCount = 0
+
+    var isRecording: Bool { lock.withLock { _isRecording } }
+    var stopCallCount: Int { lock.withLock { _stopCallCount } }
+
+    func prepareToRecord() -> Bool { true }
+
+    func record(forDuration duration: TimeInterval) -> Bool {
+        lock.withLock { _isRecording = true }
+        return true
+    }
+
+    func stop() {
+        lock.withLock {
+            _stopCallCount += 1
+            _isRecording = false
+        }
+    }
+}
+
+private final class CaptureTestAudioRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _recorders: [CaptureTestAudioRecorder] = []
+    private var _urls: [URL] = []
+
+    var recorders: [CaptureTestAudioRecorder] { lock.withLock { _recorders } }
+    var urls: [URL] { lock.withLock { _urls } }
+
+    func makeRecorder(url: URL) throws -> any VoiceAudioRecording {
+        try Data([0x01]).write(to: url)
+        let recorder = CaptureTestAudioRecorder()
+        lock.withLock {
+            _recorders.append(recorder)
+            _urls.append(url)
+        }
+        return recorder
+    }
+}
+
+private final class OutboundVoiceFrameCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var packets: [BitchatPacket] = []
+
+    func record(_ packet: BitchatPacket) {
+        lock.withLock {
+            packets.append(packet)
+        }
+    }
+
+    func voiceFramePackets() -> [BitchatPacket] {
+        lock.withLock {
+            packets.filter { $0.type == MessageType.voiceFrame.rawValue }
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            packets.removeAll()
+        }
+    }
+}
+
+@Suite(.serialized)
 @MainActor
 struct VoiceCaptureSessionTests {
     private func waitUntil(
@@ -293,4 +465,440 @@ struct VoiceCaptureSessionTests {
         #expect(capture.cancelCount == 1)
         #expect(sentPackets.isEmpty)
     }
+
+    private final class PermissionGrantedVoiceCaptureSession: VoiceCaptureSession {
+        private let wrapped: VoiceCaptureSession
+        private(set) var finishCompleted = false
+
+        init(wrapping wrapped: VoiceCaptureSession) {
+            self.wrapped = wrapped
+        }
+
+        var isLive: Bool { wrapped.isLive }
+        var onAudioLevel: (@Sendable (Float) -> Void)? {
+            get { wrapped.onAudioLevel }
+            set { wrapped.onAudioLevel = newValue }
+        }
+
+        func requestPermission() async -> Bool { true }
+        func start() async throws { try await wrapped.start() }
+        func finish() async -> URL? {
+            defer { finishCompleted = true }
+            return await wrapped.finish()
+        }
+        func cancel() async { await wrapped.cancel() }
+        func panicCancelSynchronously() { wrapped.panicCancelSynchronously() }
+    }
+
+    nonisolated private static func makeTestVoiceRecorder(
+        coordinator: AudioSessionCoordinator,
+        factory: CaptureTestAudioRecorderFactory,
+        outputDirectory: URL,
+        waitForStopPadding: (@Sendable (TimeInterval) async -> Void)? = nil
+    ) -> VoiceRecorder {
+        VoiceRecorder(
+            sessionCoordinator: coordinator,
+            recorderFactory: factory,
+            permissionGranted: { true },
+            paddingInterval: 0.05,
+            outputDirectory: outputDirectory,
+            testingHooks: VoiceRecorder.TestingHooks(waitForStopPadding: waitForStopPadding)
+        )
+    }
+
+    private func makeIsolatedPanicVoiceHarness(
+        onWipeMedia: @escaping () -> Void = {}
+    ) -> (
+        viewModel: ChatViewModel,
+        uiModel: ConversationUIModel,
+        appChromeModel: AppChromeModel,
+        ble: BLEService,
+        cleanup: () -> Void
+    ) {
+        let suite = "bitchat.tests.voicepanic.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defaults.removePersistentDomain(forName: suite)
+        let keychain = MockKeychain()
+        let identityManager = MockIdentityManager(keychain)
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let ble = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        let locationManager = LocationChannelManager(storage: defaults)
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            transport: ble,
+            locationManager: locationManager,
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            panicMediaWipe: onWipeMedia
+        )
+        let privateInboxModel = PrivateInboxModel(conversations: viewModel.conversations)
+        let appChromeModel = AppChromeModel(
+            chatViewModel: viewModel,
+            privateInboxModel: privateInboxModel
+        )
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: locationManager)
+        )
+        let uiModel = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        return (viewModel, uiModel, appChromeModel, ble, {
+            ble.stopServices()
+            defaults.removePersistentDomain(forName: suite)
+        })
+    }
+
+    @Test func panicPreparationAbortsLivePTTBeforeSystemChannelLeave() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let outputDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-live-panic-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: outputDirectory) }
+
+            var cancelCountAtMediaWipe = -1
+            var captureRef: SpyPTTCapture?
+            let harness = makeIsolatedPanicVoiceHarness {
+                cancelCountAtMediaWipe = captureRef?.cancelCount ?? -1
+            }
+            defer { harness.cleanup() }
+
+            let collector = OutboundVoiceFrameCollector()
+            harness.ble._test_onOutboundPacket = collector.record
+
+            let capture = SpyPTTCapture(
+                framesToEmit: [Data(repeating: 0xAA, count: 130)],
+                encodedFramesOnStop: 60
+            )
+            captureRef = capture
+
+            var now = Date()
+            let liveSession = PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    harness.ble.sendVoiceFrameBroadcast(packet)
+                },
+                capture: capture,
+                now: { now },
+                burstID: Data(repeating: 0x3C, count: VoiceBurstPacket.burstIDSize),
+                outputDirectory: outputDirectory
+            )
+            let vm = VoiceRecordingViewModel()
+            vm.now = { now }
+            vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
+
+            let systemOwner = "system-ptt-test-owner"
+            vm.start(shouldShow: true, target: .publicMesh, owner: systemOwner)
+            await waitUntil { self.isRecording(vm.state) }
+            now = now.addingTimeInterval(2)
+
+            await harness.ble._test_drainAllPipelines()
+            collector.reset()
+            var cancelCountAtLeave = -1
+            var stopCountAtLeave = -1
+            var stateAtLeave: VoiceRecordingViewModel.State?
+            var holdOwnerAtLeave: AnyHashable?
+            var delivered = false
+
+            ContentView.prepareForPanic(
+                voiceRecordingVM: vm,
+                draftModel: nil,
+                leaveSystemPTTChannel: {
+                    cancelCountAtLeave = capture.cancelCount
+                    stopCountAtLeave = capture.stopCount
+                    stateAtLeave = vm.state
+                    holdOwnerAtLeave = vm.holdOwner
+                    vm.finish(owner: systemOwner) { _, _ in delivered = true }
+                }
+            )
+            _ = harness.viewModel.panicClearAllData()
+            for _ in 0..<20 {
+                await Task.yield()
+            }
+            await harness.ble._test_drainAllPipelines()
+
+            #expect(cancelCountAtLeave == 1)
+            #expect(stopCountAtLeave == 0)
+            #expect(stateAtLeave == .idle)
+            #expect(holdOwnerAtLeave == nil)
+            #expect(cancelCountAtMediaWipe == 1)
+            #expect(capture.startCount == 1)
+            #expect(capture.stopCount == 0)
+            #expect(!delivered)
+            #expect(collector.voiceFramePackets().isEmpty)
+            #expect(vm.state == .idle)
+            #expect(vm.holdOwner == nil)
+        }
+    }
+
+    @Test func panicPreparationAbortsVoiceNoteBeforeSystemChannelLeave() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-note-panic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let session = CaptureLeaseSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let factory = CaptureTestAudioRecorderFactory()
+        let recorder = Self.makeTestVoiceRecorder(
+            coordinator: coordinator,
+            factory: factory,
+            outputDirectory: directory
+        )
+        let captureSession = VoiceNoteCaptureSession(recorder: recorder)
+        let vm = VoiceRecordingViewModel()
+        vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: captureSession) }
+
+        let systemOwner = "system-ptt-test-owner"
+        vm.start(shouldShow: true, target: .publicMesh, owner: systemOwner)
+        await waitUntil { self.isRecording(vm.state) && factory.recorders.count == 1 }
+        let activeRecorder = try #require(factory.recorders.first)
+        let captureURL = try #require(factory.urls.first)
+
+        var stopCountAtLeave = -1
+        var isRecordingAtLeave = true
+        var fileExistsAtLeave = true
+        var delivered = false
+
+        ContentView.prepareForPanic(
+            voiceRecordingVM: vm,
+            draftModel: nil,
+            leaveSystemPTTChannel: {
+                stopCountAtLeave = activeRecorder.stopCallCount
+                isRecordingAtLeave = activeRecorder.isRecording
+                fileExistsAtLeave = FileManager.default.fileExists(atPath: captureURL.path)
+                vm.finish(owner: systemOwner) { _, _ in delivered = true }
+            }
+        )
+        await coordinator.drain()
+
+        #expect(stopCountAtLeave == 1)
+        #expect(!isRecordingAtLeave)
+        #expect(!fileExistsAtLeave)
+        #expect(activeRecorder.stopCallCount == 1)
+        #expect(!activeRecorder.isRecording)
+        #expect(!FileManager.default.fileExists(atPath: captureURL.path))
+        #expect(!delivered)
+        #expect(session.activationCalls == [true, false])
+        #expect(vm.state == .idle)
+        #expect(vm.holdOwner == nil)
+    }
+
+    @Test func panicWipeAbortsAlreadyFinalizingLiveAndVoiceNoteSessionsSynchronously() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            // 1. Live capture released right before panic wipe must still abort synchronously
+            // without flushing residue or sending control packets.
+            let outputDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-live-panic-pending-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: outputDirectory) }
+
+            var cancelCountAtMediaWipe = -1
+            var captureRef: SpyPTTCapture?
+            let harness = makeIsolatedPanicVoiceHarness {
+                cancelCountAtMediaWipe = captureRef?.cancelCount ?? -1
+            }
+            defer { harness.cleanup() }
+
+            let collector = OutboundVoiceFrameCollector()
+            harness.ble._test_onOutboundPacket = collector.record
+
+            let capture = SpyPTTCapture(
+                framesToEmit: [Data(repeating: 0xAA, count: 130)],
+                encodedFramesOnStop: 60
+            )
+            captureRef = capture
+
+            var now = Date()
+            let liveSession = PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    harness.ble.sendVoiceFrameBroadcast(packet)
+                },
+                capture: capture,
+                now: { now },
+                burstID: Data(repeating: 0x3C, count: VoiceBurstPacket.burstIDSize),
+                outputDirectory: outputDirectory
+            )
+            let liveVM = VoiceRecordingViewModel()
+            liveVM.now = { now }
+            liveVM.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
+
+            liveVM.start(shouldShow: true, target: .publicMesh)
+            await waitUntil { self.isRecording(liveVM.state) }
+            now = now.addingTimeInterval(2)
+
+            await harness.ble._test_drainAllPipelines()
+            collector.reset()
+            var liveDelivered = false
+            liveVM.finish { _, _ in liveDelivered = true }
+            liveVM.panicWipe()
+            _ = harness.viewModel.panicClearAllData()
+            for _ in 0..<20 {
+                await Task.yield()
+            }
+            await harness.ble._test_drainAllPipelines()
+
+            #expect(cancelCountAtMediaWipe == 1)
+            #expect(capture.startCount == 1)
+            #expect(capture.stopCount == 0)
+            #expect(!liveDelivered)
+            #expect(collector.voiceFramePackets().isEmpty)
+            #expect(liveVM.state == .idle)
+            #expect(liveVM.holdOwner == nil)
+
+            // 2. Classic voice note suspended mid-finalize padding must stop its
+            // recorder and delete its file before panicWipe() returns, then keep
+            // state idle without presenting a failure alert.
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-note-panic-pending-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+
+            let session = CaptureLeaseSession()
+            let coordinator = AudioSessionCoordinator(session: session)
+            let factory = CaptureTestAudioRecorderFactory()
+            let paddingGate = SessionTestPaddingGate()
+            let recorder = Self.makeTestVoiceRecorder(
+                coordinator: coordinator,
+                factory: factory,
+                outputDirectory: directory
+            ) { _ in
+                await paddingGate.wait()
+            }
+            let captureSession = VoiceNoteCaptureSession(recorder: recorder)
+            let wrappedNoteSession = PermissionGrantedVoiceCaptureSession(wrapping: captureSession)
+            let noteVM = VoiceRecordingViewModel()
+            noteVM.sessionProvider = { wrappedNoteSession }
+
+            noteVM.start(shouldShow: true, target: .publicMesh)
+            await waitUntil { self.isRecording(noteVM.state) && factory.recorders.count == 1 }
+            let activeRecorder = try #require(factory.recorders.first)
+            let captureURL = try #require(factory.urls.first)
+
+            var noteDelivered = false
+            noteVM.finish { _, _ in noteDelivered = true }
+            await paddingGate.waitUntilEntered()
+            noteVM.panicWipe()
+
+            #expect(activeRecorder.stopCallCount == 1)
+            #expect(!activeRecorder.isRecording)
+            #expect(!FileManager.default.fileExists(atPath: captureURL.path))
+
+            paddingGate.open()
+            await waitUntil { wrappedNoteSession.finishCompleted }
+            await coordinator.drain()
+
+            #expect(!noteDelivered)
+            #expect(activeRecorder.stopCallCount == 1)
+            #expect(noteVM.state == .idle)
+            #expect(noteVM.holdOwner == nil)
+            #expect(session.activationCalls == [true, false])
+        }
+    }
+
+    #if os(iOS)
+    @Test func appChromePanicPreparationAbortsSystemPTTBeforeChannelLeave() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let outputDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-live-appchrome-panic-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: outputDirectory) }
+
+            var cancelCountAtMediaWipe = -1
+            var captureRef: SpyPTTCapture?
+            let harness = makeIsolatedPanicVoiceHarness {
+                cancelCountAtMediaWipe = captureRef?.cancelCount ?? -1
+            }
+            defer { harness.cleanup() }
+
+            let collector = OutboundVoiceFrameCollector()
+            harness.ble._test_onOutboundPacket = collector.record
+
+            let capture = SpyPTTCapture(
+                framesToEmit: [Data(repeating: 0xBB, count: 130)],
+                encodedFramesOnStop: 60
+            )
+            captureRef = capture
+
+            var now = Date()
+            let liveSession = PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    harness.ble.sendVoiceFrameBroadcast(packet)
+                },
+                capture: capture,
+                now: { now },
+                burstID: Data(repeating: 0x6D, count: VoiceBurstPacket.burstIDSize),
+                outputDirectory: outputDirectory
+            )
+            let vm = VoiceRecordingViewModel()
+            vm.now = { now }
+            vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
+
+            let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+            manager.onSystemTransmitBegan = { [weak vm, weak uiModel = harness.uiModel] target in
+                guard let vm, let uiModel else { return }
+                if case .error = vm.state {
+                    vm.showAlert = false
+                }
+                vm.start(
+                    shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
+                    target: target
+                )
+            }
+            manager.onSystemTransmitEnded = { [weak vm, weak uiModel = harness.uiModel] in
+                guard let vm, let uiModel else { return }
+                vm.finish(completion: uiModel.sendVoiceNote(at:target:))
+            }
+            let draftModel = ComposerDraftModel()
+            draftModel.messageText = "secret draft"
+            var cancelCountAtLeave = -1
+            harness.appChromeModel.setPanicPreparation({
+                ContentView.prepareForPanic(
+                    voiceRecordingVM: vm,
+                    draftModel: draftModel,
+                    leaveSystemPTTChannel: {
+                        cancelCountAtLeave = capture.cancelCount
+                        manager.onSystemTransmitEnded?()
+                        manager.leaveCurrentChannel()
+                    }
+                )
+            }, id: draftModel.id)
+
+            manager.joinChannel(
+                SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+            )
+            manager.onSystemTransmitBegan?(.publicMesh)
+            await waitUntil { self.isRecording(vm.state) }
+            now = now.addingTimeInterval(2)
+
+            await harness.ble._test_drainAllPipelines()
+            collector.reset()
+            harness.appChromeModel.panicClearAllData()
+            for _ in 0..<20 {
+                await Task.yield()
+            }
+            await harness.ble._test_drainAllPipelines()
+
+            #expect(cancelCountAtLeave == 1)
+            #expect(cancelCountAtMediaWipe == 1)
+            #expect(capture.startCount == 1)
+            #expect(capture.stopCount == 0)
+            #expect(collector.voiceFramePackets().isEmpty)
+            #expect(vm.state == .idle)
+            #expect(vm.holdOwner == nil)
+            #expect(!manager.isActive)
+            #expect(manager.activeChannel == nil)
+            #expect(draftModel.messageText.isEmpty)
+        }
+    }
+    #endif
 }
