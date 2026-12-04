@@ -1819,7 +1819,13 @@ struct ChatLiveVoiceCoordinatorTests {
                     trusted: Bool,
                     diskCacheAllowed: Bool,
                     stealth: Bool
-                ) async throws -> (absorbed: Bool, context: MockChatLiveVoiceContext, marker: String, descriptor: EncryptedRemoteMediaDescriptor) {
+                ) async throws -> (
+                    absorbed: Bool,
+                    context: MockChatLiveVoiceContext,
+                    coordinator: ChatLiveVoiceCoordinator,
+                    marker: String,
+                    descriptor: EncryptedRemoteMediaDescriptor
+                ) {
                     let context = MockChatLiveVoiceContext()
                     context.nicknamesByPeerID = [alice: "alice"]
                     if trusted { context.trustedRemoteMediaPeers.insert(alice) }
@@ -1863,27 +1869,31 @@ struct ChatLiveVoiceCoordinatorTests {
                     )
                     let absorbed = coordinator.absorbFinalizedVoiceNote(remoteMsg)
                     await Task.yield()
-                    try? await Task.sleep(for: .milliseconds(30))
-                    return (absorbed, context, marker, descriptor)
+                    return (absorbed, context, coordinator, marker, descriptor)
                 }
 
                 // 1. Untrusted peer: absorbs live bubble without triggering any network fetch.
                 let untrusted = try await runAttempt(burstByte: 0xE1, trusted: false, diskCacheAllowed: true, stealth: false)
                 #expect(untrusted.absorbed)
                 #expect(fetchCount.get() == 0)
+                withExtendedLifetime(untrusted.coordinator) {}
 
                 // 2. Trusted peer in Stealth Mode: never starts network fetch.
                 let stealth = try await runAttempt(burstByte: 0xE2, trusted: true, diskCacheAllowed: true, stealth: true)
                 #expect(stealth.absorbed)
                 #expect(fetchCount.get() == 0)
+                withExtendedLifetime(stealth.coordinator) {}
 
                 // 3. Trusted peer in `.ephemeral` (`duration == 0`) chat: never starts network fetch or writes disk.
                 let ephemeral = try await runAttempt(burstByte: 0xE3, trusted: true, diskCacheAllowed: false, stealth: false)
                 #expect(ephemeral.absorbed)
                 #expect(fetchCount.get() == 0)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephemeral.descriptor) == nil)
+                withExtendedLifetime(ephemeral.coordinator) {}
 
                 // 4. Trusted Everyday peer with disk cache allowed: downloads and upgrades the row.
+                // Keep `allowed.coordinator` alive until upgrade completes so `deinit` does not cancel
+                // `pendingRemoteUpgradeTasks` mid-flight under parallel CI load.
                 let allowed = try await runAttempt(burstByte: 0xE4, trusted: true, diskCacheAllowed: true, stealth: false)
                 #expect(allowed.absorbed)
                 let upgraded = await TestHelpers.waitUntil(
@@ -1893,6 +1903,7 @@ struct ChatLiveVoiceCoordinatorTests {
                 #expect(upgraded)
                 #expect(fetchCount.get() == 1)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: allowed.descriptor) != nil)
+                withExtendedLifetime(allowed.coordinator) {}
             }
         }
     }
@@ -2008,9 +2019,20 @@ struct ChatLiveVoiceCoordinatorTests {
                     ))
                 }
 
-                // Context has deallocated while coordinator is still alive; resuming the
-                // download must guard on `weak context` and invalidate the cache instead of trapping.
+                // Context has deallocated while coordinator is still alive; seed a sentinel
+                // cache entry while the download is paused at `gate` so `waitUntil` genuinely
+                // observes the post-download `guard let context` invalidation instead of
+                // returning early before the task resumes.
                 #expect(weakContext == nil)
+                let sentinel = try #require(
+                    BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: descriptor,
+                        defaults: defaults,
+                        allowDiskCache: true
+                    )
+                )
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == sentinel)
                 gate.resume(returning: (sealed.ciphertext, 200))
                 let invalidated = await TestHelpers.waitUntil(
                     { BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil },
