@@ -773,10 +773,9 @@ struct IdentityPrekeyBLERoutingFixTests {
         // 3. Attacker injects oversized duplicate chunk 0 (`limit + 1`) — must reject as .oversized WITHOUT evicting assembly.
         let oversizedDup0 = Data(repeating: 0xEE, count: limit + 1)
         let rOverDup = buffer.append(try makeHeader(index: 0, total: 2, data: oversizedDup0), maxInFlightAssemblies: 8)
-        if case let .oversized(_, projected, reportedLimit, started) = rOverDup {
+        if case let .oversized(_, projected, reportedLimit) = rOverDup {
             #expect(projected == limit + 1)
             #expect(reportedLimit == limit)
-            #expect(!started)
         } else {
             Issue.record("Expected oversized duplicate chunk to return .oversized")
         }
@@ -786,10 +785,9 @@ struct IdentityPrekeyBLERoutingFixTests {
         // 4. Attacker injects oversized subsequent chunk 1 (`limit - 64 + 1` -> `projectedSize = limit + 1`) — must NOT evict assembly.
         let oversizedChunk1 = Data(repeating: 0xDD, count: limit - 64 + 1)
         let rOverSub = buffer.append(try makeHeader(index: 1, total: 2, data: oversizedChunk1), maxInFlightAssemblies: 8)
-        if case let .oversized(_, projected, reportedLimit, started) = rOverSub {
+        if case let .oversized(_, projected, reportedLimit) = rOverSub {
             #expect(projected == limit + 1)
             #expect(reportedLimit == limit)
-            #expect(!started)
         } else {
             Issue.record("Expected oversized subsequent chunk to return .oversized")
         }
