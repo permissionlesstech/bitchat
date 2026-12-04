@@ -97,6 +97,7 @@ final class NostrProfileStore {
     }
 
     static let shared = NostrProfileStore()
+    static let didChangeNotification = Notification.Name("bitchat.nostrProfileDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.profile"
     private static let storageKey = "own-public-profile"
@@ -158,7 +159,11 @@ final class NostrProfileStore {
 
     private func retryDeferredLoad() {
         guard loadUnavailable else { return }
+        let wasEnabled = ownProfile.isEnabled
         loadOwnProfile()
+        if ownProfile.isEnabled != wasEnabled {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
     }
 
     // MARK: - Own Opt-In Public Handle
@@ -182,8 +187,12 @@ final class NostrProfileStore {
         if loadUnavailable {
             retryDeferredLoad()
         }
+        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
+        if ownProfile.isEnabled != wasEnabled {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
 
         guard updated.isEnabled else {
             return true
@@ -210,8 +219,12 @@ final class NostrProfileStore {
     func disablePublicHandle() {
         var updated = ownProfile
         updated.isEnabled = false
+        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
+        if ownProfile.isEnabled != wasEnabled {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
     }
 
     // MARK: - Remote Profile Lookup & Cache
@@ -342,8 +355,12 @@ final class NostrProfileStore {
         profiles.removeAll(keepingCapacity: false)
         fetchOrder.removeAll(keepingCapacity: false)
         lastRequestedAt.removeAll(keepingCapacity: false)
+        let wasEnabled = ownProfile.isEnabled
         ownProfile = OwnPublicProfile()
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
+        if wasEnabled {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
     }
 
     // MARK: - Persistence

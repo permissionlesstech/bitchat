@@ -230,6 +230,33 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertFalse(context.service.hasNostrGroups)
     }
 
+    func test_hasFeedActivity_enablesNetworkWithoutPermissionOrMutualFavorites() async {
+        var hasFeedActivity = false
+        let feedActivitySubject = PassthroughSubject<Void, Never>()
+        let context = makeService(
+            permission: .denied,
+            favorites: [],
+            hasFeedActivityPublisher: feedActivitySubject.eraseToAnyPublisher(),
+            hasFeedActivityProvider: { hasFeedActivity },
+            torEnabled: true
+        )
+
+        context.service.start()
+        XCTAssertFalse(context.service.activationAllowed)
+
+        hasFeedActivity = true
+        feedActivitySubject.send(())
+        let activated = await waitUntil { context.service.activationAllowed }
+        XCTAssertTrue(activated)
+        XCTAssertEqual(context.torController.startIfNeededCallCount, 1)
+        XCTAssertGreaterThanOrEqual(context.relayController.connectCallCount, 1)
+
+        hasFeedActivity = false
+        feedActivitySubject.send(())
+        let deactivated = await waitUntil { !context.service.activationAllowed }
+        XCTAssertTrue(deactivated)
+    }
+
     func test_selectedChannelPublisher_activatesOnEnteringALocationChannel() async {
         let channelSubject = CurrentValueSubject<ChannelID, Never>(.mesh)
         let context = makeService(
@@ -336,6 +363,8 @@ final class NetworkActivationServiceTests: XCTestCase {
         favorites: Set<Data>,
         selectedChannel: ChannelID = .mesh,
         selectedChannelSubject: CurrentValueSubject<ChannelID, Never>? = nil,
+        hasFeedActivityPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        hasFeedActivityProvider: @escaping () -> Bool = { false },
         torEnabled: Bool? = nil
     ) -> NetworkActivationTestContext {
         let suiteName = "NetworkActivationServiceTests-\(UUID().uuidString)"
@@ -365,6 +394,8 @@ final class NetworkActivationServiceTests: XCTestCase {
                 if case .location = channelSubject.value { return true }
                 return false
             },
+            hasFeedActivityPublisher: hasFeedActivityPublisher,
+            hasFeedActivityProvider: hasFeedActivityProvider,
             reachabilityMonitor: reachability,
             torController: torController,
             relayController: relayController,

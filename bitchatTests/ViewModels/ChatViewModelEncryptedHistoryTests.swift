@@ -194,6 +194,114 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.disappearingTimer(for: peer) == .off)
     }
 
+    @Test("deleteInboxConversation removes learned Nostr route, favorite, alias conversations, and records replay tombstones")
+    func deleteInboxConversationRemovesLearnedNostrRouteAndAliases() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let remoteNostr = try NostrIdentity.generate()
+            let accountPeerID = PeerID(nostr_: remoteNostr.publicKeyHex)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                InboxPinnedChats.unpin(fingerprint)
+                InboxMutedChats.unmute(fingerprint)
+                InboxMutedChats.unmute(stablePeerID.id)
+                InboxMutedChats.unmute(shortPeerID.id)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: remoteNostr.npub,
+                peerNickname: "Alice"
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: remoteNostr.publicKeyHex,
+                nickname: "Alice"
+            )
+            vm.registerNostrKeyMapping(remoteNostr.publicKeyHex, for: stablePeerID)
+            vm.registerNostrKeyMapping(remoteNostr.publicKeyHex, for: accountPeerID)
+
+            let now = Date()
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "route-del-1",
+                    sender: "Alice",
+                    content: "ble message",
+                    timestamp: now.addingTimeInterval(-30),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: shortPeerID
+                ),
+                to: .directPeer(shortPeerID)
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "route-del-2",
+                    sender: "Alice",
+                    content: "nostr message",
+                    timestamp: now.addingTimeInterval(-10),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: stablePeerID
+                ),
+                to: .directPeer(stablePeerID)
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "route-del-3",
+                    sender: "Alice",
+                    content: "account nip17 message",
+                    timestamp: now.addingTimeInterval(-5),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: accountPeerID
+                ),
+                to: .directPeer(accountPeerID)
+            )
+
+            let model = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            let row = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+
+            model.deleteInboxChat(row)
+
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == fingerprint }))
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+            #expect(FavoritesPersistenceService.shared.isFavorite(noiseKey) == false)
+            #expect(vm.conversations.conversationsByID[.directPeer(shortPeerID)] == nil)
+            #expect(vm.conversations.conversationsByID[.directPeer(stablePeerID)] == nil)
+            #expect(vm.conversations.conversationsByID[.directPeer(accountPeerID)] == nil)
+            #expect(vm.nostrKeyMapping[stablePeerID] == nil)
+            #expect(vm.nostrKeyMapping[accountPeerID] == nil)
+
+            // Replayed messages from any alias or the peer's Nostr pubkey are suppressed by tombstones.
+            let replayTimestamp = now.addingTimeInterval(-60)
+            #expect(vm.encryptedHistoryStore.isDeletedPrivateMessage(
+                messageID: "unseen-replay-id",
+                peerID: accountPeerID,
+                senderPubkey: remoteNostr.publicKeyHex,
+                timestamp: replayTimestamp
+            ))
+            #expect(vm.encryptedHistoryStore.isDeletedPrivateMessage(
+                messageID: "unseen-replay-id-2",
+                peerID: stablePeerID,
+                senderPubkey: nil,
+                timestamp: replayTimestamp
+            ))
+            #expect(vm.encryptedHistoryStore.isDeletedPrivateMessage(
+                messageID: "unseen-replay-id-3",
+                peerID: shortPeerID,
+                senderPubkey: nil,
+                timestamp: replayTimestamp
+            ))
+        }
+    }
+
     @Test("ingestPushDecryptedStandardNIP17Message registers interop mode, inserts DM, and marks conversation read")
     func ingestPushDecryptedStandardNIP17Message() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {

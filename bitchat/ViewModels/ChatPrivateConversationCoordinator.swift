@@ -641,8 +641,13 @@ final class ChatPrivateConversationCoordinator {
             )
         )
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
         let pushCandidateIDs = [messageID, giftWrapID].compactMap { $0 }
+        if context.absorbFinalizedPrivateVoiceNote(message) {
+            PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
+            return
+        }
+
+        context.appendPrivateMessage(message, to: conversationPeerID)
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
@@ -741,8 +746,13 @@ final class ChatPrivateConversationCoordinator {
             )
         )
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
         let pushCandidateIDs = [pm.messageID, giftWrapID].compactMap { $0 }
+        if context.absorbFinalizedPrivateVoiceNote(message) {
+            PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
+            return
+        }
+
+        context.appendPrivateMessage(message, to: conversationPeerID)
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID

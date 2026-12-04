@@ -103,6 +103,11 @@ struct NostrRelayManagerDependencies {
     /// the user has no 1:1 mutual favorites and no location permission.
     var hasNostrGroups: () -> Bool = { false }
     var hasNostrGroupsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher()
+    /// Whether the user follows Nostr authors or opted into a persistent
+    /// Public Handle. Allows default relays to connect for Home Feed and
+    /// profile lookups without requiring location permission or mutual DMs.
+    var hasFollowedAuthors: () -> Bool = { false }
+    var hasFollowedAuthorsPublisher: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher()
     /// Per-context session factory isolating `.nostrDM`, `.nostrGeo(geohash)`,
     /// and `.nostrCourier` onto separate SOCKS5 circuits and WebSocket pools.
     /// Falls back to `makeSession()` when nil (existing unit-test harnesses).
@@ -150,6 +155,30 @@ extension NostrRelayManagerDependencies {
             selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
             hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            hasFollowedAuthors: {
+                !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                    || NostrProfileStore.shared.isPublicHandleEnabled
+            },
+            hasFollowedAuthorsPublisher: Publishers.Merge(
+                NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
+                    .receive(on: DispatchQueue.main)
+                    .compactMap { note -> Bool? in
+                        MainActor.assumeIsolated {
+                            guard note.object as AnyObject? === NostrFollowsStore.shared else { return nil }
+                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                                || NostrProfileStore.shared.isPublicHandleEnabled
+                        }
+                    },
+                NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
+                    .receive(on: DispatchQueue.main)
+                    .compactMap { note -> Bool? in
+                        MainActor.assumeIsolated {
+                            guard note.object as AnyObject? === NostrProfileStore.shared else { return nil }
+                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                                || NostrProfileStore.shared.isPublicHandleEnabled
+                        }
+                    }
+            ).eraseToAnyPublisher(),
             makeSessionForContext: { context in
                 URLSessionAdapter(base: TorURLSession.shared.session(for: context))
             },

@@ -10,6 +10,9 @@ struct BLEAuthenticatedPeerStateObservation {
 struct BLEPrivateMediaProofTimeoutMarker {
     let fingerprint: String
     let sessionGeneration: UUID?
+    /// True when at least one active media send/retry waiter timed out; false
+    /// when only the idle post-handshake watchdog expired before any media send.
+    let hadActiveWaiter: Bool
 }
 
 struct BLEPrivateMediaProofWatchdog {
@@ -25,10 +28,19 @@ struct BLEPendingPrivateMediaPolicyResolution {
     var completions: [UUID: @MainActor @Sendable (PrivateMediaSendPolicy) -> Void]
 }
 
+enum BLEPeerStateProbeDecision: Equatable {
+    case sendNow
+    case retryAfter(TimeInterval)
+    case skip
+}
+
 struct BLEAuthenticatedPeerStateSendProgress {
     let sessionGeneration: UUID
     var sentInitial = false
     var sentEcho = false
+    var probeCount = 0
+    var extraEchoCount = 0
+    var lastOutboundAt: Date?
 }
 
 /// Lock-backed private-media session state: which Noise generation each
@@ -118,6 +130,34 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
 
     func hasPendingPolicyResolution(for peerID: PeerID) -> Bool {
         lock.withLock { peers[peerID]?.pendingPolicyResolution != nil }
+    }
+
+    func hasAuthenticatedState(for peerID: PeerID, generation: UUID) -> Bool {
+        lock.withLock {
+            guard let state = peers[peerID],
+                  state.sessionGeneration == generation,
+                  let authenticated = state.authenticatedState else {
+                return false
+            }
+            return authenticated.sessionGeneration == generation
+        }
+    }
+
+    func canProbePeerState(
+        for peerID: PeerID,
+        maxProbes: Int = TransportConfig.privateMediaCapabilityProofMaxProbesPerGeneration
+    ) -> Bool {
+        lock.withLock {
+            guard let state = peers[peerID],
+                  let generation = state.sessionGeneration,
+                  state.authenticatedState == nil,
+                  !state.outboundConvergenceDeferred,
+                  let progress = state.stateSendProgress,
+                  progress.sessionGeneration == generation else {
+                return false
+            }
+            return progress.probeCount < maxProbes
+        }
     }
 
     /// The live proof-timeout identity for a peer (watchdog first, then a
@@ -212,7 +252,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
 
     /// Consumes one peer-state send slot (initial or echo) for the current
     /// generation. Returns whether the packet should actually go out.
-    func markPeerStateSend(for peerID: PeerID, echo: Bool) -> Bool {
+    func markPeerStateSend(for peerID: PeerID, echo: Bool, now: Date = Date()) -> Bool {
         lock.withLock {
             guard var state = peers[peerID],
                   let generation = state.sessionGeneration,
@@ -225,7 +265,117 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
                 guard !progress.sentInitial else { return false }
                 progress.sentInitial = true
             }
+            progress.lastOutboundAt = now
             state.stateSendProgress = progress
+            peers[peerID] = state
+            return true
+        }
+    }
+
+    /// Consumes a bounded re-probe slot when an established session still lacks
+    /// the peer's authenticated capability proof (e.g. initial `0x21` dropped
+    /// in BLE post-handshake congestion).
+    func markPeerStateProbe(
+        for peerID: PeerID,
+        expectedGeneration: UUID? = nil,
+        now: Date = Date(),
+        minInterval: TimeInterval = TransportConfig.privateMediaCapabilityProofProbeMinIntervalSeconds,
+        maxProbes: Int = TransportConfig.privateMediaCapabilityProofMaxProbesPerGeneration
+    ) -> BLEPeerStateProbeDecision {
+        lock.withLock {
+            guard var state = peers[peerID],
+                  let generation = state.sessionGeneration,
+                  expectedGeneration == nil || expectedGeneration == generation,
+                  state.authenticatedState == nil,
+                  !state.outboundConvergenceDeferred,
+                  var progress = state.stateSendProgress,
+                  progress.sessionGeneration == generation,
+                  progress.probeCount < maxProbes else {
+                return .skip
+            }
+            if let lastOutbound = progress.lastOutboundAt {
+                let elapsed = now.timeIntervalSince(lastOutbound)
+                if elapsed < minInterval {
+                    return .retryAfter(max(0.05, minInterval - elapsed))
+                }
+            }
+            progress.probeCount += 1
+            progress.lastOutboundAt = now
+            state.stateSendProgress = progress
+            peers[peerID] = state
+            return .sendNow
+        }
+    }
+
+    /// Consumes an echo reply slot on receiving a peer's `0x21`. The first echo
+    /// always sends immediately so initiator/responder converge in one RTT;
+    /// subsequent echoes are rate-limited and capped so a peer recovering from
+    /// a dropped echo can converge without causing echo ping-pong storms.
+    func markPeerStateEchoReply(
+        for peerID: PeerID,
+        now: Date = Date(),
+        minInterval: TimeInterval = TransportConfig.privateMediaCapabilityProofProbeMinIntervalSeconds,
+        maxExtraEchoes: Int = TransportConfig.privateMediaCapabilityProofMaxProbesPerGeneration
+    ) -> Bool {
+        lock.withLock {
+            guard var state = peers[peerID],
+                  let generation = state.sessionGeneration,
+                  !state.outboundConvergenceDeferred,
+                  var progress = state.stateSendProgress,
+                  progress.sessionGeneration == generation else {
+                return false
+            }
+            if !progress.sentEcho {
+                progress.sentEcho = true
+                progress.lastOutboundAt = now
+                state.stateSendProgress = progress
+                peers[peerID] = state
+                return true
+            }
+            guard progress.extraEchoCount < maxExtraEchoes else { return false }
+            if let lastOutbound = progress.lastOutboundAt,
+               now.timeIntervalSince(lastOutbound) < minInterval {
+                return false
+            }
+            progress.extraEchoCount += 1
+            progress.lastOutboundAt = now
+            state.stateSendProgress = progress
+            peers[peerID] = state
+            return true
+        }
+    }
+
+    /// Clears a passive post-handshake timeout marker (never an authenticated
+    /// downgrade) when an explicit media send/retry wants to actively re-probe
+    /// a previously-capable peer over an established session.
+    func clearPassiveTimeoutForProbe(
+        for peerID: PeerID,
+        fingerprint: String,
+        currentNoiseGeneration: UUID?,
+        maxProbes: Int = TransportConfig.privateMediaCapabilityProofMaxProbesPerGeneration
+    ) -> Bool {
+        lock.withLock {
+            guard var state = peers[peerID],
+                  let generation = state.sessionGeneration,
+                  generation == currentNoiseGeneration,
+                  state.authenticatedState == nil,
+                  !state.outboundConvergenceDeferred,
+                  let timedOut = state.proofTimeoutMarker,
+                  !timedOut.hadActiveWaiter,
+                  timedOut.sessionGeneration == generation,
+                  timedOut.fingerprint.caseInsensitiveCompare(fingerprint) == .orderedSame,
+                  let progress = state.stateSendProgress,
+                  progress.sessionGeneration == generation,
+                  progress.probeCount < maxProbes else {
+                return false
+            }
+            state.proofTimeoutMarker = nil
+            // Allow the explicit active re-probe to fire immediately without
+            // waiting on the idle handshake timestamp while keeping probeCount
+            // capped per generation.
+            var updatedProgress = progress
+            updatedProgress.lastOutboundAt = nil
+            state.stateSendProgress = updatedProgress
             peers[peerID] = state
             return true
         }
@@ -281,7 +431,8 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             }
             state.proofTimeoutMarker = BLEPrivateMediaProofTimeoutMarker(
                 fingerprint: fingerprint,
-                sessionGeneration: sessionGeneration
+                sessionGeneration: sessionGeneration,
+                hadActiveWaiter: !completions.isEmpty
             )
             peers[peerID] = state
             return (true, state.outboundConvergenceDeferred, completions)

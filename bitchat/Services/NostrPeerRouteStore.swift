@@ -74,10 +74,15 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func nostrPubkeyHex(forPeerID peerID: PeerID) -> String? {
+        route(forPeerID: peerID)?.nostrPubkeyHex
+    }
+
+    func route(forPeerID peerID: PeerID) -> Route? {
         if let noiseKey = peerID.noiseKey {
-            return routes[noiseKey]?.nostrPubkeyHex
+            return routes[noiseKey]
         }
-        return routeByShortPeerID[peerID.toShort()]?.nostrPubkeyHex
+        guard peerID.prefix == .empty else { return nil }
+        return routeByShortPeerID[peerID.toShort()]
     }
 
     func route(forFingerprint fingerprint: String) -> Route? {

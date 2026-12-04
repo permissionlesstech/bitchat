@@ -126,6 +126,7 @@ struct ContactProfileSummary: Equatable {
     let isGeoPeer: Bool
     let isBridgedPeer: Bool
     let nostrPubkeyHex: String?
+    var geoChannelGeohash: String? = nil
     let canDirectMessage: Bool
     let canBlock: Bool
     let hasDirectConversation: Bool
@@ -422,6 +423,12 @@ final class PrivateConversationModel {
             }
             let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
             let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
+            let activeGeohash: String? = {
+                if case .location(let channel) = locationChannelsModel.selectedChannel {
+                    return channel.geohash
+                }
+                return nil
+            }()
             return ContactProfileSummary(
                 conversationPeerID: convPeerID,
                 displayName: displayName,
@@ -430,6 +437,7 @@ final class PrivateConversationModel {
                 isGeoPeer: true,
                 isBridgedPeer: false,
                 nostrPubkeyHex: fullHex,
+                geoChannelGeohash: activeGeohash,
                 canDirectMessage: peerID.isGeoDM || fullHex != nil,
                 canBlock: fullHex != nil,
                 hasDirectConversation: hasDirect

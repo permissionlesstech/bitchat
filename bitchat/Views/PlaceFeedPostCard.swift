@@ -12,6 +12,7 @@ struct PlaceFeedPostCard: View {
     var authorTrust: FeedAuthorTrust? = nil
     var placeBadgeLabel: String? = nil
     var isFollowingAuthor: Bool = false
+    var onTapAuthor: (() -> Void)? = nil
     var onTapPlace: (() -> Void)? = nil
     var onToggleFollow: (() -> Void)? = nil
     var onBlockAuthor: (() -> Void)? = nil
@@ -55,46 +56,7 @@ struct PlaceFeedPostCard: View {
         VStack(alignment: .leading, spacing: 10) {
             // Header row: avatar + author + timestamp + badges + follow/delete
             HStack(alignment: .top, spacing: 10) {
-                Text(verbatim: avatarInitial)
-                    .bitchatFont(size: 13, weight: .bold)
-                    .foregroundColor(authorColor)
-                    .frame(width: 32, height: 32)
-                    .background(authorColor.opacity(0.15))
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(verbatim: "@\(resolvedAuthorName)")
-                            .bitchatFont(size: 14, weight: .semibold)
-                            .foregroundColor(authorColor)
-                            .lineLimit(1)
-
-                        if let suffix = item.authorSuffix {
-                            Text(verbatim: "#\(suffix)")
-                                .bitchatFont(size: 11)
-                                .foregroundColor(palette.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Text(verbatim: "·")
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-
-                        Text(PlaceFeedTimestamp.text(for: item.createdAt))
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.secondary)
-                            .lineLimit(1)
-                    }
-
-                    if let nip05 = resolvedNip05, !nip05.isEmpty {
-                        Text(verbatim: nip05)
-                            .bitchatFont(size: 11)
-                            .foregroundColor(palette.locationAccent)
-                            .lineLimit(1)
-                    }
-
-                    metadataBadges
-                }
+                authorIdentityHeader
 
                 Spacer(minLength: 4)
 
@@ -222,6 +184,61 @@ struct PlaceFeedPostCard: View {
                 onBlockAuthor?()
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private var authorIdentityHeader: some View {
+        let content = HStack(alignment: .top, spacing: 10) {
+            Text(verbatim: avatarInitial)
+                .bitchatFont(size: 13, weight: .bold)
+                .foregroundColor(authorColor)
+                .frame(width: 32, height: 32)
+                .background(authorColor.opacity(0.15))
+                .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(verbatim: "@\(resolvedAuthorName)")
+                        .bitchatFont(size: 14, weight: .semibold)
+                        .foregroundColor(authorColor)
+                        .lineLimit(1)
+
+                    if let suffix = item.authorSuffix {
+                        Text(verbatim: "#\(suffix)")
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(verbatim: "·")
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+
+                    Text(PlaceFeedTimestamp.text(for: item.createdAt))
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                        .lineLimit(1)
+                }
+
+                if let nip05 = resolvedNip05, !nip05.isEmpty {
+                    Text(verbatim: nip05)
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.locationAccent)
+                        .lineLimit(1)
+                }
+
+                metadataBadges
+            }
+        }
+        if let onTapAuthor {
+            Button(action: onTapAuthor) {
+                content
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            content
         }
     }
 

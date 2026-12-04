@@ -109,6 +109,26 @@ struct WalkieTalkieSheetView: View {
         isEmbedded ? nil : CGSize(width: 380, height: 500)
     }
 
+    #if os(iOS)
+    /// Preferred modal sheet height on iOS so the header, live-mode card,
+    /// push-to-talk pad, and bottom controls all fit with breathing room
+    /// instead of overflowing `.medium` and clipping top/bottom chrome.
+    static let iOSDefaultDetentHeight: CGFloat = 640
+    static var iOSPresentationDetents: Set<PresentationDetent> {
+        [.height(iOSDefaultDetentHeight), .large]
+    }
+    /// Extra clearance below iOS's visible drag indicator on modal sheets.
+    static let iOSModalTopPadding: CGFloat = 24
+    #endif
+
+    private var modalTopPadding: CGFloat {
+        #if os(iOS)
+        Self.iOSModalTopPadding
+        #else
+        ChromeMetrics.sheetHeaderTopPadding
+        #endif
+    }
+
     private var currentTarget: VoiceNoteTarget {
         if let peerID = privateConversationModel.selectedPeerID {
             return .privateChat(peerID)
@@ -286,26 +306,31 @@ struct WalkieTalkieSheetView: View {
                     .frame(height: flex.bottomHeight)
                 }
             } else {
-                VStack(spacing: 16) {
+                VStack(spacing: 10) {
                     topHeader
+                        .layoutPriority(1)
 
                     liveModeCard
+                        .layoutPriority(1)
 
                     if let talker = activeTalker {
                         incomingTalkerBanner(nickname: talker)
+                            .layoutPriority(1)
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 0)
 
                     pttCenterPad
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 0)
 
                     bottomControlsRow
+                        .layoutPriority(1)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
-                .padding(.top, isEmbedded ? 12 : ChromeMetrics.sheetHeaderTopPadding)
-                .padding(.bottom, 20)
+                .padding(.top, isEmbedded ? 12 : modalTopPadding)
+                .padding(.bottom, isEmbedded ? 16 : 14)
             }
         }
         .modifier(WalkieBackgroundModifier(isEmbedded: isEmbedded))
@@ -689,7 +714,7 @@ struct WalkieTalkieSheetView: View {
 
     private var pttCenterPad: some View {
         let canTalk = conversationUIModel.canSendVoiceInCurrentContext && availability != .unsupported
-        return VStack(spacing: 14) {
+        return VStack(spacing: 12) {
             ZStack {
                 // Voice-reactive outer halo ring isolated in its own view so
                 // 60Hz `audioLevel` metering only redraws the halo circle.
