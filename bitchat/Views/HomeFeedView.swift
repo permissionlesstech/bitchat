@@ -32,6 +32,8 @@ struct HomeFeedView: View {
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
     @State private var selectedThread: ThreadSelection?
+    @State private var ownedThreadManager: LocationNotesManager?
+    @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
 
@@ -83,7 +85,8 @@ struct HomeFeedView: View {
                 blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
                 feedManager.activate(
                     bookmarks: locationChannelsModel.bookmarks,
-                    followedPubkeys: followsStore.allFollowedPubkeys
+                    followedPubkeys: followsStore.allFollowedPubkeys,
+                    followedPubkeysByGeohash: followsStore.followedPubkeysByGeohash
                 )
             }
             .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
@@ -92,21 +95,38 @@ struct HomeFeedView: View {
             .onChange(of: locationChannelsModel.bookmarks) { _, bookmarks in
                 feedManager.updateSources(
                     bookmarks: bookmarks,
-                    followedPubkeys: followsStore.allFollowedPubkeys
+                    followedPubkeys: followsStore.allFollowedPubkeys,
+                    followedPubkeysByGeohash: followsStore.followedPubkeysByGeohash
                 )
             }
             .onChange(of: followsStore.allFollowedPubkeys) { _, follows in
                 feedManager.updateSources(
                     bookmarks: locationChannelsModel.bookmarks,
-                    followedPubkeys: follows
+                    followedPubkeys: follows,
+                    followedPubkeysByGeohash: followsStore.followedPubkeysByGeohash
+                )
+            }
+            .onChange(of: followsStore.followedPubkeysByGeohash) { _, followsByGeohash in
+                feedManager.updateSources(
+                    bookmarks: locationChannelsModel.bookmarks,
+                    followedPubkeys: followsStore.allFollowedPubkeys,
+                    followedPubkeysByGeohash: followsByGeohash
+                )
+            }
+            .onChange(of: profileStore.isPublicHandleEnabled) { _, _ in
+                feedManager.updateSources(
+                    bookmarks: locationChannelsModel.bookmarks,
+                    followedPubkeys: followsStore.allFollowedPubkeys,
+                    followedPubkeysByGeohash: followsStore.followedPubkeysByGeohash
                 )
             }
             .onDisappear {
+                releaseOwnedThreadManager()
                 if feedManager === HomeFeedManager.shared {
                     feedManager.deactivate()
                 }
             }
-            .sheet(item: $selectedThread) { selection in
+            .sheet(item: $selectedThread, onDismiss: releaseOwnedThreadManager) { selection in
                 let isLocalPlace = locationChannelsModel.availableChannels.contains { $0.geohash == selection.geohash }
                 PlaceThreadSheet(
                     rootNote: selection.note,
@@ -116,6 +136,17 @@ struct HomeFeedView: View {
                     manager: selection.manager
                 )
             }
+            .sheet(item: $selectedAuthorProfile) { target in
+                FeedAuthorProfileSheet(target: target) {
+                    blockedPubkeys.insert(target.pubkeyHex.lowercased())
+                }
+            }
+    }
+
+    private func releaseOwnedThreadManager() {
+        guard let owned = ownedThreadManager else { return }
+        ownedThreadManager = nil
+        LocationNotesPool.shared.release(owned)
     }
 
     @ViewBuilder
@@ -184,10 +215,13 @@ struct HomeFeedView: View {
                 }
 
                 if items.isEmpty {
-                    emptyStateCard
+                    if !feedManager.isLoadingFollowing {
+                        emptyStateCard
+                    }
                 } else {
                     ForEach(items) { item in
-                        let placeLabel = item.savedPlaceGeohash.map { gh -> String in
+                        let postGeohash = item.savedPlaceGeohash ?? item.note.geohash.trimmedOrNilIfEmpty
+                        let placeLabel = postGeohash.map { gh -> String in
                             if let name = locationChannelsModel.bookmarkNames[gh]?.trimmedOrNilIfEmpty {
                                 return "\(name) · #\(gh)"
                             }
@@ -208,7 +242,15 @@ struct HomeFeedView: View {
                             authorTrust: resolvedTrust,
                             placeBadgeLabel: placeLabel,
                             isFollowingAuthor: followsStore.isFollowing(authorHex),
-                            onTapPlace: item.savedPlaceGeohash.map { gh in
+                            onTapAuthor: {
+                                selectedAuthorProfile = FeedAuthorProfileTarget(
+                                    pubkeyHex: authorHex,
+                                    fallbackNickname: item.note.nickname,
+                                    sourceGeohash: postGeohash,
+                                    isOwn: isOwn
+                                )
+                            },
+                            onTapPlace: postGeohash.map { gh in
                                 {
                                     onSelectPlace(gh, locationChannelsModel.bookmarkNames[gh])
                                 }
@@ -218,20 +260,37 @@ struct HomeFeedView: View {
                                     for: authorHex,
                                     fallbackNickname: item.note.nickname
                                 )
-                                followsStore.toggleFollow(authorHex, alias: alias)
+                                followsStore.toggleFollow(
+                                    authorHex,
+                                    alias: alias,
+                                    sourceGeohash: postGeohash
+                                )
+                                if followsStore.isFollowing(authorHex) {
+                                    profileStore.ensureProfiles(for: [authorHex])
+                                }
                             },
                             onBlockAuthor: isOwn ? nil : {
                                 LocalWebOfTrustService.shared.blockNostrAuthor(authorHex)
                                 followsStore.unfollow(authorHex)
                                 blockedPubkeys.insert(authorHex.lowercased())
                             },
-                            onOpenThread: item.savedPlaceGeohash.flatMap { gh in
-                                feedManager.manager(forGeohash: gh).map { manager in
-                                    {
+                            onOpenThread: postGeohash.map { gh in
+                                {
+                                    if let existing = feedManager.manager(forGeohash: gh) {
+                                        releaseOwnedThreadManager()
                                         selectedThread = ThreadSelection(
                                             note: item.note,
                                             geohash: gh,
-                                            manager: manager
+                                            manager: existing
+                                        )
+                                    } else {
+                                        releaseOwnedThreadManager()
+                                        let acquired = LocationNotesPool.shared.acquire(gh)
+                                        ownedThreadManager = acquired
+                                        selectedThread = ThreadSelection(
+                                            note: item.note,
+                                            geohash: gh,
+                                            manager: acquired
                                         )
                                     }
                                 }

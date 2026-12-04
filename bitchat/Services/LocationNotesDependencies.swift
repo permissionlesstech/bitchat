@@ -104,7 +104,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
             try idBridge.getCurrentNostrIdentity()
         },
         sendToDefaultRelays: { event in
-            NostrRelayManager.shared.sendEvent(event)
+            NostrRelayManager.shared.sendEvent(event, isolationContext: .nostrDM)
         },
         uplinkViaMesh: { event, geohash, mirrorToDefaultRelays in
             GatewayService.shared.uplinkViaMesh(

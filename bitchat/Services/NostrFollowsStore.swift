@@ -23,9 +23,29 @@ import UIKit
 @MainActor
 final class NostrFollowsStore {
     struct FollowedAuthor: Codable, Equatable, Identifiable {
+        static let maxSourceGeohashes = 4
+
         let pubkeyHex: String
         var alias: String?
         let followedAt: Date
+        /// Optional geohashes where this author was observed/followed (e.g. a
+        /// Place Feed or thread reply), allowing Home Feed to query those place
+        /// geo relays under `.nostrGeo(geohash)` isolation for per-place posts
+        /// that are not mirrored to default relays.
+        var sourceGeohashes: [String]?
+
+        init(
+            pubkeyHex: String,
+            alias: String? = nil,
+            followedAt: Date,
+            sourceGeohashes: [String]? = nil
+        ) {
+            self.pubkeyHex = pubkeyHex
+            self.alias = alias
+            self.followedAt = followedAt
+            let normalized = Self.normalizedGeohashes(sourceGeohashes)
+            self.sourceGeohashes = normalized.isEmpty ? nil : normalized
+        }
 
         var id: String { pubkeyHex }
 
@@ -33,10 +53,42 @@ final class NostrFollowsStore {
             guard let data = Data(hexString: pubkeyHex), data.count == 32 else { return nil }
             return try? Bech32.encode(hrp: "npub", data: data)
         }
+
+        static func normalizedGeohashes(_ raw: [String]?) -> [String] {
+            guard let raw else { return [] }
+            var seen = Set<String>()
+            var result: [String] = []
+            for gh in raw {
+                let norm = gh.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard Geohash.isValidGeohash(norm), seen.insert(norm).inserted else { continue }
+                result.append(norm)
+                if result.count >= maxSourceGeohashes { break }
+            }
+            return result
+        }
+
+        static func normalizedGeohash(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return Geohash.isValidGeohash(norm) ? norm : nil
+        }
+
+        mutating func addSourceGeohash(_ geohash: String?) -> Bool {
+            guard let norm = Self.normalizedGeohash(geohash) else { return false }
+            var list = sourceGeohashes ?? []
+            if list.contains(norm) { return false }
+            list.insert(norm, at: 0)
+            if list.count > Self.maxSourceGeohashes {
+                list = Array(list.prefix(Self.maxSourceGeohashes))
+            }
+            sourceGeohashes = list
+            return true
+        }
     }
 
     static let shared = NostrFollowsStore()
     static let maxExplicitFollows = 250
+    static let didChangeNotification = Notification.Name("bitchat.nostrFollowsDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
@@ -44,6 +96,9 @@ final class NostrFollowsStore {
     private(set) var explicitFollows: [FollowedAuthor] = []
     private(set) var favoriteFollowPubkeys: Set<String> = []
     private(set) var allFollowedPubkeys: [String] = []
+    /// Geohash -> followed author pubkeys observed in that place, so Home Feed
+    /// can subscribe on those places' geo relays in addition to default relays.
+    private(set) var followedPubkeysByGeohash: [String: [String]] = [:]
 
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
@@ -131,6 +186,11 @@ final class NostrFollowsStore {
                         explicitFollows[index].alias = alias
                         mutated = true
                     }
+                    for gh in entry.sourceGeohashes ?? [] {
+                        if explicitFollows[index].addSourceGeohash(gh) {
+                            mutated = true
+                        }
+                    }
                 } else if explicitFollows.count < Self.maxExplicitFollows {
                     explicitFollows.insert(entry, at: 0)
                     mutated = true
@@ -144,8 +204,11 @@ final class NostrFollowsStore {
     }
 
     /// Follow a Nostr author by 64-char hex pubkey or `npub1...`.
+    /// When `sourceGeohash` is provided (e.g. from a Place Feed post or reply),
+    /// it is persisted privately alongside the follow so Home Feed can also
+    /// fetch that author's per-place posts from the place's geo relays.
     @discardableResult
-    func follow(_ pubkeyOrNpub: String, alias: String? = nil) -> Bool {
+    func follow(_ pubkeyOrNpub: String, alias: String? = nil, sourceGeohash: String? = nil) -> Bool {
         if loadUnavailable {
             retryDeferredLoad()
         }
@@ -153,25 +216,36 @@ final class NostrFollowsStore {
             return false
         }
         let cleanAlias = alias?.trimmedOrNilIfEmpty
+        let cleanGeohash = FollowedAuthor.normalizedGeohash(sourceGeohash)
         if let index = explicitFollows.firstIndex(where: { $0.pubkeyHex == hex }) {
+            var changed = false
             if let cleanAlias, explicitFollows[index].alias != cleanAlias {
                 explicitFollows[index].alias = cleanAlias
-                explicitFollowByHex[hex] = explicitFollows[index]
-                cachedLocalAliasByHex[hex] = cleanAlias
-                lookupRevision &+= 1
+                changed = true
+            }
+            if explicitFollows[index].addSourceGeohash(cleanGeohash) {
+                changed = true
+            }
+            if changed {
                 if loadUnavailable {
                     pendingFollows[hex] = explicitFollows[index]
                     pendingUnfollows.remove(hex)
                 } else {
                     saveExplicitFollows()
                 }
+                refreshMergedFollows()
             }
             return true
         }
         guard explicitFollows.count < Self.maxExplicitFollows else {
             return false
         }
-        let entry = FollowedAuthor(pubkeyHex: hex, alias: cleanAlias, followedAt: Date())
+        let entry = FollowedAuthor(
+            pubkeyHex: hex,
+            alias: cleanAlias,
+            followedAt: Date(),
+            sourceGeohashes: cleanGeohash.map { [$0] }
+        )
         explicitFollows.insert(entry, at: 0)
         if loadUnavailable {
             pendingFollows[hex] = entry
@@ -181,6 +255,25 @@ final class NostrFollowsStore {
         }
         refreshMergedFollows()
         return true
+    }
+
+    /// Records a place geohash on an already-explicitly-followed author so
+    /// older follows created before source-geohash tracking also pull updates
+    /// from that place's geo relays.
+    func recordSourceGeohash(_ geohash: String?, for pubkeyHex: String) {
+        guard let cleanGeohash = FollowedAuthor.normalizedGeohash(geohash),
+              let hex = NostrProtocol.normalizePubkeyHex(pubkeyHex),
+              let index = explicitFollows.firstIndex(where: { $0.pubkeyHex == hex }) else {
+            return
+        }
+        guard explicitFollows[index].addSourceGeohash(cleanGeohash) else { return }
+        if loadUnavailable {
+            pendingFollows[hex] = explicitFollows[index]
+            pendingUnfollows.remove(hex)
+        } else {
+            saveExplicitFollows()
+        }
+        refreshMergedFollows()
     }
 
     /// Remove an explicitly followed pubkey.
@@ -203,13 +296,13 @@ final class NostrFollowsStore {
     }
 
     @discardableResult
-    func toggleFollow(_ pubkeyHex: String, alias: String? = nil) -> Bool {
+    func toggleFollow(_ pubkeyHex: String, alias: String? = nil, sourceGeohash: String? = nil) -> Bool {
         let normalized = NostrProtocol.normalizePubkeyHex(pubkeyHex) ?? pubkeyHex.lowercased()
         if isExplicitlyFollowing(normalized) {
             unfollow(normalized)
             return false
         }
-        return follow(normalized, alias: alias)
+        return follow(normalized, alias: alias, sourceGeohash: sourceGeohash)
     }
 
     func isExplicitlyFollowing(_ pubkeyHex: String) -> Bool {
@@ -251,10 +344,17 @@ final class NostrFollowsStore {
         var aliases: [String: String] = [:]
         aliases.reserveCapacity(explicitFollows.count)
 
+        var byGeohash: [String: [String]] = [:]
+        var seenByGeohash: [String: Set<String>] = [:]
         for entry in explicitFollows {
             explicitIndex[entry.pubkeyHex] = entry
             if let alias = entry.alias?.trimmedOrNilIfEmpty {
                 aliases[entry.pubkeyHex] = alias
+            }
+            for gh in entry.sourceGeohashes ?? [] {
+                if seenByGeohash[gh, default: []].insert(entry.pubkeyHex).inserted {
+                    byGeohash[gh, default: []].append(entry.pubkeyHex)
+                }
             }
         }
 
@@ -300,9 +400,10 @@ final class NostrFollowsStore {
         }
 
         let aliasesChanged = cachedLocalAliasByHex != aliases
-        let explicitChanged = explicitFollowByHex.keys != explicitIndex.keys
+        let explicitChanged = explicitFollowByHex != explicitIndex
         let favsChanged = favoriteFollowPubkeys != favSet
         let mergedChanged = allFollowedPubkeys != merged
+        let geoChanged = followedPubkeysByGeohash != byGeohash
         explicitFollowByHex = explicitIndex
         cachedLocalAliasByHex = aliases
         if favsChanged {
@@ -311,8 +412,12 @@ final class NostrFollowsStore {
         if mergedChanged {
             allFollowedPubkeys = merged
         }
-        if aliasesChanged || explicitChanged || favsChanged || mergedChanged {
+        if geoChanged {
+            followedPubkeysByGeohash = byGeohash
+        }
+        if aliasesChanged || explicitChanged || favsChanged || mergedChanged || geoChanged {
             lookupRevision &+= 1
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
 
@@ -326,8 +431,10 @@ final class NostrFollowsStore {
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
+        followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     // MARK: - Persistence
@@ -357,7 +464,8 @@ final class NostrFollowsStore {
                 return FollowedAuthor(
                     pubkeyHex: hex,
                     alias: entry.alias?.trimmedOrNilIfEmpty,
-                    followedAt: entry.followedAt
+                    followedAt: entry.followedAt,
+                    sourceGeohashes: entry.sourceGeohashes
                 )
             }
         } catch {

@@ -130,7 +130,12 @@ struct ContactDetailSheet: View {
 
                     if summary.isGeoPeer {
                         if let npub = summary.npub {
-                            nostrIdentityCard(npub: npub)
+                            nostrIdentityCard(
+                                npub: npub,
+                                pubkeyHex: summary.nostrPubkeyHex,
+                                displayName: displayName,
+                                sourceGeohash: summary.geoChannelGeohash
+                            )
                         }
                     } else if !summary.isBridgedPeer {
                         securityCard(fpState: fpState)
@@ -625,8 +630,20 @@ struct ContactDetailSheet: View {
         }
     }
 
-    private func nostrIdentityCard(npub: String) -> some View {
-        ThemedCard {
+    private func nostrIdentityCard(
+        npub: String,
+        pubkeyHex: String?,
+        displayName: String,
+        sourceGeohash: String?
+    ) -> some View {
+        let followsStore = NostrFollowsStore.shared
+        let profileStore = NostrProfileStore.shared
+        let normalizedHex = pubkeyHex.flatMap { NostrProtocol.normalizePubkeyHex($0) }
+        let isFollowing = normalizedHex.map { followsStore.isFollowing($0) } ?? false
+        let isExplicitlyFollowing = normalizedHex.map { followsStore.isExplicitlyFollowing($0) } ?? false
+        let isContactOnlyFollow = isFollowing && !isExplicitlyFollowing
+
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield.fill")
@@ -672,6 +689,42 @@ struct ContactDetailSheet: View {
                 .padding(10)
                 .background(palette.background)
                 .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+
+                if let normalizedHex {
+                    Button {
+                        if isExplicitlyFollowing {
+                            followsStore.unfollow(normalizedHex)
+                        } else if followsStore.follow(
+                            normalizedHex,
+                            alias: displayName,
+                            sourceGeohash: sourceGeohash
+                        ) {
+                            profileStore.ensureProfiles(for: [normalizedHex])
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isFollowing ? "checkmark" : "person.badge.plus")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(
+                                isFollowing
+                                    ? String(localized: "public_profile.status.following", defaultValue: "Following", comment: "Button indicating contact is followed in Home Feed")
+                                    : String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Button to follow this Nostr author in Home Feed")
+                            )
+                            .bitchatFont(size: 13, weight: .semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(isFollowing ? palette.accent.opacity(0.14) : palette.accent)
+                        .foregroundColor(isFollowing ? palette.accent : palette.accentForeground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous)
+                                .stroke(isFollowing ? palette.accent.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isContactOnlyFollow)
+                }
             }
         }
     }

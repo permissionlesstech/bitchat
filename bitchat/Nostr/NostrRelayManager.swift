@@ -132,9 +132,14 @@ final class NostrRelayManager: ObservableObject {
 
     let dependencies: NostrRelayManagerDependencies
     var allowDefaultRelays: Bool = false
+    private let defaultRelayPolicySubject = PassthroughSubject<Bool, Never>()
+    var defaultRelayPolicyPublisher: AnyPublisher<Bool, Never> {
+        defaultRelayPolicySubject.eraseToAnyPublisher()
+    }
     var hasMutualFavorites: Bool = false
     var hasLocationPermission: Bool = false
     var hasNostrGroups: Bool = false
+    var hasFollowedAuthors: Bool = false
     var connections: [RelayPoolKey: NostrRelayConnectionProtocol] = [:]
     var subscriptions: [RelayPoolKey: Set<String>] = [:] // pool key -> active subscription IDs
     struct PendingSubscription {
@@ -250,6 +255,7 @@ final class NostrRelayManager: ObservableObject {
         hasMutualFavorites = dependencies.hasMutualFavorites()
         hasLocationPermission = dependencies.hasLocationPermission()
         hasNostrGroups = dependencies.hasNostrGroups()
+        hasFollowedAuthors = dependencies.hasFollowedAuthors()
         reloadDefaultRelays()
         applyDefaultRelayPolicy(force: true)
         self.encoder.outputFormatting = .sortedKeys
@@ -286,6 +292,15 @@ final class NostrRelayManager: ObservableObject {
                 guard let self = self else { return }
                 if hasGroups == self.hasNostrGroups { return }
                 self.hasNostrGroups = hasGroups
+                self.applyDefaultRelayPolicy()
+            }
+            .store(in: &cancellables)
+        dependencies.hasFollowedAuthorsPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasFollowed in
+                guard let self = self else { return }
+                if hasFollowed == self.hasFollowedAuthors { return }
+                self.hasFollowedAuthors = hasFollowed
                 self.applyDefaultRelayPolicy()
             }
             .store(in: &cancellables)
@@ -1253,8 +1268,13 @@ final class NostrRelayManager: ObservableObject {
     }
 
     func applyDefaultRelayPolicy(force: Bool = false) {
-        let shouldAllow = hasMutualFavorites || hasLocationPermission || dependencies.isInLocationChannel() || hasNostrGroups
-        if !force && shouldAllow == allowDefaultRelays { return }
+        let shouldAllow = hasMutualFavorites
+            || hasLocationPermission
+            || dependencies.isInLocationChannel()
+            || hasNostrGroups
+            || hasFollowedAuthors
+        let wasAllowed = allowDefaultRelays
+        if !force && shouldAllow == wasAllowed { return }
         allowDefaultRelays = shouldAllow
         if shouldAllow {
             for url in defaultRelays {
@@ -1266,6 +1286,9 @@ final class NostrRelayManager: ObservableObject {
             }
         } else {
             dropRelays(defaultRelaySet, pruneSubscriptionIntent: false)
+        }
+        if shouldAllow != wasAllowed {
+            defaultRelayPolicySubject.send(shouldAllow)
         }
     }
 

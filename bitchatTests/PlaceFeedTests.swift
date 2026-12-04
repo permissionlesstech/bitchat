@@ -497,7 +497,17 @@ struct PlaceFeedManagerTests {
             manager: manager
         )
 
+        let profileSheet = FeedAuthorProfileSheet(
+            target: FeedAuthorProfileTarget(
+                pubkeyHex: rootNote.pubkey,
+                fallbackNickname: rootNote.nickname,
+                sourceGeohash: "9q8yy",
+                isOwn: false
+            )
+        )
+
         #expect(String(describing: type(of: feedView)).contains("PlaceFeedView"))
         #expect(String(describing: type(of: threadSheet)).contains("PlaceThreadSheet"))
+        #expect(String(describing: type(of: profileSheet)).contains("FeedAuthorProfileSheet"))
     }
 }
