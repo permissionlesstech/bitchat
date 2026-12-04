@@ -50,7 +50,11 @@ struct PreviewKeychainManagerTests {
         #expect(!completed)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
+            "\(primaryService).sharedContent",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
+            "chat.bitchat.sharedContent",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))
@@ -81,7 +85,11 @@ struct PreviewKeychainManagerTests {
         #expect(!partialCleanup)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
+            "\(primaryService).sharedContent",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
+            "chat.bitchat.sharedContent",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))

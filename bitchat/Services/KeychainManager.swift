@@ -152,6 +152,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         "chat.bitchat.nostr.follows",
         "chat.bitchat.nostr.profile",
         "chat.bitchat.pushExt",
+        "chat.bitchat.sharedContent",
         "chat.bitchat.favorites",
         "chat.bitchat.outbox",
         "com.bitchat.passwords",
@@ -207,7 +208,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
 
     static func applicationOwnedKeychainServices(primaryService: String) -> [String] {
         var seen = Set<String>()
-        return ([primaryService, "\(primaryService).pushExt"] + additionalApplicationOwnedServices).filter {
+        return ([primaryService, "\(primaryService).pushExt", "\(primaryService).sharedContent"] + additionalApplicationOwnedServices).filter {
             seen.insert($0).inserted
         }
     }
@@ -279,6 +280,21 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     private static let installCleanupPendingDefaultsKey =
         "keychain.installLifecycleCleanup.pending"
 
+    /// Clears any staged Share Extension envelope and its sealing key during
+    /// iOS reinstall cleanup so stale handoff state cannot survive reinstall.
+    static func clearSharedContentForReinstall(
+        in defaults: UserDefaults? = nil,
+        keyStore: SharedContentKeyStore? = nil
+    ) {
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+        }
+        guard let storeDefaults = defaults ?? BitchatApp.sharedUserDefaults() else { return }
+        SharedContentStore(defaults: storeDefaults, keyStore: keyStore).discardAll()
+    }
+
     /// Keychain items can survive app removal while the app container and its
     /// UserDefaults do not. The first version carrying this marker bootstraps
     /// without deleting existing users' identities. On a later reinstall, a
@@ -336,6 +352,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                 return false
             }
             PushNotificationExtensionBridge.clearAll()
+            Self.clearSharedContentForReinstall()
 
             defaults.set(true, forKey: Self.installMarkerDefaultsKey)
             defaults.removeObject(
