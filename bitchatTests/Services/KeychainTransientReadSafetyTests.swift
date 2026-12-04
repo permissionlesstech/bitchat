@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Security
 import XCTest
 @testable import bitchat
 
@@ -92,6 +93,25 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         let customServices = KeychainManager.applicationOwnedKeychainServices(primaryService: "chat.bitchat.debug")
         XCTAssertTrue(customServices.contains("chat.bitchat.debug.pushExt"))
         XCTAssertTrue(customServices.contains("chat.bitchat.debug.sharedContent"))
+        XCTAssertTrue(customServices.contains("chat.bitchat.sharedContent"))
+
+        // Accessibility migration must exclude `*.sharedContent` so Share Extension
+        // sealing keys retain `WhenUnlockedThisDeviceOnly`.
+        let migrationServices = KeychainManager.accessibilityMigrationKeychainServices(primaryService: "chat.bitchat")
+        XCTAssertTrue(migrationServices.contains("chat.bitchat"))
+        XCTAssertTrue(migrationServices.contains("chat.bitchat.pushExt"))
+        XCTAssertFalse(migrationServices.contains("chat.bitchat.sharedContent"))
+
+        var migratedCustomServices: [String] = []
+        XCTAssertTrue(
+            KeychainManager.migrateAccessibilityForApplicationOwnedServices(primaryService: "chat.bitchat.debug") { service in
+                migratedCustomServices.append(service)
+                return errSecItemNotFound
+            }
+        )
+        XCTAssertTrue(migratedCustomServices.contains("chat.bitchat.debug.pushExt"))
+        XCTAssertFalse(migratedCustomServices.contains("chat.bitchat.debug.sharedContent"))
+        XCTAssertFalse(migratedCustomServices.contains("chat.bitchat.sharedContent"))
 
         XCTAssertEqual(
             KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "TEAM123456."),
