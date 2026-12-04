@@ -76,16 +76,9 @@ extension ChatViewModel {
         conversations.markRead(.directPeer(peerID))
     }
 
-    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    /// Returns outgoing media messages in `messages` owned by this device.
     @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
-        let sourceConversationID = ConversationID.directPeer(peerID)
-        // An active live-voice row owns an open FileHandle and may be
-        // republished as frames/final media arrive. Treat it like an in-flight
-        // arrival rather than unlinking its capture or removing its bubble.
-        let messages = privateMessages(for: peerID).filter {
-            !liveVoiceCoordinator.isLiveVoiceMessage($0)
-        }
+    func outgoingMediaMessages(in messages: [BitchatMessage]) -> [BitchatMessage] {
         let localPeerID = meshService.myPeerID.toShort()
         let currentNickname = nickname
         let mediaPrefixes = [
@@ -93,7 +86,7 @@ extension ChatViewModel {
             MimeType.Category.image.messagePrefix,
             MimeType.Category.file.messagePrefix
         ]
-        let outgoingMedia = messages.filter { message in
+        return messages.filter { message in
             guard mediaPrefixes.contains(where: {
                 message.content.hasPrefix($0)
             }) else {
@@ -105,6 +98,21 @@ extension ChatViewModel {
             return message.sender == currentNickname
                 || message.sender.hasPrefix(currentNickname + "#")
         }
+    }
+
+    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    @MainActor
+    func clearPrivateChat(_ peerID: PeerID) {
+        let sourceConversationID = ConversationID.directPeer(peerID)
+        // An active live-voice row owns an open FileHandle and may be
+        // republished as frames/final media arrive. Treat it like an in-flight
+        // arrival rather than unlinking its capture or removing its bubble.
+        let messages = privateMessages(for: peerID).filter {
+            !liveVoiceCoordinator.isLiveVoiceMessage($0)
+        }
+        let outgoingMedia = outgoingMediaMessages(in: messages)
+        let localPeerID = meshService.myPeerID.toShort()
+        let currentNickname = nickname
 
         // Send ownership is canceled at command time even when another clear
         // transaction is ahead in the queue. UI and files remain untouched
