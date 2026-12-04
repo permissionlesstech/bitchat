@@ -220,18 +220,19 @@ enum CashuTokenDecoder {
         var total: Int64 = 0
         var sawAmount = false
         var hasMalformedProof = false
-        var uniqueHosts: [String] = []
+        var firstHost: String?
         var seenHosts = Set<String>()
         var hasUnresolvedMintHost = false
-        var seenSecrets = Set<String>()
+        var seenSecretsByMint: [String: Set<Data>] = [:]
         for entry in entries {
             let canonicalMint: String
             if let mint = entry["mint"] as? String {
                 canonicalMint = CashuProtocol.canonicalMintURL(mint)
-                if let host = sanitizedHost(from: mint) {
-                    if seenHosts.insert(host).inserted {
-                        uniqueHosts.append(host)
+                if let host = normalizedHost(from: mint) {
+                    if firstHost == nil {
+                        firstHost = String(host.prefix(48))
                     }
+                    seenHosts.insert(host)
                 } else {
                     hasUnresolvedMintHost = true
                 }
@@ -244,6 +245,7 @@ enum CashuTokenDecoder {
                 hasMalformedProof = true
                 continue
             }
+            var entrySecrets = seenSecretsByMint.removeValue(forKey: canonicalMint) ?? []
             for proof in proofs {
                 guard let value = parseJSONIntegerAmount(proof["amount"]),
                       value <= maxAmount else {
@@ -252,8 +254,9 @@ enum CashuTokenDecoder {
                     continue
                 }
                 if let secret = proof["secret"] as? String, !secret.isEmpty {
-                    let secretKey = "\(canonicalMint)|\(secret)"
-                    if !seenSecrets.insert(secretKey).inserted {
+                    // Cashu hashes UTF-8 secret bytes (`secretPointY`), independent of Swift's
+                    // Unicode canonical equality.
+                    if !entrySecrets.insert(Data(secret.utf8)).inserted {
                         if strict { return nil }
                         hasMalformedProof = true
                         continue
@@ -263,16 +266,17 @@ enum CashuTokenDecoder {
                 guard total <= maxAmount else { return nil }
                 sawAmount = true
             }
+            if !entrySecrets.isEmpty {
+                seenSecretsByMint[canonicalMint] = entrySecrets
+            }
         }
         let parsedUnit = parseJSONUnit(obj["unit"])
         if strict, parsedUnit.isInvalid { return nil }
         let mintHost: String?
-        if uniqueHosts.isEmpty || (entries.count > 1 && hasUnresolvedMintHost) {
-            mintHost = nil
-        } else if uniqueHosts.count > 1 {
-            mintHost = "\(uniqueHosts[0]) +\(uniqueHosts.count - 1)"
+        if let firstHost, !(entries.count > 1 && hasUnresolvedMintHost) {
+            mintHost = seenHosts.count > 1 ? "\(firstHost) +\(seenHosts.count - 1)" : firstHost
         } else {
-            mintHost = uniqueHosts[0]
+            mintHost = nil
         }
         return TokenInfo(
             version: "A",
@@ -296,7 +300,7 @@ enum CashuTokenDecoder {
         var total: Int64 = 0
         var sawAmount = false
         var hasMalformedProof = false
-        var seenSecrets = Set<String>()
+        var seenSecrets = Set<ArraySlice<UInt8>>()
         for (key, value) in pairs {
             guard case .text(let name, _) = key else { continue }
             switch (name, value) {
@@ -324,8 +328,9 @@ enum CashuTokenDecoder {
                             hasMalformedProof = true
                             continue
                         }
-                        if case .text(let secret, _)? = cborValue("s", in: proof), !secret.isEmpty {
-                            if !seenSecrets.insert(secret).inserted {
+                        if case .text(_, let secretUTF8)? = cborValue("s", in: proof), !secretUTF8.isEmpty {
+                            // Compare raw UTF-8 secret bytes to match `CashuProtocol.secretPointY`.
+                            if !seenSecrets.insert(secretUTF8).inserted {
                                 if strict { return nil }
                                 hasMalformedProof = true
                                 continue
@@ -391,10 +396,14 @@ enum CashuTokenDecoder {
         return .valid(trimmed)
     }
 
-    private static func sanitizedHost(from mint: String) -> String? {
+    private static func normalizedHost(from mint: String) -> String? {
         let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
-        return String(host.lowercased().prefix(48))
+        return host.lowercased()
+    }
+
+    private static func sanitizedHost(from mint: String) -> String? {
+        normalizedHost(from: mint).map { String($0.prefix(48)) }
     }
 
     private static func sanitizedMemo(_ memo: String?) -> String? {
