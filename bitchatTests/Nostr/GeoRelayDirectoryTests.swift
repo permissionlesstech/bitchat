@@ -1207,6 +1207,56 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
+    func test_remoteHostFilter_rejectsNamesThatTheNetworkStackWouldRemap() {
+        // `URL.host` decodes percent escapes. The network stack then drops or
+        // folds characters, so these names can reach a local host.
+        for raw in [
+            "https://a.local%C2%ADhost/file",
+            "https://a.localhost%C2%AD/file",
+            "https://a.%EF%BD%8Cocalhost/file",
+            "https://a.local%CD%8Fhost/file",
+            "https://printer.loc%C2%ADal/file",
+            "https://metadata.google.intern%C2%ADal/file",
+            "https://router.home.ar%C2%ADpa/file",
+            "https://127.0.0.%C2%AD1/file",
+            "https://%C2%AD192.168.1.1/file",
+            // 2^32 + 127.0.0.1 as one number
+            "https://6425673729/file"
+        ] {
+            XCTAssertNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected rejection for \(raw)")
+        }
+
+        for raw in [
+            "wss://%C2%AD192.168.1.1",
+            "wss://%C2%AD127.0.0.1",
+            "wss://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1",
+            "wss://a.local%C2%ADhost"
+        ] {
+            XCTAssertNil(NostrRelayURL.normalized(raw), "Expected rejection for \(raw)")
+        }
+
+        for host in [
+            "a.local\u{AD}host",
+            "a.local\u{FF0E}host",
+            "2606:4700:4700::1111\u{0}.example",
+            "evil:example.com"
+        ] {
+            XCTAssertTrue(NostrProtocol.isDisallowedRemoteHost(host), "Expected host rejection for \(host)")
+        }
+
+        // Punycode, underscore and IPv6 names stay allowed.
+        XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL("https://xn--bcher-kva.example/file"))
+        XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL("https://my_host.example-site.com/file"))
+        XCTAssertEqual(
+            NostrRelayURL.normalized("wss://xn--bcher-kva.example"),
+            "wss://xn--bcher-kva.example"
+        )
+        XCTAssertEqual(
+            NostrRelayURL.normalized("wss://[2606:4700:4700::ABCD]"),
+            "wss://[2606:4700:4700::abcd]"
+        )
+    }
+
     func test_boundedHTTPDataReader_propagatesTaskCancellation() async {
         let url = makeStubURL()
         let session = makeStubSession()

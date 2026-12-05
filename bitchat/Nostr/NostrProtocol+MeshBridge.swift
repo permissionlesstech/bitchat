@@ -267,6 +267,15 @@ extension NostrProtocol {
             return true
         }
         let host = unbracketed.hasSuffix(".") ? String(unbracketed.dropLast()) : unbracketed
+        // `URL.host` decodes percent escapes, but the network stack maps the
+        // name later: it drops invisible characters and folds full-width ones.
+        // Compare only plain ASCII names; `:` is only for IPv6 literals.
+        // International names arrive as punycode (`xn--`).
+        let plainScalars = "abcdefghijklmnopqrstuvwxyz0123456789-._:".unicodeScalars
+        guard host.unicodeScalars.allSatisfy({ plainScalars.contains($0) }),
+              !host.contains(":") || isValidIPv6Literal(host) else {
+            return true
+        }
         guard !host.isEmpty,
               !host.hasSuffix("."),
               host != "localhost",
