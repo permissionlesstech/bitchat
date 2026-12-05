@@ -848,6 +848,50 @@ struct LocalizationCoverageTests {
                         ]
                     ]
                 ]
+            ],
+            "sample.repeated_placeholder": [
+                "localizations": [
+                    "en": [
+                        "stringUnit": ["state": "translated", "value": "%1$#@people@ / %1$#@people@ (%2$@)"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
+                    "fr": [
+                        "stringUnit": ["state": "translated", "value": "(%2$@) %1$#@people@ — %1$#@people@"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
+                    "de": [
+                        "stringUnit": ["state": "translated", "value": "%1$#@people@ (%2$@)"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ],
+                    "es": [
+                        "stringUnit": ["state": "translated", "value": "%1$#@people@ %1$#@people@ %1$#@people@ (%2$@)"],
+                        "substitutions": [
+                            "people": [
+                                "argNum": 1,
+                                "formatSpecifier": "lld",
+                                "variations": ["plural": validOther]
+                            ]
+                        ]
+                    ]
+                ]
             ]
         ]
 
@@ -864,12 +908,16 @@ struct LocalizationCoverageTests {
         #expect(issues.contains("sample.top_level_missing_other [de] missing non-empty plural 'other' value"))
         #expect(issues.contains("sample.top_level_missing_other [es] missing non-empty plural 'other' value"))
         #expect(issues.contains("sample.unnumbered_second_wrong_argnum [en] placeholder '%#@people@' position mismatch (expected 1, got 2)"))
+        #expect(issues.contains("sample.repeated_placeholder [de] placeholder 'people' occurrence count mismatch (expected 2, got 1)"))
+        #expect(issues.contains("sample.repeated_placeholder [es] placeholder 'people' occurrence count mismatch (expected 2, got 3)"))
         #expect(!issues.contains { $0.hasPrefix("sample.plural [ja]") })
         #expect(!issues.contains { $0.hasPrefix("sample.single_arg [fr]") })
         #expect(!issues.contains { $0.hasPrefix("sample.top_level_valid ") })
         #expect(!issues.contains { $0.hasPrefix("sample.device_variation ") })
         #expect(!issues.contains { $0.hasPrefix("sample.unnumbered_second_valid ") })
         #expect(!issues.contains { $0.hasPrefix("sample.escaped_percent_valid ") })
+        #expect(!issues.contains { $0.hasPrefix("sample.repeated_placeholder [en]") })
+        #expect(!issues.contains { $0.hasPrefix("sample.repeated_placeholder [fr]") })
     }
 
     private static func pluralSubstitutionIssues(in pluralStrings: [String: Any]) throws -> [String] {
@@ -992,7 +1040,8 @@ struct LocalizationCoverageTests {
 
             let enSubstitutions = enLoc["substitutions"] as? [String: Any] ?? [:]
             let enRefs = placeholders(in: enValue)
-            let expectedPlaceholderNames = Set(enRefs.map(\.name))
+            let expectedCountsByName = Dictionary(enRefs.map { ($0.name, 1) }, uniquingKeysWith: +)
+            let expectedPlaceholderNames = Set(expectedCountsByName.keys)
 
             for (locale, rawLoc) in locs.sorted(by: { $0.key < $1.key }) {
                 guard let loc = rawLoc as? [String: Any],
@@ -1004,12 +1053,20 @@ struct LocalizationCoverageTests {
                 }
 
                 let localeRefs = placeholders(in: value)
-                let localePlaceholderNames = Set(localeRefs.map(\.name))
-                for name in expectedPlaceholderNames.subtracting(localePlaceholderNames).sorted() {
-                    issues.append("\(key) [\(locale)] missing placeholder '\(name)'")
-                }
-                for name in localePlaceholderNames.subtracting(expectedPlaceholderNames).sorted() {
-                    issues.append("\(key) [\(locale)] unexpected placeholder '\(name)'")
+                let localeCountsByName = Dictionary(localeRefs.map { ($0.name, 1) }, uniquingKeysWith: +)
+                let localePlaceholderNames = Set(localeCountsByName.keys)
+                for name in expectedPlaceholderNames.union(localePlaceholderNames).sorted() {
+                    let expectedCount = expectedCountsByName[name, default: 0]
+                    let localeCount = localeCountsByName[name, default: 0]
+                    if expectedCount > 0 && localeCount == 0 {
+                        issues.append("\(key) [\(locale)] missing placeholder '\(name)'")
+                    } else if expectedCount == 0 && localeCount > 0 {
+                        issues.append("\(key) [\(locale)] unexpected placeholder '\(name)'")
+                    } else if localeCount != expectedCount {
+                        issues.append(
+                            "\(key) [\(locale)] placeholder '\(name)' occurrence count mismatch (expected \(expectedCount), got \(localeCount))"
+                        )
+                    }
                 }
 
                 for ref in localeRefs {
