@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import Foundation
 import Observation
+import os
 import Testing
 @testable import bitchat
 
@@ -759,6 +760,180 @@ struct PeerListModelTests {
         #expect(model.filteredInboxRows(matching: "SecretAlice").contains(where: { $0.pinKey == ephFP }))
         #expect(model.filteredInboxRows(matching: "OpsCrew").contains(where: { $0.peerID == group.peerID }))
         #expect(model.filteredInboxRows(matching: "coffee").contains(where: { $0.peerID == normalPeerID }))
+    }
+
+    @Test func inboxPreviewsAndSearchFailClosedWhileTimersLoadAndRefreshOnSettle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("peerlist-pending-timers-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keychain = MockKeychain()
+        let fileURL = tempDir.appendingPathComponent("private-chats.sealed")
+        let ephemeralPeer = PeerID(str: "1111111111111111")
+        let normalPeer = PeerID(str: "2222222222222222")
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: ephemeralPeer)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // 1. Live messages arriving while cold-launch timer load is in flight must hide
+        //    previews and search snippets until restoration settles.
+        let readGate = DispatchSemaphore(value: 0)
+        defer { readGate.signal() }
+        let pauseFirst = OSAllocatedUnfairLock(initialState: true)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true },
+            readData: { url in
+                let shouldPause = pauseFirst.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    readGate.wait()
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: locationManager,
+            userDefaults: storage,
+            encryptedHistoryStore: reader,
+            panicMediaWipe: {}
+        )
+        let now = Date()
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "pending-eph-1",
+                sender: "SecretAlice",
+                content: "secret launch phrase",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: ephemeralPeer
+            ),
+            to: .directPeer(ephemeralPeer)
+        )
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "pending-norm-1",
+                sender: "Bob",
+                content: "bring coffee tomorrow",
+                timestamp: now.addingTimeInterval(1),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: normalPeer
+            ),
+            to: .directPeer(normalPeer)
+        )
+
+        let model = PeerListModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: locationManager),
+            favoritesProvider: { [:] }
+        )
+        let populated = await TestHelpers.waitUntil({
+            model.inboxRows.contains(where: { $0.peerID == ephemeralPeer })
+                && model.inboxRows.contains(where: { $0.peerID == normalPeer })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(populated)
+        #expect(reader.hasPendingTimerLoad)
+
+        let pendingEphRow = try #require(model.inboxRows.first(where: { $0.peerID == ephemeralPeer }))
+        let pendingNormalRow = try #require(model.inboxRows.first(where: { $0.peerID == normalPeer }))
+        #expect(!pendingEphRow.subtitle.contains("secret launch phrase"))
+        #expect(!pendingNormalRow.subtitle.contains("bring coffee tomorrow"))
+        #expect(pendingNormalRow.disappearingTimer == .off)
+        #expect(model.filteredInboxRows(matching: "secret").isEmpty)
+        #expect(model.filteredInboxRows(matching: "coffee").isEmpty)
+
+        // Releasing the load restores the `.ephemeral` redaction and reveals the normal preview.
+        readGate.signal()
+        let settled = await TestHelpers.waitUntil({
+            !reader.hasPendingTimerLoad
+                && model.inboxRows.first(where: { $0.peerID == ephemeralPeer })?.disappearingTimer == .ephemeral
+                && model.inboxRows.first(where: { $0.peerID == normalPeer })?.subtitle == "bring coffee tomorrow"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(settled)
+
+        let settledEphRow = try #require(model.inboxRows.first(where: { $0.peerID == ephemeralPeer }))
+        #expect(settledEphRow.subtitle == DisappearingTimer.ephemeral.shortLabel)
+        #expect(model.filteredInboxRows(matching: "secret").isEmpty)
+        #expect(model.filteredInboxRows(matching: "coffee").contains(where: { $0.peerID == normalPeer }))
+
+        // 2. Even when cold launch resolves `.empty` (no timers published), `$hasPendingTimerLoad`
+        //    must still refresh the inbox so normal previews un-redact automatically.
+        let emptyFileURL = tempDir.appendingPathComponent("empty.sealed")
+        try Data().write(to: emptyFileURL)
+        let emptyGate = DispatchSemaphore(value: 0)
+        defer { emptyGate.signal() }
+        let emptyReader = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: true,
+            fileURL: emptyFileURL,
+            persistenceEnabledProvider: { true },
+            readData: { _ in
+                emptyGate.wait()
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+        )
+        let (emptyStorage, emptyLocationManager) = makeIsolatedStorageAndLocationManager()
+        let emptyVM = ChatViewModel(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(MockKeychain()),
+            transport: MockTransport(),
+            locationManager: emptyLocationManager,
+            userDefaults: emptyStorage,
+            encryptedHistoryStore: emptyReader,
+            panicMediaWipe: {}
+        )
+        _ = emptyVM.conversations.append(
+            BitchatMessage(
+                id: "empty-norm-1",
+                sender: "Carol",
+                content: "plain visible message",
+                timestamp: now,
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: normalPeer
+            ),
+            to: .directPeer(normalPeer)
+        )
+        let emptyModel = PeerListModel(
+            chatViewModel: emptyVM,
+            conversations: emptyVM.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: emptyLocationManager),
+            favoritesProvider: { [:] }
+        )
+        let emptyPopulated = await TestHelpers.waitUntil({
+            emptyModel.inboxRows.contains(where: { $0.peerID == normalPeer })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(emptyPopulated)
+        #expect(emptyReader.hasPendingTimerLoad)
+        #expect(emptyModel.inboxRows.first(where: { $0.peerID == normalPeer })?.subtitle != "plain visible message")
+
+        emptyGate.signal()
+        let emptySettled = await TestHelpers.waitUntil({
+            !emptyReader.hasPendingTimerLoad
+                && emptyModel.inboxRows.first(where: { $0.peerID == normalPeer })?.subtitle == "plain visible message"
+        }, timeout: TestConstants.settleTimeout)
+        #expect(emptySettled)
     }
 
     // MARK: - Helpers
