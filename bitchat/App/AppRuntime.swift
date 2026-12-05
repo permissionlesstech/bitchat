@@ -352,6 +352,13 @@ final class AppRuntime {
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
+            // Like an invite link, a crew link does not replace a stored npub.
+            guard !chatViewModel.storedNostrPubkeyDiffers(
+                forNoiseKey: crewInvite.inviterNoisePublicKey,
+                from: crewInvite.inviterNostrNpub
+            ) else {
+                return
+            }
             dependencies.addCrewInviteFavorite(
                 crewInvite.inviterNoisePublicKey,
                 crewInvite.inviterNostrNpub,
