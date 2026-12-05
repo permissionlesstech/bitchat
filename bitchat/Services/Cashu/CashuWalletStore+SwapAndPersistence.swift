@@ -942,12 +942,23 @@ extension CashuWalletStore {
                 return mintURL
             }
         }
-        // Otherwise pick the mint with the highest sufficient balance
-        return grouped
-            .map { ($0.key, $0.value.reduce(0) { $0 + $1.proof.amount }) }
-            .filter { $0.1 >= amount }
-            .sorted { $0.1 > $1.1 }
-            .first?.0
+        // Otherwise prefer the largest balance that still covers the amount after its
+        // cached input fees (unknown fees count as zero); ties go to the URL order.
+        let candidates = grouped
+            .map { (mintURL: $0.key, entries: $0.value, total: $0.value.reduce(0) { $0 + $1.proof.amount }) }
+            .filter { $0.total >= amount }
+            .sorted { $0.total != $1.total ? $0.total > $1.total : $0.mintURL < $1.mintURL }
+        let feeCovered = candidates.first { candidate in
+            let feeMap = cachedKeysetFees[candidate.mintURL] ?? [:]
+            let entries = candidate.entries
+            return Self.selectMinimalCoverWithFees(
+                indices: Array(entries.indices),
+                amounts: { entries[$0].proof.amount },
+                feePPK: { feeMap[entries[$0].proof.id] ?? 0 },
+                target: amount
+            ) != nil
+        }
+        return (feeCovered ?? candidates.first)?.mintURL
     }
 
     /// Greedy-first then bounded DP subset-sum selection for exact offline coin matching.
