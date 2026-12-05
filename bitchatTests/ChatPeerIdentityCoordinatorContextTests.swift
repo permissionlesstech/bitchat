@@ -164,6 +164,9 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     // Favorites
     var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
     var favoriteRelationshipsByPeerID: [PeerID: FavoritesPersistenceService.FavoriteRelationship] = [:]
+    var nostrRoutesByPeerID: [PeerID: NostrPeerRouteStore.Route] = [:]
+    var knownOfflineNoiseKeysByShortPeerID: [PeerID: Data] = [:]
+    var accountDMNoiseKeysByPeerID: [PeerID: Data] = [:]
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByNoiseKey[noiseKey]
@@ -171,6 +174,18 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByPeerID[peerID]
+    }
+
+    func nostrRoute(forPeerID peerID: PeerID) -> NostrPeerRouteStore.Route? {
+        nostrRoutesByPeerID[peerID]
+    }
+
+    func knownOfflineNoiseKey(forShortPeerID peerID: PeerID) -> Data? {
+        knownOfflineNoiseKeysByShortPeerID[peerID]
+    }
+
+    func accountDMNoiseKey(for peerID: PeerID) -> Data? {
+        accountDMNoiseKeysByPeerID[peerID]
     }
 }
 
@@ -456,5 +471,191 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(coordinator.getPeerIDForNickname("alice") == nil)
         #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA))
         #expect(coordinator.getPeerIDForNickname("alice#bbbb") == PeerID(nostr_: aliceB))
+    }
+
+    @Test @MainActor
+    func hasUnreadMessages_offlineNoiseKeyPeerMatchesShortPeerIDUnread() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let noiseKey = Data((0..<32).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+
+        context.peersByID[stablePeerID] = BitchatPeer(
+            peerID: stablePeerID,
+            noisePublicKey: noiseKey,
+            nickname: "alice"
+        )
+        context.unreadPrivateMessages = [shortPeerID]
+
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // Unrelated peer stays false.
+        let otherPeerID = PeerID(hexData: Data((32..<64).map(UInt8.init)))
+        #expect(!coordinator.hasUnreadMessages(for: otherPeerID))
+
+        // Also matches when unifiedPeer is absent (e.g. non-favorite offline 64-hex peer).
+        context.peersByID.removeValue(forKey: stablePeerID)
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+    }
+
+    @Test @MainActor
+    func hasUnreadMessages_bech32NpubDecodesToMatchNostrDMKey() throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrIdentity = try NostrIdentity.generate()
+        let noiseKey = Data((10..<42).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let nostrDMKey = PeerID(nostr_: nostrIdentity.publicKeyHex)
+
+        var offlineFavorite = BitchatPeer(
+            peerID: stablePeerID,
+            noisePublicKey: noiseKey,
+            nickname: "bob"
+        )
+        offlineFavorite.nostrPublicKey = nostrIdentity.npub
+        context.peersByID[stablePeerID] = offlineFavorite
+        context.unreadPrivateMessages = [nostrDMKey]
+
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // Case/whitespace-padded Bech32 npub and 64-hex Nostr route key both resolve.
+        offlineFavorite.nostrPublicKey = "  \(nostrIdentity.npub.uppercased())  "
+        context.peersByID[stablePeerID] = offlineFavorite
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+
+        var connectedRoutePeer = BitchatPeer(
+            peerID: shortPeerID,
+            noisePublicKey: noiseKey,
+            nickname: "bob",
+            isConnected: true
+        )
+        connectedRoutePeer.nostrPublicKey = nostrIdentity.publicKeyHex
+        context.peersByID[shortPeerID] = connectedRoutePeer
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
+
+        // Fallback via favoriteStatus when peer.nostrPublicKey is nil or empty.
+        var favoriteStatusOnlyPeer = BitchatPeer(
+            peerID: stablePeerID,
+            noisePublicKey: noiseKey,
+            nickname: "bob"
+        )
+        favoriteStatusOnlyPeer.nostrPublicKey = ""
+        favoriteStatusOnlyPeer.favoriteStatus = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: "bob",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        context.peersByID[stablePeerID] = favoriteStatusOnlyPeer
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // Fallback via favoriteRelationship when unifiedPeer is absent for an offline short ID.
+        context.peersByID.removeAll()
+        context.favoriteRelationshipsByPeerID[shortPeerID] = favoriteStatusOnlyPeer.favoriteStatus
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
+
+        // Malformed npub strings fail closed instead of slicing "npub1..." into a fake PeerID.
+        var malformedPeer = BitchatPeer(
+            peerID: stablePeerID,
+            noisePublicKey: noiseKey,
+            nickname: "malformed"
+        )
+        malformedPeer.nostrPublicKey = "npub1invalidnotbech32"
+        context.peersByID[stablePeerID] = malformedPeer
+        context.unreadPrivateMessages = [PeerID(nostr_: "npub1invalidnotbech32")]
+        #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
+    }
+
+    @Test @MainActor
+    func hasUnreadMessages_resolvesNostrRouteStoreAndKnownOfflineAndAccountDMAliases() throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrIdentity = try NostrIdentity.generate()
+        let noiseKey = Data((20..<52).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let nostrDMKey = PeerID(nostr_: nostrIdentity.publicKeyHex)
+
+        // 1. NostrPeerRouteStore contact queried by offline shortID matches 64-hex and nostr_ unread.
+        let route = NostrPeerRouteStore.Route(
+            peerNoisePublicKey: noiseKey,
+            nostrPubkeyHex: nostrIdentity.publicKeyHex,
+            peerNickname: "route-peer",
+            updatedAt: Date()
+        )
+        context.nostrRoutesByPeerID[shortPeerID] = route
+        context.nostrRoutesByPeerID[stablePeerID] = route
+
+        context.unreadPrivateMessages = [stablePeerID]
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
+
+        context.unreadPrivateMessages = [nostrDMKey]
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
+        // Connected peer queried by 64-hex while unifiedPeer is indexed only under shortID.
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // 2. Non-favorite offline shortID resolves 64-hex unread via persisted/cached Noise key.
+        context.nostrRoutesByPeerID.removeAll()
+        context.knownOfflineNoiseKeysByShortPeerID[shortPeerID] = noiseKey
+        context.unreadPrivateMessages = [stablePeerID]
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
+
+        // 3. Bound account-DM nostr_<16hex> matches 64-hex and 16-hex unread; genuine GeoDM stays isolated.
+        context.knownOfflineNoiseKeysByShortPeerID.removeAll()
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
+        context.unreadPrivateMessages = [shortPeerID]
+        #expect(coordinator.hasUnreadMessages(for: nostrDMKey))
+        context.unreadPrivateMessages = [stablePeerID]
+        #expect(coordinator.hasUnreadMessages(for: nostrDMKey))
+
+        let genuineGeoDM = PeerID(nostr_: String(repeating: "cd", count: 32))
+        #expect(!coordinator.hasUnreadMessages(for: genuineGeoDM))
+    }
+
+    @Test @MainActor
+    func hasUnreadMessages_ignoresEmptyNoiseKeyDataAndBlocksUnauthenticatedSpoof() throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrIdentity = try NostrIdentity.generate()
+        let noiseKey = Data((40..<72).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let nostrDMKey = PeerID(nostr_: nostrIdentity.publicKeyHex)
+
+        context.peersByID[shortPeerID] = BitchatPeer(
+            peerID: shortPeerID,
+            noisePublicKey: Data(),
+            nickname: "unauthenticated"
+        )
+        context.favoriteRelationshipsByPeerID[shortPeerID] = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: "victim",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        context.nostrRoutesByPeerID[shortPeerID] = NostrPeerRouteStore.Route(
+            peerNoisePublicKey: noiseKey,
+            nostrPubkeyHex: nostrIdentity.publicKeyHex,
+            peerNickname: "victim",
+            updatedAt: Date()
+        )
+
+        context.unreadPrivateMessages = [PeerID(str: ""), stablePeerID, nostrDMKey]
+        #expect(!coordinator.hasUnreadMessages(for: shortPeerID))
+
+        // Non-empty-prefix / non-hex 64-char IDs fail closed instead of calling PeerID.noiseKey.
+        let prefixedFakeID = PeerID(str: "nostr_\(stablePeerID.id)")
+        let zeroXFakeID = PeerID(str: "0x" + String(stablePeerID.id.dropFirst(2)))
+        context.unreadPrivateMessages = [shortPeerID]
+        #expect(!coordinator.hasUnreadMessages(for: prefixedFakeID))
+        #expect(!coordinator.hasUnreadMessages(for: zeroXFakeID))
     }
 }

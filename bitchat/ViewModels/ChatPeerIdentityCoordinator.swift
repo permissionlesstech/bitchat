@@ -83,6 +83,12 @@ protocol ChatPeerIdentityContext: AnyObject {
     func visibleGeohashPeople() -> [GeoPerson]
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID)
+    /// Learned 1:1 Nostr DM route for either a 64-hex or 16-hex peer ID, if any.
+    func nostrRoute(forPeerID peerID: PeerID) -> NostrPeerRouteStore.Route?
+    /// Persisted or cached 32-byte Noise static key for an offline 16-hex short peer ID, if unambiguous.
+    func knownOfflineNoiseKey(forShortPeerID peerID: PeerID) -> Data?
+    /// Noise static key bound to an account-DM `nostr_<16hex>` conversation, or `nil` for geohash DMs.
+    func accountDMNoiseKey(for peerID: PeerID) -> Data?
 }
 
 extension ChatViewModel: ChatPeerIdentityContext {
@@ -190,6 +196,35 @@ extension ChatViewModel: ChatPeerIdentityContext {
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
         FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)
     }
+
+    func nostrRoute(forPeerID peerID: PeerID) -> NostrPeerRouteStore.Route? {
+        nostrPeerRouteStore.route(forPeerID: peerID)
+    }
+
+    func knownOfflineNoiseKey(forShortPeerID peerID: PeerID) -> Data? {
+        guard peerID.prefix == .empty, peerID.isShort else { return nil }
+        if let cached = cachedStablePeerID(for: peerID),
+           (cached.prefix == .empty || cached.prefix == .noise),
+           cached.isNoiseKeyHex,
+           let noiseKey = cached.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return noiseKey
+        }
+        return resolveKnownNoiseKey(forShortPeerID: peerID)
+    }
+
+    func accountDMNoiseKey(for peerID: PeerID) -> Data? {
+        guard peerID.isGeoDM,
+              geoDMGeohashByPeerID[peerID] == nil,
+              let mappedPubkey = nostrKeyMapping[peerID]?.lowercased(),
+              NostrPeerInteropStore.shared.accountDMMode(
+                  for: peerID, mappedPubkey: mappedPubkey, geohash: nil
+              ) != nil else {
+            return nil
+        }
+        return favoriteNoiseKey(forNostrPubkey: mappedPubkey)
+            ?? hybridAccountDMConversationKey(forNostrPubkey: mappedPubkey)?.noiseKey
+    }
 }
 
 @MainActor
@@ -228,20 +263,39 @@ final class ChatPeerIdentityCoordinator {
         let unreadSet = unreadPrivateMessages ?? context.unreadPrivateMessages
         guard !unreadSet.isEmpty else { return false }
 
-        var noiseKeyPeerID: PeerID?
-        var nostrPeerID: PeerID?
+        let peer = context.unifiedPeer(for: peerID)
+        var resolvedNoiseKey = validNoiseKey(peer?.noisePublicKey)
+        var resolvedNostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: peer?.nostrPublicKey)
+            ?? FavoritesPersistenceService.nostrPubkeyHex(from: peer?.favoriteStatus?.peerNostrPublicKey)
 
-        if let peer = context.unifiedPeer(for: peerID) {
-            noiseKeyPeerID = PeerID(hexData: peer.noisePublicKey)
-            if let nostrHex = peer.nostrPublicKey {
-                nostrPeerID = PeerID(nostr_: nostrHex)
+        if resolvedNoiseKey == nil {
+            resolvedNoiseKey = fallbackNoiseKey(for: peerID, unifiedPeer: peer)
+        }
+
+        if resolvedNostrHex == nil {
+            let allowShortPeerLookup = peer == nil && peerID.prefix == .empty && peerID.isShort
+            let favorite = resolvedNoiseKey.flatMap { context.favoriteRelationship(forNoiseKey: $0) }
+                ?? (allowShortPeerLookup ? context.favoriteRelationship(forPeerID: peerID) : nil)
+            if let favorite {
+                resolvedNoiseKey = resolvedNoiseKey ?? validNoiseKey(favorite.peerNoisePublicKey)
+                resolvedNostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite.peerNostrPublicKey)
+            }
+        }
+
+        let allowDirectRouteLookup = peer == nil && isMeshOrNoisePeerID(peerID)
+        if resolvedNostrHex == nil, allowDirectRouteLookup || resolvedNoiseKey != nil {
+            let route = (allowDirectRouteLookup ? context.nostrRoute(forPeerID: peerID) : nil)
+                ?? resolvedNoiseKey.flatMap { context.nostrRoute(forPeerID: PeerID(hexData: $0)) }
+            if let route {
+                resolvedNoiseKey = resolvedNoiseKey ?? validNoiseKey(route.peerNoisePublicKey)
+                resolvedNostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex)
             }
         }
 
         let unreadContext = ChatUnreadPeerContext(
             peerID: peerID,
-            noiseKeyPeerID: noiseKeyPeerID,
-            nostrPeerID: nostrPeerID
+            noiseKeyPeerID: resolvedNoiseKey.map { PeerID(hexData: $0) },
+            nostrPeerID: resolvedNostrHex.map { PeerID(nostr_: $0) }
         )
 
         return ChatUnreadStateResolver.hasUnreadMessages(
@@ -535,6 +589,36 @@ private extension ChatPeerIdentityCoordinator {
             return .noiseVerified
         }
         return .noiseSecured
+    }
+
+    func validNoiseKey(_ data: Data?) -> Data? {
+        guard let data, data.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+            return nil
+        }
+        return data
+    }
+
+    func isMeshOrNoisePeerID(_ peerID: PeerID) -> Bool {
+        (peerID.prefix == .empty && (peerID.isShort || peerID.isNoiseKeyHex))
+            || (peerID.prefix == .noise && peerID.isNoiseKeyHex)
+    }
+
+    @MainActor
+    func fallbackNoiseKey(for peerID: PeerID, unifiedPeer: BitchatPeer?) -> Data? {
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let directNoiseKey = validNoiseKey(peerID.noiseKey) {
+            return directNoiseKey
+        }
+        if unifiedPeer == nil, peerID.prefix == .empty, peerID.isShort {
+            return validNoiseKey(context.favoriteRelationship(forPeerID: peerID)?.peerNoisePublicKey)
+                ?? validNoiseKey(context.nostrRoute(forPeerID: peerID)?.peerNoisePublicKey)
+                ?? validNoiseKey(context.knownOfflineNoiseKey(forShortPeerID: peerID))
+        }
+        if peerID.isGeoDM {
+            return validNoiseKey(context.accountDMNoiseKey(for: peerID))
+        }
+        return nil
     }
 }
 
