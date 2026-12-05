@@ -133,6 +133,9 @@ final class GroupStore: ObservableObject {
     private var loadUnavailable = false
     private var isInitialLoadPending = false
     private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
+    /// The clock that stamps and expires retired keys.
+    private let now: () -> Date
+    private nonisolated(unsafe) var retiredKeyPurgeTask: Task<Void, Never>?
     private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
     /// load was pending so a subsequent load completion does not resurrect them.
@@ -160,8 +163,11 @@ final class GroupStore: ObservableObject {
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
         loadSynchronously: Bool = true,
-        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil
+        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil,
+        now: @escaping () -> Date = Date.init,
+        retiredKeyPurgeInterval: TimeInterval = 60 * 60
     ) {
+        self.now = now
         self.keychain = keychain
         self.defaults = defaults
         self.notificationCenter = notificationCenter
@@ -200,9 +206,11 @@ final class GroupStore: ObservableObject {
         } else {
             loadFromDiskAsync()
         }
+        startRetiredKeyPurge(every: retiredKeyPurgeInterval)
     }
 
     deinit {
+        retiredKeyPurgeTask?.cancel()
         for waiter in rosterWaiters {
             waiter.resume(returning: false)
         }
@@ -257,8 +265,30 @@ final class GroupStore: ObservableObject {
     /// The key of an older `epoch` of `groupID`, if this device moved past that
     /// epoch at most `GroupOutboxStore.messageTTLSeconds` ago, the longest a
     /// queued copy sealed before a roster change can wait. Only for opening messages.
-    func retiredKey(forGroupID groupID: Data, epoch: UInt32, at now: Date) -> Data? {
-        liveRetiredKeys(forGroupID: groupID, at: now).first { $0.epoch == epoch }?.key
+    func retiredKey(forGroupID groupID: Data, epoch: UInt32, at currentDate: Date) -> Data? {
+        liveRetiredKeys(forGroupID: groupID, at: currentDate).first { $0.epoch == epoch }?.key
+    }
+
+    /// False while the keychain cannot be read, so a retired key may still exist.
+    func canReadRetiredKeys(forGroupID groupID: Data) -> Bool {
+        loadRetiredKeys(forGroupID: groupID) != nil
+    }
+
+    /// Deletes retired keys past their lifetime. A quiet group never looks its
+    /// keys up again, so this runs when the roster loads and then on a timer.
+    private func purgeExpiredRetiredKeys() {
+        for group in groups {
+            _ = liveRetiredKeys(forGroupID: group.groupID, at: now())
+        }
+    }
+
+    private func startRetiredKeyPurge(every interval: TimeInterval) {
+        retiredKeyPurgeTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                self?.purgeExpiredRetiredKeys()
+            }
+        }
     }
 
     /// Returns a member's x-only Nostr pubkey (64-hex) ONLY when that exact member
@@ -427,7 +457,7 @@ final class GroupStore: ObservableObject {
         var retiringKey: RetiredKey?
         if let existingIndex, group.epoch > groups[existingIndex].epoch,
            let previousKey = self.key(forGroupID: group.groupID) {
-            retiringKey = RetiredKey(epoch: groups[existingIndex].epoch, key: previousKey, retiredAt: Date())
+            retiringKey = RetiredKey(epoch: groups[existingIndex].epoch, key: previousKey, retiredAt: now())
         }
         if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             guard keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
@@ -948,7 +978,10 @@ final class GroupStore: ObservableObject {
     private func loadFromDisk() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false
-        defer { finishRosterWaiters(ready: hasCompleteRosterState) }
+        defer {
+            purgeExpiredRetiredKeys()
+            finishRosterWaiters(ready: hasCompleteRosterState)
+        }
         AppSupportFileStore.drainPendingWrites()
         guard let fileURL = fileStore.fileURL else {
             loadUnavailable = false
@@ -1206,6 +1239,7 @@ final class GroupStore: ObservableObject {
                 if shouldFlush && !self.loadUnavailable {
                     self.persist()
                 }
+                self.purgeExpiredRetiredKeys()
                 self.finishRosterWaiters(ready: self.hasCompleteRosterState)
             }
         }

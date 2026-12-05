@@ -1046,6 +1046,9 @@ final class ChatGroupCoordinator {
         // below still uses the current roster, so removed members stay out.
         var retiredEpochKey: Data?
         if envelope.epoch < group.epoch {
+            // An unreadable keychain may still hold the key: leave the copy
+            // unhandled, so a later delivery can try again.
+            guard context.groupStore.canReadRetiredKeys(forGroupID: group.groupID) else { return false }
             retiredEpochKey = context.groupStore.retiredKey(forGroupID: group.groupID, epoch: envelope.epoch, at: currentNow)
             guard retiredEpochKey != nil else {
                 SecureLogger.debug("Dropping stale group message with epoch \(envelope.epoch) (current \(group.epoch))", category: .encryption)

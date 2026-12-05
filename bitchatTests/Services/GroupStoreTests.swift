@@ -296,6 +296,63 @@ struct GroupStoreTests {
         #expect(later.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == firstKey)
     }
 
+    @Test(arguments: [true, false])
+    func expiredRetiredKeysAreDeletedWhenTheRosterLoads(loadSynchronously: Bool) async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "quiet", creator: creator))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        AppSupportFileStore.drainPendingWrites()
+        let item = "groupRetiredKeys-\(group.groupID.hexEncodedString())"
+        #expect(keychain.getIdentityKey(forKey: item) != nil)
+
+        // A day later: no old copy arrived and the group did not rotate again.
+        let later = Date().addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
+        let relaunched = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: loadSynchronously,
+            now: { later }
+        )
+
+        #expect(await TestHelpers.waitUntil({ keychain.getIdentityKey(forKey: item) == nil }, timeout: TestConstants.longTimeout))
+        #expect(relaunched.group(withID: group.groupID) != nil)
+    }
+
+    @Test func expiredRetiredKeysAreDeletedWhileTheAppRuns() async throws {
+        let keychain = MockKeychain()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var clock = Date()
+        let store = GroupStore(
+            keychain: keychain,
+            persistsToDisk: false,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            now: { clock },
+            retiredKeyPurgeInterval: 0.02
+        )
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(store.createGroup(named: "quiet", creator: creator))
+        #expect(store.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        let item = "groupRetiredKeys-\(group.groupID.hexEncodedString())"
+        #expect(keychain.getIdentityKey(forKey: item) != nil)
+
+        clock = clock.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
+
+        #expect(await TestHelpers.waitUntil({ keychain.getIdentityKey(forKey: item) == nil }, timeout: TestConstants.longTimeout))
+        withExtendedLifetime(store) {}
+    }
+
     @Test func retiredKeysStayInMemoryWhenHistoryIsNotPersisted() throws {
         let keychain = MockKeychain()
         let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()

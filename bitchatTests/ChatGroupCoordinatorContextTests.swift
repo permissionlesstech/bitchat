@@ -25,14 +25,15 @@ private final class MockChatGroupContext: ChatGroupContext {
     let myPeerID: PeerID
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
-    let groupStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+    let groupStore: GroupStore
     var groupOutboxStore: GroupOutboxStore?
 
     private let identity: TestIdentity
 
-    init(identity: TestIdentity) {
+    init(identity: TestIdentity, groupStore: GroupStore? = nil) {
         self.identity = identity
         self.myPeerID = identity.peerID
+        self.groupStore = groupStore ?? GroupStore(keychain: MockKeychain(), persistsToDisk: false)
     }
 
     func myNoiseFingerprint() -> String { identity.fingerprint }
@@ -1631,6 +1632,51 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.handleGroupMessagePayload(try memberMessage("over a day late", epoch: joinedEpoch, key: groupKey), timestamp: Date())
 
         #expect(context.appendedMessages.map(\.message.content) == ["almost a day late"])
+    }
+
+    @Test
+    func oldEpochCopyStaysUnhandledWhileTheRetiredKeysCannotBeRead() throws {
+        let suiteName = "group-retired-keys-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let keychain = MockKeychain()
+        func launch() -> (MockChatGroupContext, ChatGroupCoordinator) {
+            let store = GroupStore(
+                keychain: keychain,
+                fileURL: folder.appendingPathComponent("groups.json"),
+                defaults: defaults,
+                notificationCenter: NotificationCenter()
+            )
+            let context = MockChatGroupContext(identity: me, groupStore: store)
+            context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+            return (context, ChatGroupCoordinator(context: context))
+        }
+        let members = [creator.member, member.member, me.member]
+        let (firstContext, firstRun) = launch()
+        // The coordinator holds its context unowned.
+        try withExtendedLifetime(firstContext) {
+            firstRun.handleGroupInvitePayload(from: creator.peerID, payload: try creatorState(epoch: joinedEpoch, members: members, key: groupKey))
+            try rotate(firstRun, members: members)
+        }
+        AppSupportFileStore.drainPendingWrites()
+
+        // After a relaunch the retired-key item cannot be read for a moment.
+        keychain.simulatedReadErrorKeys = ["groupRetiredKeys-\(groupID.hexEncodedString())"]
+        keychain.simulatedReadError = .deviceLocked
+        let (context, coordinator) = launch()
+        let late = try memberMessage("sealed before the rotation", epoch: joinedEpoch, key: groupKey)
+
+        // false: the Nostr pipeline does not record the copy, so it can come again.
+        #expect(!coordinator.handleGroupMessagePayload(late, timestamp: Date(), viaNostr: true))
+        #expect(context.appendedMessages.isEmpty)
+
+        keychain.simulatedReadError = nil
+        #expect(coordinator.handleGroupMessagePayload(late, timestamp: Date(), viaNostr: true))
+        #expect(context.appendedMessages.map(\.message.content) == ["sealed before the rotation"])
     }
 
     @Test
