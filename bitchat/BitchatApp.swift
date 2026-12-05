@@ -152,6 +152,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         runtime ?? Self.registeredRuntime
     }
 
+    /// Fails closed when the runtime is not attached yet or while persisted
+    /// disappearing timers are still loading, and checks open or in-memory
+    /// RAM-only conversations across short/stable peer-ID aliases.
+    @MainActor
+    static func hasActiveRAMOnlySurface(in runtime: AppRuntime?) -> Bool {
+        guard let runtime else { return true }
+        return runtime.chatViewModel.hasActiveRAMOnlyConversation()
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // Clear any unencrypted snapshots cached under builds where Everyday
         // Mode defaulted the cover off, wire up per-conversation RAM-only
@@ -160,8 +169,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
         }
         PrivacyScreen.shared.setSensitiveSurfaceProvider { [weak self] in
-            guard let runtime = self?.resolvedRuntime else { return false }
-            return runtime.chatViewModel.encryptedHistoryStore.hasActiveEphemeralChat(in: runtime.conversations)
+            Self.hasActiveRAMOnlySurface(in: self?.resolvedRuntime)
         }
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(

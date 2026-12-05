@@ -324,6 +324,72 @@ final class PrivacyScreenTests: XCTestCase {
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
+    func test_appDelegate_hasActiveRAMOnlySurface_failsClosedAndCoversAliasesGroupAndGeoDM() throws {
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: nil))
+
+        let (runtime, _, suiteName) = AppFlowSmokeTests.makeIsolatedRuntime(start: false)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let creator = GroupMember(
+            fingerprint: runtime.chatViewModel.myNoiseFingerprint(),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: runtime.chatViewModel.nickname
+        )
+        let group = try XCTUnwrap(runtime.chatViewModel.groupStore.createGroup(named: "FieldTeam", creator: creator))
+        let geoPeerID = PeerID(nostr_: String(repeating: "b", count: 64))
+
+        // Persisted/timed DM stays uncovered.
+        runtime.conversations.setSelectedPrivatePeer(stablePeerID)
+        runtime.chatViewModel.setDisappearingTimer(.hours24, for: stablePeerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral 1:1 DM covers on both its stable key and its short BLE alias.
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: stablePeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.setSelectedPrivatePeer(shortPeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Closing the chat while an in-memory message exists under the short BLE alias still covers.
+        runtime.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.append(
+            BitchatMessage(
+                id: "ephem-alias-1",
+                sender: "alice",
+                content: "burn after reading",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: shortPeerID
+            ),
+            to: .directPeer(shortPeerID)
+        )
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.removeConversation(.directPeer(shortPeerID))
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral private group covers.
+        runtime.conversations.setSelectedPrivatePeer(group.peerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: group.peerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral Geo-DM covers.
+        runtime.conversations.setSelectedPrivatePeer(geoPeerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: geoPeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Closing the private chat clears the active RAM-only surface flag.
+        runtime.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+    }
+
     func test_privacyScreen_coversOnBackgroundAndUncoversOnWillEnterForegroundWithoutResignFlash() {
         let defaults = makeDefaults()
         let center = NotificationCenter()
@@ -1087,6 +1153,105 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         XCTAssertFalse(reader.hasActiveEphemeralChat(in: conversations))
         conversations.setSelectedPrivatePeer(alice)
         XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+    }
+
+    func test_hasActiveRAMOnlyConversation_failsClosedWhileLoadingAndCoversAliases() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let ephemeralNoiseKey = Data(repeating: 0xEE, count: 32)
+        let ephemeralStablePeer = PeerID(hexData: ephemeralNoiseKey)
+        let ephemeralShortPeer = ephemeralStablePeer.toShort()
+        let unrelatedPeer = PeerID(str: "1111111111111111")
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: ephemeralStablePeer)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        let readGate = DispatchSemaphore(value: 0)
+        defer { readGate.signal() }
+        let pauseFirstRead = OSAllocatedUnfairLock(initialState: true)
+        let fileLocked = OSAllocatedUnfairLock(initialState: true)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true },
+            readData: { url in
+                let shouldPause = pauseFirstRead.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    readGate.wait()
+                }
+                if fileLocked.withLock({ $0 }) {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        // `ChatViewModel.init` launches the initial async history restore on `reader`.
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: MockTransport(),
+            encryptedHistoryStore: reader
+        )
+        vm.conversations.setSelectedPrivatePeer(unrelatedPeer)
+
+        // Fails closed while the cold-launch async load is in flight.
+        XCTAssertTrue(reader.hasPendingTimerLoad)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+
+        readGate.signal()
+        let becameUnavailable = await TestHelpers.waitUntil(
+            { reader.isLoadUnavailable },
+            timeout: TestConstants.settleTimeout
+        )
+        XCTAssertTrue(becameUnavailable)
+
+        // Remains fail-closed while protected data is unavailable.
+        XCTAssertTrue(reader.isLoadUnavailable)
+        XCTAssertTrue(reader.hasPendingTimerLoad)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+
+        let recoveryDone = expectation(description: "unlock recovery completes")
+        reader.onProtectedDataRecovery = { _, _ in recoveryDone.fulfill() }
+        fileLocked.withLock { $0 = false }
+        reader.retryLoadAfterProtectedDataAvailable()
+        await fulfillment(of: [recoveryDone], timeout: TestConstants.settleTimeout)
+
+        XCTAssertFalse(reader.hasPendingTimerLoad)
+        XCTAssertFalse(vm.hasActiveRAMOnlyConversation())
+
+        // Short 16-hex alias resolves the 64-hex Noise-key `.ephemeral` timer for both open and in-memory chats.
+        vm.conversations.setSelectedPrivatePeer(ephemeralShortPeer)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+        vm.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(vm.hasActiveRAMOnlyConversation())
+
+        vm.conversations.append(
+            BitchatMessage(
+                id: "ephem-alias-msg",
+                sender: "alice",
+                content: "ephemeral alias message",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: ephemeralShortPeer
+            ),
+            to: .directPeer(ephemeralShortPeer)
+        )
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
     }
 }
 
