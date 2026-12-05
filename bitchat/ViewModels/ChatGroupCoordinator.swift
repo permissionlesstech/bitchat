@@ -1684,8 +1684,10 @@ private extension ChatGroupCoordinator {
     }
 
     func notifyRemovedMember(_ removed: GroupMember, rotated: BitchatGroup) {
-        let throwawayKey = Data(count: BitchatGroup.keyLength)
-        guard let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
+        // The notice is a validly signed state, so give it a random key, never a
+        // known one such as all zeros that would also win the equal-epoch tie-break.
+        guard let throwawayKey = GroupStore.randomBytes(BitchatGroup.keyLength),
+              let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
         if let peerID = context.connectedPeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdatePayload(payload, to: peerID)
         }

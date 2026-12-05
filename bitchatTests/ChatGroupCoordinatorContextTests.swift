@@ -372,7 +372,7 @@ struct ChatGroupCoordinatorContextTests {
         let (context, coordinator, joined) = try makeJoinedGroup()
 
         // What `notifyRemovedMember` sends: the rotated roster without us,
-        // under a throwaway all-zero key.
+        // under a throwaway key that the receiver never uses.
         let removal = try creatorState(
             epoch: joinedEpoch + 1,
             members: [creator.member, member.member],
@@ -411,6 +411,27 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.handleGroupInvitePayload(from: creator.peerID, payload: freshInvite)
         #expect(context.groupStore.key(forGroupID: groupID) == freshKey)
         #expect(context.privateMessages(for: joined.peerID).map(\.id) == ["after-reinvite"])
+    }
+
+    @Test
+    func removalNoticeCarriesARandomThrowawayKey() throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [member], withNostrKey: false)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.connectedFingerprints = [member.fingerprint]
+
+        guard case .success = coordinator.removeMember(fingerprint: member.fingerprint, from: group.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+
+        // The notice is a validly signed state, so its key must not be one anyone can compute.
+        let removedPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
+        let notice = try #require(context.meshKeyUpdates.first { $0.1 == removedPeerID })
+        let state = try #require(GroupStatePayload.decode(notice.0))
+        #expect(state.epoch == group.epoch + 1)
+        #expect(state.key.count == BitchatGroup.keyLength)
+        #expect(state.key != Data(count: BitchatGroup.keyLength))
     }
 
     @Test
