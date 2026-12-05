@@ -154,6 +154,26 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(!primaryService.hasLinkedDevices)
     }
 
+    @Test @MainActor func removedLinkedDeviceIsNotSilentlyRelinkedBySelfCopy() throws {
+        let keychain = PreviewKeychainManager()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+
+        // A self-copy from a sibling with our keys records an implicit linked device.
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        let sibling = try #require(service.linkedDevices.first)
+
+        // After the user removes it, its next self-copy must not link it again.
+        service.removeLinkedDevice(id: sibling.id)
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+
+        // The block survives a relaunch; a panic wipe clears it.
+        let relaunched = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(!relaunched.recordImplicitLinkedDeviceIfNeeded())
+        relaunched.resetForPanic()
+        #expect(relaunched.recordImplicitLinkedDeviceIfNeeded())
+    }
+
     @Test @MainActor func failedRestoreRollsBackPreviousIdentityKeys() throws {
         let initial = try makeTestPayload()
         let replacement = try makeTestPayload()
