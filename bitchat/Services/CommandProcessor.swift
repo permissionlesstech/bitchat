@@ -1069,8 +1069,10 @@ extension ChatViewModel {
             identityManager.updateSocialIdentity(blockedIdentity)
         }
         _ = unifiedPeerService.setBlocked(peerID, blocked: true)
+        messageRouter.cancelPendingFavoriteNotification(for: peerID)
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
         where noiseKey.sha256Fingerprint() == fingerprint {
+            messageRouter.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKey))
             if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
                 identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
             }
