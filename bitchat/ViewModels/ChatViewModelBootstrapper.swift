@@ -139,6 +139,9 @@ private extension ChatViewModelBootstrapper {
             }
             return nil
         }
+        viewModel.privateChatManager.resolveAccountNostrPeerID = { [weak viewModel] peerID in
+            viewModel?.peerIdentityCoordinator.accountNostrPeerID(for: peerID)
+        }
         viewModel.privateChatManager.migrateDisappearingTimer = { [weak viewModel] sourcePeerID, targetPeerID in
             guard let viewModel else { return }
             viewModel.encryptedHistoryStore.migrateTimer(from: sourcePeerID, to: targetPeerID)

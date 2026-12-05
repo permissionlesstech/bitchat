@@ -759,6 +759,61 @@ struct PeerListModelTests {
             #expect(viewModel.hasUnreadMessages(for: routeStableID))
             #expect(!viewModel.hasUnreadMessages(for: PeerID(str: "nostr_\(routeStableID.id)")))
             #expect(!viewModel.hasUnreadMessages(for: PeerID(str: "0x" + String(routeStableID.id.dropFirst(2)))))
+
+            // 6. Tapping the badged Noise-key contact consolidates the authenticated
+            //    account-DM nostr_<16hex> history into the contact row and clears the badge,
+            //    while keeping location GeoDMs strictly isolated.
+            let inviteKey = TestHelpers.generateRandomData(length: 32)
+            let inviteStableID = PeerID(hexData: inviteKey)
+            let inviteNostr = try NostrIdentity.generate()
+            let inviteNostrDM = PeerID(nostr_: inviteNostr.publicKeyHex)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: inviteKey)
+            }
+
+            viewModel.registerNostrKeyMapping(inviteNostr.publicKeyHex, for: inviteNostrDM)
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "pre-invite-nostr-dm",
+                    sender: "carol",
+                    content: "hello from nostr",
+                    timestamp: Date().addingTimeInterval(-300),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: viewModel.nickname,
+                    senderPeerID: inviteNostrDM
+                ),
+                to: .directPeer(inviteNostrDM)
+            )
+            viewModel.markPrivateChatUnread(inviteNostrDM)
+            viewModel.markPrivateChatUnread(geoDMKey)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: inviteKey,
+                peerNostrPublicKey: inviteNostr.npub,
+                peerNickname: "carol"
+            )
+            viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: inviteKey,
+                nostrPubkey: inviteNostr.npub,
+                nickname: "carol"
+            )
+            viewModel.unifiedPeerService.refreshPeers()
+            model.refreshNow()
+
+            #expect(viewModel.hasUnreadMessages(for: inviteStableID))
+            #expect(model.inboxRows.first(where: { $0.peerID == inviteStableID })?.hasUnread == true)
+
+            viewModel.startPrivateChat(with: inviteStableID)
+            model.refreshNow()
+
+            #expect(viewModel.privateMessages(for: inviteStableID).map(\.id) == ["pre-invite-nostr-dm"])
+            #expect(viewModel.privateMessages(for: inviteStableID).first?.senderPeerID == inviteStableID)
+            #expect(viewModel.privateMessages(for: inviteNostrDM).isEmpty)
+            #expect(!viewModel.unreadPrivateMessages.contains(inviteNostrDM))
+            #expect(!viewModel.hasUnreadMessages(for: inviteStableID))
+            #expect(model.inboxRows.first(where: { $0.peerID == inviteStableID })?.hasUnread == false)
+            #expect(viewModel.unreadPrivateMessages.contains(geoDMKey))
         }
     }
 

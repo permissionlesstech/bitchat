@@ -152,12 +152,17 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     // Geohash & Nostr
     var geoNicknames: [String: String] = [:]
+    var nostrKeyMapping: [PeerID: String] = [:]
+    var geoDMGeohashes: [PeerID: String] = [:]
     var geohashPeople: [GeoPerson] = []
     private(set) var registeredNostrKeyMappings: [(pubkey: String, peerID: PeerID)] = []
+
+    func geohashForGeoDM(_ peerID: PeerID) -> String? { geoDMGeohashes[peerID] }
 
     func visibleGeohashPeople() -> [GeoPerson] { geohashPeople }
 
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
+        nostrKeyMapping[peerID] = pubkey
         registeredNostrKeyMappings.append((pubkey, peerID))
     }
 
@@ -167,6 +172,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var nostrRoutesByPeerID: [PeerID: NostrPeerRouteStore.Route] = [:]
     var knownOfflineNoiseKeysByShortPeerID: [PeerID: Data] = [:]
     var accountDMNoiseKeysByPeerID: [PeerID: Data] = [:]
+    var verifiedGroupMemberNostrPubkeysByNoiseKey: [Data: String] = [:]
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
         favoriteRelationshipsByNoiseKey[noiseKey]
@@ -186,6 +192,10 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
 
     func accountDMNoiseKey(for peerID: PeerID) -> Data? {
         accountDMNoiseKeysByPeerID[peerID]
+    }
+
+    func verifiedGroupMemberNostrPubkeyHex(forNoiseKey noiseKey: Data) -> String? {
+        verifiedGroupMemberNostrPubkeysByNoiseKey[noiseKey]
     }
 }
 
@@ -657,5 +667,92 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.unreadPrivateMessages = [shortPeerID]
         #expect(!coordinator.hasUnreadMessages(for: prefixedFakeID))
         #expect(!coordinator.hasUnreadMessages(for: zeroXFakeID))
+    }
+
+    @Test @MainActor
+    func accountNostrPeerID_resolvesAuthenticatedAliasAndIsolatesGeoDMAndCollisions() throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrIdentity = try NostrIdentity.generate()
+        let noiseKey = Data((72..<104).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let nostrDMKey = PeerID(nostr_: nostrIdentity.publicKeyHex)
+
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: "alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        context.favoriteRelationshipsByPeerID[shortPeerID] = context.favoriteRelationshipsByNoiseKey[noiseKey]
+        context.nostrKeyMapping[nostrDMKey] = nostrIdentity.publicKeyHex
+
+        // Bound account DM resolves for 64-hex stable, 16-hex short, and `noise:`-prefixed peer IDs.
+        let noisePrefixedPeerID = PeerID(str: "noise:\(stablePeerID.id)")
+        #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nostrDMKey)
+        #expect(coordinator.accountNostrPeerID(for: shortPeerID) == nostrDMKey)
+        #expect(coordinator.accountNostrPeerID(for: noisePrefixedPeerID) == nostrDMKey)
+        // Groups and GeoDMs themselves never return an account-DM alias.
+        #expect(coordinator.accountNostrPeerID(for: nostrDMKey) == nil)
+        #expect(coordinator.accountNostrPeerID(for: PeerID(groupID: Data((0..<16).map(UInt8.init)))) == nil)
+
+        // Opening a bound account-DM `nostr_<16hex>` redirects to the canonical Noise-key conversation,
+        // while a location GeoDM (`accountDMNoiseKey == nil`) stays on its GeoDM peer ID.
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
+        coordinator.startPrivateChat(with: nostrDMKey)
+        #expect(context.begunChatSessions.last == stablePeerID)
+        #expect(context.consolidatedPeers.last == stablePeerID)
+        #expect(context.markedReadPeers.last == stablePeerID)
+
+        let genuineGeoDM = PeerID(nostr_: String(repeating: "ef", count: 32))
+        coordinator.startPrivateChat(with: genuineGeoDM)
+        #expect(context.begunChatSessions.last == genuineGeoDM)
+
+        // If a bound account-DM `nostr_<16hex>` points to a Noise key whose resolved primary
+        // Nostr alias is a different pubkey (e.g., rotated route vs favorite), do not redirect
+        // away from the tapped conversation.
+        let rotatedNostr = try NostrIdentity.generate()
+        let rotatedNostrDM = PeerID(nostr_: rotatedNostr.publicKeyHex)
+        context.accountDMNoiseKeysByPeerID[rotatedNostrDM] = noiseKey
+        coordinator.startPrivateChat(with: rotatedNostrDM)
+        #expect(context.begunChatSessions.last == rotatedNostrDM)
+        #expect(context.markedReadPeers.last == rotatedNostrDM)
+
+        // Marking the nostr_<16hex> thread as a location GeoDM excludes it from both alias resolution and unread checks.
+        context.geoDMGeohashes[nostrDMKey] = "u4pruy"
+        context.unreadPrivateMessages = [nostrDMKey]
+        #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // Clearing the geohash but mapping nostr_<16hex> to a different full 64-hex pubkey (16-hex collision) fails closed.
+        context.geoDMGeohashes.removeAll()
+        let collidingHex = String(nostrIdentity.publicKeyHex.prefix(16)) + String(repeating: "f", count: 48)
+        context.nostrKeyMapping[nostrDMKey] = collidingHex
+        #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
+
+        // Verified group member binding (without favorite or route) resolves symmetrically in both directions.
+        let groupNoiseKey = Data((104..<136).map(UInt8.init))
+        let groupStableID = PeerID(hexData: groupNoiseKey)
+        let groupShortID = groupStableID.toShort()
+        let groupNostr = try NostrIdentity.generate()
+        let groupNostrDM = PeerID(nostr_: groupNostr.publicKeyHex)
+        context.accountDMNoiseKeysByPeerID[groupNostrDM] = groupNoiseKey
+        context.verifiedGroupMemberNostrPubkeysByNoiseKey[groupNoiseKey] = groupNostr.publicKeyHex
+        context.nostrKeyMapping[groupNostrDM] = groupNostr.publicKeyHex
+        context.unreadPrivateMessages = [groupNostrDM]
+
+        #expect(coordinator.accountNostrPeerID(for: groupStableID) == groupNostrDM)
+        #expect(coordinator.hasUnreadMessages(for: groupStableID))
+        coordinator.startPrivateChat(with: groupNostrDM)
+        #expect(context.begunChatSessions.last == groupStableID)
+        #expect(context.consolidatedPeers.last == groupStableID)
+        #expect(context.markedReadPeers.last == groupStableID)
+        context.unreadPrivateMessages = [groupShortID]
+        #expect(coordinator.hasUnreadMessages(for: groupNostrDM))
     }
 }
