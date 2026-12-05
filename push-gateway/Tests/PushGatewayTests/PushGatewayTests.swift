@@ -591,6 +591,143 @@ struct PushGatewayTests {
         #expect(reloaded.markEventSeenIfNew("evt-persisted-1", now: afterTTL))
     }
 
+    private static let hashPubkey = String(repeating: "a1", count: 32)
+    private static let hashToken = String(repeating: "b2", count: 32)
+    private static let hashEvent = String(repeating: "c3", count: 32)
+
+    private static func hashDevice(_ token: String, updatedAt: Date) -> DeviceRegistration {
+        DeviceRegistration(
+            token: token,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: updatedAt
+        )
+    }
+
+    @Test func removedRegistrationsAndDeliveryMarkersReachDiskOnlyAsDigests() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-digest-\(UUID().uuidString)", isDirectory: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pubkey = Self.hashPubkey
+        let token = Self.hashToken
+
+        let store = RegistrationStore(persistenceURL: url, now: { base })
+        _ = store.register(pubkeyHex: pubkey, device: Self.hashDevice(token, updatedAt: base), now: base)
+        store.markDelivered(eventID: Self.hashEvent, deviceToken: token, now: base)
+        _ = store.unregister(pubkeyHex: pubkey, token: token, now: base.addingTimeInterval(1))
+        store.flush()
+
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(!text.contains(pubkey))
+        #expect(!text.contains(token))
+
+        // The digests still do their work after a restart.
+        let reloaded = RegistrationStore(persistenceURL: url, now: { base })
+        #expect(reloaded.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
+        _ = reloaded.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pubkey: [Self.hashDevice(token, updatedAt: base)]]),
+            now: base
+        )
+        #expect(reloaded.devices(forPubkeyHex: pubkey, now: base).isEmpty)
+    }
+
+    @Test func plainTextKeysFromAnOlderVolumeAreConvertedAndRewritten() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-scrub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pubkey = Self.hashPubkey
+        let token = Self.hashToken
+        let old = RegistrationSnapshot(
+            tombstones: ["\(pubkey):\(token)": base],
+            seenEventIDs: ["\(Self.hashEvent):\(token)": base]
+        )
+        try JSONEncoder().encode(old).write(to: url)
+
+        let store = RegistrationStore(persistenceURL: url, now: { base })
+        store.flush()
+
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(!text.contains(pubkey))
+        #expect(!text.contains(token))
+        #expect(store.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
+        #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
+    }
+
+    @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let pubkey = Self.hashPubkey
+        let older = Self.hashToken
+        let newer = String(repeating: "d4", count: 32)
+        let legacy = String(repeating: "e5", count: 32)
+        let store = RegistrationStore(now: { base })
+        _ = store.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pubkey: [
+                Self.hashDevice(older, updatedAt: base),
+                Self.hashDevice(newer, updatedAt: base.addingTimeInterval(100)),
+                Self.hashDevice(legacy, updatedAt: base)
+            ]]),
+            now: base
+        )
+
+        _ = store.merge(
+            snapshot: RegistrationSnapshot(tombstones: [
+                RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: older): base.addingTimeInterval(50),
+                RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: newer): base.addingTimeInterval(50),
+                "\(pubkey):\(legacy)": base.addingTimeInterval(50),
+                "not-a-key": base.addingTimeInterval(50)
+            ]),
+            now: base.addingTimeInterval(60)
+        )
+
+        #expect(store.devices(forPubkeyHex: pubkey, now: base.addingTimeInterval(60)).map(\.token) == [newer])
+        // The newer registration beats its tombstone, and unknown shapes are dropped.
+        let kept = store.snapshot(now: base.addingTimeInterval(60)).tombstones
+        #expect(Set(kept.keys) == [
+            RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: older),
+            RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: legacy)
+        ])
+    }
+
+    @Test func aFailedSnapshotWriteStaysPending() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        // A file where the parent folder should be makes every write fail.
+        let blocker = tempDir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let url = blocker.appendingPathComponent("registrations.json")
+
+        let store = RegistrationStore(persistenceURL: url)
+        _ = store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
+        store.flush()
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        try FileManager.default.removeItem(at: blocker)
+        store.flush()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
+        let flyToml = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("fly.toml"),
+            encoding: .utf8
+        )
+        let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(lines.contains(#"INTERNAL_PORT = "8788""#))
+    }
+
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
         let p256 = P256.Signing.PrivateKey()
         let capturedRequests = LockedList<URLRequest>()
