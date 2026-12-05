@@ -52,6 +52,73 @@ struct ChatUnreadStateResolverTests {
     }
 
     @Test
+    func shortPeerIDUnreadWhenContextUsesFullNoiseKeyReturnsTrue() {
+        let noiseKey = Data((0..<32).map(UInt8.init))
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        let context = ChatUnreadPeerContext(
+            peerID: stableID,
+            noiseKeyPeerID: nil,
+            nostrPeerID: nil
+        )
+
+        #expect(ChatUnreadStateResolver.hasUnreadMessages(
+            for: context,
+            unreadPrivateMessages: [shortID]
+        ))
+    }
+
+    @Test
+    func shortNoiseKeyPeerIDUnreadWhenContextUsesDifferentPeerIDReturnsTrue() {
+        let noiseKey = Data((32..<64).map(UInt8.init))
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        let context = ChatUnreadPeerContext(
+            peerID: PeerID(str: "ephemeral"),
+            noiseKeyPeerID: stableID,
+            nostrPeerID: nil
+        )
+
+        #expect(ChatUnreadStateResolver.hasUnreadMessages(
+            for: context,
+            unreadPrivateMessages: [shortID]
+        ))
+    }
+
+    @Test
+    func emptyUnreadSetReturnsFalse() {
+        let noiseKey = Data((0..<32).map(UInt8.init))
+        let context = ChatUnreadPeerContext(
+            peerID: PeerID(hexData: noiseKey),
+            noiseKeyPeerID: nil,
+            nostrPeerID: nil
+        )
+
+        #expect(!ChatUnreadStateResolver.hasUnreadMessages(
+            for: context,
+            unreadPrivateMessages: []
+        ))
+    }
+
+    @Test
+    func nonNoisePrefixOrNonHexPeerIDDoesNotMatchShortAlias() {
+        let noiseKey = Data((0..<32).map(UInt8.init))
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = stableID.toShort()
+        let prefixedFakeID = PeerID(str: "nostr_\(stableID.id)")
+        let zeroXFakeID = PeerID(str: "0x" + String(stableID.id.dropFirst(2)))
+
+        #expect(!ChatUnreadStateResolver.hasUnreadMessages(
+            for: ChatUnreadPeerContext(peerID: prefixedFakeID, noiseKeyPeerID: nil, nostrPeerID: nil),
+            unreadPrivateMessages: [shortID]
+        ))
+        #expect(!ChatUnreadStateResolver.hasUnreadMessages(
+            for: ChatUnreadPeerContext(peerID: zeroXFakeID, noiseKeyPeerID: nil, nostrPeerID: nil),
+            unreadPrivateMessages: [shortID]
+        ))
+    }
+
+    @Test
     func unrelatedUnreadConversationReturnsFalse() {
         let peerID = PeerID(str: "mesh-peer")
         let geoDM = PeerID(nostr_: "0123456789abcdef")

@@ -41,11 +41,16 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     var activeChannel: ChannelID = .mesh
     var nostrKeyMapping: [PeerID: String] = [:]
     var geoDMGeohashByPeerID: [PeerID: String] = [:]
+    var peerAliasesByPeerID: [PeerID: (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?)] = [:]
     private(set) var ownerLevelReadPasses: [PeerID] = []
     private(set) var managerReadMarks: [PeerID] = []
 
     func geohashForGeoDM(_ peerID: PeerID) -> String? {
         geoDMGeohashByPeerID[peerID]
+    }
+
+    func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
+        peerAliasesByPeerID[peerID] ?? (nil, nil)
     }
 
     // Conversation store intents
@@ -539,6 +544,75 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.scheduledDelays.isEmpty)
         #expect(context.routedReadReceipts.isEmpty)
         #expect(context.geoReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func markPrivateMessagesAsRead_clearsAccountNostrAliasUnreadAndIsolatesGeoDM() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let noiseKey = Data((10..<42).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let noisePrefixedPeerID = PeerID(str: "noise:\(stablePeerID.id)")
+        let nostrHex = String(repeating: "ab", count: 32)
+        let nostrAlias = PeerID(nostr_: nostrHex)
+        let unrelatedGeoDM = PeerID(nostr_: String(repeating: "cd", count: 32))
+
+        context.peerAliasesByPeerID[stablePeerID] = (stablePeerID, nostrAlias)
+        context.unreadPrivateMessages = [stablePeerID, nostrAlias, unrelatedGeoDM]
+        context.privateChats[nostrAlias] = [
+            makePrivateMessage(id: "nostr-msg-1", sender: "alice", senderPeerID: nostrAlias)
+        ]
+
+        coordinator.markPrivateMessagesAsRead(from: stablePeerID)
+
+        #expect(!context.unreadPrivateMessages.contains(nostrAlias))
+        #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
+        #expect(context.routedReadReceipts.map(\.messageID) == ["nostr-msg-1"])
+        #expect(context.sentReadReceipts.contains("nostr-msg-1"))
+
+        // Offline 16-hex short ID (no unifiedPeer) still clears 64-hex and nostr_ unread and reads messages.
+        context.peerAliasesByPeerID[shortPeerID] = (stablePeerID, nostrAlias)
+        context.unreadPrivateMessages = [stablePeerID, nostrAlias, unrelatedGeoDM]
+        context.privateChats[stablePeerID] = [
+            makePrivateMessage(id: "stable-msg-1", sender: "alice", senderPeerID: stablePeerID)
+        ]
+        coordinator.markPrivateMessagesAsRead(from: shortPeerID)
+        #expect(!context.unreadPrivateMessages.contains(stablePeerID))
+        #expect(!context.unreadPrivateMessages.contains(nostrAlias))
+        #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
+        #expect(context.sentReadReceipts.contains("stable-msg-1"))
+
+        // `noise:<64hex>` clears unprefixed 64-hex, 16-hex short, and nostr_ aliases,
+        // and routes read receipts to the unprefixed canonical Noise-key peer ID.
+        context.peerAliasesByPeerID[noisePrefixedPeerID] = (stablePeerID, nostrAlias)
+        context.unreadPrivateMessages = [stablePeerID, shortPeerID, nostrAlias, unrelatedGeoDM]
+        context.privateChats[noisePrefixedPeerID] = [
+            makePrivateMessage(id: "prefixed-msg-1", sender: "alice", senderPeerID: noisePrefixedPeerID)
+        ]
+        coordinator.markPrivateMessagesAsRead(from: noisePrefixedPeerID)
+        #expect(!context.unreadPrivateMessages.contains(stablePeerID))
+        #expect(!context.unreadPrivateMessages.contains(shortPeerID))
+        #expect(!context.unreadPrivateMessages.contains(nostrAlias))
+        #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
+        #expect(context.routedReadReceipts.last?.messageID == "prefixed-msg-1")
+        #expect(context.routedReadReceipts.last?.peerID == stablePeerID)
+
+        // Account-DM `nostr_<16hex>` with plaintext interop clears bound Noise/short unread without emitting receipts.
+        let plaintextNostrHex = String(repeating: "7e", count: 32)
+        let plaintextNostrAlias = PeerID(nostr_: plaintextNostrHex)
+        NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: plaintextNostrHex)
+        context.nostrKeyMapping[plaintextNostrAlias] = plaintextNostrHex
+        context.peerAliasesByPeerID[plaintextNostrAlias] = (stablePeerID, plaintextNostrAlias)
+        context.unreadPrivateMessages = [stablePeerID, shortPeerID, unrelatedGeoDM]
+        context.privateChats[stablePeerID] = [
+            makePrivateMessage(id: "plaintext-alias-msg", sender: "alice", senderPeerID: stablePeerID)
+        ]
+        coordinator.markPrivateMessagesAsRead(from: plaintextNostrAlias)
+        #expect(!context.unreadPrivateMessages.contains(stablePeerID))
+        #expect(!context.unreadPrivateMessages.contains(shortPeerID))
+        #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
+        #expect(!context.sentReadReceipts.contains("plaintext-alias-msg"))
     }
 
 }

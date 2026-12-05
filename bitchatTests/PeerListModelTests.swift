@@ -618,6 +618,205 @@ struct PeerListModelTests {
         }
     }
 
+    /// Unread BLE DM badges survive when the peer disconnects (and UnifiedPeerService
+    /// switches their row to the 64-hex Noise key), and unread Nostr DMs keyed by
+    /// `PeerID(nostr_: pubkeyHex)` match a favorited peer's Bech32 `npub1...`.
+    @Test func unreadBadgePersistsAcrossBLEDisconnectAndMatchesBech32FavoriteNpub() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let viewModel = makeViewModel(transport: transport)
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let shortID = PeerID(publicKey: noiseKey)
+            let stableID = PeerID(hexData: noiseKey)
+            let bobNostr = try NostrIdentity.generate()
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: bobNostr.npub,
+                peerNickname: "bob"
+            )
+            defer {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+                    peerNoisePublicKey: noiseKey,
+                    favorited: false
+                )
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+
+            // 1. Peer connects on BLE and sends a DM while we're not viewing their chat.
+            transport.connectedPeers.insert(shortID)
+            transport.reachablePeers.insert(shortID)
+            transport.peerNicknames[shortID] = "bob"
+            transport.updatePeerSnapshots([TransportPeerSnapshot(
+                peerID: shortID,
+                nickname: "bob",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )])
+
+            let connectedReady = await TestHelpers.waitUntil({
+                model.meshRows.contains { $0.peerID == shortID }
+                    && model.inboxRows.contains { $0.peerID == shortID }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(connectedReady)
+
+            viewModel.handlePrivateMessage(
+                BitchatMessage(
+                    id: "ble-unread-before-disconnect",
+                    sender: "bob",
+                    content: "catch me before I walk away",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: viewModel.nickname,
+                    senderPeerID: shortID
+                )
+            )
+
+            let connectedUnread = await TestHelpers.waitUntil({
+                model.meshRows.first(where: { $0.peerID == shortID })?.hasUnread == true
+                    && model.inboxRows.first(where: { $0.peerID == shortID })?.hasUnread == true
+            }, timeout: TestConstants.settleTimeout)
+            try #require(connectedUnread)
+
+            // 2. Peer leaves Bluetooth range; UnifiedPeerService now represents them as 64-hex.
+            transport.connectedPeers.remove(shortID)
+            transport.reachablePeers.remove(shortID)
+            transport.updatePeerSnapshots([])
+
+            let offlineRowReady = await TestHelpers.waitUntil({
+                viewModel.unifiedPeerService.getPeer(by: stableID) != nil
+                    && model.meshRows.contains { $0.peerID == stableID }
+                    && model.inboxRows.contains { $0.peerID == stableID }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(offlineRowReady)
+
+            #expect(viewModel.hasUnreadMessages(for: stableID))
+            #expect(model.meshRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
+            #expect(model.inboxRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
+
+            // 3. Clear the BLE unread flag and mark a Nostr DM keyed by `PeerID(nostr_: hex)` unread.
+            //    The favorited peer's Bech32 `npub1...` must decode to match it.
+            let nostrDMKey = PeerID(nostr_: bobNostr.publicKeyHex)
+            viewModel.markPrivateChatRead(shortID)
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "nostr-unread-npub",
+                    sender: "bob",
+                    content: "over nostr",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: viewModel.nickname,
+                    senderPeerID: nostrDMKey
+                ),
+                to: .directPeer(nostrDMKey)
+            )
+            viewModel.markPrivateChatUnread(nostrDMKey)
+            model.refreshNow()
+
+            #expect(viewModel.hasUnreadMessages(for: stableID))
+            #expect(model.meshRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
+            #expect(model.inboxRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
+
+            // 4. Account-DM nostr_<16hex> (no geohash) resolves bound contact unread on short/stable IDs,
+            //    while a location-scoped GeoDM stays isolated.
+            let geoIdentity = try NostrIdentity.generate()
+            let geoDMKey = PeerID(nostr_: geoIdentity.publicKeyHex)
+            viewModel.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoDMKey)
+            viewModel.registerGeoDMGeohash("u4pruy", for: geoDMKey)
+            viewModel.markPrivateChatRead(nostrDMKey)
+            viewModel.markPrivateChatUnread(shortID)
+
+            viewModel.registerNostrKeyMapping(bobNostr.publicKeyHex, for: nostrDMKey)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: bobNostr.publicKeyHex)
+            #expect(viewModel.hasUnreadMessages(for: nostrDMKey))
+            #expect(!viewModel.hasUnreadMessages(for: geoDMKey))
+
+            // 5. NostrPeerRouteStore-only contact (no favorite) queried by offline shortID matches 64-hex/nostr_.
+            let routeKey = TestHelpers.generateRandomData(length: 32)
+            let routeShortID = PeerID(publicKey: routeKey)
+            let routeStableID = PeerID(hexData: routeKey)
+            let routeNostr = try NostrIdentity.generate()
+            let routeNostrDM = PeerID(nostr_: routeNostr.publicKeyHex)
+            viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeKey,
+                nostrPubkey: routeNostr.publicKeyHex,
+                nickname: "route-only"
+            )
+            viewModel.markPrivateChatUnread(routeStableID)
+            #expect(viewModel.hasUnreadMessages(for: routeShortID))
+            viewModel.markPrivateChatRead(routeStableID)
+            viewModel.markPrivateChatUnread(routeNostrDM)
+            #expect(viewModel.hasUnreadMessages(for: routeShortID))
+            #expect(viewModel.hasUnreadMessages(for: routeStableID))
+            #expect(!viewModel.hasUnreadMessages(for: PeerID(str: "nostr_\(routeStableID.id)")))
+            #expect(!viewModel.hasUnreadMessages(for: PeerID(str: "0x" + String(routeStableID.id.dropFirst(2)))))
+
+            // 6. Tapping the badged Noise-key contact consolidates the authenticated
+            //    account-DM nostr_<16hex> history into the contact row and clears the badge,
+            //    while keeping location GeoDMs strictly isolated.
+            let inviteKey = TestHelpers.generateRandomData(length: 32)
+            let inviteStableID = PeerID(hexData: inviteKey)
+            let inviteNostr = try NostrIdentity.generate()
+            let inviteNostrDM = PeerID(nostr_: inviteNostr.publicKeyHex)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: inviteKey)
+            }
+
+            viewModel.registerNostrKeyMapping(inviteNostr.publicKeyHex, for: inviteNostrDM)
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "pre-invite-nostr-dm",
+                    sender: "carol",
+                    content: "hello from nostr",
+                    timestamp: Date().addingTimeInterval(-300),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: viewModel.nickname,
+                    senderPeerID: inviteNostrDM
+                ),
+                to: .directPeer(inviteNostrDM)
+            )
+            viewModel.markPrivateChatUnread(inviteNostrDM)
+            viewModel.markPrivateChatUnread(geoDMKey)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: inviteKey,
+                peerNostrPublicKey: inviteNostr.npub,
+                peerNickname: "carol"
+            )
+            viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: inviteKey,
+                nostrPubkey: inviteNostr.npub,
+                nickname: "carol"
+            )
+            viewModel.unifiedPeerService.refreshPeers()
+            model.refreshNow()
+
+            #expect(viewModel.hasUnreadMessages(for: inviteStableID))
+            #expect(model.inboxRows.first(where: { $0.peerID == inviteStableID })?.hasUnread == true)
+
+            viewModel.startPrivateChat(with: inviteStableID)
+            model.refreshNow()
+
+            #expect(viewModel.privateMessages(for: inviteStableID).map(\.id) == ["pre-invite-nostr-dm"])
+            #expect(viewModel.privateMessages(for: inviteStableID).first?.senderPeerID == inviteStableID)
+            #expect(viewModel.privateMessages(for: inviteNostrDM).isEmpty)
+            #expect(!viewModel.unreadPrivateMessages.contains(inviteNostrDM))
+            #expect(!viewModel.hasUnreadMessages(for: inviteStableID))
+            #expect(model.inboxRows.first(where: { $0.peerID == inviteStableID })?.hasUnread == false)
+            #expect(viewModel.unreadPrivateMessages.contains(geoDMKey))
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
