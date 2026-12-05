@@ -310,6 +310,12 @@ extension ChatViewModel {
 
         // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
         SecureLogger.clearBuffer()
+        #if DEBUG
+        // Exported debug logs sit in tmp; keep tests away from the host's real tmp.
+        if !TestEnvironment.isRunningTests {
+            DebugLogExportFile.removeAll()
+        }
+        #endif
 
         guard panicCompleted else {
             PushWakeupService.shared.dispatchPanicRevocation(pushRevocation)
