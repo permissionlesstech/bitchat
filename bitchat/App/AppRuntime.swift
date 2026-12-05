@@ -342,36 +342,45 @@ final class AppRuntime {
         Task { await refreshPush() }
     }
 
+    private func acceptCrewInvite(_ crewInvite: CrewInvite) {
+        // Like an invite link, a crew link does not replace a stored npub.
+        guard !chatViewModel.storedNostrPubkeyDiffers(
+            forNoiseKey: crewInvite.inviterNoisePublicKey,
+            from: crewInvite.inviterNostrNpub
+        ) else {
+            return
+        }
+        dependencies.addCrewInviteFavorite(
+            crewInvite.inviterNoisePublicKey,
+            crewInvite.inviterNostrNpub,
+            crewInvite.inviterNickname
+        )
+        chatViewModel.addSystemMessage(
+            String(
+                format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
+                locale: .current,
+                crewInvite.inviterNickname,
+                crewInvite.groupName
+            )
+        )
+    }
+
     func handleOpenURL(_ url: URL) {
         if url.scheme == "bitchat", url.host == "share" {
             checkForSharedContent()
             return
         }
         if let invite = FriendInvite.parse(url: url) {
-            _ = chatViewModel.acceptFriendInvite(invite)
+            // Stored npubs are compared only after their stores finished loading.
+            chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
+                _ = self?.chatViewModel.acceptFriendInvite(invite)
+            }
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
-            // Like an invite link, a crew link does not replace a stored npub.
-            guard !chatViewModel.storedNostrPubkeyDiffers(
-                forNoiseKey: crewInvite.inviterNoisePublicKey,
-                from: crewInvite.inviterNostrNpub
-            ) else {
-                return
+            chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
+                self?.acceptCrewInvite(crewInvite)
             }
-            dependencies.addCrewInviteFavorite(
-                crewInvite.inviterNoisePublicKey,
-                crewInvite.inviterNostrNpub,
-                crewInvite.inviterNickname
-            )
-            chatViewModel.addSystemMessage(
-                String(
-                    format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
-                    locale: .current,
-                    crewInvite.inviterNickname,
-                    crewInvite.groupName
-                )
-            )
             return
         }
         if url.scheme?.lowercased() == "bitchat",

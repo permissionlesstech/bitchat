@@ -12,6 +12,11 @@ import Foundation
 import Testing
 @testable import bitchat
 
+@MainActor
+private final class InviteResults {
+    var values: [String: Result<PeerID, FriendInviteError>] = [:]
+}
+
 /// A Noise key that already has an npub on this device keeps that npub. Only a
 /// signed binding that arrives over a Noise session for that key can change it.
 /// Crew-link cases are in `AppRuntimeLifecycleAndDeepLinkTests`.
@@ -19,7 +24,9 @@ import Testing
 @MainActor
 struct StoredNostrBindingTests {
 
-    private func makeViewModel() throws -> (ChatViewModel, SecureIdentityStateManager) {
+    private func makeViewModel(
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil
+    ) throws -> (ChatViewModel, SecureIdentityStateManager) {
         let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
         let suiteName = "stored-npub-\(UUID().uuidString)"
@@ -33,9 +40,44 @@ struct StoredNostrBindingTests {
             transport: MockTransport(),
             locationManager: LocationChannelManager(storage: storage),
             userDefaults: defaults,
+            nostrPeerRouteStore: nostrPeerRouteStore,
             panicMediaWipe: {}
         )
         return (viewModel, identityManager)
+    }
+
+    /// A route store on disk whose first load ends only when the test calls `finishLoad`.
+    private struct LoadingRouteStore {
+        let store: NostrPeerRouteStore
+        let finishLoad: () -> Void
+        let directory: URL
+    }
+
+    private func makeLoadingRouteStore(seeds: [(noiseKey: Data, nostrPubkey: String)]) throws -> LoadingRouteStore {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stored-npub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fileURL = directory.appendingPathComponent("peer_routes.sealed")
+        let keychain = MockKeychain()
+        let seeder = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL, loadSynchronously: true)
+        for seed in seeds {
+            #expect(seeder.upsert(noisePublicKey: seed.noiseKey, nostrPubkey: seed.nostrPubkey, nickname: "seed"))
+        }
+        AppSupportFileStore.drainPendingWrites()
+        let sealed = try? Data(contentsOf: fileURL)
+        var pendingRead: NostrPeerRouteStore.RouteReadCompletion?
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            loadSynchronously: false,
+            readRoutesAsync: { pendingRead = $0 }
+        )
+        return LoadingRouteStore(
+            store: store,
+            finishLoad: { pendingRead?(.success(sealed)) },
+            directory: directory
+        )
     }
 
     private func makeNoiseKey() -> Data {
@@ -333,6 +375,110 @@ struct StoredNostrBindingTests {
             ))
             #expect(viewModel.storedNostrPubkeyDiffers(forNoiseKey: memberNoise, from: dave.npub))
             #expect(!viewModel.storedNostrPubkeyDiffers(forNoiseKey: memberNoise, from: bob.npub))
+        }
+    }
+
+    // MARK: - Cold launch
+
+    @Test("A loading NostrPeerRouteStore reports incomplete state until its first load ends")
+    func loadingRouteStoreReportsIncompleteState() async throws {
+        let bobNoise = makeNoiseKey()
+        let bobHex = String(repeating: "ab", count: 32)
+        let loading = try makeLoadingRouteStore(seeds: [(bobNoise, bobHex)])
+        defer { try? FileManager.default.removeItem(at: loading.directory) }
+        let store = loading.store
+
+        #expect(!store.hasCompleteRouteState)
+        #expect(store.nostrPubkeyHex(forNoiseKey: bobNoise) == nil)
+
+        loading.finishLoad()
+        #expect(await store.waitForCompleteRouteState())
+        #expect(store.hasCompleteRouteState)
+        #expect(store.nostrPubkeyHex(forNoiseKey: bobNoise) == bobHex)
+    }
+
+    @Test("storedNostrPubkeyDiffers answers true while the route store is still loading")
+    func storedNpubLookupFailsClosedWhileLoading() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let loading = try makeLoadingRouteStore(seeds: [])
+            defer { try? FileManager.default.removeItem(at: loading.directory) }
+            let (viewModel, _) = try makeViewModel(nostrPeerRouteStore: loading.store)
+            let dave = try NostrIdentity.generate()
+            let unknownNoise = makeNoiseKey()
+
+            #expect(!viewModel.nostrBindingStoresLoaded)
+            #expect(viewModel.storedNostrPubkeyDiffers(forNoiseKey: unknownNoise, from: dave.npub))
+
+            loading.finishLoad()
+            #expect(await viewModel.waitForNostrBindingStores())
+            #expect(!viewModel.storedNostrPubkeyDiffers(forNoiseKey: unknownNoise, from: dave.npub))
+        }
+    }
+
+    @Test("At cold launch, a Nostr invite acceptance is checked only after the route store loaded")
+    func coldLaunchNostrBundleWaitsForRouteStore() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let carol = try NostrIdentity.generate()
+            let bobNoise = makeNoiseKey()
+            let carolNoise = makeNoiseKey()
+            let loading = try makeLoadingRouteStore(seeds: [(bobNoise, bob.publicKeyHex)])
+            defer { try? FileManager.default.removeItem(at: loading.directory) }
+            let (viewModel, _) = try makeViewModel(nostrPeerRouteStore: loading.store)
+            defer {
+                removeContact(bobNoise)
+                removeContact(carolNoise)
+            }
+            #expect(!viewModel.nostrBindingStoresLoaded)
+
+            let daveBundle = try signedBundle(noiseKey: bobNoise, nostr: dave, nickname: "Bob")
+            try await deliverAccountDM(daveBundle.favoriteAcceptancePayload(), from: dave, to: viewModel)
+            // Control: a first binding that arrives during the load is applied after it.
+            let carolBundle = try signedBundle(noiseKey: carolNoise, nostr: carol, nickname: "Carol")
+            try await deliverAccountDM(carolBundle.favoriteAcceptancePayload(), from: carol, to: viewModel)
+
+            loading.finishLoad()
+            let carolApplied = await TestHelpers.waitUntil({
+                FavoritesPersistenceService.shared.getFavoriteStatus(for: carolNoise)?.peerNostrPublicKey == carol.npub
+            }, timeout: TestConstants.longTimeout)
+            #expect(carolApplied)
+            #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bob.publicKeyHex)
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil)
+            #expect(viewModel.findNoiseKey(for: dave.publicKeyHex) == nil)
+        }
+    }
+
+    @Test("At cold launch, an invite link is checked only after the route store loaded")
+    func coldLaunchInviteLinkWaitsForRouteStore() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let carol = try NostrIdentity.generate()
+            let bobNoise = makeNoiseKey()
+            let carolNoise = makeNoiseKey()
+            let loading = try makeLoadingRouteStore(seeds: [(bobNoise, bob.publicKeyHex)])
+            defer { try? FileManager.default.removeItem(at: loading.directory) }
+            let (viewModel, _) = try makeViewModel(nostrPeerRouteStore: loading.store)
+            defer {
+                removeContact(bobNoise)
+                removeContact(carolNoise)
+            }
+
+            let results = InviteResults()
+            let daveLink = try signedBundle(noiseKey: bobNoise, nostr: dave, nickname: "Bob")
+            let carolLink = try signedBundle(noiseKey: carolNoise, nostr: carol, nickname: "Carol")
+            viewModel.runAfterNostrBindingStoresLoad { results.values["dave"] = viewModel.acceptFriendInvite(daveLink) }
+            // Control: a new contact's link opened during the load is accepted after it.
+            viewModel.runAfterNostrBindingStoresLoad { results.values["carol"] = viewModel.acceptFriendInvite(carolLink) }
+            #expect(results.values.isEmpty)
+
+            loading.finishLoad()
+            let done = await TestHelpers.waitUntil({ results.values.count == 2 }, timeout: TestConstants.longTimeout)
+            #expect(done)
+            #expect(results.values["dave"] == Result<PeerID, FriendInviteError>.failure(.invalidLink))
+            #expect(results.values["carol"] == Result<PeerID, FriendInviteError>.success(carolLink.stablePeerID))
+            #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bob.publicKeyHex)
         }
     }
 

@@ -899,6 +899,8 @@ struct HistoryUnreadAndCommandFixTests {
             func favoriteRelationship(forPeerID _: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteNoiseKey(forNostrPubkey _: String) -> Data? { nil }
             func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }
+            var nostrBindingStoresLoaded: Bool { true }
+            func waitForNostrBindingStores() async -> Bool { true }
             func myNoisePublicKey() -> Data { Data(repeating: 0x09, count: 32) }
             func updatePeerFavoritedUs(noiseKey _: Data, favorited _: Bool, nickname _: String, nostrPublicKey _: String?) {}
             func notifyPrivateMessage(from _: String, message _: String, peerID _: PeerID) {}

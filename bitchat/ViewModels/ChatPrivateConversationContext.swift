@@ -125,6 +125,10 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
     /// Nostr route or verified group binding) that differs from `nostrPubkey`.
     func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
+    /// True once the stores behind `storedNostrPubkeyDiffers` finished their first load.
+    var nostrBindingStoresLoaded: Bool { get }
+    /// Waits for that first load; `false` when a store stays unreadable.
+    func waitForNostrBindingStores() async -> Bool
     /// Known nickname from a learned mutual-DM route or shared group, if any.
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String?
     /// True when `peerID` has any 1:1 Nostr route (favorite, mutual DM, or shared group).

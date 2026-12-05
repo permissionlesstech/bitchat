@@ -1133,6 +1133,33 @@ final class ChatPrivateConversationCoordinator {
     ) {
         guard !isGeohashDM else { return }
 
+        // Over Nostr, compare with stored npubs only after the stores loaded.
+        if senderNostrPubkeyHex != nil, !context.nostrBindingStoresLoaded {
+            Task { @MainActor [weak self] in
+                guard let self, await self.context.waitForNostrBindingStores() else { return }
+                self.applyFavoriteNotification(
+                    content,
+                    from: peerID,
+                    senderNickname: senderNickname,
+                    senderNostrPubkeyHex: senderNostrPubkeyHex
+                )
+            }
+            return
+        }
+        applyFavoriteNotification(
+            content,
+            from: peerID,
+            senderNickname: senderNickname,
+            senderNostrPubkeyHex: senderNostrPubkeyHex
+        )
+    }
+
+    private func applyFavoriteNotification(
+        _ content: String,
+        from peerID: PeerID,
+        senderNickname: String,
+        senderNostrPubkeyHex: String?
+    ) {
         let isFavorite = content.hasPrefix("[FAVORITED]")
         let parts = content.split(separator: ":", omittingEmptySubsequences: false)
         let expectedSenderHex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
