@@ -135,6 +135,12 @@ final class GroupStore: ObservableObject {
         !isInitialLoadPending && !loadUnavailable
     }
 
+    /// True once the initial asynchronous load has finished, even if
+    /// transient disk or keychain unavailability left `loadUnavailable` set.
+    var isInitialLoadSettled: Bool {
+        !isInitialLoadPending
+    }
+
     private var shouldPersistToDisk: Bool {
         fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
     }
