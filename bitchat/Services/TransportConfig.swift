@@ -244,8 +244,9 @@ enum TransportConfig {
     static let nostrNIP59SubscribeLookbackSeconds: TimeInterval =
         nostrDMSubscribeLookbackSeconds + nostrDMMaxClockSkewSeconds
         + nostrNIP59MaxBackdateSeconds + nostrDMMaxClockSkewSeconds
-    // The wider window holds more wraps; 100 could cut a fresh back-dated DM.
-    static let nostrAccountInboxFetchLimit: Int = 500
+    // The wider window holds more wraps, so ask for more than 100, but stay under
+    // nostrInboundPerRelayBufferCap so a burst reply is not shed before verify.
+    static let nostrAccountInboxFetchLimit: Int = 200
     // A sampled chat message this recent means "a conversation is happening
     // there" for the empty-timeline nearby-activity hint.
     static let uiGeohashChatActivityWindowSeconds: TimeInterval = 900

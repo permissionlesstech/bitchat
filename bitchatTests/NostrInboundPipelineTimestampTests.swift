@@ -34,6 +34,9 @@ struct NostrInboundPipelineTimestampTests {
         let filter = GeohashSubscriptionManager.accountInboxFilter(pubkey: String(repeating: "a", count: 64), now: now)
         let since = try #require(filter.since)
         #expect(wrapCreatedAt >= since)
+        // A reply burst must fit the per-relay inbound buffer, which sheds its oldest frames.
+        let limit = try #require(filter.limit)
+        #expect(limit < TransportConfig.nostrInboundPerRelayBufferCap)
     }
 
     @Test("Future-dated and stale rumor timestamps are rejected")
