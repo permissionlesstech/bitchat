@@ -9,6 +9,9 @@ struct BLEPeerInfo: Equatable {
     var signingPublicKey: Data?
     var isVerifiedNickname: Bool
     var lastSeen: Date
+    /// Announce `timestamp` last applied to the nickname and capabilities.
+    /// An older announce must not roll those back. Zero means unset.
+    var announceTimestamp: UInt64 = 0
     var capabilities: PeerCapabilities = []
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
@@ -18,6 +21,9 @@ struct BLEPeerAnnounceUpdate: Equatable {
     let isNewPeer: Bool
     let wasDisconnected: Bool
     let previousNickname: String?
+    /// The announce was older than the one already applied. Profile fields
+    /// were left alone; presence (`lastSeen`, `isConnected`) still refreshed.
+    var ignoredStaleAnnounce: Bool = false
 }
 
 struct BLERemovedPeer: Equatable {
@@ -224,9 +230,23 @@ struct BLEPeerRegistry {
         isConnected: Bool,
         now: Date,
         capabilities: PeerCapabilities? = nil,
-        bridgeGeohash: String? = nil
+        bridgeGeohash: String? = nil,
+        announceTimestamp: UInt64 = 0
     ) -> BLEPeerAnnounceUpdate? {
         let existing = peers[peerID]
+
+        if let existing, existing.announceTimestamp > announceTimestamp {
+            var peer = existing
+            peer.lastSeen = now
+            peer.isConnected = isConnected
+            setPeer(peer, for: peerID)
+            return BLEPeerAnnounceUpdate(
+                isNewPeer: false,
+                wasDisconnected: false,
+                previousNickname: existing.nickname,
+                ignoredStaleAnnounce: true
+            )
+        }
 
         if let pinnedSigningKey = existing?.signingPublicKey,
            let announcedSigningKey = signingPublicKey,
@@ -250,6 +270,7 @@ struct BLEPeerRegistry {
                 signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
                 isVerifiedNickname: true,
                 lastSeen: now,
+                announceTimestamp: announceTimestamp,
                 capabilities: capabilities ?? [],
                 bridgeGeohash: bridgeGeohash
             ),
