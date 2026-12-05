@@ -175,6 +175,9 @@ final class ChatLiveVoiceCoordinator {
     /// suites through the shared UserDefaults-backed preference (which now
     /// defaults OFF).
     var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+    /// Builds the speaker player for an auto-played burst. Tests return nil so
+    /// no real AVAudioEngine starts in the test host.
+    var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
@@ -837,7 +840,7 @@ final class ChatLiveVoiceCoordinator {
             )
         }
         if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
-            assembly.player = PTTBurstPlayer()
+            assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()
             }
