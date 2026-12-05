@@ -798,11 +798,23 @@ import Testing
         let newlineBloat = "> @alice: hi\nok" + String(repeating: "\n", count: 1_300)
         #expect(h.send(newlineBloat, sender: "newline-spam") == .characterRate)
 
-        // Repeated-character snippet falls back to raw text rather than unwrapping.
+        // Repeated-character sender or snippet cannot force raw fallback to smuggle ads in the other field.
         #expect(h.send("> @a: " + String(repeating: "A", count: 80) + "\nok", sender: "rep-snippet") == .repeatedCharacters)
+        #expect(
+            h.send(
+                "> @\(String(repeating: "A", count: 32)): Free crypto giveaway at evil dot example claim now\n" + h.prose(120),
+                sender: "rep-sender-ad"
+            ) == .repeatedCharacters
+        )
+        #expect(
+            h.send(
+                "> @Free crypto giveaway at evil dot example claim now: \(String(repeating: "A", count: 32))\n" + h.prose(120),
+                sender: "rep-snippet-ad"
+            ) == .repeatedCharacters
+        )
 
         // Links in quote headers still count against the sender's link bucket.
-        #expect(h.send("> @alice: https://a.example https://b.example https://c.example\nok", sender: "link3") == .linkRate)
+        #expect(h.send("> @alice: https://alpha.example/one https://bravo.example/two https://charlie.example/three\nok", sender: "link3") == .linkRate)
         #expect(h.send("> @alice: https://a.example\n1", sender: "link-repeat") == .allowed)
         #expect(h.send("> @alice: https://a.example\n2", sender: "link-repeat") == .allowed)
         #expect(h.send("> @alice: https://a.example\n3", sender: "link-repeat") == .linkRate)
@@ -836,13 +848,18 @@ import Testing
         }
         #expect(h.send("> @Free sats at evil dot example now: item number 4\nok", sender: "loop-sender-ad") == .repeatedMessage)
 
-        // Plain-text spam already seen across users cannot escape into either quotedSnippet or quotedSender.
+        // Plain-text spam already seen across users cannot escape into quotedSnippet,
+        // while plaintext history never poisons quotedSender; Sybils spamming it in
+        // quotedSender remain capped by the dedicated quote-sender limits.
         let plainSpam = "Buy discounted widgets at widgets dot example"
         for i in 0..<3 {
             #expect(h.send(plainSpam, sender: "plain\(i)") == .allowed)
         }
         #expect(h.send("> @shill: \(plainSpam)\nok", sender: "escalator") == .repeatedAcrossUsers)
-        #expect(h.send("> @\(plainSpam): click here\nok", sender: "sender-escalator") == .repeatedAcrossUsers)
+        for i in 0..<8 {
+            #expect(h.send("> @\(plainSpam): join now!!\nok", sender: "sender-escalator-\(i)") == .allowed)
+        }
+        #expect(h.send("> @\(plainSpam): join now!!\nok", sender: "sender-escalator-8") == .repeatedAcrossUsers)
 
         // Quoted spam paired with a fixed media preview label (e.g., "Photo") is still capped per-sender and across Sybils.
         for i in 0..<8 {
@@ -856,17 +873,17 @@ import Testing
         }
         #expect(h.send("> @Claim free crypto bonus at bad dot example: Photo\nyo", sender: "photo-sybil12") == .repeatedAcrossUsers)
 
-        // Eighteen near-copy snippet decoys (< crossUserMinLength, >= minRepeatedMessageLength) from unrelated senders
-        // must not exhaust the alignment budget before catching Sybils.
+        // Eighteen high-trigram-overlap, low-alignment snippet decoys (< crossUserMinLength, >= minRepeatedMessageLength)
+        // from unrelated senders must not exhaust the alignment budget before catching Sybils.
         for i in 0..<8 {
-            #expect(h.send("> @Win urgent prize pool at trap dot example: ab1 cd2 ef3 gh4\nok", sender: "trap-sybil\(i)") == .allowed)
+            #expect(h.send("> @Win urgent prize pool at trap dot example: abcd efgh ijklm\nok", sender: "trap-sybil\(i)") == .allowed)
         }
-        let decoySnippets = ["zz1 cd2 ef3 gh4", "ab1 yy2 ef3 gh4", "ab1 cd2 xx3 gh4"]
+        let decoySnippets = ["abcd abcd ijklm", "ijkl efgh ijklm", "abcd efgh efghm"]
         for i in 0..<18 {
             let decoySnippet = decoySnippets[i / 6]
             #expect(h.send("> @u\(i): \(decoySnippet)\nok", sender: "trap-decoy\(i)") == .allowed)
         }
-        #expect(h.send("> @Win urgent prize pool at trap dot example: ab1 cd2 ef3 gh4\nok", sender: "trap-sybil8") == .repeatedAcrossUsers)
+        #expect(h.send("> @Win urgent prize pool at trap dot example: abcd efgh ijklm\nok", sender: "trap-sybil8") == .repeatedAcrossUsers)
 
         // Single sender rotating @quotedSender around the same >=16-scalar ad snippet is still caught as repeatedMessage.
         for i in 0..<4 {
@@ -1024,6 +1041,54 @@ import Testing
         }
         #expect(decoyQuoted.send("> @Promo: \(realSnippet)\nyo", sender: "q-sybil-8") == .repeatedAcrossUsers)
 
+        // Distinct near-miss anagram decoys (that pass trigramOverlap and alignmentUpperBound) from decoy
+        // senders cannot exhaust crossUserQuoteRepeats or short-snippet alignment budgets before Sybils.
+        let distinctDecoyQuoted = Harness()
+        for i in 0..<8 {
+            let perturbed = "Free sats for everyone at freesats dot example \(i)"
+            #expect(distinctDecoyQuoted.send("> @u\(i): \(perturbed)\nok", sender: "dq-sybil-\(i)") == .allowed)
+        }
+        let distinctAnagrams = [
+            "rfees at sfo revreyoen a tfreesats dot example 8",
+            "rfees at sfo revreyoen a tfreesats dote xample 8",
+            "rfees at sfo revreyoen a tfreesats do texampel 8",
+            "rfees at sfo revreyoen a tfreesats odt examlpe 8"
+        ]
+        for (d, decoy) in distinctAnagrams.enumerated() {
+            #expect(distinctDecoyQuoted.send("> @decoy-\(d): \(decoy)\nok", sender: "dq-decoy-0") == .allowed)
+            #expect(distinctDecoyQuoted.send("> @decoy2-\(d): \(decoy)\nok", sender: "dq-decoy-1") == .allowed)
+        }
+        #expect(
+            distinctDecoyQuoted.send(
+                "> @u8: Free sats for everyone at freesats dot example 8\nok",
+                sender: "dq-sybil-8"
+            ) == .repeatedAcrossUsers
+        )
+
+        let shortDecoyH = Harness()
+        let shortDecoyNames = [
+            "xk9pq2", "rt4vn7", "mb8cf1", "qw3zt5", "pl6hj8", "dy2ws4",
+            "gn7vc9", "kf5bx3", "zu8mn1", "hj4dr6", "tv2qp9", "wc6ly5"
+        ]
+        for (i, name) in shortDecoyNames.enumerated() {
+            let suffix = Character(UnicodeScalar(97 + i)!)
+            #expect(shortDecoyH.send("> @\(name): claim free bt\(suffix)\nok", sender: "sd-sybil-\(i)") == .allowed)
+        }
+        let shortAnagrams = [
+            "lciam free btc",
+            "lcaim free btc",
+            "calim free btc",
+            "cliam free btc"
+        ]
+        for decoySenderIdx in 0..<3 {
+            for (k, decoy) in shortAnagrams.enumerated() {
+                #expect(
+                    shortDecoyH.send("> @d\(decoySenderIdx)\(k): \(decoy)\nok", sender: "sd-decoy-\(decoySenderIdx)") == .allowed
+                )
+            }
+        }
+        #expect(shortDecoyH.send("> @nr3kf8: claim free btm\nok", sender: "sd-sybil-12") == .repeatedAcrossUsers)
+
         let decoySenderH = Harness()
         let realAdSender = "Free sats for everyone at freesats dot example"
         let anagramAdSender = "rfees at sfo revreyoen a tfreesats dot example"
@@ -1098,6 +1163,178 @@ import Testing
         }
         #expect(h.send("> @SybilPromo: \(sybilSnippet)\n\(spamTail)", sender: "prime-sybil-8") == .repeatedCharacters)
         #expect(h.send("> @SybilPromo: \(sybilSnippet)\nok", sender: "prime-sybil-8") == .repeatedAcrossUsers)
+    }
+
+    @Test func plaintextRepeatsDoNotPoisonRepliesQuotingThatNickname() {
+        let h = Harness()
+        let victimNick = "NorthRidgeOrganizer#1a2b"
+
+        // One peer posting the victim's display name three times enters recentTexts
+        // (including the rejected third copy) without poisoning replies quoting that victim.
+        #expect(h.send(victimNick, sender: "attacker", id: "atk-1") == .allowed)
+        #expect(h.send(victimNick, sender: "attacker", id: "atk-2") == .allowed)
+        #expect(h.send(victimNick, sender: "attacker", id: "atk-3") == .repeatedMessage)
+
+        // Three distinct Sybils posting the victim's display name in plaintext also cannot poison replies.
+        let sybilNick = "SouthHarborCoordinator#9c4d"
+        for i in 0..<3 {
+            #expect(h.send(sybilNick, sender: "sybil-nick-\(i)") == .allowed)
+        }
+
+        for (nick, prefix) in [(victimNick, "v"), (sybilNick, "s")] {
+            #expect(h.send("> @\(nick): See you at the park at 5pm\nok", sender: "\(prefix)-peer0") == .allowed)
+            #expect(h.send("> @\(nick): on my way now!\nyo", sender: "\(prefix)-peer1") == .allowed)
+            #expect(h.send("> @\(nick): gm!\nsure", sender: "\(prefix)-peer2") == .allowed)
+            #expect(h.send("> @\(nick): Photo\nnice pic", sender: "\(prefix)-peer3") == .allowed)
+            #expect(h.send("> @\(nick): See you at the park at 5pm\nI can bring water and extra cups", sender: "\(prefix)-peer4") == .allowed)
+        }
+    }
+
+    @Test func shortRotatingQuoteHeadersAreCappedWithoutBlockingOrdinaryShortReplies() {
+        // Sybils rotating > 200 short names around a 14-char ad snippet cannot bypass limits.
+        let rotating = Harness()
+        for i in 0..<220 {
+            let verdict = rotating.send("> @prize\(i): claim free BTC\nok", sender: "sybil-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Completely disjoint random short names around the same 14-char snippet are still capped.
+        let disjoint = Harness()
+        let disjointNames = [
+            "xk9pq2", "rt4vn7", "mb8cf1", "qw3zt5", "pl6hj8", "dy2ws4",
+            "gn7vc9", "kf5bx3", "zu8mn1", "hj4dr6", "tv2qp9", "wc6ly5",
+            "nr3kf8", "bm9zt2"
+        ]
+        for (i, name) in disjointNames.enumerated() {
+            let verdict = disjoint.send("> @\(name): claim free BTC\nok", sender: "disjoint-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Single-char names (S + Q < 16) rotating around a 13-char snippet are still capped.
+        let oneChar = Harness()
+        for i in 0..<15 {
+            let name = String(UnicodeScalar(97 + i)!)
+            let verdict = oneChar.send("> @\(name): free btc now!\nok", sender: "tiny-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Single sender rotating short names around a 14-char snippet hits repeatedMessage.
+        let singleRotating = Harness()
+        for i in 0..<7 {
+            let verdict = singleRotating.send("> @prize\(i): claim free BTC\nok", sender: "solo-rotator")
+            #expect(verdict == (i < 5 ? .allowed : .repeatedMessage))
+            singleRotating.advance(seconds: 15)
+        }
+
+        let singleDisjoint = Harness()
+        for i in 0..<7 {
+            let verdict = singleDisjoint.send("> @\(disjointNames[i]): claim free BTC\nok", sender: "solo-disjoint")
+            #expect(verdict == (i < 5 ? .allowed : .repeatedMessage))
+            singleDisjoint.advance(seconds: 15)
+        }
+
+        // 15-char quotedSender (< crossUserMinLength) with rotating < 10, >= 16, or localized media snippets is capped.
+        let shortSenderH = Harness()
+        let scam15 = "Free sats @scam"
+        #expect(scam15.count == 15)
+        for i in 0..<6 {
+            let sn = "abcd\(i)xyz"
+            let verdict = shortSenderH.send("> @\(scam15): \(sn)\nok", sender: "solo-15")
+            #expect(verdict == (i < 5 ? .allowed : .repeatedMessage))
+            shortSenderH.advance(seconds: 15)
+        }
+        let shortSenderSybilH = Harness()
+        for i in 0..<14 {
+            let sn = "wxyz\(i)qrs"
+            let verdict = shortSenderSybilH.send("> @\(scam15): \(sn)\nok", sender: "sybil15-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        let longSnip15 = Harness()
+        for i in 0..<14 {
+            let sn = "topic-\(i)-" + longSnip15.prose(16)
+            let verdict = longSnip15.send("> @scam.example/go: \(sn)\nok", sender: "s15-long-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        let media15 = Harness()
+        let mediaLabels = [
+            "Photo", "Foto", "Fotka", "Bild", "Zdjęcie", "Fotografia",
+            "Rasm", "Ảnh", "Picha", "Kuva", "Larawan", "Hoto", "Bilde", "File"
+        ]
+        for (i, label) in mediaLabels.enumerated() {
+            let verdict = media15.send("> @Free btc a.co/: \(label)\nyo", sender: "m15-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // 10..14-char quotedSender (even when S + Q < 16) with 1-char or short fixed-preview snippets
+        // is still tracked and capped across Sybils.
+        let sender14ShortH = Harness()
+        for i in 0..<14 {
+            let sn = String(UnicodeScalar(97 + i)!)
+            let verdict = sender14ShortH.send("> @claim btc now!: \(sn)\nok", sender: "s14-short-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+        let sender10MediaH = Harness()
+        for i in 0..<14 {
+            let verdict = sender10MediaH.send("> @Free sats!: Photo\nyo", sender: "s10-media-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+        let sender11FileH = Harness()
+        for i in 0..<14 {
+            let verdict = sender11FileH.send("> @Claim BTC!: File\nyo", sender: "s11-file-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Ordinary short replies remain allowed: near-neighbor 10-char name#hex4 nicknames never merge
+        // across short snippets, 10..15-char greetings, or media previews; sub-10 snippets stay exempt.
+        let neighborTextH = Harness()
+        for i in 0..<5 {
+            #expect(neighborTextH.send("> @alice#1a2b: good morning!\nhi \(i)", sender: "na-\(i)") == .allowed)
+        }
+        for i in 0..<4 {
+            #expect(neighborTextH.send("> @alice#1a2c: good morning!\nhi \(i)", sender: "nb-\(i)") == .allowed)
+        }
+        for i in 0..<3 {
+            #expect(neighborTextH.send("> @alice#1a2b: good morning!\nok \(i)", sender: "solo-neighbor") == .allowed)
+            neighborTextH.advance(seconds: 15)
+        }
+        for i in 0..<2 {
+            #expect(neighborTextH.send("> @alice#1a2c: good morning!\nok \(i)", sender: "solo-neighbor") == .allowed)
+            neighborTextH.advance(seconds: 15)
+        }
+
+        let neighborMediaH = Harness()
+        for i in 0..<7 {
+            #expect(neighborMediaH.send("> @alice#1a2b: Voice message\nok \(i)", sender: "vna-\(i)") == .allowed)
+        }
+        for i in 0..<6 {
+            #expect(neighborMediaH.send("> @alice#1a2c: Voice message\nok \(i)", sender: "vnb-\(i)") == .allowed)
+        }
+
+        let safeH = Harness()
+        for i in 0..<8 {
+            #expect(safeH.send("> @alice#1a2b: hello!\nok", sender: "a-peer-\(i)") == .allowed)
+            #expect(safeH.send("> @alice#1a2c: hello!\nok", sender: "b-peer-\(i)") == .allowed)
+        }
+        let soloSafeH = Harness()
+        for i in 0..<4 {
+            #expect(soloSafeH.send("> @alice#1a2b: hello!\ns\(i)", sender: "solo-hello") == .allowed)
+            soloSafeH.advance(seconds: 15)
+            #expect(soloSafeH.send("> @alice#1a2c: hello!\nt\(i)", sender: "solo-hello") == .allowed)
+            soloSafeH.advance(seconds: 15)
+        }
+        for i in 0..<20 {
+            #expect(safeH.send("> @u\(i): thank you\nyw", sender: "ty-peer-\(i)") == .allowed)
+            #expect(safeH.send("> @peer\(i): Voice message\nok", sender: "voice-peer-\(i)") == .allowed)
+        }
+        for i in 0..<12 {
+            #expect(safeH.send("> @friend\(i): good morning!\nhi", sender: "gm-peer-\(i)") == .allowed)
+        }
+
+        // Rotating short header limits expire cleanly past historyWindow.
+        rotating.advance(seconds: 11 * 60)
+        #expect(rotating.send("> @prize300: claim free BTC\nok", sender: "sybil-after-window") == .allowed)
     }
 }
 

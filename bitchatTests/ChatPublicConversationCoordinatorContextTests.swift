@@ -1005,4 +1005,64 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(afterSpamIDs.contains("reply-flood-4"))
         #expect(!afterSpamIDs.contains("reply-flood-5"))
     }
+
+    @Test @MainActor
+    func handlePublicMessage_plaintextVictimNameRepeatsDoNotSuppressQuotedReplies() async {
+        let context = MockChatPublicConversationContext()
+        let pipeline = PublicMessagePipeline()
+        context.publicPipeline = pipeline
+        context.deduplicationService = MessageDeduplicationService()
+        context.rateLimiter = MessageRateLimiter(
+            senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
+            senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
+            contentCapacity: TransportConfig.uiContentRateBucketCapacity,
+            contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
+        )
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        pipeline.delegate = coordinator
+        defer { pipeline.reset() }
+
+        let channel = GeohashChannel(level: .city, geohash: "u4pruy")
+        let geoConv = ConversationID(channelID: .location(channel))
+        context.activeChannel = .location(channel)
+        context.currentGeohash = "u4pruy"
+
+        let victimNick = "NorthRidgeOrganizer#1a2b"
+        let attackerPubkey = String(repeating: "cc", count: 32)
+        let baseInstant = ContinuousClock.now
+        let now = Date()
+        for i in 0..<3 {
+            context.rateLimitNow = baseInstant.advanced(by: .milliseconds(i * 50))
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "victim-ping-\(i)",
+                sender: "attacker",
+                content: victimNick,
+                timestamp: now.addingTimeInterval(Double(i) * 0.05),
+                senderPeerID: PeerID(nostr: attackerPubkey)
+            ))
+        }
+        #expect(!context.spamFilter.wasHidden(messageID: "victim-ping-1"))
+        #expect(context.spamFilter.wasHidden(messageID: "victim-ping-2"))
+
+        let replyTarget = MessageReplyTarget(
+            messageID: "victim-msg-1",
+            sender: victimNick,
+            content: "Meet at the north ridge gate at seven"
+        )
+        let peerPubkey = String(repeating: "dd", count: 32)
+        context.rateLimitNow = baseInstant.advanced(by: .milliseconds(300))
+        let accepted = coordinator.handlePublicMessage(makePublicMessage(
+            id: "victim-reply-1",
+            sender: "friend",
+            content: MessageInteractionCodec.encodeReply(to: replyTarget, body: "sounds good"),
+            timestamp: now.addingTimeInterval(0.3),
+            senderPeerID: PeerID(nostr: peerPubkey)
+        ))
+        #expect(accepted)
+        #expect(!context.spamFilter.wasHidden(messageID: "victim-reply-1"))
+
+        pipeline.flushIfNeeded()
+        let committedIDs = Set(context.publicMessages(in: geoConv).map(\.id))
+        #expect(committedIDs.contains("victim-reply-1"))
+    }
 }
