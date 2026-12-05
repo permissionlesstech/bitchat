@@ -35,6 +35,9 @@ struct PlaceFeedView: View {
     @State private var filter: PlaceFeedFilter = .all
     /// Lifetime until the post fades; defaults to the user's last choice (or permanent `∞`).
     @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
+    /// Owned here, not in the bar: the bar leaves the view when notes turn
+    /// off or the feed disappears, and its own state would lose the text.
+    @State private var draft = ComposerTextDraft()
     @State private var identityMode: PostingIdentityMode = .placePersona
     @State private var showPublicProfileSheet = false
     @State private var selectedThreadRoot: LocationNotesManager.Note?
@@ -103,6 +106,7 @@ struct PlaceFeedView: View {
                     pendingAttachments: $pendingAttachments,
                     isUploadingMedia: $isUploadingMedia,
                     mediaUploadError: $mediaUploadError,
+                    draft: draft,
                     maxDraftLines: maxDraftLines
                 )
             } else {
@@ -348,6 +352,7 @@ private struct PlaceFeedContent: View {
     @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
     @Binding var isUploadingMedia: Bool
     @Binding var mediaUploadError: String?
+    let draft: ComposerTextDraft
     let maxDraftLines: Int
 
     private let profileStore = NostrProfileStore.shared
@@ -698,6 +703,7 @@ private struct PlaceFeedContent: View {
             isTeleported: isTeleported,
             isSending: manager.isSending,
             maxDraftLines: maxDraftLines,
+            draft: draft,
             expiry: $expiry,
             pendingAttachments: $pendingAttachments,
             isUploadingMedia: isUploadingMedia,
@@ -818,6 +824,7 @@ private struct PlaceFeedComposerBar: View {
     let isTeleported: Bool
     let isSending: Bool
     let maxDraftLines: Int
+    @Bindable var draft: ComposerTextDraft
     @Binding var expiry: PostExpiry
     @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
     let isUploadingMedia: Bool
@@ -828,10 +835,9 @@ private struct PlaceFeedComposerBar: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
-    @State private var draft = ""
 
     private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
+        let trimmed = draft.text.trimmed
         return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
     }
 
@@ -952,7 +958,7 @@ private struct PlaceFeedComposerBar: View {
 
                 TextField(
                     String(localized: "place_feed.composer.placeholder", defaultValue: "Post to this place…", comment: "Placeholder text for the Place Feed post composer"),
-                    text: $draft,
+                    text: $draft.text,
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
@@ -969,9 +975,9 @@ private struct PlaceFeedComposerBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
-                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    guard let content = draft.text.trimmedOrNilIfEmpty else { return }
                     if onSubmit(content) {
-                        draft = ""
+                        draft.text = ""
                     }
                 } label: {
                     if isSending {
