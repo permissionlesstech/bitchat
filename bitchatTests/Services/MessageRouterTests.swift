@@ -2047,6 +2047,134 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func sendFavoriteNotification_blockedRecipientDropsPendingNotificationOnRelayReconnect() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xC7, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "BlockedPeer",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var isBlocked = false
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let router = MessageRouter(transports: [MockTransport(), nostr])
+        router.isFavoriteRecipientBlocked = { _, nostrNpub in
+            isBlocked && nostrNpub == recipient.npub
+        }
+        nostr.onRelayConnectivityChanged = { [weak router] connected in
+            if connected {
+                router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            }
+        }
+        defer { nostr.onRelayConnectivityChanged = nil }
+
+        // Queue [FAVORITED] while offline, then block the peer and remove its favorite record.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+        isBlocked = true
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+
+        // Relay reconnect must drop the pending control without sending to the blocked npub.
+        relaySubject.send(true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.isEmpty)
+
+        // Even after unblocking later, the dropped pre-block control must stay gone.
+        isBlocked = false
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.isEmpty)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_identityChangeDropsPendingNotificationOnRelayReconnect() async throws {
+        let oldSender = try NostrIdentity.generate()
+        let restoredSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xC8, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var activeSender = oldSender
+        var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "OldContact",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { activeSender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let router = MessageRouter(transports: [MockTransport(), nostr])
+        nostr.onRelayConnectivityChanged = { [weak router] connected in
+            if connected {
+                router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            }
+        }
+        defer { nostr.onRelayConnectivityChanged = nil }
+
+        // Queue [FAVORITED] under the old identity, then simulate identity restore
+        // replacing the active Nostr identity and clearing old favorites.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+        favorites.removeAll()
+        activeSender = restoredSender
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+
+        // Relay reconnect must drop the old persona's queued control instead of
+        // signing it with the restored identity.
+        relaySubject.send(true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.isEmpty)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
     func nostrUnconfirmedPrivateMessage_retriesUntilRelayOKAndDoesNotSpamAfterOK() async throws {
         let peerNoiseKey = Data(repeating: 0xAA, count: 32)
         let peerID = PeerID(hexData: peerNoiseKey)

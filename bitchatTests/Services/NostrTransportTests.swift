@@ -1330,6 +1330,51 @@ struct NostrTransportTests {
         #expect(pm.content == "like bad man")
         withExtendedLifetime(transport) {}
     }
+
+    @Test("sendFavoriteNotification drops send when active identity changes before signing")
+    @MainActor
+    func sendFavoriteNotification_dropsWhenIdentityChangesBeforeSigning() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let originalSender = try NostrIdentity.generate()
+        let restoredSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xD2, count: 32)
+        let peerID = PeerID(hexData: noiseKey)
+        let probe = NostrTransportProbe()
+        var activeSender = originalSender
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { activeSender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // Switch the active identity before the queued MainActor task signs the event.
+        transport.sendFavoriteNotification(
+            to: peerID,
+            isFavorite: true,
+            recipientNpubOverride: recipient.npub,
+            expectedSenderPubkeyHex: originalSender.publicKeyHex
+        )
+        activeSender = restoredSender
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(probe.sentEvents.isEmpty)
+        withExtendedLifetime(transport) {}
+    }
 }
 
 private enum NostrTransportTestError: Error {

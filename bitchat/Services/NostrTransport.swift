@@ -625,14 +625,33 @@ final class NostrTransport: Transport, @unchecked Sendable {
         dependencies.ackPacer.enqueue(evictable: ack.isEvictable) { self.sendAckItem(ack, generation: generation) }
     }
 
+    /// Returns the active Nostr sender public key (lowercased hex), used to bind
+    /// queued offline favorite notifications to the identity that created them.
+    @MainActor
+    func currentFavoriteNotificationSenderPubkeyHex() -> String? {
+        (try? dependencies.currentIdentity())?.publicKeyHex.lowercased()
+    }
+
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        sendFavoriteNotification(to: peerID, isFavorite: isFavorite, recipientNpubOverride: nil)
+        sendFavoriteNotification(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubOverride: nil,
+            expectedSenderPubkeyHex: nil
+        )
     }
 
     /// Sends `[FAVORITED]` or `[UNFAVORITED]` over Nostr, using
     /// `recipientNpubOverride` when a queued offline toggle flushes after the
-    /// peer's favorite or route entry was removed from persistence.
-    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, recipientNpubOverride: String?) {
+    /// peer's favorite or route entry was removed from persistence. When
+    /// `expectedSenderPubkeyHex` is provided, the send is dropped if the active
+    /// Nostr identity changed before signing.
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubOverride: String?,
+        expectedSenderPubkeyHex: String? = nil
+    ) {
         let generation = dependencies.ackPacer.currentGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
         // the favorite entry from persistence (e.g. unfavoriting a one-sided
@@ -648,12 +667,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
         } else {
             overrideNpub = nil
         }
+        let expectedSenderHex = expectedSenderPubkeyHex?.lowercased()
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
             guard let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
+            if let expectedSenderHex,
+               senderIdentity.publicKeyHex.lowercased() != expectedSenderHex {
+                SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
+                return
+            }
             let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {

@@ -145,9 +145,14 @@ final class MessageRouter {
     /// The token belongs to one retained entry. A late result after an ACK,
     /// eviction or wipe must never update a later send reusing the same ID.
     private var inFlightNostrPublishes: [PeerMessageKey: UUID] = [:]
+    /// Returns `true` when the target peer or Nostr recipient is blocked and
+    /// must not receive favorite control signals (to prevent liveness leaks).
+    var isFavoriteRecipientBlocked: ((_ peerID: PeerID, _ nostrNpub: String?) -> Bool)?
+
     private struct PendingFavoriteNotification {
         let isFavorite: Bool
         let cachedNostrNpub: String?
+        let senderNostrPubkeyHex: String?
     }
 
     /// Latest desired `[FAVORITED]` / `[UNFAVORITED]` notification for a peer
@@ -672,20 +677,45 @@ final class MessageRouter {
         return false
     }
 
+    func cancelPendingFavoriteNotification(for peerID: PeerID) {
+        _ = clearPendingFavoriteNotification(for: peerID)
+    }
+
+    func clearPendingFavoriteNotifications() {
+        pendingFavoriteNotifications.removeAll()
+    }
+
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        if deliverFavoriteNotificationIfLive(to: peerID, isFavorite: isFavorite) {
-            clearPendingFavoriteNotification(for: peerID)
+        let currentSenderPubkeyHex = nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()
+        let liveNpub = nostrTransport?.favoriteNotificationNpub(for: peerID)
+        if isFavoriteRecipientBlocked?(peerID, liveNpub) == true {
+            _ = clearPendingFavoriteNotification(for: peerID)
+            return
+        }
+        if deliverFavoriteNotificationIfLive(
+            to: peerID,
+            isFavorite: isFavorite,
+            expectedSenderPubkeyHex: currentSenderPubkeyHex
+        ) {
+            _ = clearPendingFavoriteNotification(for: peerID)
             return
         }
         // No live BLE or Nostr relay path right now: retain the latest toggle
         // (along with any snapshotted Nostr npub) so mutual-favorite sync
         // finishes automatically on reconnect instead of silently leaving the
         // relationship stuck one-sided.
-        let preservedNpub = clearPendingFavoriteNotification(for: peerID)
-        let cachedNostrNpub = nostrTransport?.favoriteNotificationNpub(for: peerID) ?? preservedNpub
+        let preservedNpub = clearPendingFavoriteNotification(
+            for: peerID,
+            preservingNpubForSender: currentSenderPubkeyHex
+        )
+        let cachedNostrNpub = liveNpub ?? preservedNpub
+        if isFavoriteRecipientBlocked?(peerID, cachedNostrNpub) == true {
+            return
+        }
         pendingFavoriteNotifications[peerID] = PendingFavoriteNotification(
             isFavorite: isFavorite,
-            cachedNostrNpub: cachedNostrNpub
+            cachedNostrNpub: cachedNostrNpub,
+            senderNostrPubkeyHex: currentSenderPubkeyHex
         )
         SecureLogger.debug("Queued FAVORITE(\(isFavorite)) for \(peerID.id.prefix(8))… until reconnect", category: .routing)
     }
@@ -693,27 +723,42 @@ final class MessageRouter {
     private func deliverFavoriteNotificationIfLive(
         to peerID: PeerID,
         isFavorite: Bool,
-        cachedNostrNpub: String? = nil
+        cachedNostrNpub: String? = nil,
+        expectedSenderPubkeyHex: String? = nil
     ) -> Bool {
+        if isFavoriteRecipientBlocked?(peerID, cachedNostrNpub) == true {
+            return false
+        }
         if let transport = connectedTransport(for: peerID) {
             transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
             return true
         }
-        if let transport = transports.first(where: { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }) {
+        if let transport = transports.first(where: {
+            $0 !== nostrTransport && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
+        }) {
             transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
             return true
         }
         if let nostr = nostrTransport, nostr.hasConnectedDMRelay {
             let canSendLive = nostr.canSendFavoriteNotification(to: peerID)
-            let liveNpub = canSendLive ? nil : nostr.favoriteNotificationNpub(for: peerID)
+            let liveNpub = nostr.favoriteNotificationNpub(for: peerID)
             let fallbackNpub = FavoritesPersistenceService.normalizeNostrNpub(cachedNostrNpub)
+            let resolvedNpub = liveNpub ?? fallbackNpub
+            if isFavoriteRecipientBlocked?(peerID, resolvedNpub) == true {
+                return false
+            }
+            if let fallbackNpub, fallbackNpub != resolvedNpub,
+               isFavoriteRecipientBlocked?(peerID, fallbackNpub) == true {
+                return false
+            }
             if canSendLive || liveNpub != nil || fallbackNpub != nil {
                 // One-sided relationships aren't Nostr-reachable for normal DMs,
                 // but still need [FAVORITED]/[UNFAVORITED] routed over Nostr.
                 nostr.sendFavoriteNotification(
                     to: peerID,
                     isFavorite: isFavorite,
-                    recipientNpubOverride: canSendLive ? nil : (liveNpub ?? fallbackNpub)
+                    recipientNpubOverride: canSendLive ? nil : resolvedNpub,
+                    expectedSenderPubkeyHex: expectedSenderPubkeyHex
                 )
                 return true
             }
@@ -722,12 +767,20 @@ final class MessageRouter {
     }
 
     @discardableResult
-    private func clearPendingFavoriteNotification(for peerID: PeerID) -> String? {
+    private func clearPendingFavoriteNotification(
+        for peerID: PeerID,
+        preservingNpubForSender expectedSenderPubkeyHex: String? = nil
+    ) -> String? {
         let short = peerID.toShort()
-        var preservedNpub = pendingFavoriteNotifications[peerID]?.cachedNostrNpub
+        var preservedNpub: String?
+        if let existing = pendingFavoriteNotifications[peerID],
+           existing.senderNostrPubkeyHex == expectedSenderPubkeyHex {
+            preservedNpub = existing.cachedNostrNpub
+        }
         for key in Array(pendingFavoriteNotifications.keys) where key == peerID || key.toShort() == short {
             if let removed = pendingFavoriteNotifications.removeValue(forKey: key),
-               preservedNpub == nil {
+               preservedNpub == nil,
+               removed.senderNostrPubkeyHex == expectedSenderPubkeyHex {
                 preservedNpub = removed.cachedNostrNpub
             }
         }
@@ -736,23 +789,59 @@ final class MessageRouter {
 
     private func flushPendingFavoriteNotifications(for peerID: PeerID? = nil) {
         guard !pendingFavoriteNotifications.isEmpty else { return }
+        let currentSenderPubkeyHex = nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()
         let targetShort = peerID?.toShort()
         let candidates = pendingFavoriteNotifications.filter { key, _ in
             guard let peerID, let targetShort else { return true }
             return key == peerID || key.toShort() == targetShort
         }
         for (storedPeerID, pending) in candidates {
+            if let expectedSender = pending.senderNostrPubkeyHex,
+               currentSenderPubkeyHex != expectedSender {
+                if currentSenderPubkeyHex != nil {
+                    _ = clearPendingFavoriteNotification(for: storedPeerID)
+                    SecureLogger.warning("Dropped queued FAVORITE(\(pending.isFavorite)) for \(storedPeerID.id.prefix(8))… after identity change", category: .routing)
+                }
+                continue
+            }
+            let liveNpub = (peerID.flatMap { nostrTransport?.favoriteNotificationNpub(for: $0) })
+                ?? nostrTransport?.favoriteNotificationNpub(for: storedPeerID)
+            let candidateNpubs = [liveNpub, pending.cachedNostrNpub].compactMap { $0 }
+            let isBlocked: Bool = {
+                if isFavoriteRecipientBlocked?(storedPeerID, liveNpub ?? pending.cachedNostrNpub) == true {
+                    return true
+                }
+                if let peerID, isFavoriteRecipientBlocked?(peerID, liveNpub ?? pending.cachedNostrNpub) == true {
+                    return true
+                }
+                for npub in candidateNpubs {
+                    if isFavoriteRecipientBlocked?(storedPeerID, npub) == true {
+                        return true
+                    }
+                    if let peerID, isFavoriteRecipientBlocked?(peerID, npub) == true {
+                        return true
+                    }
+                }
+                return false
+            }()
+            if isBlocked {
+                _ = clearPendingFavoriteNotification(for: storedPeerID)
+                SecureLogger.debug("Dropped queued FAVORITE(\(pending.isFavorite)) for blocked peer \(storedPeerID.id.prefix(8))…", category: .routing)
+                continue
+            }
             let delivered = (peerID != nil && deliverFavoriteNotificationIfLive(
                 to: peerID!,
                 isFavorite: pending.isFavorite,
-                cachedNostrNpub: pending.cachedNostrNpub
+                cachedNostrNpub: pending.cachedNostrNpub,
+                expectedSenderPubkeyHex: pending.senderNostrPubkeyHex
             )) || deliverFavoriteNotificationIfLive(
                 to: storedPeerID,
                 isFavorite: pending.isFavorite,
-                cachedNostrNpub: pending.cachedNostrNpub
+                cachedNostrNpub: pending.cachedNostrNpub,
+                expectedSenderPubkeyHex: pending.senderNostrPubkeyHex
             )
             if delivered {
-                clearPendingFavoriteNotification(for: storedPeerID)
+                _ = clearPendingFavoriteNotification(for: storedPeerID)
                 SecureLogger.debug("Flushed queued FAVORITE(\(pending.isFavorite)) for \(storedPeerID.id.prefix(8))…", category: .routing)
             }
         }
