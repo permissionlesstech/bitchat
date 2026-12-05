@@ -238,20 +238,10 @@ struct ContentView: View {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
                 SystemPTTChannelManager.shared.warmUpIfNeeded()
-                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM, weak uiModel] target in
-                    guard let voiceRecordingVM, let uiModel else { return }
-                    if case .error = voiceRecordingVM.state {
-                        voiceRecordingVM.showAlert = false
-                    }
-                    voiceRecordingVM.start(
-                        shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
-                        target: target
-                    )
-                }
-                SystemPTTChannelManager.shared.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
-                    guard let voiceRecordingVM, let uiModel else { return }
-                    voiceRecordingVM.finish(completion: uiModel.sendVoiceNote(at:target:))
-                }
+                Self.bindSystemPTTCallbacks(
+                    voiceRecordingVM: voiceRecordingVM,
+                    uiModel: uiModel
+                )
                 #endif
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
                     Self.prepareForPanic(
@@ -1209,6 +1199,38 @@ struct ContentView: View {
             uiModel.sendMessage(trimmed)
         }
     }
+
+    #if os(iOS)
+    enum SystemPTTOwner: Hashable, Sendable {
+        case channel
+    }
+
+    @MainActor
+    static func bindSystemPTTCallbacks(
+        on manager: SystemPTTChannelManager = .shared,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        uiModel: ConversationUIModel?
+    ) {
+        manager.onSystemTransmitBegan = { [weak voiceRecordingVM, weak uiModel] target in
+            guard let voiceRecordingVM, let uiModel else { return }
+            if case .error = voiceRecordingVM.state {
+                voiceRecordingVM.showAlert = false
+            }
+            voiceRecordingVM.start(
+                shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
+                target: target,
+                owner: SystemPTTOwner.channel
+            )
+        }
+        manager.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
+            guard let voiceRecordingVM, let uiModel else { return }
+            voiceRecordingVM.finish(
+                owner: SystemPTTOwner.channel,
+                completion: uiModel.sendVoiceNote(at:target:)
+            )
+        }
+    }
+    #endif
 
     @MainActor
     static func prepareForPanic(
