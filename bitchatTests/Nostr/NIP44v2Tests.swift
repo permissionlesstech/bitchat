@@ -153,6 +153,33 @@ struct NIP44v2Tests {
         #expect(parsed == ["wss://relay.damus.io", "wss://nos.lol"])
     }
 
+    @Test func dmRelayListIsPublishedOnlyOnChangeAndNeverInStealth() throws {
+        let alice = try NostrIdentity.generate()
+        let relays = ["wss://relay.damus.io", "wss://nos.lol"]
+
+        let first = try #require(GeohashSubscriptionManager.dmRelayListUpdate(
+            identity: alice, relays: relays, mode: .everyday, lastDigest: nil
+        ))
+        #expect(first.event.pubkey == alice.publicKeyHex)
+        #expect(NostrProtocol.parseDMRelayList(from: first.event) == relays)
+
+        // Same identity and relays: nothing to publish, so relays see no per-launch event.
+        #expect(GeohashSubscriptionManager.dmRelayListUpdate(
+            identity: alice, relays: relays, mode: .everyday, lastDigest: first.digest
+        ) == nil)
+        // A changed relay set publishes again.
+        #expect(GeohashSubscriptionManager.dmRelayListUpdate(
+            identity: alice, relays: relays + ["wss://offchain.pub"], mode: .everyday, lastDigest: first.digest
+        ) != nil)
+        // Stealth Mode and an empty relay list never publish.
+        #expect(GeohashSubscriptionManager.dmRelayListUpdate(
+            identity: alice, relays: relays, mode: .stealth, lastDigest: nil
+        ) == nil)
+        #expect(GeohashSubscriptionManager.dmRelayListUpdate(
+            identity: alice, relays: [], mode: .everyday, lastDigest: nil
+        ) == nil)
+    }
+
     @Test func peerInteropStoreRecordsAndResetsOnPanic() {
         let store = NostrPeerInteropStore()
         let pubkey = String(repeating: "a", count: 64)

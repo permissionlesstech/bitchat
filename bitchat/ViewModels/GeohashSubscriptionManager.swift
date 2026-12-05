@@ -1,5 +1,6 @@
 import BitFoundation
 import BitLogger
+import CryptoKit
 import Foundation
 import Tor
 
@@ -604,6 +605,44 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
+        publishDMRelayListIfChanged(identity: currentIdentity, relayManager: context.nostrRelayManager)
+    }
+
+    static let dmRelayListDigestKey = "bitchat.nostr.dmRelayListDigest"
+
+    /// NIP-17 senders skip a user with no kind-10050 list, so publish ours: the relays
+    /// our inbox reads. Only on a change, so relays get no signal at each launch.
+    @MainActor
+    private func publishDMRelayListIfChanged(identity: NostrIdentity, relayManager: NostrRelayManager?) {
+        guard let relayManager, relayManager.isNetworkActivationAllowed else { return }
+        let relays = relayManager.defaultRelays
+        let defaults = UserDefaults.standard
+        guard let update = Self.dmRelayListUpdate(
+            identity: identity,
+            relays: relays,
+            mode: PrivacyModeSettings.mode,
+            lastDigest: defaults.string(forKey: Self.dmRelayListDigestKey)
+        ) else { return }
+        relayManager.sendEvent(update.event, to: relays, isolationContext: .nostrDM)
+        defaults.set(update.digest, forKey: Self.dmRelayListDigestKey)
+    }
+
+    /// The kind-10050 event to publish and a digest of what it lists, or nil in
+    /// Stealth Mode, with no relays, or when this identity already published them.
+    static func dmRelayListUpdate(
+        identity: NostrIdentity,
+        relays: [String],
+        mode: PrivacyMode,
+        lastDigest: String?
+    ) -> (event: NostrEvent, digest: String)? {
+        guard mode != .stealth, !relays.isEmpty else { return nil }
+        let listed = identity.publicKeyHex + "|" + relays.joined(separator: ",")
+        let digest = Data(SHA256.hash(data: Data(listed.utf8))).hexEncodedString()
+        guard digest != lastDigest,
+              let event = try? NostrProtocol.createDMRelayListEvent(relayURLs: relays, senderIdentity: identity) else {
+            return nil
+        }
+        return (event, digest)
     }
 
     /// Re-registers the account DM / group gift-wrap subscription when
