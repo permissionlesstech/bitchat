@@ -417,8 +417,8 @@ final class GossipSyncManager: @unchecked Sendable {
             fileTransfers.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fileTransferCapacity), byteBudget: config.fileTransferByteBudget)
         case .groupMessage:
             // Carried and served like public chat so offline members get BLE
-            // backfill on reconnect, but kept in memory only: Crew Radar pins
-            // and check-ins inside carry exact coordinates promised to stay in RAM.
+            // backfill on reconnect, but kept in memory only: Crew Radar pins and
+            // located check-ins carry exact coordinates, which the privacy policy keeps in RAM.
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
         case .prekeyBundle:
@@ -796,7 +796,10 @@ final class GossipSyncManager: @unchecked Sendable {
             SecureLogger.debug("Restored \(keptPublic.count) public message(s) for gossip sync", category: .sync)
         }
         if droppedAny {
+            // Rewrite now rather than at the first maintenance pass, so dropped
+            // group packets leave the disk even if the app ends before it.
             archiveDirty = true
+            persistArchiveIfDirty()
         }
     }
 
@@ -887,8 +890,8 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     /// Passive reachability timeout: expire live presence and transient
-    /// fragments without wiping 6-hour public messages or 15-minute
-    /// group/file history, which age out on their own TTLs.
+    /// fragments without wiping 6-hour public and group messages or
+    /// 15-minute file history, which age out on their own TTLs.
     func expireStaleAnnouncementForPeer(_ peerID: PeerID) {
         queue.async { [weak self] in
             self?.expireStalePresence(for: peerID)
