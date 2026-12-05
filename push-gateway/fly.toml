@@ -21,6 +21,8 @@ primary_region = "sjc"
 
 [env]
   PORT = "8787"
+  # Serves /internal/* on the private network only. Old and new nodes do not
+  # sync across this change: deploy it with `fly deploy --strategy immediate`.
   INTERNAL_PORT = "8788"
   APNS_TEAM_ID = "L3N5LHJD5Y"
   APNS_BUNDLE_ID = "chat.bitchat"
@@ -28,17 +30,8 @@ primary_region = "sjc"
   PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
   CLUSTER_SYNC_INTERVAL_SECONDS = "15"
-  # Two-step secret hardening (do not enable before setting CLUSTER_SECRET in Fly secrets):
-  #   1. fly secrets set --app bitchat-push \
-  #        CLUSTER_SECRET="$(openssl rand -hex 32)" \
-  #        STORE_DIGEST_KEY="$(openssl rand -hex 32)"
-  #      (Existing .p8-derived digests stay verifiable automatically via read fallback;
-  #       for zero-downtime rolling key rotations on a live cluster, also set
-  #       STORE_DIGEST_KEY_PREVIOUS to the previous key to dual-write digests until all
-  #       machines roll and PUSH_TTL_DAYS elapses, then unset STORE_DIGEST_KEY_PREVIOUS.
-  #       If promoting a standalone volume with a local /data/.digest-key into a cluster,
-  #       set STORE_DIGEST_KEY or STORE_DIGEST_KEY_PREVIOUS to its contents across all peers.)
-  #   2. Uncomment REQUIRE_EXPLICIT_CLUSTER_SECRET = "1" below and redeploy.
+  # Enable only after `fly secrets set CLUSTER_SECRET=...`. Until then the
+  # cluster secret still comes from the APNs .p8 key.
   # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 
 [mounts]

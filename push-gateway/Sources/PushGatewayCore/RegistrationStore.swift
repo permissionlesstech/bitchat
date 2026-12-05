@@ -49,44 +49,30 @@ public struct DeviceRegistration: Codable, Equatable, Sendable {
 }
 
 /// Replicated state exchanged between peer machines and persisted to disk.
-/// Tombstones are keyed by a domain-separated HMAC-SHA256 digest of `(pubkey, token)`
-/// and retained for at least `registrationTTL` (default 30 days) so an offline peer
-/// rejoining before a stale registration expires cannot resurrect an unregistered token,
-/// without persisting plaintext identifiers on disk.
-/// `seenEventIDs` records recently seen kind-1059 event IDs (or HMAC-SHA256 digests of
-/// `(eventID, deviceToken)`) with their arrival timestamp so restarts and cluster
-/// failovers never re-push already delivered DMs without persisting device tokens.
+/// Tombstones are keyed by a digest of the pubkey and token (`tombstoneKey`) and
+/// expire after `registrationTTL` so deleted tokens cannot resurrect during sync.
+/// `seenEventIDs` records recently seen kind-1059 event IDs with their arrival
+/// timestamp so restarts and cluster failovers never re-push already delivered DMs.
+/// Neither of the two holds a removed pubkey or a device token in plain text.
 public struct RegistrationSnapshot: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
     public let seenEventIDs: [String: Date]
-    /// Optional alias groups linking dual-written tombstone digests that represent the same
-    /// logical deletion during key rotation. Omitted (`nil`) in steady state.
-    public let tombstoneAliasGroups: [[String]]?
-    /// Optional alias groups linking dual-written delivery dedup digests that represent the same
-    /// logical delivery during key rotation. Omitted (`nil`) in steady state.
-    public let seenEventAliasGroups: [[String]]?
 
     enum CodingKeys: String, CodingKey {
         case devicesByPubkey
         case tombstones
         case seenEventIDs
-        case tombstoneAliasGroups
-        case seenEventAliasGroups
     }
 
     public init(
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
         tombstones: [String: Date] = [:],
-        seenEventIDs: [String: Date] = [:],
-        tombstoneAliasGroups: [[String]]? = nil,
-        seenEventAliasGroups: [[String]]? = nil
+        seenEventIDs: [String: Date] = [:]
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
         self.seenEventIDs = seenEventIDs
-        self.tombstoneAliasGroups = (tombstoneAliasGroups?.isEmpty == false) ? tombstoneAliasGroups : nil
-        self.seenEventAliasGroups = (seenEventAliasGroups?.isEmpty == false) ? seenEventAliasGroups : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -94,10 +80,6 @@ public struct RegistrationSnapshot: Codable, Equatable, Sendable {
         self.devicesByPubkey = try container.decode([String: [DeviceRegistration]].self, forKey: .devicesByPubkey)
         self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
         self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
-        let decodedTombstoneGroups = try container.decodeIfPresent([[String]].self, forKey: .tombstoneAliasGroups)
-        let decodedSeenGroups = try container.decodeIfPresent([[String]].self, forKey: .seenEventAliasGroups)
-        self.tombstoneAliasGroups = (decodedTombstoneGroups?.isEmpty == false) ? decodedTombstoneGroups : nil
-        self.seenEventAliasGroups = (decodedSeenGroups?.isEmpty == false) ? decodedSeenGroups : nil
     }
 
     public var isEmpty: Bool {
@@ -159,16 +141,12 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
     public let seenEventIDs: [String: Date]
-    public let tombstoneAliasGroups: [[String]]?
-    public let seenEventAliasGroups: [[String]]?
     public let nextCursor: ClusterSyncCursor?
 
     enum CodingKeys: String, CodingKey {
         case devicesByPubkey
         case tombstones
         case seenEventIDs
-        case tombstoneAliasGroups
-        case seenEventAliasGroups
         case nextCursor
     }
 
@@ -176,15 +154,11 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
         tombstones: [String: Date] = [:],
         seenEventIDs: [String: Date] = [:],
-        tombstoneAliasGroups: [[String]]? = nil,
-        seenEventAliasGroups: [[String]]? = nil,
         nextCursor: ClusterSyncCursor? = nil
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
         self.seenEventIDs = seenEventIDs
-        self.tombstoneAliasGroups = (tombstoneAliasGroups?.isEmpty == false) ? tombstoneAliasGroups : nil
-        self.seenEventAliasGroups = (seenEventAliasGroups?.isEmpty == false) ? seenEventAliasGroups : nil
         self.nextCursor = nextCursor
     }
 
@@ -193,10 +167,6 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         self.devicesByPubkey = try container.decode([String: [DeviceRegistration]].self, forKey: .devicesByPubkey)
         self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
         self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
-        let decodedTombstoneGroups = try container.decodeIfPresent([[String]].self, forKey: .tombstoneAliasGroups)
-        let decodedSeenGroups = try container.decodeIfPresent([[String]].self, forKey: .seenEventAliasGroups)
-        self.tombstoneAliasGroups = (decodedTombstoneGroups?.isEmpty == false) ? decodedTombstoneGroups : nil
-        self.seenEventAliasGroups = (decodedSeenGroups?.isEmpty == false) ? decodedSeenGroups : nil
         self.nextCursor = try container.decodeIfPresent(ClusterSyncCursor.self, forKey: .nextCursor)
     }
 
@@ -204,226 +174,70 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         RegistrationSnapshot(
             devicesByPubkey: devicesByPubkey,
             tombstones: tombstones,
-            seenEventIDs: seenEventIDs,
-            tombstoneAliasGroups: tombstoneAliasGroups,
-            seenEventAliasGroups: seenEventAliasGroups
+            seenEventIDs: seenEventIDs
         )
     }
 }
 
 public final class RegistrationStore: @unchecked Sendable {
-    /// Resolved primary and fallback input key materials for `RegistrationStore` HMAC digests.
-    public struct ResolvedDigestKeys: Equatable, Sendable {
-        public let primary: SymmetricKey
-        /// Additional keys verified on reads (tombstone fencing and delivery dedup).
-        public let fallbacks: [SymmetricKey]
-        /// Subset of `fallbacks` also dual-written alongside `primary` during an active cluster
-        /// key rotation so un-upgraded peers still recognize new tombstones and delivery markers.
-        public let dualWriteFallbacks: [SymmetricKey]
-        public let sourceDescription: String
-        /// Operator-facing warnings to log at startup (e.g. node-local `.digest-key` present when clustering).
-        public let warnings: [String]
-
-        public init(
-            primary: SymmetricKey,
-            fallbacks: [SymmetricKey] = [],
-            dualWriteFallbacks: [SymmetricKey] = [],
-            sourceDescription: String = "explicit",
-            warnings: [String] = []
-        ) {
-            self.primary = primary
-            self.fallbacks = fallbacks
-            self.dualWriteFallbacks = dualWriteFallbacks
-            self.sourceDescription = sourceDescription
-            self.warnings = warnings
-        }
-    }
-
     public static let defaultRegistrationTTL: TimeInterval = 30 * 24 * 60 * 60
-    /// Retain hashed unregistration tombstones for at least `registrationTTL` (default 30 days)
-    /// so a peer offline longer than the sync interval cannot resurrect an unregistered token
-    /// before its stale registration expires.
-    public static let defaultTombstoneTTL: TimeInterval = defaultRegistrationTTL
     /// Retain seen kind-1059 event IDs for 72 hours (comfortably longer than
     /// `RelayWatcher.maxGiftWrapLookbackSeconds` of 54 hours) so restarts and
     /// multi-region failovers never re-push already delivered DMs.
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
     public static let defaultMaxPubkeys = 50_000
     public static let defaultMaxTombstones = 50_000
-    public static let defaultMaxSeenEvents = 8192
     public static let defaultPersistDebounceInterval: TimeInterval = 0.25
-    public static let defaultFailedPersistRetryInterval: TimeInterval = 5.0
     public static let defaultSyncPageLimit = 1_000
     public static let maxSyncPageLimit = 2_000
     public static let defaultMaxSyncPageBytes = 1_500_000
-    public static let standaloneDigestKeyFilename = ".digest-key"
-    private static let maxAliasesPerGroup = 8
-    private static let maxAliasExpansionFactor = 4
     private static let readPruneMinIntervalSeconds: TimeInterval = 1.0
-    private static let defaultDigestKeyMaterial = Data("bitchat-push-gateway-default-digest-key-v1".utf8)
-    private static let digestHKDFSalt = Data("bitchat-push-gateway-store-keys-v1".utf8)
-    private static let tombstoneKeyInfo = Data("bitchat-push-gateway-tombstone-hmac-v1".utf8)
-    private static let deliveryKeyInfo = Data("bitchat-push-gateway-delivery-hmac-v1".utf8)
 
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.store-io")
     private let persistenceURL: URL?
     private let persistDebounceInterval: TimeInterval
-    private let failedPersistRetryInterval: TimeInterval
-    private let snapshotWriter: @Sendable (RegistrationSnapshot, URL) -> Bool
     public let registrationTTL: TimeInterval
-    public let tombstoneTTL: TimeInterval
     public let seenEventTTL: TimeInterval
     public let maxPubkeys: Int
     public let maxTombstones: Int
-    public let maxSeenEvents: Int
-    public let recordTombstones: Bool
-    private let tombstoneHMACKey: SymmetricKey
-    private let deliveryHMACKey: SymmetricKey
-    private let fallbackTombstoneHMACKeys: [SymmetricKey]
-    private let fallbackDeliveryHMACKeys: [SymmetricKey]
-    private let dualWriteTombstoneHMACKeys: [SymmetricKey]
-    private let dualWriteDeliveryHMACKeys: [SymmetricKey]
     private let clock: @Sendable () -> Date
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
-    private var deviceIndexByTombstoneDigest: [String: (pubkey: String, tokenLower: String)] = [:]
     private var tombstones: [String: Date] = [:]
-    private var nextAliasGroupID: UInt64 = 1
-    private var tombstoneAliasGroupIDByKey: [String: UInt64] = [:]
-    private var tombstoneKeysByGroupID: [UInt64: Set<String>] = [:]
     private var seenEventTimestamps: [String: Date] = [:]
-    private var seenAliasGroupIDByKey: [String: UInt64] = [:]
-    private var seenKeysByGroupID: [UInt64: Set<String>] = [:]
     private var seenKeysByEventID: [String: Set<String>] = [:]
-    private var eventIDBySeenKey: [String: String] = [:]
     private var inFlightDeliveries: [String: Date] = [:]
     private var inFlightKeysByEventID: [String: Set<String>] = [:]
-    private var eventIDByInFlightKey: [String: String] = [:]
     private var pubkeySetGeneration: UInt64 = 1
     private var lastPruneAt: Date?
     private var isDirty = false
     private var scheduledPersistWorkItem: DispatchWorkItem?
     private var completedDiskWrites = 0
+    private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
     private static let inFlightDeliveryTTL: TimeInterval = 60
 
-    public convenience init(
+    public init(
         persistenceURL: URL? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
-        tombstoneTTL: TimeInterval? = nil,
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
         maxTombstones: Int = defaultMaxTombstones,
-        maxSeenEvents: Int = defaultMaxSeenEvents,
         persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
-        recordTombstones: Bool = true,
-        digestKey: SymmetricKey? = nil,
-        digestKeyMaterial: Data? = nil,
-        fallbackDigestKeys: [SymmetricKey] = [],
-        dualWriteFallbackKeys: [SymmetricKey]? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.init(
-            persistenceURL: persistenceURL,
-            registrationTTL: registrationTTL,
-            tombstoneTTL: tombstoneTTL,
-            seenEventTTL: seenEventTTL,
-            maxPubkeys: maxPubkeys,
-            maxTombstones: maxTombstones,
-            maxSeenEvents: maxSeenEvents,
-            persistDebounceInterval: persistDebounceInterval,
-            failedPersistRetryInterval: Self.defaultFailedPersistRetryInterval,
-            recordTombstones: recordTombstones,
-            digestKey: digestKey,
-            digestKeyMaterial: digestKeyMaterial,
-            fallbackDigestKeys: fallbackDigestKeys,
-            dualWriteFallbackKeys: dualWriteFallbackKeys,
-            snapshotWriter: { RegistrationStore.writeSnapshot($0, to: $1) },
-            now: now
-        )
-    }
-
-    internal init(
-        persistenceURL: URL? = nil,
-        registrationTTL: TimeInterval = defaultRegistrationTTL,
-        tombstoneTTL: TimeInterval? = nil,
-        seenEventTTL: TimeInterval = defaultSeenEventTTL,
-        maxPubkeys: Int = defaultMaxPubkeys,
-        maxTombstones: Int = defaultMaxTombstones,
-        maxSeenEvents: Int = defaultMaxSeenEvents,
-        persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
-        failedPersistRetryInterval: TimeInterval = defaultFailedPersistRetryInterval,
-        recordTombstones: Bool = true,
-        digestKey: SymmetricKey? = nil,
-        digestKeyMaterial: Data? = nil,
-        fallbackDigestKeys: [SymmetricKey] = [],
-        dualWriteFallbackKeys: [SymmetricKey]? = nil,
-        snapshotWriter: @escaping @Sendable (RegistrationSnapshot, URL) -> Bool = { RegistrationStore.writeSnapshot($0, to: $1) },
-        now: @escaping @Sendable () -> Date = { Date() }
-    ) {
-        let resolvedPrimaryKey: SymmetricKey
-        if let digestKey, digestKey.bitCount > 0 {
-            resolvedPrimaryKey = digestKey
-        } else if let digestKeyMaterial, !digestKeyMaterial.isEmpty {
-            resolvedPrimaryKey = SymmetricKey(data: digestKeyMaterial)
-        } else {
-            resolvedPrimaryKey = SymmetricKey(data: Self.defaultDigestKeyMaterial)
-        }
-
-        var uniqueFallbacks: [SymmetricKey] = []
-        for candidate in fallbackDigestKeys {
-            guard candidate.bitCount > 0, candidate != resolvedPrimaryKey else { continue }
-            if !uniqueFallbacks.contains(candidate) {
-                uniqueFallbacks.append(candidate)
-            }
-        }
-
-        // When `dualWriteFallbackKeys` is omitted, dual-write all `fallbackDigestKeys`
-        // (empty in steady state -> single primary digest written; non-empty during rotation
-        // -> dual-written so un-upgraded peers still recognize tombstones and delivery markers).
-        var uniqueDualWrites: [SymmetricKey] = []
-        for candidate in (dualWriteFallbackKeys ?? uniqueFallbacks) {
-            guard candidate.bitCount > 0, candidate != resolvedPrimaryKey else { continue }
-            if !uniqueDualWrites.contains(candidate) {
-                uniqueDualWrites.append(candidate)
-            }
-            if !uniqueFallbacks.contains(candidate) {
-                uniqueFallbacks.append(candidate)
-            }
-        }
-
-        let resolvedRegistrationTTL = max(60, registrationTTL)
         self.persistenceURL = persistenceURL
         self.persistDebounceInterval = max(0.01, persistDebounceInterval)
-        self.failedPersistRetryInterval = max(0.01, failedPersistRetryInterval)
-        self.snapshotWriter = snapshotWriter
-        self.registrationTTL = resolvedRegistrationTTL
-        self.tombstoneTTL = max(resolvedRegistrationTTL, tombstoneTTL ?? resolvedRegistrationTTL)
+        self.registrationTTL = max(60, registrationTTL)
         self.seenEventTTL = max(60, seenEventTTL)
         self.maxPubkeys = max(1, maxPubkeys)
         self.maxTombstones = max(1, maxTombstones)
-        self.maxSeenEvents = max(1, maxSeenEvents)
-        self.recordTombstones = recordTombstones
-        self.tombstoneHMACKey = Self.deriveTombstoneKey(from: resolvedPrimaryKey)
-        self.deliveryHMACKey = Self.deriveDeliveryKey(from: resolvedPrimaryKey)
-        self.fallbackTombstoneHMACKeys = uniqueFallbacks.map { Self.deriveTombstoneKey(from: $0) }
-        self.fallbackDeliveryHMACKeys = uniqueFallbacks.map { Self.deriveDeliveryKey(from: $0) }
-        self.dualWriteTombstoneHMACKeys = uniqueDualWrites.map { Self.deriveTombstoneKey(from: $0) }
-        self.dualWriteDeliveryHMACKeys = uniqueDualWrites.map { Self.deriveDeliveryKey(from: $0) }
         self.clock = now
         load()
     }
 
-    deinit {
-        scheduledPersistWorkItem?.cancel()
-    }
-
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
-    }
-
-    internal var hasPendingPersist: Bool {
-        lock.withLock { isDirty }
     }
 
     /// Synchronously flushes any pending coalesced registration snapshot to disk outside `lock`
@@ -437,14 +251,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         pendingItem?.cancel()
         ioQueue.sync {
-            self.writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: false)
-        }
-        // If disk was still unavailable during flush, keep retrying asynchronously so an idle
-        // gateway eventually persists pending state (including startup plaintext scrubs).
-        lock.withLock {
-            if isDirty {
-                schedulePersistLocked(delay: failedPersistRetryInterval)
-            }
+            self.writeSnapshotToDiskIfDirty()
         }
     }
 
@@ -475,27 +282,16 @@ public final class RegistrationStore: @unchecked Sendable {
             guard existed || devicesByPubkey.count < maxPubkeys else {
                 return .capacityReached
             }
-            let allPairKeys = allTombstoneDigests(pubkeyHex: key, token: device.token)
+            let pairKey = Self.tombstoneKey(pubkeyHex: key, token: device.token)
 
-            // Ensure a local re-registration always strictly beats any prior local tombstone
-            // (including tombstones recorded under a fallback key prior to key rotation).
-            var newestDeletedAt: Date?
-            for candidateKey in allPairKeys {
-                if let deletedAt = tombstones[candidateKey] {
-                    if let existing = newestDeletedAt {
-                        newestDeletedAt = max(existing, deletedAt)
-                    } else {
-                        newestDeletedAt = deletedAt
-                    }
-                }
-                _ = removeTombstoneKeyLocked(candidateKey)
-            }
+            // Ensure a local re-registration always strictly beats any prior local tombstone.
             let effectiveUpdatedAt: Date
-            if let deletedAt = newestDeletedAt, deletedAt >= device.updatedAt {
+            if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
                 effectiveUpdatedAt = deletedAt.addingTimeInterval(0.001)
             } else {
                 effectiveUpdatedAt = device.updatedAt
             }
+            tombstones.removeValue(forKey: pairKey)
 
             let effectiveDevice = DeviceRegistration(
                 token: device.token,
@@ -530,69 +326,30 @@ public final class RegistrationStore: @unchecked Sendable {
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: false)
-            let allPairKeys = allTombstoneDigests(pubkeyHex: key, token: token)
-            let writePairKeys = writeTombstoneDigests(pubkeyHex: key, token: token)
-            let writePairKeySet = Set(writePairKeys)
-            var mutated = false
-            if recordTombstones {
-                var effectiveDeletedAt = current
-                for candidateKey in allPairKeys {
-                    if let existing = tombstones[candidateKey] {
-                        effectiveDeletedAt = max(effectiveDeletedAt, existing)
-                    }
-                    if !writePairKeySet.contains(candidateKey),
-                       removeTombstoneKeyLocked(candidateKey) {
-                        mutated = true
-                    }
-                }
-                for writeKey in writePairKeys {
-                    if let existingTombstone = tombstones[writeKey] {
-                        if effectiveDeletedAt > existingTombstone {
-                            tombstones[writeKey] = effectiveDeletedAt
-                            mutated = true
-                        }
-                    } else {
-                        tombstones[writeKey] = effectiveDeletedAt
-                        mutated = true
-                    }
-                }
-                if writePairKeys.count > 1 {
-                    registerTombstoneAliasGroupLocked(writePairKeys)
-                }
-                if trimTombstonesLocked() {
-                    mutated = true
+            let pairKey = Self.tombstoneKey(pubkeyHex: key, token: token)
+            if let existingTombstone = tombstones[pairKey] {
+                if current > existingTombstone {
+                    tombstones[pairKey] = current
                 }
             } else {
-                for candidateKey in allPairKeys where removeTombstoneKeyLocked(candidateKey) {
-                    mutated = true
-                }
+                tombstones[pairKey] = current
             }
+            _ = trimTombstonesLocked()
 
             guard var list = devicesByPubkey[key] else {
-                if mutated {
-                    persistLocked()
-                }
+                persistLocked()
                 return false
             }
             let before = list.count
             list.removeAll { $0.token.caseInsensitiveCompare(token) == .orderedSame }
-            let removed = list.count != before
-            if removed {
-                for digest in allPairKeys {
-                    deviceIndexByTombstoneDigest.removeValue(forKey: digest)
-                }
-                mutated = true
-            }
             if list.isEmpty {
                 devicesByPubkey.removeValue(forKey: key)
                 pubkeySetGeneration &+= 1
             } else {
                 devicesByPubkey[key] = list
             }
-            if mutated {
-                persistLocked()
-            }
-            return removed
+            persistLocked()
+            return list.count != before
         }
     }
 
@@ -637,10 +394,9 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             let beforePubkeys = Set(devicesByPubkey.keys)
             var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
-            let writePairKeys = writeTombstoneDigests(pubkeyHex: key, token: token)
-            if mergeHashedTombstoneLocked(
-                digestKey: writePairKeys[0],
-                extraWriteDigests: Array(writePairKeys.dropFirst()),
+            if mergeTombstoneLocked(
+                key: Self.tombstoneKey(pubkeyHex: key, token: token),
+                owner: (pubkey: key, token: token),
                 deletedAt: deletedAt,
                 at: current
             ) {
@@ -663,7 +419,11 @@ public final class RegistrationStore: @unchecked Sendable {
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: true)
-            return makeSnapshotLocked()
+            return RegistrationSnapshot(
+                devicesByPubkey: devicesByPubkey,
+                tombstones: tombstones,
+                seenEventIDs: seenEventTimestamps
+            )
         }
     }
 
@@ -677,28 +437,18 @@ public final class RegistrationStore: @unchecked Sendable {
             var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
 
             // Apply tombstones first so deletions win deterministically over older devices.
-            // Accepts both modern 64-char HMAC digests and legacy plaintext `pubkey:token`
-            // entries from rolling-upgrade peers, always normalizing to hashed digests locally.
-            // Defer tombstone trimming until incoming alias groups are registered so a receiver
-            // without local dual-write keys counts each remote alias group as one logical deletion.
-            for (rawKey, deletedAt) in remote.tombstones {
-                let normalizedDigests = normalizeIncomingTombstoneKeys(rawKey)
-                guard let firstDigest = normalizedDigests.first else { continue }
-                if mergeHashedTombstoneLocked(
-                    digestKey: firstDigest,
-                    extraWriteDigests: Array(normalizedDigests.dropFirst()),
-                    deletedAt: deletedAt,
-                    at: current,
-                    deferTrim: true
-                ) {
+            // A digest does not name its device, so index the current devices once.
+            var owners: [String: (pubkey: String, token: String)]?
+            for (storedKey, deletedAt) in remote.tombstones {
+                guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
+                // Already applied at this time or later: no device is left to remove.
+                if let known = tombstones[pairKey], known >= deletedAt { continue }
+                if owners == nil {
+                    owners = deviceOwnersByTombstoneKeyLocked()
+                }
+                if mergeTombstoneLocked(key: pairKey, owner: owners?[pairKey], deletedAt: deletedAt, at: current) {
                     mutated = true
                 }
-            }
-            if registerIncomingTombstoneAliasGroupsLocked(remote.tombstoneAliasGroups) {
-                mutated = true
-            }
-            if trimTombstonesLocked() {
-                mutated = true
             }
 
             for (rawPubkey, devices) in remote.devicesByPubkey {
@@ -710,26 +460,18 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             }
 
-            for (rawSeenKey, seenAt) in remote.seenEventIDs {
-                guard !rawSeenKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
-                let (normalizedKeys, eventID) = normalizeIncomingSeenKeys(rawSeenKey)
-                for normalizedKey in normalizedKeys {
-                    if let existing = seenEventTimestamps[normalizedKey] {
-                        if seenAt > existing {
-                            insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
-                            mutated = true
-                        }
-                    } else {
-                        insertSeenKeyLocked(normalizedKey, eventID: eventID, at: seenAt)
+            for (storedKey, seenAt) in remote.seenEventIDs {
+                guard !storedKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
+                let eventID = Self.hashedSeenKey(storedKey)
+                if let existing = seenEventTimestamps[eventID] {
+                    if seenAt > existing {
+                        insertSeenKeyLocked(eventID, at: seenAt)
                         mutated = true
                     }
+                } else {
+                    insertSeenKeyLocked(eventID, at: seenAt)
+                    mutated = true
                 }
-                if normalizedKeys.count > 1 {
-                    registerSeenAliasGroupLocked(normalizedKeys)
-                }
-            }
-            if registerIncomingSeenAliasGroupsLocked(remote.seenEventAliasGroups) {
-                mutated = true
             }
             if trimSeenEventsLocked() {
                 mutated = true
@@ -744,25 +486,6 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             return changed
         }
-    }
-
-    private static func aliasGroups(
-        forKeys keys: [String],
-        inMap groupByKey: [String: [String]]
-    ) -> [[String]]? {
-        guard !groupByKey.isEmpty, !keys.isEmpty else { return nil }
-        var seen: Set<[String]> = []
-        var result: [[String]] = []
-        for key in keys {
-            if let group = groupByKey[key], group.count >= 2, seen.insert(group).inserted {
-                result.append(group)
-            }
-        }
-        guard !result.isEmpty else { return nil }
-        result.sort { lhs, rhs in
-            lhs.lexicographicallyPrecedes(rhs)
-        }
-        return result
     }
 
     /// Builds a bounded, cursor-paginated `/internal/sync` response page safely below `maxEncodedBytes`,
@@ -784,14 +507,13 @@ public final class RegistrationStore: @unchecked Sendable {
         let afterSeen = cursor?.afterSeenEvent
         let seenExhausted = cursor?.seenEventsExhausted ?? false
 
-        let (
-            pubEntries, hasExtraPub,
-            tombEntries, hasExtraTomb, tombGroupByKey,
-            seenEntries, hasExtraSeen, seenGroupByKey
-        ): (
-            [(String, [DeviceRegistration])], Bool,
-            [(String, Date)], Bool, [String: [String]],
-            [(String, Date)], Bool, [String: [String]]
+        let (pubEntries, hasExtraPub, tombEntries, hasExtraTomb, seenEntries, hasExtraSeen): (
+            [(String, [DeviceRegistration])],
+            Bool,
+            [(String, Date)],
+            Bool,
+            [(String, Date)],
+            Bool
         ) = lock.withLock {
             pruneIfDueLocked(at: current, persistIfChanged: true)
 
@@ -812,7 +534,6 @@ public final class RegistrationStore: @unchecked Sendable {
 
             let tSlice: [(String, Date)]
             let tMore: Bool
-            var tGroups: [String: [String]] = [:]
             if tombExhausted {
                 tSlice = []
                 tMore = false
@@ -824,20 +545,10 @@ public final class RegistrationStore: @unchecked Sendable {
                 tSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
                     tombstones[k].map { (k, $0) }
                 }
-                if !tombstoneKeysByGroupID.isEmpty {
-                    for (k, _) in tSlice {
-                        if let gid = tombstoneAliasGroupIDByKey[k],
-                           let members = tombstoneKeysByGroupID[gid],
-                           members.count >= 2 {
-                            tGroups[k] = members.sorted()
-                        }
-                    }
-                }
             }
 
             let sSlice: [(String, Date)]
             let sMore: Bool
-            var sGroups: [String: [String]] = [:]
             if seenExhausted {
                 sSlice = []
                 sMore = false
@@ -849,18 +560,9 @@ public final class RegistrationStore: @unchecked Sendable {
                 sSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
                     seenEventTimestamps[k].map { (k, $0) }
                 }
-                if !seenKeysByGroupID.isEmpty {
-                    for (k, _) in sSlice {
-                        if let gid = seenAliasGroupIDByKey[k],
-                           let members = seenKeysByGroupID[gid],
-                           members.count >= 2 {
-                            sGroups[k] = members.sorted()
-                        }
-                    }
-                }
             }
 
-            return (pSlice, pMore, tSlice, tMore, tGroups, sSlice, sMore, sGroups)
+            return (pSlice, pMore, tSlice, tMore, sSlice, sMore)
         }
 
         let encoder = JSONEncoder()
@@ -888,14 +590,10 @@ public final class RegistrationStore: @unchecked Sendable {
                 nextCursor = nil
             }
 
-            let pageTombGroups = Self.aliasGroups(forKeys: tTake.map(\.0), inMap: tombGroupByKey)
-            let pageSeenGroups = Self.aliasGroups(forKeys: sTake.map(\.0), inMap: seenGroupByKey)
             let response = ClusterSyncResponse(
                 devicesByPubkey: Dictionary(uniqueKeysWithValues: pTake),
                 tombstones: Dictionary(uniqueKeysWithValues: tTake),
                 seenEventIDs: Dictionary(uniqueKeysWithValues: sTake),
-                tombstoneAliasGroups: pageTombGroups,
-                seenEventAliasGroups: pageSeenGroups,
                 nextCursor: nextCursor
             )
             let encoded = (try? encoder.encode(response)) ?? Data("{}".utf8)
@@ -923,26 +621,6 @@ public final class RegistrationStore: @unchecked Sendable {
         let pubKeys = full.devicesByPubkey.keys.sorted()
         let tombKeys = full.tombstones.keys.sorted()
         let seenKeys = full.seenEventIDs.keys.sorted()
-
-        var tombGroupByKey: [String: [String]] = [:]
-        if let groups = full.tombstoneAliasGroups {
-            for group in groups where group.count >= 2 {
-                let sortedGroup = group.sorted()
-                for key in sortedGroup {
-                    tombGroupByKey[key] = sortedGroup
-                }
-            }
-        }
-        var seenGroupByKey: [String: [String]] = [:]
-        if let groups = full.seenEventAliasGroups {
-            for group in groups where group.count >= 2 {
-                let sortedGroup = group.sorted()
-                for key in sortedGroup {
-                    seenGroupByKey[key] = sortedGroup
-                }
-            }
-        }
-
         let encoder = JSONEncoder()
 
         var pages: [RegistrationSnapshot] = []
@@ -965,24 +643,20 @@ public final class RegistrationStore: @unchecked Sendable {
 
                 var tDict: [String: Date] = [:]
                 tDict.reserveCapacity(tEnd - tIdx)
-                let pageTombKeySlice = Array(tombKeys[tIdx..<tEnd])
-                for k in pageTombKeySlice {
+                for k in tombKeys[tIdx..<tEnd] {
                     if let v = full.tombstones[k] { tDict[k] = v }
                 }
 
                 var sDict: [String: Date] = [:]
                 sDict.reserveCapacity(sEnd - sIdx)
-                let pageSeenKeySlice = Array(seenKeys[sIdx..<sEnd])
-                for k in pageSeenKeySlice {
+                for k in seenKeys[sIdx..<sEnd] {
                     if let v = full.seenEventIDs[k] { sDict[k] = v }
                 }
 
                 let candidate = RegistrationSnapshot(
                     devicesByPubkey: pDict,
                     tombstones: tDict,
-                    seenEventIDs: sDict,
-                    tombstoneAliasGroups: Self.aliasGroups(forKeys: pageTombKeySlice, inMap: tombGroupByKey),
-                    seenEventAliasGroups: Self.aliasGroups(forKeys: pageSeenKeySlice, inMap: seenGroupByKey)
+                    seenEventIDs: sDict
                 )
                 let encodedCount = (try? encoder.encode(candidate).count) ?? 0
                 if encodedCount <= safeMaxBytes || step <= 1 {
@@ -999,8 +673,7 @@ public final class RegistrationStore: @unchecked Sendable {
         return pages.isEmpty ? [RegistrationSnapshot()] : pages
     }
 
-    /// Removes all registrations whose timestamp has exceeded `registrationTTL`,
-    /// tombstones past `tombstoneTTL`, and seen event entries past `seenEventTTL`.
+    /// Removes all registrations and tombstones whose timestamp has exceeded `registrationTTL`.
     /// Returns the number of expired device registrations removed.
     @discardableResult
     public func pruneExpired(now: Date? = nil) -> Int {
@@ -1054,468 +727,47 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    /// Resolves primary and rotation-fallback digest keys for `RegistrationStore`.
-    ///
-    /// - When `STORE_DIGEST_KEY` is configured, it is always used as the primary key so
-    ///   persisted digests stay decoupled from `CLUSTER_SECRET` and APNs `.p8` rotations.
-    /// - In standalone mode without `STORE_DIGEST_KEY`, a 256-bit random key is persisted at
-    ///   `<stateDir>/.digest-key` (`0600`) so rotating `.p8` or enabling clustering later does
-    ///   not invalidate persisted delivery dedup keys.
-    /// - In clustered mode without `STORE_DIGEST_KEY`, the cluster secret (or `.p8`-derived
-    ///   cluster token) is used as primary so all regions derive identical digests.
-    /// - `fallbacks` always includes `STORE_DIGEST_KEY_PREVIOUS`, any existing `.digest-key`,
-    ///   `clusterAuthToken`, and the `.p8`-derived fallback token (deduplicated, excluding primary)
-    ///   so adding `CLUSTER_SECRET`, adopting `STORE_DIGEST_KEY`, or rotating keys preserves
-    ///   existing tombstones and `seenEventIDs` with zero duplicate pushes or resurrections.
-    public static func resolveDigestKeys(
-        explicitDigestKey: String?,
-        previousDigestKey: String? = nil,
-        clusterAuthToken: String? = nil,
-        privateKeyPEM: String,
-        clusterEnabled: Bool,
-        stateDirectoryURL: URL? = nil
-    ) -> ResolvedDigestKeys {
-        let cleanExplicit = explicitDigestKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicit = (cleanExplicit?.isEmpty == false) ? cleanExplicit : nil
+    /// Marks a hashed device part in a delivery key. APNs tokens are hex, so a
+    /// stored key without this mark still holds a plain-text token.
+    private static let hashedDeviceMark = "sha256-"
 
-        // Check emptiness on trimmed text, but preserve raw bytes when an operator passes an
-        // APNs `.p8` PEM in `STORE_DIGEST_KEY_PREVIOUS` so a trailing newline matches the
-        // untrimmed `privateKeyPEM` bytes previously hashed by `ClusterAuth.deriveToken`.
-        let rawPrevious: String?
-        let trimmedPrevious: String?
-        if let rawPrev = previousDigestKey {
-            let trimmed = rawPrev.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                rawPrevious = rawPrev
-                trimmedPrevious = trimmed
-            } else {
-                rawPrevious = nil
-                trimmedPrevious = nil
-            }
-        } else {
-            rawPrevious = nil
-            trimmedPrevious = nil
-        }
-
-        let cleanClusterToken = clusterAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clusterToken = (cleanClusterToken?.isEmpty == false) ? cleanClusterToken : nil
-
-        let apnsDerivedToken = ClusterAuth.deriveToken(fromPrivateKeyPEM: privateKeyPEM)
-        let keyFileURL = stateDirectoryURL?.appendingPathComponent(standaloneDigestKeyFilename)
-        let existingPersistedKey = keyFileURL.flatMap { loadPersistedDigestKey(from: $0) }
-        var warnings: [String] = []
-
-        let primary: SymmetricKey
-        let sourceDescription: String
-        if let explicit {
-            primary = SymmetricKey(data: Data(explicit.utf8))
-            sourceDescription = "explicit STORE_DIGEST_KEY"
-        } else if !clusterEnabled {
-            if let existingPersistedKey {
-                primary = existingPersistedKey
-                sourceDescription = "persisted \(standaloneDigestKeyFilename)"
-            } else if let keyFileURL, let created = createPersistedDigestKey(at: keyFileURL) {
-                primary = created
-                sourceDescription = "persisted \(standaloneDigestKeyFilename)"
-            } else {
-                primary = SymmetricKey(data: Data(privateKeyPEM.utf8))
-                sourceDescription = "APNs .p8 fallback (local key file unavailable)"
-            }
-        } else if let clusterToken {
-            primary = SymmetricKey(data: Data(clusterToken.utf8))
-            sourceDescription = (clusterToken == apnsDerivedToken)
-                ? "APNs .p8-derived cluster fallback"
-                : "CLUSTER_SECRET"
-        } else {
-            primary = SymmetricKey(data: Data(apnsDerivedToken.utf8))
-            sourceDescription = "APNs .p8-derived cluster fallback"
-        }
-
-        if clusterEnabled, explicit == nil, existingPersistedKey != nil {
-            warnings.append(
-                "Found standalone \(standaloneDigestKeyFilename) while clustering is enabled without STORE_DIGEST_KEY; delivery markers written under that node-local key remain readable only on this node until you promote \(standaloneDigestKeyFilename) to a shared STORE_DIGEST_KEY (or STORE_DIGEST_KEY_PREVIOUS) across all cluster peers."
-            )
-        }
-
-        var previousPEMVariants: [String] = []
-        if let rawPrevious, let trimmedPrevious, rawPrevious.contains("-----BEGIN") {
-            previousPEMVariants.append(rawPrevious)
-            if trimmedPrevious != rawPrevious {
-                previousPEMVariants.append(trimmedPrevious)
-            }
-            let trimmedWithNewline = trimmedPrevious + "\n"
-            if !previousPEMVariants.contains(trimmedWithNewline) {
-                previousPEMVariants.append(trimmedWithNewline)
-            }
-        }
-
-        var dualWriteCandidates: [SymmetricKey] = []
-        if clusterEnabled, let trimmedPrevious {
-            if !previousPEMVariants.isEmpty {
-                for pemVariant in previousPEMVariants {
-                    let derived = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemVariant)
-                    dualWriteCandidates.append(SymmetricKey(data: Data(derived.utf8)))
-                }
-            } else {
-                dualWriteCandidates.append(SymmetricKey(data: Data(trimmedPrevious.utf8)))
-            }
-        }
-        var dualWriteFallbacks: [SymmetricKey] = []
-        for candidate in dualWriteCandidates {
-            guard candidate.bitCount > 0, candidate != primary else { continue }
-            if !dualWriteFallbacks.contains(candidate) {
-                dualWriteFallbacks.append(candidate)
-            }
-        }
-
-        var readCandidates: [SymmetricKey] = dualWriteFallbacks
-        if let rawPrevious, let trimmedPrevious {
-            if !previousPEMVariants.isEmpty {
-                for pemVariant in previousPEMVariants {
-                    let derived = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemVariant)
-                    readCandidates.append(SymmetricKey(data: Data(derived.utf8)))
-                    readCandidates.append(SymmetricKey(data: Data(pemVariant.utf8)))
-                }
-            } else {
-                readCandidates.append(SymmetricKey(data: Data(trimmedPrevious.utf8)))
-                if rawPrevious != trimmedPrevious {
-                    readCandidates.append(SymmetricKey(data: Data(rawPrevious.utf8)))
-                }
-            }
-        }
-        if let existingPersistedKey {
-            readCandidates.append(existingPersistedKey)
-        }
-        if let clusterToken {
-            readCandidates.append(SymmetricKey(data: Data(clusterToken.utf8)))
-        }
-        readCandidates.append(SymmetricKey(data: Data(apnsDerivedToken.utf8)))
-        if !clusterEnabled, !privateKeyPEM.isEmpty {
-            readCandidates.append(SymmetricKey(data: Data(privateKeyPEM.utf8)))
-        }
-
-        var fallbacks: [SymmetricKey] = []
-        for candidate in readCandidates {
-            guard candidate.bitCount > 0, candidate != primary else { continue }
-            if !fallbacks.contains(candidate) {
-                fallbacks.append(candidate)
-            }
-        }
-
-        return ResolvedDigestKeys(
-            primary: primary,
-            fallbacks: fallbacks,
-            dualWriteFallbacks: dualWriteFallbacks,
-            sourceDescription: sourceDescription,
-            warnings: warnings
-        )
+    /// SHA-256 over a fixed label and the parts. Every input holds an APNs device
+    /// token, which nobody can guess, so no secret key is needed.
+    private static func digest(_ label: String, _ parts: String...) -> String {
+        let input = (["bitchat-push-gateway", label] + parts).joined(separator: "\n")
+        return NIP98Verifier.lowercaseHex(SHA256.hash(data: Data(input.utf8)))
     }
 
-    private static func loadPersistedDigestKey(from fileURL: URL) -> SymmetricKey? {
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
-            return nil
+    /// Canonical per-device delivery dedup key. The event ID stays readable for
+    /// the event index; the device token is only stored as a digest.
+    public static func deliveryKey(eventID: String, deviceToken: String) -> String {
+        let event = eventID.lowercased()
+        return "\(event):\(hashedDeviceMark)\(digest("delivery", event, deviceToken.lowercased()))"
+    }
+
+    /// Converts an old `eventID:token` marker. Other markers pass through.
+    private static func hashedSeenKey(_ storedKey: String) -> String {
+        guard let colon = storedKey.lastIndex(of: ":") else { return storedKey }
+        let device = storedKey[storedKey.index(after: colon)...]
+        guard !device.hasPrefix(hashedDeviceMark) else { return storedKey }
+        return deliveryKey(eventID: String(storedKey[..<colon]), deviceToken: String(device))
+    }
+
+    private static func baseEventID(fromSeenKey key: String) -> String {
+        if let colon = key.lastIndex(of: ":") {
+            return String(key[..<colon]).lowercased()
         }
-        if let text = String(data: data, encoding: .utf8) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return SymmetricKey(data: Data(trimmed.utf8))
-        }
-        return SymmetricKey(data: data)
+        return key.lowercased()
     }
 
-    private static func createPersistedDigestKey(at fileURL: URL) -> SymmetricKey? {
-        let dir = fileURL.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            return nil
-        }
-
-        let randomBytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let hexKey = NIP98Verifier.lowercaseHex(randomBytes)
-        let payload = Data("\(hexKey)\n".utf8)
-        let tmpURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        defer {
-            if FileManager.default.fileExists(atPath: tmpURL.path) {
-                try? FileManager.default.removeItem(at: tmpURL)
-            }
-        }
-
-        guard FileManager.default.createFile(
-            atPath: tmpURL.path,
-            contents: payload,
-            attributes: [.posixPermissions: NSNumber(value: 0o600)]
-        ) else {
-            return nil
-        }
-
-        #if canImport(Darwin) || canImport(Glibc)
-        _ = tmpURL.path.withCString { chmod($0, mode_t(0o600)) }
-        let linkResult = tmpURL.path.withCString { src in
-            fileURL.path.withCString { dst in
-                link(src, dst)
-            }
-        }
-        if linkResult != 0 {
-            if errno == EEXIST, let existing = loadPersistedDigestKey(from: fileURL) {
-                return existing
-            }
-            let renameResult = tmpURL.path.withCString { src in
-                fileURL.path.withCString { dst in
-                    rename(src, dst)
-                }
-            }
-            guard renameResult == 0 else { return nil }
-        }
-        _ = fileURL.path.withCString { chmod($0, mode_t(0o600)) }
-        #else
-        do {
-            try payload.write(to: fileURL, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: 0o600)],
-                ofItemAtPath: fileURL.path
-            )
-        } catch {
-            return nil
-        }
-        #endif
-
-        return SymmetricKey(data: Data(hexKey.utf8))
-    }
-
-    public static func deriveTombstoneKey(from inputKeyMaterial: SymmetricKey) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: inputKeyMaterial,
-            salt: digestHKDFSalt,
-            info: tombstoneKeyInfo,
-            outputByteCount: 32
-        )
-    }
-
-    public static func deriveTombstoneKey(fromKeyMaterial keyMaterial: Data) -> SymmetricKey {
-        deriveTombstoneKey(from: SymmetricKey(data: keyMaterial))
-    }
-
-    public static func deriveDeliveryKey(from inputKeyMaterial: SymmetricKey) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: inputKeyMaterial,
-            salt: digestHKDFSalt,
-            info: deliveryKeyInfo,
-            outputByteCount: 32
-        )
-    }
-
-    public static func deriveDeliveryKey(fromKeyMaterial keyMaterial: Data) -> SymmetricKey {
-        deriveDeliveryKey(from: SymmetricKey(data: keyMaterial))
-    }
-
-    private static func computeKeyedDigest(
-        domain: String,
-        first: String,
-        second: String,
-        using key: SymmetricKey
-    ) -> String {
-        let payload = Data("\(domain)\(first):\(second)".utf8)
-        let mac = HMAC<SHA256>.authenticationCode(for: payload, using: key)
-        return NIP98Verifier.lowercaseHex(mac)
-    }
-
-    /// Canonical keyed per-device delivery dedup digest (64-char lowercase hex HMAC-SHA256).
-    public static func deliveryKey(
-        eventID: String,
-        deviceToken: String,
-        keyMaterial: Data? = nil
-    ) -> String {
-        let resolved = (keyMaterial?.isEmpty == false) ? keyMaterial! : defaultDigestKeyMaterial
-        return computeKeyedDigest(
-            domain: "delivery:",
-            first: eventID.lowercased(),
-            second: deviceToken.lowercased(),
-            using: deriveDeliveryKey(fromKeyMaterial: resolved)
-        )
-    }
-
-    /// Keyed per-device delivery dedup digest using this store's primary HKDF-derived delivery key.
-    public func deliveryKey(eventID: String, deviceToken: String) -> String {
-        Self.computeKeyedDigest(
-            domain: "delivery:",
-            first: eventID.lowercased(),
-            second: deviceToken.lowercased(),
-            using: deliveryHMACKey
-        )
-    }
-
-    private func allDeliveryDigests(eventID: String, deviceToken: String) -> [String] {
-        let lowerEvent = eventID.lowercased()
-        let lowerToken = deviceToken.lowercased()
-        var digests: [String] = []
-        digests.reserveCapacity(1 + fallbackDeliveryHMACKeys.count)
-        digests.append(
-            Self.computeKeyedDigest(
-                domain: "delivery:",
-                first: lowerEvent,
-                second: lowerToken,
-                using: deliveryHMACKey
-            )
-        )
-        for fallbackKey in fallbackDeliveryHMACKeys {
-            digests.append(
-                Self.computeKeyedDigest(
-                    domain: "delivery:",
-                    first: lowerEvent,
-                    second: lowerToken,
-                    using: fallbackKey
-                )
-            )
-        }
-        return digests
-    }
-
-    private func writeDeliveryDigests(eventID: String, deviceToken: String) -> [String] {
-        let lowerEvent = eventID.lowercased()
-        let lowerToken = deviceToken.lowercased()
-        var digests: [String] = []
-        digests.reserveCapacity(1 + dualWriteDeliveryHMACKeys.count)
-        digests.append(
-            Self.computeKeyedDigest(
-                domain: "delivery:",
-                first: lowerEvent,
-                second: lowerToken,
-                using: deliveryHMACKey
-            )
-        )
-        for fallbackKey in dualWriteDeliveryHMACKeys {
-            digests.append(
-                Self.computeKeyedDigest(
-                    domain: "delivery:",
-                    first: lowerEvent,
-                    second: lowerToken,
-                    using: fallbackKey
-                )
-            )
-        }
-        return digests
-    }
-
-    private func allTombstoneDigests(pubkeyHex: String, token: String) -> [String] {
-        let lowerPubkey = pubkeyHex.lowercased()
-        let lowerToken = token.lowercased()
-        var digests: [String] = []
-        digests.reserveCapacity(1 + fallbackTombstoneHMACKeys.count)
-        digests.append(
-            Self.computeKeyedDigest(
-                domain: "tombstone:",
-                first: lowerPubkey,
-                second: lowerToken,
-                using: tombstoneHMACKey
-            )
-        )
-        for fallbackKey in fallbackTombstoneHMACKeys {
-            digests.append(
-                Self.computeKeyedDigest(
-                    domain: "tombstone:",
-                    first: lowerPubkey,
-                    second: lowerToken,
-                    using: fallbackKey
-                )
-            )
-        }
-        return digests
-    }
-
-    private func writeTombstoneDigests(pubkeyHex: String, token: String) -> [String] {
-        let lowerPubkey = pubkeyHex.lowercased()
-        let lowerToken = token.lowercased()
-        var digests: [String] = []
-        digests.reserveCapacity(1 + dualWriteTombstoneHMACKeys.count)
-        digests.append(
-            Self.computeKeyedDigest(
-                domain: "tombstone:",
-                first: lowerPubkey,
-                second: lowerToken,
-                using: tombstoneHMACKey
-            )
-        )
-        for fallbackKey in dualWriteTombstoneHMACKeys {
-            digests.append(
-                Self.computeKeyedDigest(
-                    domain: "tombstone:",
-                    first: lowerPubkey,
-                    second: lowerToken,
-                    using: fallbackKey
-                )
-            )
-        }
-        return digests
-    }
-
-    private static func parseLegacyDeliveryKey(_ key: String) -> (eventID: String, deviceToken: String)? {
-        guard let colon = key.lastIndex(of: ":") else { return nil }
-        let eventID = String(key[..<colon]).lowercased()
-        let token = String(key[key.index(after: colon)...]).lowercased()
-        guard !eventID.isEmpty, !token.isEmpty else { return nil }
-        return (eventID, token)
-    }
-
-    private func normalizeIncomingSeenKeys(_ rawKey: String) -> (keys: [String], eventID: String?) {
-        if let (legacyEventID, legacyToken) = Self.parseLegacyDeliveryKey(rawKey) {
-            return (writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken), legacyEventID)
-        }
-        return ([rawKey], nil)
-    }
-
-    private func insertSeenKeyLocked(_ key: String, eventID: String? = nil, at timestamp: Date) {
+    private func insertSeenKeyLocked(_ key: String, at timestamp: Date) {
         seenEventTimestamps[key] = timestamp
-        let indexedBase = (eventID ?? key).lowercased()
-        eventIDBySeenKey[key] = indexedBase
-        seenKeysByEventID[indexedBase, default: []].insert(key)
-    }
-
-    private func makeSnapshotLocked() -> RegistrationSnapshot {
-        let exportedTombstoneGroups: [[String]]?
-        if tombstoneKeysByGroupID.isEmpty {
-            exportedTombstoneGroups = nil
-        } else {
-            let groups = tombstoneKeysByGroupID.values
-                .filter { $0.count >= 2 }
-                .map { $0.sorted() }
-                .sorted { $0.lexicographicallyPrecedes($1) }
-            exportedTombstoneGroups = groups.isEmpty ? nil : groups
-        }
-        let exportedSeenGroups: [[String]]?
-        if seenKeysByGroupID.isEmpty {
-            exportedSeenGroups = nil
-        } else {
-            let groups = seenKeysByGroupID.values
-                .filter { $0.count >= 2 }
-                .map { $0.sorted() }
-                .sorted { $0.lexicographicallyPrecedes($1) }
-            exportedSeenGroups = groups.isEmpty ? nil : groups
-        }
-        return RegistrationSnapshot(
-            devicesByPubkey: devicesByPubkey,
-            tombstones: tombstones,
-            seenEventIDs: seenEventTimestamps,
-            tombstoneAliasGroups: exportedTombstoneGroups,
-            seenEventAliasGroups: exportedSeenGroups
-        )
+        seenKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
     }
 
     private func removeSeenKeyLocked(_ key: String) {
         seenEventTimestamps.removeValue(forKey: key)
-        if let groupID = seenAliasGroupIDByKey.removeValue(forKey: key),
-           var group = seenKeysByGroupID[groupID] {
-            group.remove(key)
-            if group.count < 2 {
-                seenKeysByGroupID.removeValue(forKey: groupID)
-                for remaining in group {
-                    seenAliasGroupIDByKey.removeValue(forKey: remaining)
-                }
-            } else {
-                seenKeysByGroupID[groupID] = group
-            }
-        }
-        let base = eventIDBySeenKey.removeValue(forKey: key) ?? key.lowercased()
+        let base = Self.baseEventID(fromSeenKey: key)
         if var set = seenKeysByEventID[base] {
             set.remove(key)
             if set.isEmpty {
@@ -1526,140 +778,23 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    private func registerSeenAliasGroupLocked(_ keys: [String]) -> Bool {
-        guard keys.count >= 2, keys.count <= Self.maxAliasesPerGroup else { return false }
-        let uniqueKeys = Set(keys)
-        guard uniqueKeys.count >= 2, uniqueKeys.count <= Self.maxAliasesPerGroup else { return false }
-        if let first = uniqueKeys.first,
-           let existingID = seenAliasGroupIDByKey[first],
-           seenKeysByGroupID[existingID] == uniqueKeys {
-            return false
+    private func rebuildSeenIndexLocked() {
+        var rebuilt: [String: Set<String>] = [:]
+        rebuilt.reserveCapacity(seenEventTimestamps.count)
+        for key in seenEventTimestamps.keys {
+            rebuilt[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
         }
-        for key in uniqueKeys {
-            if let oldGroupID = seenAliasGroupIDByKey.removeValue(forKey: key),
-               var oldGroup = seenKeysByGroupID[oldGroupID] {
-                oldGroup.remove(key)
-                if oldGroup.count < 2 {
-                    seenKeysByGroupID.removeValue(forKey: oldGroupID)
-                    for remaining in oldGroup {
-                        seenAliasGroupIDByKey.removeValue(forKey: remaining)
-                    }
-                } else {
-                    seenKeysByGroupID[oldGroupID] = oldGroup
-                }
-            }
-        }
-        let groupID = nextAliasGroupID
-        nextAliasGroupID &+= 1
-        seenKeysByGroupID[groupID] = uniqueKeys
-        for key in uniqueKeys {
-            seenAliasGroupIDByKey[key] = groupID
-        }
-        return true
+        seenKeysByEventID = rebuilt
     }
 
-    @discardableResult
-    private func registerIncomingSeenAliasGroupsLocked(_ groups: [[String]]?) -> Bool {
-        guard let groups, !groups.isEmpty else { return false }
-        var mutated = false
-        for rawGroup in groups {
-            guard rawGroup.count >= 2, rawGroup.count <= Self.maxAliasesPerGroup else { continue }
-            var presentKeys: [String] = []
-            presentKeys.reserveCapacity(rawGroup.count)
-            for key in rawGroup {
-                if seenEventTimestamps[key] != nil, !presentKeys.contains(key) {
-                    presentKeys.append(key)
-                }
-            }
-            if presentKeys.count >= 2, registerSeenAliasGroupLocked(presentKeys) {
-                mutated = true
-            }
-        }
-        return mutated
-    }
-
-    @discardableResult
-    private func removeTombstoneKeyLocked(_ key: String) -> Bool {
-        let removed = tombstones.removeValue(forKey: key) != nil
-        if let groupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
-           var group = tombstoneKeysByGroupID[groupID] {
-            group.remove(key)
-            if group.count < 2 {
-                tombstoneKeysByGroupID.removeValue(forKey: groupID)
-                for remaining in group {
-                    tombstoneAliasGroupIDByKey.removeValue(forKey: remaining)
-                }
-            } else {
-                tombstoneKeysByGroupID[groupID] = group
-            }
-        }
-        return removed
-    }
-
-    @discardableResult
-    private func registerTombstoneAliasGroupLocked(_ keys: [String]) -> Bool {
-        guard keys.count >= 2, keys.count <= Self.maxAliasesPerGroup else { return false }
-        let uniqueKeys = Set(keys)
-        guard uniqueKeys.count >= 2, uniqueKeys.count <= Self.maxAliasesPerGroup else { return false }
-        if let first = uniqueKeys.first,
-           let existingID = tombstoneAliasGroupIDByKey[first],
-           tombstoneKeysByGroupID[existingID] == uniqueKeys {
-            return false
-        }
-        for key in uniqueKeys {
-            if let oldGroupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
-               var oldGroup = tombstoneKeysByGroupID[oldGroupID] {
-                oldGroup.remove(key)
-                if oldGroup.count < 2 {
-                    tombstoneKeysByGroupID.removeValue(forKey: oldGroupID)
-                    for remaining in oldGroup {
-                        tombstoneAliasGroupIDByKey.removeValue(forKey: remaining)
-                    }
-                } else {
-                    tombstoneKeysByGroupID[oldGroupID] = oldGroup
-                }
-            }
-        }
-        let groupID = nextAliasGroupID
-        nextAliasGroupID &+= 1
-        tombstoneKeysByGroupID[groupID] = uniqueKeys
-        for key in uniqueKeys {
-            tombstoneAliasGroupIDByKey[key] = groupID
-        }
-        return true
-    }
-
-    @discardableResult
-    private func registerIncomingTombstoneAliasGroupsLocked(_ groups: [[String]]?) -> Bool {
-        guard recordTombstones, let groups, !groups.isEmpty else { return false }
-        var mutated = false
-        for rawGroup in groups {
-            guard rawGroup.count >= 2, rawGroup.count <= Self.maxAliasesPerGroup else { continue }
-            var presentKeys: [String] = []
-            presentKeys.reserveCapacity(rawGroup.count)
-            for key in rawGroup {
-                if tombstones[key] != nil, !presentKeys.contains(key) {
-                    presentKeys.append(key)
-                }
-            }
-            if presentKeys.count >= 2, registerTombstoneAliasGroupLocked(presentKeys) {
-                mutated = true
-            }
-        }
-        return mutated
-    }
-
-    private func insertInFlightKeyLocked(_ key: String, eventID: String, at timestamp: Date) {
-        let base = eventID.lowercased()
+    private func insertInFlightKeyLocked(_ key: String, at timestamp: Date) {
         inFlightDeliveries[key] = timestamp
-        eventIDByInFlightKey[key] = base
-        inFlightKeysByEventID[base, default: []].insert(key)
+        inFlightKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
     }
 
     private func removeInFlightKeyLocked(_ key: String) {
         inFlightDeliveries.removeValue(forKey: key)
-        let base = eventIDByInFlightKey.removeValue(forKey: key) ?? key.lowercased()
+        let base = Self.baseEventID(fromSeenKey: key)
         if var set = inFlightKeysByEventID[base] {
             set.remove(key)
             if set.isEmpty {
@@ -1678,8 +813,8 @@ public final class RegistrationStore: @unchecked Sendable {
         for (pairKey, startedAt) in Array(inFlightDeliveries) where isInFlightExpired(startedAt, at: date) {
             removeInFlightKeyLocked(pairKey)
         }
-        if inFlightDeliveries.count > maxSeenEvents {
-            let overflow = inFlightDeliveries.count - maxSeenEvents
+        if inFlightDeliveries.count > Self.maxSeenEvents {
+            let overflow = inFlightDeliveries.count - Self.maxSeenEvents
             let oldest = inFlightDeliveries
                 .sorted { $0.value < $1.value }
                 .prefix(overflow)
@@ -1690,13 +825,12 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     private func hasUnexpiredDeliveredLocked(eventID cleanEvent: String, deviceToken cleanToken: String, at current: Date) -> Bool {
-        for pairKey in allDeliveryDigests(eventID: cleanEvent, deviceToken: cleanToken) {
-            if let deliveredAt = seenEventTimestamps[pairKey] {
-                if !isSeenEventExpired(deliveredAt, at: current) {
-                    return true
-                }
-                removeSeenKeyLocked(pairKey)
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        if let deliveredAt = seenEventTimestamps[pairKey] {
+            if !isSeenEventExpired(deliveredAt, at: current) {
+                return true
             }
+            removeSeenKeyLocked(pairKey)
         }
         // Honor legacy/global event markers written via `markEventSeenIfNew`.
         for globalCandidate in [cleanEvent, cleanEvent.lowercased()] {
@@ -1718,7 +852,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return false }
         let current = now ?? clock()
-        let pairKey = deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         return lock.withLock {
             pruneInFlightLocked(at: current)
             guard !hasUnexpiredDeliveredLocked(eventID: cleanEvent, deviceToken: cleanToken, at: current) else {
@@ -1727,7 +861,7 @@ public final class RegistrationStore: @unchecked Sendable {
             if let startedAt = inFlightDeliveries[pairKey], !isInFlightExpired(startedAt, at: current) {
                 return false
             }
-            insertInFlightKeyLocked(pairKey, eventID: cleanEvent, at: current)
+            insertInFlightKeyLocked(pairKey, at: current)
             return true
         }
     }
@@ -1740,17 +874,11 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return }
         let current = now ?? clock()
-        let writePairKeys = writeDeliveryDigests(eventID: cleanEvent, deviceToken: cleanToken)
-        let primaryPairKey = writePairKeys[0]
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         lock.withLock {
-            removeInFlightKeyLocked(primaryPairKey)
+            removeInFlightKeyLocked(pairKey)
             _ = pruneSeenEventsLocked(at: current)
-            for pairKey in writePairKeys {
-                insertSeenKeyLocked(pairKey, eventID: cleanEvent, at: current)
-            }
-            if writePairKeys.count > 1 {
-                registerSeenAliasGroupLocked(writePairKeys)
-            }
+            insertSeenKeyLocked(pairKey, at: current)
             _ = trimSeenEventsLocked()
             persistLocked()
         }
@@ -1763,7 +891,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanEvent = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return }
-        let pairKey = deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         lock.withLock {
             removeInFlightKeyLocked(pairKey)
         }
@@ -1787,7 +915,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEvent.isEmpty, !cleanToken.isEmpty else { return false }
         let current = now ?? clock()
-        let pairKey = deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
+        let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         return lock.withLock {
             pruneInFlightLocked(at: current)
             guard let startedAt = inFlightDeliveries[pairKey] else { return false }
@@ -1799,30 +927,10 @@ public final class RegistrationStore: @unchecked Sendable {
     /// persisting it so restarts and failovers never re-push already seen events.
     public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {
         let current = now ?? clock()
-        let legacyPair = Self.parseLegacyDeliveryKey(eventID)
-        let readKeys: [String]
-        let writeKeys: [String]
-        let baseEventID: String?
-        if let (legacyEventID, legacyToken) = legacyPair {
-            readKeys = allDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
-            writeKeys = writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
-            baseEventID = legacyEventID
-        } else {
-            readKeys = [eventID]
-            writeKeys = [eventID]
-            baseEventID = nil
-        }
         return lock.withLock {
             _ = pruneSeenEventsLocked(at: current)
-            if readKeys.contains(where: { seenEventTimestamps[$0] != nil }) {
-                return false
-            }
-            for key in writeKeys {
-                insertSeenKeyLocked(key, eventID: baseEventID, at: current)
-            }
-            if writeKeys.count > 1 {
-                registerSeenAliasGroupLocked(writeKeys)
-            }
+            guard seenEventTimestamps[eventID] == nil else { return false }
+            insertSeenKeyLocked(eventID, at: current)
             _ = trimSeenEventsLocked()
             persistLocked()
             return true
@@ -1860,55 +968,35 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    /// Canonical keyed tombstone digest (64-char lowercase hex HMAC-SHA256).
-    public static func tombstoneKey(
-        pubkeyHex: String,
-        token: String,
-        keyMaterial: Data? = nil
-    ) -> String {
-        let resolved = (keyMaterial?.isEmpty == false) ? keyMaterial! : defaultDigestKeyMaterial
-        return computeKeyedDigest(
-            domain: "tombstone:",
-            first: pubkeyHex.lowercased(),
-            second: token.lowercased(),
-            using: deriveTombstoneKey(fromKeyMaterial: resolved)
-        )
+    /// Storage key of a removed registration. It holds no pubkey and no token.
+    public static func tombstoneKey(pubkeyHex: String, token: String) -> String {
+        digest("tombstone", pubkeyHex.lowercased(), token.lowercased())
     }
 
-    /// Keyed tombstone digest using this store's HKDF-derived tombstone key.
-    public func tombstoneKey(pubkeyHex: String, token: String) -> String {
-        Self.computeKeyedDigest(
-            domain: "tombstone:",
-            first: pubkeyHex.lowercased(),
-            second: token.lowercased(),
-            using: tombstoneHMACKey
-        )
-    }
-
-    private static func parseLegacyTombstoneKey(_ key: String) -> (String, String)? {
-        guard let colon = key.firstIndex(of: ":") else { return nil }
-        let pubkey = String(key[..<colon]).lowercased()
-        let token = String(key[key.index(after: colon)...]).lowercased()
+    /// The key to use for a stored or replicated tombstone. Converts the old
+    /// plain-text `pubkey:token` form; returns `nil` for any other shape.
+    private static func tombstoneDigest(fromStoredKey key: String) -> String? {
+        guard let colon = key.firstIndex(of: ":") else {
+            return key.utf8.count == 64 && key.allSatisfy(\.isHexDigit) ? key.lowercased() : nil
+        }
+        let pubkey = String(key[..<colon])
+        let token = String(key[key.index(after: colon)...])
         guard !pubkey.isEmpty, !token.isEmpty else { return nil }
-        return (pubkey, token)
+        return tombstoneKey(pubkeyHex: pubkey, token: token)
     }
 
-    private func normalizeIncomingTombstoneKeys(_ rawKey: String) -> [String] {
-        if let (pubkey, token) = Self.parseLegacyTombstoneKey(rawKey) {
-            return writeTombstoneDigests(pubkeyHex: pubkey, token: token)
+    private func deviceOwnersByTombstoneKeyLocked() -> [String: (pubkey: String, token: String)] {
+        var owners: [String: (pubkey: String, token: String)] = [:]
+        for (pubkey, devices) in devicesByPubkey {
+            for device in devices {
+                owners[Self.tombstoneKey(pubkeyHex: pubkey, token: device.token)] = (pubkey, device.token)
+            }
         }
-        guard NIP98Verifier.isStrictLowercaseHex(rawKey, expectedLength: 64) else {
-            return []
-        }
-        return [rawKey]
+        return owners
     }
 
     private func isExpired(_ timestamp: Date, at date: Date) -> Bool {
         date.timeIntervalSince(timestamp) >= registrationTTL
-    }
-
-    private func isTombstoneExpired(_ timestamp: Date, at date: Date) -> Bool {
-        date.timeIntervalSince(timestamp) >= tombstoneTTL
     }
 
     private func isSeenEventExpired(_ timestamp: Date, at date: Date) -> Bool {
@@ -1925,94 +1013,30 @@ public final class RegistrationStore: @unchecked Sendable {
         return removed
     }
 
-    private var logicalSeenEventCountLocked: Int {
-        seenKeysByGroupID.count + (seenEventTimestamps.count - seenAliasGroupIDByKey.count)
-    }
-
-    private var logicalTombstoneCountLocked: Int {
-        tombstoneKeysByGroupID.count + (tombstones.count - tombstoneAliasGroupIDByKey.count)
-    }
-
     @discardableResult
     private func trimSeenEventsLocked() -> Bool {
-        let rawFactor = max(Self.maxAliasExpansionFactor, 1 + dualWriteDeliveryHMACKeys.count)
-        let (hardRawCap, overflow) = maxSeenEvents.multipliedReportingOverflow(by: rawFactor)
-        let effectiveHardRawCap = overflow ? Int.max : hardRawCap
-        guard logicalSeenEventCountLocked > maxSeenEvents || seenEventTimestamps.count > effectiveHardRawCap else {
-            return false
+        guard seenEventTimestamps.count > Self.maxSeenEvents else { return false }
+        let overflow = seenEventTimestamps.count - Self.maxSeenEvents
+        let oldest = seenEventTimestamps
+            .sorted { $0.value < $1.value }
+            .prefix(overflow)
+        for (key, _) in oldest {
+            removeSeenKeyLocked(key)
         }
-
-        let sortedOldest = seenEventTimestamps.sorted { lhs, rhs in
-            if lhs.value != rhs.value {
-                return lhs.value < rhs.value
-            }
-            return lhs.key < rhs.key
-        }
-        var trimmed = false
-        for (key, _) in sortedOldest {
-            guard logicalSeenEventCountLocked > maxSeenEvents || seenEventTimestamps.count > effectiveHardRawCap else {
-                break
-            }
-            guard seenEventTimestamps[key] != nil else { continue }
-            if let groupID = seenAliasGroupIDByKey[key],
-               let siblings = seenKeysByGroupID[groupID] {
-                for siblingKey in Array(siblings) {
-                    removeSeenKeyLocked(siblingKey)
-                }
-            } else {
-                removeSeenKeyLocked(key)
-            }
-            trimmed = true
-        }
-        return trimmed
+        return true
     }
 
     @discardableResult
     private func trimTombstonesLocked() -> Bool {
-        let rawFactor = max(Self.maxAliasExpansionFactor, 1 + dualWriteTombstoneHMACKeys.count)
-        let (hardRawCap, overflow) = maxTombstones.multipliedReportingOverflow(by: rawFactor)
-        let effectiveHardRawCap = overflow ? Int.max : hardRawCap
-        guard logicalTombstoneCountLocked > maxTombstones || tombstones.count > effectiveHardRawCap else {
-            return false
+        guard tombstones.count > maxTombstones else { return false }
+        let overflow = tombstones.count - maxTombstones
+        let oldest = tombstones
+            .sorted { $0.value < $1.value }
+            .prefix(overflow)
+        for (pairKey, _) in oldest {
+            tombstones.removeValue(forKey: pairKey)
         }
-
-        let sortedOldest = tombstones.sorted { lhs, rhs in
-            if lhs.value != rhs.value {
-                return lhs.value < rhs.value
-            }
-            return lhs.key < rhs.key
-        }
-        var trimmed = false
-        for (pairKey, _) in sortedOldest {
-            guard logicalTombstoneCountLocked > maxTombstones || tombstones.count > effectiveHardRawCap else {
-                break
-            }
-            guard tombstones[pairKey] != nil else { continue }
-            if let groupID = tombstoneAliasGroupIDByKey[pairKey],
-               let siblings = tombstoneKeysByGroupID[groupID] {
-                for siblingKey in Array(siblings) {
-                    _ = removeTombstoneKeyLocked(siblingKey)
-                }
-            } else {
-                _ = removeTombstoneKeyLocked(pairKey)
-            }
-            trimmed = true
-        }
-        return trimmed
-    }
-
-    private func rebuildDeviceIndexLocked() {
-        var rebuilt: [String: (pubkey: String, tokenLower: String)] = [:]
-        for (pubkey, devices) in devicesByPubkey {
-            let lowerPubkey = pubkey.lowercased()
-            for device in devices {
-                let entry = (pubkey: lowerPubkey, tokenLower: device.token.lowercased())
-                for digest in allTombstoneDigests(pubkeyHex: lowerPubkey, token: device.token) {
-                    rebuilt[digest] = entry
-                }
-            }
-        }
-        deviceIndexByTombstoneDigest = rebuilt
+        return true
     }
 
     private func upsertDeviceLocked(pubkeyHex: String, device: DeviceRegistration) {
@@ -2024,19 +1048,9 @@ public final class RegistrationStore: @unchecked Sendable {
         list.append(device)
         list.sort { $0.updatedAt < $1.updatedAt }
         if list.count > Self.maxDevicesPerPubkey {
-            let overflow = list.count - Self.maxDevicesPerPubkey
-            for evicted in list.prefix(overflow) {
-                for evictedDigest in allTombstoneDigests(pubkeyHex: pubkeyHex, token: evicted.token) {
-                    deviceIndexByTombstoneDigest.removeValue(forKey: evictedDigest)
-                }
-            }
-            list.removeFirst(overflow)
+            list.removeFirst(list.count - Self.maxDevicesPerPubkey)
         }
         devicesByPubkey[pubkeyHex] = list
-        let entry = (pubkey: pubkeyHex, tokenLower: device.token.lowercased())
-        for digest in allTombstoneDigests(pubkeyHex: pubkeyHex, token: device.token) {
-            deviceIndexByTombstoneDigest[digest] = entry
-        }
     }
 
     private func mergeDeviceLocked(pubkeyHex: String, device: DeviceRegistration, at current: Date) -> Bool {
@@ -2044,85 +1058,63 @@ public final class RegistrationStore: @unchecked Sendable {
         guard devicesByPubkey[pubkeyHex] != nil || devicesByPubkey.count < maxPubkeys else {
             return false
         }
-        let allPairKeys = allTombstoneDigests(pubkeyHex: pubkeyHex, token: device.token)
-        for pairKey in allPairKeys {
-            if let deletedAt = tombstones[pairKey],
-               !isTombstoneExpired(deletedAt, at: current),
-               deletedAt >= device.updatedAt {
-                return false
-            }
-        }
+        // Check the stored device first: it is the common case in a sync, and
+        // it needs no digest.
         if let existing = devicesByPubkey[pubkeyHex]?.first(where: {
             $0.token.caseInsensitiveCompare(device.token) == .orderedSame
         }), existing.updatedAt >= device.updatedAt {
             return false
         }
-        for pairKey in allPairKeys {
-            _ = removeTombstoneKeyLocked(pairKey)
+        let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
+        if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
+            return false
         }
+        tombstones.removeValue(forKey: pairKey)
         upsertDeviceLocked(pubkeyHex: pubkeyHex, device: device)
         return true
     }
 
-    private func mergeHashedTombstoneLocked(
-        digestKey: String,
-        extraWriteDigests: [String] = [],
+    /// `owner` is the registration that `key` stands for, when this node knows it.
+    private func mergeTombstoneLocked(
+        key pairKey: String,
+        owner: (pubkey: String, token: String)?,
         deletedAt: Date,
-        at current: Date,
-        deferTrim: Bool = false
+        at current: Date
     ) -> Bool {
-        guard !isTombstoneExpired(deletedAt, at: current) else { return false }
+        guard !isExpired(deletedAt, at: current) else { return false }
 
         var mutated = false
-        var newerDeviceExists = false
-        var keysToRecord: [String] = [digestKey] + extraWriteDigests
-
-        if let location = deviceIndexByTombstoneDigest[digestKey],
-           var list = devicesByPubkey[location.pubkey] {
-            newerDeviceExists = list.contains {
-                $0.token.lowercased() == location.tokenLower && $0.updatedAt > deletedAt
-            }
-            let before = list.count
-            list.removeAll {
-                $0.token.lowercased() == location.tokenLower && $0.updatedAt <= deletedAt
-            }
-            if list.count != before {
+        if let existingTombstone = tombstones[pairKey] {
+            if deletedAt > existingTombstone {
+                tombstones[pairKey] = deletedAt
                 mutated = true
-                if !newerDeviceExists {
-                    for digest in allTombstoneDigests(pubkeyHex: location.pubkey, token: location.tokenLower) {
-                        deviceIndexByTombstoneDigest.removeValue(forKey: digest)
-                    }
-                    for writeDigest in writeTombstoneDigests(pubkeyHex: location.pubkey, token: location.tokenLower) where !keysToRecord.contains(writeDigest) {
-                        keysToRecord.append(writeDigest)
-                    }
-                }
-                if list.isEmpty {
-                    devicesByPubkey.removeValue(forKey: location.pubkey)
-                } else {
-                    devicesByPubkey[location.pubkey] = list
-                }
+            }
+        } else {
+            // Only record tombstone if no strictly newer device registration exists.
+            let newerDeviceExists = owner.map { owner in
+                devicesByPubkey[owner.pubkey]?.contains(where: {
+                    $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt > deletedAt
+                }) ?? false
+            } ?? false
+            if !newerDeviceExists {
+                tombstones[pairKey] = deletedAt
+                _ = trimTombstonesLocked()
+                mutated = true
             }
         }
 
-        if recordTombstones && !newerDeviceExists {
-            var insertedNew = false
-            for keyToRecord in keysToRecord {
-                if let existingTombstone = tombstones[keyToRecord] {
-                    if deletedAt > existingTombstone {
-                        tombstones[keyToRecord] = deletedAt
-                        mutated = true
-                    }
+        if let owner, var list = devicesByPubkey[owner.pubkey] {
+            let before = list.count
+            list.removeAll {
+                $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt <= deletedAt
+            }
+            if list.count != before {
+                mutated = true
+                if list.isEmpty {
+                    devicesByPubkey.removeValue(forKey: owner.pubkey)
                 } else {
-                    tombstones[keyToRecord] = deletedAt
-                    insertedNew = true
-                    mutated = true
+                    devicesByPubkey[owner.pubkey] = list
                 }
-            }
-            if keysToRecord.count > 1 {
-                registerTombstoneAliasGroupLocked(keysToRecord)
-            }
-            if insertedNew && !deferTrim {
-                _ = trimTombstonesLocked()
             }
         }
 
@@ -2143,11 +1135,6 @@ public final class RegistrationStore: @unchecked Sendable {
         for key in Array(devicesByPubkey.keys) {
             guard var list = devicesByPubkey[key] else { continue }
             let before = list.count
-            for device in list where isExpired(device.updatedAt, at: date) {
-                for digest in allTombstoneDigests(pubkeyHex: key, token: device.token) {
-                    deviceIndexByTombstoneDigest.removeValue(forKey: digest)
-                }
-            }
             list.removeAll { isExpired($0.updatedAt, at: date) }
             removedDevices += before - list.count
             if list.isEmpty {
@@ -2162,10 +1149,9 @@ public final class RegistrationStore: @unchecked Sendable {
         }
 
         var removedTombstones = 0
-        for (pairKey, deletedAt) in Array(tombstones) where !recordTombstones || isTombstoneExpired(deletedAt, at: date) {
-            if removeTombstoneKeyLocked(pairKey) {
-                removedTombstones += 1
-            }
+        for (pairKey, deletedAt) in tombstones where isExpired(deletedAt, at: date) {
+            tombstones.removeValue(forKey: pairKey)
+            removedTombstones += 1
         }
 
         let removedSeenEvents = pruneSeenEventsLocked(at: date)
@@ -2183,152 +1169,37 @@ public final class RegistrationStore: @unchecked Sendable {
             return
         }
         let current = clock()
-        var scrubSnapshotToPersistImmediately: RegistrationSnapshot?
-
         if let decodedSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) {
             lock.withLock {
-                var normalizedDevices: [String: [DeviceRegistration]] = [:]
-                for (rawPubkey, devices) in decodedSnapshot.devicesByPubkey {
-                    normalizedDevices[rawPubkey.lowercased()] = devices
+                devicesByPubkey = decodedSnapshot.devicesByPubkey
+                for (storedKey, deletedAt) in decodedSnapshot.tombstones {
+                    guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
+                    tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
                 }
-                devicesByPubkey = normalizedDevices
-                rebuildDeviceIndexLocked()
-
-                // Migrate & scrub any legacy plaintext `pubkey:token` tombstones, expired
-                // tombstones (>tombstoneTTL), or tombstones when clustering is disabled.
-                var migratedTombstones: [String: Date] = [:]
-                var migratedTombstoneGroups: [[String]] = []
-                var scrubbedLegacyOrDisallowed = false
-                for (rawKey, deletedAt) in decodedSnapshot.tombstones {
-                    guard recordTombstones, !isTombstoneExpired(deletedAt, at: current) else {
-                        scrubbedLegacyOrDisallowed = true
-                        continue
-                    }
-                    if let (pubkey, token) = Self.parseLegacyTombstoneKey(rawKey) {
-                        let digests = writeTombstoneDigests(pubkeyHex: pubkey, token: token)
-                        for digest in digests {
-                            if let existing = migratedTombstones[digest] {
-                                migratedTombstones[digest] = max(existing, deletedAt)
-                            } else {
-                                migratedTombstones[digest] = deletedAt
-                            }
-                        }
-                        if digests.count > 1 {
-                            migratedTombstoneGroups.append(digests)
-                        }
-                        scrubbedLegacyOrDisallowed = true
-                    } else if NIP98Verifier.isStrictLowercaseHex(rawKey, expectedLength: 64) {
-                        if let existing = migratedTombstones[rawKey] {
-                            migratedTombstones[rawKey] = max(existing, deletedAt)
-                        } else {
-                            migratedTombstones[rawKey] = deletedAt
-                        }
-                    } else {
-                        scrubbedLegacyOrDisallowed = true
-                    }
+                for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
+                    let seenKey = Self.hashedSeenKey(storedKey)
+                    seenEventTimestamps[seenKey] = max(seenAt, seenEventTimestamps[seenKey] ?? seenAt)
                 }
-                tombstones = migratedTombstones
-                tombstoneAliasGroupIDByKey = [:]
-                tombstoneKeysByGroupID = [:]
-                for group in migratedTombstoneGroups {
-                    registerTombstoneAliasGroupLocked(group)
+                // Rewrite a file from an older version, which holds plain-text keys.
+                if Set(tombstones.keys) != Set(decodedSnapshot.tombstones.keys)
+                    || Set(seenEventTimestamps.keys) != Set(decodedSnapshot.seenEventIDs.keys) {
+                    persistLocked()
                 }
-                _ = registerIncomingTombstoneAliasGroupsLocked(decodedSnapshot.tombstoneAliasGroups)
-
-                // Migrate & scrub any legacy plaintext `<eventID>:<deviceToken>` seenEventIDs.
-                seenEventTimestamps = [:]
-                seenAliasGroupIDByKey = [:]
-                seenKeysByGroupID = [:]
-                seenKeysByEventID = [:]
-                eventIDBySeenKey = [:]
-                for (rawKey, seenAt) in decodedSnapshot.seenEventIDs {
-                    guard !rawKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else {
-                        scrubbedLegacyOrDisallowed = true
-                        continue
-                    }
-                    if let (legacyEventID, legacyToken) = Self.parseLegacyDeliveryKey(rawKey) {
-                        let digests = writeDeliveryDigests(eventID: legacyEventID, deviceToken: legacyToken)
-                        for digest in digests {
-                            if let existing = seenEventTimestamps[digest] {
-                                if seenAt > existing {
-                                    insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
-                                }
-                            } else {
-                                insertSeenKeyLocked(digest, eventID: legacyEventID, at: seenAt)
-                            }
-                        }
-                        if digests.count > 1 {
-                            registerSeenAliasGroupLocked(digests)
-                        }
-                        scrubbedLegacyOrDisallowed = true
-                    } else {
-                        if let existing = seenEventTimestamps[rawKey] {
-                            if seenAt > existing {
-                                insertSeenKeyLocked(rawKey, at: seenAt)
-                            }
-                        } else {
-                            insertSeenKeyLocked(rawKey, at: seenAt)
-                        }
-                    }
-                }
-                _ = registerIncomingSeenAliasGroupsLocked(decodedSnapshot.seenEventAliasGroups)
-
+                rebuildSeenIndexLocked()
                 pubkeySetGeneration &+= 1
                 _ = trimSeenEventsLocked()
                 _ = trimTombstonesLocked()
-                let removedOnPrune = pruneLocked(at: current, persistIfChanged: !scrubbedLegacyOrDisallowed)
-                if scrubbedLegacyOrDisallowed {
-                    isDirty = true
-                    scrubSnapshotToPersistImmediately = makeSnapshotLocked()
-                } else if removedOnPrune > 0 {
-                    // Already scheduled by pruneLocked above.
-                }
+                _ = pruneLocked(at: current, persistIfChanged: true)
             }
         } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {
             // Backwards-compatible migration from pre-cluster single-region volumes.
             lock.withLock {
-                var normalizedDevices: [String: [DeviceRegistration]] = [:]
-                for (rawPubkey, devices) in legacy {
-                    normalizedDevices[rawPubkey.lowercased()] = devices
-                }
-                devicesByPubkey = normalizedDevices
-                rebuildDeviceIndexLocked()
+                devicesByPubkey = legacy
                 tombstones = [:]
-                tombstoneAliasGroupIDByKey = [:]
-                tombstoneKeysByGroupID = [:]
                 seenEventTimestamps = [:]
-                seenAliasGroupIDByKey = [:]
-                seenKeysByGroupID = [:]
                 seenKeysByEventID = [:]
-                eventIDBySeenKey = [:]
                 pubkeySetGeneration &+= 1
                 _ = pruneLocked(at: current, persistIfChanged: true)
-            }
-        }
-
-        // Immediately rewrite `/data/registrations.json` on startup when legacy plaintext
-        // tombstones or `<eventID>:<deviceToken>` entries were scrubbed so disk stays clean.
-        // If disk is temporarily unwritable, keep `isDirty = true` and schedule a retry so an
-        // idle gateway does not leave legacy plaintext on disk indefinitely.
-        if let scrubSnapshotToPersistImmediately {
-            var persisted = false
-            ioQueue.sync {
-                persisted = self.snapshotWriter(scrubSnapshotToPersistImmediately, url)
-            }
-            if persisted {
-                lock.withLock {
-                    isDirty = false
-                    completedDiskWrites += 1
-                }
-            } else {
-                fputs(
-                    "WARNING: failed to persist scrubbed registration snapshot to \(url.path) during startup; keeping store dirty and scheduling retry.\n",
-                    stderr
-                )
-                lock.withLock {
-                    isDirty = true
-                    schedulePersistLocked(delay: failedPersistRetryInterval)
-                }
             }
         }
     }
@@ -2336,47 +1207,40 @@ public final class RegistrationStore: @unchecked Sendable {
     private func persistLocked() {
         guard persistenceURL != nil else { return }
         isDirty = true
-        schedulePersistLocked(delay: persistDebounceInterval)
-    }
-
-    private func schedulePersistLocked(delay: TimeInterval) {
-        guard persistenceURL != nil else { return }
         guard scheduledPersistWorkItem == nil else { return }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: true)
+            self?.writeSnapshotToDiskIfDirty()
         }
         scheduledPersistWorkItem = workItem
-        ioQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+        ioQueue.asyncAfter(deadline: .now() + persistDebounceInterval, execute: workItem)
     }
 
-    private func writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: Bool) {
+    private func writeSnapshotToDiskIfDirty() {
         guard let url = persistenceURL else { return }
         let snapshotToWrite: RegistrationSnapshot? = lock.withLock {
             scheduledPersistWorkItem = nil
             guard isDirty else { return nil }
             isDirty = false
-            return makeSnapshotLocked()
+            return RegistrationSnapshot(
+                devicesByPubkey: devicesByPubkey,
+                tombstones: tombstones,
+                seenEventIDs: seenEventTimestamps
+            )
         }
         guard let snapshot = snapshotToWrite else { return }
-        if snapshotWriter(snapshot, url) {
-            lock.withLock {
+        let written = Self.writeSnapshot(snapshot, to: url)
+        lock.withLock {
+            if written {
                 completedDiskWrites += 1
-            }
-        } else {
-            fputs(
-                "WARNING: failed to persist registration snapshot to \(url.path); keeping store dirty for retry.\n",
-                stderr
-            )
-            lock.withLock {
+            } else {
+                // Keep the change pending for the next write or flush. The file
+                // on disk can still hold plain-text keys.
                 isDirty = true
-                if scheduleRetryOnFailure {
-                    schedulePersistLocked(delay: failedPersistRetryInterval)
-                }
             }
         }
     }
 
-    internal static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
+    private static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
         do {
             let dir = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(
