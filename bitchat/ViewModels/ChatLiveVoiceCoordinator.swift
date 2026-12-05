@@ -641,30 +641,35 @@ final class ChatLiveVoiceCoordinator {
         case .publicMesh:
             targetConversationPeerID = nil
         }
-        // When an inbound remote-media marker arrives before its blob has been
-        // downloaded and verified locally (or when disk caching is disallowed in
-        // Stealth / `.ephemeral` chats), keep the replayable live capture so
-        // playback never breaks while adopting the finalized message ID.
-        let canUseDiskCache = targetConversationPeerID.map { context.allowsEncryptedMediaDiskCache(for: $0) } ?? false
-        let preserveLocalCapture = remoteDescriptor.map {
-            !canUseDiskCache || BlossomMediaService.cachedDecryptedFileURL(for: $0) == nil
-        } ?? false
-        let replacementContent = preserveLocalCapture
-            ? "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)"
-            : message.content
-        let replacement = BitchatMessage(
-            id: replacementID,
-            sender: message.sender,
-            content: replacementContent,
-            timestamp: finished.messageTimestamp,
-            isRelay: false,
-            originalSender: nil,
-            isPrivate: isPrivateScope,
-            recipientNickname: message.recipientNickname ?? (finished.scope == .directMessage ? context.nickname : nil),
-            senderPeerID: directTargetPeerID ?? finished.peerID,
-            mentions: nil,
-            deliveryStatus: message.deliveryStatus
-        )
+        func row(content: String) -> BitchatMessage {
+            BitchatMessage(
+                id: replacementID,
+                sender: message.sender,
+                content: content,
+                timestamp: finished.messageTimestamp,
+                isRelay: false,
+                originalSender: nil,
+                isPrivate: isPrivateScope,
+                recipientNickname: message.recipientNickname ?? (finished.scope == .directMessage ? context.nickname : nil),
+                senderPeerID: directTargetPeerID ?? finished.peerID,
+                mentions: nil,
+                deliveryStatus: message.deliveryStatus
+            )
+        }
+        let finalizedRow = row(content: message.content)
+        // Keep the replayable live capture only while an automatic download can
+        // still replace it. Without that download, the row takes the marker at
+        // once, so the user can tap to load the full note.
+        let preserveLocalCapture: Bool
+        if let remoteDescriptor, let target = targetConversationPeerID {
+            preserveLocalCapture = allowsAutomaticUpgrade(of: finalizedRow, in: target)
+                && BlossomMediaService.cachedDecryptedFileURL(for: remoteDescriptor) == nil
+        } else {
+            preserveLocalCapture = false
+        }
+        let replacement = preserveLocalCapture
+            ? row(content: "\(MimeType.Category.audio.messagePrefix)\(finished.fileURL.lastPathComponent)")
+            : finalizedRow
         switch finished.scope {
         case .directMessage:
             let targetPeerID = directTargetPeerID ?? finished.peerID
@@ -716,26 +721,14 @@ final class ChatLiveVoiceCoordinator {
             }
         }
 
-        // Only delete the partial live capture once a local replacement exists.
+        // Delete the partial live capture once the row no longer points at it.
         if !preserveLocalCapture {
             WaveformCache.shared.purge(url: finished.fileURL)
             try? fileManager.removeItem(at: finished.fileURL)
         } else if let remoteDescriptor {
             scheduleRemoteAudioUpgrade(
                 descriptor: remoteDescriptor,
-                upgradedMessage: BitchatMessage(
-                    id: replacementID,
-                    sender: message.sender,
-                    content: message.content,
-                    timestamp: finished.messageTimestamp,
-                    isRelay: false,
-                    originalSender: nil,
-                    isPrivate: isPrivateScope,
-                    recipientNickname: replacement.recipientNickname,
-                    senderPeerID: directTargetPeerID ?? finished.peerID,
-                    mentions: nil,
-                    deliveryStatus: message.deliveryStatus
-                ),
+                upgradedMessage: finalizedRow,
                 scope: finished.scope,
                 peerID: directTargetPeerID ?? finished.peerID,
                 liveFileURL: finished.fileURL
@@ -745,6 +738,18 @@ final class ChatLiveVoiceCoordinator {
 
         SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
         return true
+    }
+
+    /// Whether the app may download this row's remote voice note without a tap.
+    private func allowsAutomaticUpgrade(of message: BitchatMessage, in peerID: PeerID) -> Bool {
+        context.allowsEncryptedMediaDiskCache(for: peerID)
+            && EncryptedRemoteMedia.allowsAutomaticFetch(
+                message: message,
+                privatePeer: peerID,
+                isSentByCurrentUser: message.senderPeerID == context.myPeerID,
+                isTrustedPeer: context.isTrustedRemoteMediaPeer(peerID),
+                isStealthMode: isStealthMode()
+            )
     }
 
     private func scheduleRemoteAudioUpgrade(
@@ -764,17 +769,7 @@ final class ChatLiveVoiceCoordinator {
         case .publicMesh:
             return
         }
-        let allowDiskCache = context.allowsEncryptedMediaDiskCache(for: targetPeerID)
-        guard allowDiskCache,
-              EncryptedRemoteMedia.allowsAutomaticFetch(
-                  message: upgradedMessage,
-                  privatePeer: targetPeerID,
-                  isSentByCurrentUser: upgradedMessage.senderPeerID == context.myPeerID,
-                  isTrustedPeer: context.isTrustedRemoteMediaPeer(targetPeerID),
-                  isStealthMode: isStealthMode()
-              ) else {
-            return
-        }
+        guard allowsAutomaticUpgrade(of: upgradedMessage, in: targetPeerID) else { return }
         let messageID = upgradedMessage.id
         let gen = panicGeneration
         let blossomMediaService = self.blossomMediaService

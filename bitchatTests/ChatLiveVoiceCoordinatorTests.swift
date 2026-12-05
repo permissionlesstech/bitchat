@@ -1783,8 +1783,15 @@ struct ChatLiveVoiceCoordinatorTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
             try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-                let (store, _, cleanup) = try makeTempStore()
+                let (store, incoming, cleanup) = try makeTempStore()
                 defer { cleanup() }
+
+                @MainActor
+                func hasLiveCapture(_ burstByte: UInt8) throws -> Bool {
+                    let hex = makeBurstID(burstByte).hexEncodedString()
+                    return try FileManager.default.contentsOfDirectory(atPath: incoming.path)
+                        .contains { $0.contains(hex) }
+                }
 
                 let alice = PeerID(str: "aaaabbbbcccc0001")
                 let suite = "live-voice-upgrade-gate-\(UUID().uuidString)"
@@ -1873,15 +1880,20 @@ struct ChatLiveVoiceCoordinatorTests {
                 }
 
                 // 1. Untrusted peer: absorbs live bubble without triggering any network fetch.
+                // The row keeps the marker, so the user can tap to load the full note.
                 let untrusted = try await runAttempt(burstByte: 0xE1, trusted: false, diskCacheAllowed: true, stealth: false)
                 #expect(untrusted.absorbed)
                 #expect(fetchCount.get() == 0)
+                #expect(untrusted.context.upsertedMessages.last?.message.content == untrusted.marker)
+                #expect(try !hasLiveCapture(0xE1))
                 withExtendedLifetime(untrusted.coordinator) {}
 
                 // 2. Trusted peer in Stealth Mode: never starts network fetch.
                 let stealth = try await runAttempt(burstByte: 0xE2, trusted: true, diskCacheAllowed: true, stealth: true)
                 #expect(stealth.absorbed)
                 #expect(fetchCount.get() == 0)
+                #expect(stealth.context.upsertedMessages.last?.message.content == stealth.marker)
+                #expect(try !hasLiveCapture(0xE2))
                 withExtendedLifetime(stealth.coordinator) {}
 
                 // 3. Trusted peer in `.ephemeral` (`duration == 0`) chat: never starts network fetch or writes disk.
@@ -1889,6 +1901,8 @@ struct ChatLiveVoiceCoordinatorTests {
                 #expect(ephemeral.absorbed)
                 #expect(fetchCount.get() == 0)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephemeral.descriptor) == nil)
+                #expect(ephemeral.context.upsertedMessages.last?.message.content == ephemeral.marker)
+                #expect(try !hasLiveCapture(0xE3))
                 withExtendedLifetime(ephemeral.coordinator) {}
 
                 // 4. Trusted Everyday peer with disk cache allowed: downloads and upgrades the row.
