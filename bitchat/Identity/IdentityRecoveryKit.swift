@@ -379,6 +379,12 @@ enum IdentityRecoveryKit {
 
         if let groupStore {
             for item in payload.groups {
+                // A backup can be older than this device's group state. Never move a
+                // group back to an older epoch: its key and roster may be retired.
+                if let current = groupStore.group(withID: item.group.groupID),
+                   current.epoch > item.group.epoch {
+                    continue
+                }
                 _ = groupStore.upsert(item.group, key: item.symmetricKey)
             }
         }

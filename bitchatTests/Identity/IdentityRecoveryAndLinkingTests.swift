@@ -104,6 +104,38 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(replaced?.privateKey == payload.nostrPrivateKey)
     }
 
+    @Test @MainActor func restoringAnOlderBackupKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+
+        // The group moves on after the backup was made, for example a member was removed.
+        var newer = try #require(payload.groups.first?.group)
+        newer.epoch = 3
+        let newerKey = Data(repeating: 0xBB, count: 32)
+        _ = groupStore.upsert(newer, key: newerKey)
+
+        // Restoring the same older backup again must not move the group back to epoch 2.
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
     @Test @MainActor func deviceLinkingPinOfferExpiryAndPanicWipe() throws {
         var clock = Date(timeIntervalSince1970: 1_800_000_000)
         let primaryKeychain = PreviewKeychainManager()
