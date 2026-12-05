@@ -371,6 +371,11 @@ struct CrewModeTests {
         #expect(CrewInvite.parse(url: queryWWWURL) == invite)
         #expect(CrewInvite.parse(url: queryAnchoredURL) == invite)
         #expect(CrewInvite.parse(url: fragmentOverQueryURL) == invite)
+        // An anchor with `key=value` after `#` must not hide the `?` invite.
+        for anchor in ["source=message", ":~:text=hello", "n=Eve", "_=_"] {
+            let anchored = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)#\(anchor)"))
+            #expect(CrewInvite.parse(url: anchored) == invite, "anchor \(anchor)")
+        }
 
         // Cleartext http:// Universal Links must be rejected.
         let httpFragmentURL = try #require(URL(string: "http://bitchat.free/crew#\(encodedFragment)"))

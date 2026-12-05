@@ -657,6 +657,11 @@ final class FriendInviteTests: XCTestCase {
         XCTAssertEqual(FriendInvite.parse(url: queryURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryWWWURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryWithSectionAnchor), invite)
+        // An anchor with `key=value` after `#` must not hide the `?` invite.
+        for anchor in ["source=message", ":~:text=hello", "n=Eve", "_=_"] {
+            let anchored = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#\(anchor)"))
+            XCTAssertEqual(FriendInvite.parse(url: anchored), invite, "anchor \(anchor)")
+        }
 
         // Fragment parameters take precedence over conflicting query parameters.
         let fragmentOverQueryURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?v=99&k=bad#\(fragmentPayload)"))

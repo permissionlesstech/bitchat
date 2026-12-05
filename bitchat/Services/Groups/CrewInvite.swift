@@ -236,7 +236,9 @@ struct CrewInvite: Equatable, Sendable {
            let fragmentComponents = URLComponents(string: "https://invalid/?\(encodedFragment)"),
            let fragmentItems = fragmentComponents.queryItems {
             let fragmentParams = parameterMap(from: fragmentItems)
-            if !fragmentParams.isEmpty {
+            // Only an invite (it has the signature `b`) wins over `?`. Anchors
+            // such as `#source=message` must not hide the query.
+            if fragmentParams["b"] != nil {
                 return fragmentParams
             }
         }

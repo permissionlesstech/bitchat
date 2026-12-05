@@ -71,10 +71,12 @@
 
       const hashRaw = location.hash.length > 1 ? location.hash.slice(1) : '';
       const searchRaw = location.search.length > 1 ? location.search.slice(1) : '';
-      let pairs = extractAllowedParams(hashRaw);
-      if (pairs.length === 0) {
-        pairs = extractAllowedParams(searchRaw);
-      }
+      // Only an invite (it has the signature `b`) in `#` wins over `?`, so a
+      // stray anchor does not hide the query.
+      const fromHash = extractAllowedParams(hashRaw);
+      const fromSearch = extractAllowedParams(searchRaw);
+      const hashIsInvite = fromHash.some((pair) => pair.startsWith('b='));
+      const pairs = hashIsInvite || fromSearch.length === 0 ? fromHash : fromSearch;
 
       // Leave the address bar as it is. Released apps read only `?` links, so a
       // copied `#` link would not work for them. A reload keeps the invite.
