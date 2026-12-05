@@ -293,13 +293,20 @@ private struct MessageListContentView: View {
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
+                                        actionsTargetThisList: actionsTargetThisList,
+                                        blockTarget: listConversationTarget,
                                         showSidebar: $showSidebar,
-                                        onInsertMention: insertMention,
+                                        onInsertMention: { sender in
+                                            guard actionsTargetThisList else { return }
+                                            insertMention(sender)
+                                        },
                                         onReply: { target in
+                                            guard actionsTargetThisList else { return }
                                             composerDraftModel?.setReplyTarget(target)
                                             isTextFieldFocused.wrappedValue = true
                                         },
                                         onReact: { emoji in
+                                            guard actionsTargetThisList else { return }
                                             let payload = MessageInteractionCodec.encodeReaction(
                                                 emoji: emoji,
                                                 toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
@@ -561,11 +568,13 @@ private struct MessageListContentView: View {
 
     /// True when the active composer targets this list. In book split mode,
     /// when a DM is open beside `#mesh` (or a Place chat), the public list
-    /// suppresses `/clear`, mention, hug, and slap so they cannot fire into
-    /// the DM.
+    /// suppresses `/clear`, reply, react, mention, hug, and slap so they
+    /// cannot fire into the DM.
     private var actionsTargetThisList: Bool {
-        if privatePeer != nil { return true }
-        return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
+        MessageRowView.allowsComposerActions(
+            privatePeer: privatePeer,
+            selectedPrivatePeerID: appEnvironmentModels?.privateConversationModel.selectedPeerID
+        )
     }
 
     private var listConversationTarget: ConversationTarget {
