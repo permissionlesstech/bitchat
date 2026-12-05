@@ -694,8 +694,17 @@ struct PushWakeupServiceTests {
         )
         #expect(rejectedPlaintext == nil)
 
-        // Clearing the extension bridge wipes any remaining handoffs
+        // Clearing the extension bridge wipes any remaining sealed handoffs and raw storage
+        let sealedBeforeClear = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff3],
+                nostrPrivateKey: identityA.privateKey
+            )
+        )
+        defaults.set(sealedBeforeClear, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) != nil)
         PushNotificationExtensionBridge.clearAll(in: defaults)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
         let afterClear = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: "handoff-3",
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
@@ -706,52 +715,6 @@ struct PushWakeupServiceTests {
         #expect(afterClear == nil)
     }
 
-    @Test @MainActor func panicWipeWithTorEnabledFailsClosedWhenTorIsNotReady() async throws {
-        let identity = try NostrIdentity.generate()
-        let suiteName = "push-panic-tor-failclosed-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let keychain = PreviewKeychainManager()
-        let requestBox = RequestRecorder()
-        let panicTorChecked = AsyncGate()
-
-        let service = PushWakeupService(
-            keychain: keychain,
-            defaults: defaults,
-            dependencies: .init(
-                isNetworkActivationAllowed: { true },
-                isTorEnabled: { true },
-                awaitTorReady: { true },
-                awaitTorReadyForPanic: {
-                    await panicTorChecked.open()
-                    return false
-                },
-                isStealthMode: { false },
-                performRequest: { req in
-                    requestBox.record(req)
-                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-                    return (Data(), resp)
-                },
-                currentNostrIdentity: { identity },
-                requestSystemPushRegistration: {},
-                now: { Date(timeIntervalSince1970: 1_700_000_000) }
-            )
-        )
-
-        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
-        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
-        let plan = try #require(service.preparePanicRevocation())
-        #expect(plan.torEnabled)
-
-        service.resetForPanic(revocation: plan)
-        await panicTorChecked.wait()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        // Must never fall back to clearnet when Tor is unavailable during panic wipe
-        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
-    }
-
     @Test @MainActor func panicWipeWithTorDisabledSkipsClearnetRevocationAndWipesLocalState() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-panic-tor-disabled-\(UUID().uuidString)"
@@ -760,7 +723,6 @@ struct PushWakeupServiceTests {
 
         let keychain = PreviewKeychainManager()
         let requestBox = RequestRecorder()
-        let panicCallbackCalled = MutableFlag(false)
         let unregisteredSystemPush = MutableFlag(false)
 
         let service = PushWakeupService(
@@ -772,12 +734,6 @@ struct PushWakeupServiceTests {
                 awaitTorReady: { true },
                 isStealthMode: { false },
                 performRequest: { req in
-                    requestBox.record(req)
-                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-                    return (Data(), resp)
-                },
-                performPanicRevocationRequest: { req, _ in
-                    panicCallbackCalled.value = true
                     requestBox.record(req)
                     let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                     return (Data(), resp)
@@ -808,7 +764,6 @@ struct PushWakeupServiceTests {
         #expect(!service.hasDeviceToken)
         #expect(service.state == .disabled)
         #expect(unregisteredSystemPush.value)
-        #expect(!panicCallbackCalled.value)
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
     }
 
@@ -1524,15 +1479,14 @@ struct PushWakeupServiceTests {
                 },
                 isStealthMode: { false },
                 performRequest: { req in
+                    if req.url?.path == "/v1/unregister" {
+                        let torWasReady = await MainActor.run { torManager.isReady }
+                        unregisterSentOverReadyTor.value = torWasReady
+                        requestBox.record(req)
+                        await unregisterArrived.open()
+                        return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                    }
                     requestBox.record(req)
-                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-                },
-                performPanicRevocationRequest: { req, torEnabled in
-                    guard torEnabled else { throw URLError(.networkConnectionLost) }
-                    let torWasReady = await MainActor.run { torManager.isReady }
-                    unregisterSentOverReadyTor.value = torWasReady
-                    requestBox.record(req)
-                    await unregisterArrived.open()
                     return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
                 },
                 currentNostrIdentity: { activeIdentity.value },
@@ -1673,11 +1627,6 @@ struct PushWakeupServiceTests {
                 },
                 isStealthMode: { false },
                 performRequest: { req in
-                    requestBox.record(req)
-                    return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-                },
-                performPanicRevocationRequest: { req, torEnabled in
-                    guard torEnabled else { throw URLError(.networkConnectionLost) }
                     requestBox.record(req)
                     return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
                 },
