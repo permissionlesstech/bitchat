@@ -1,6 +1,6 @@
 # bitchat Privacy Policy
 
-*Last updated: November 2026*
+*Last updated: December 2026*
 
 ## Our Commitment
 
@@ -19,7 +19,7 @@ bitchat is designed for private, account-free communication. This policy describ
 1. **Identity, cryptographic keys, and linked devices**
    - Noise, signing, group, prekey, and optional Nostr identity material is generated locally.
    - Secret keys and linked-device metadata are stored in the system keychain as device-only items. Public keys are shared when required for messaging, verification, groups, or Nostr events.
-   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted pairing code (`bitchat://link`) and 6-digit PIN. Keys are never uploaded to a Permissionless Tech server.
+   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted link code (`bitchat://link`) and a 24-character pairing code. Keys are never uploaded to a Permissionless Tech server.
    - Keys remain until they are rotated, removed by the relevant feature, or erased with panic wipe. Because operating-system keychains can outlive an uninstall, bitchat records a non-secret install marker and deletes surviving app keys before use after a later reinstall.
 
 2. **Nickname, preferences, and relationships**
@@ -30,7 +30,8 @@ bitchat is designed for private, account-free communication. This policy describ
 
 3. **Private group state**
    - Group names, rosters, co-admin lists, creator identity, Crew Mode flag, and key epoch are stored as protected files in Application Support.
-   - Current group keys are stored in the keychain. Group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
+   - Current group keys are stored in the keychain. In Everyday Mode with local history on, group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
+   - In Stealth Mode, or when local history is turned off, group state and group keys stay in RAM only; the group file and the keychain group keys are deleted.
 
 4. **Encrypted private chat history (Everyday Mode) and disappearing timers**
    - In **Everyday Mode** (the default for fresh 2.x installs), private direct-message and private-group timelines can be saved locally in an encrypted file (`private-chats.sealed`) sealed with ChaCha20-Poly1305 using a device-only key stored in the keychain. Public mesh and location-channel timelines are never written to this file.
@@ -102,11 +103,12 @@ If you enable Background Notifications:
 
 - **Operator and infrastructure:** The default push gateway (`https://bitchat-push.fly.dev`) is operated by **Permissionless Tech** on Fly.io (with optional multi-region machines replicating registrations and unregistration tombstones over Fly's encrypted private 6PN network). App Store builds are pinned to this gateway because Apple APNs only accepts push notifications signed with the app publisher's Apple Developer key.
 - **What is sent and stored:** Your device sends a NIP-98 signed `POST /v1/register` request (routed over Tor by default, or direct HTTPS if you explicitly disabled Tor) containing your x-only Nostr public key, APNs device token, platform, bundle ID, sandbox flag, and a rotating wake tag. The gateway persists a mapping of `Nostr public key → APNs device token` (up to 8 devices per public key) plus platform, bundle ID, sandbox flag, last-updated timestamp, unregistration tombstones, and a bounded deduplication map of up to 8,192 recent `kind 1059` event IDs (retained up to 72 hours so restarts and failovers never re-push old messages) in `/data/registrations.json`.
-- **How notifications are delivered:** The gateway subscribes to public Nostr DM relays for `kind 1059` gift wraps addressed (`#p`) to registered public keys. When an event arrives, the gateway sends a generic APNs alert (`"New private message"`) along with the event ID and opaque already-encrypted `kind 1059` ciphertext (when ≤2,600 bytes) to Apple APNs. Your device's Notification Service Extension decrypts the payload locally in-place to apply your preview, blocklist, and mute settings. Neither Permissionless Tech nor Apple can read message plaintext or sender identity.
+- **How notifications are delivered:** The gateway subscribes to public Nostr DM relays for `kind 1059` gift wraps addressed (`#p`) to registered public keys. When an event arrives, the gateway sends a generic APNs alert (`"New private message"`) along with the event ID and opaque already-encrypted `kind 1059` ciphertext (when the whole push payload fits in 4,000 bytes) to Apple APNs. Your device's Notification Service Extension decrypts the payload locally in-place to apply your preview, blocklist, and mute settings. Neither Permissionless Tech nor Apple can read message plaintext or sender identity.
 - **Retention and removal:**
   - **30-day inactivity TTL:** Gateway registrations expire automatically after **30 days** without refresh. Active devices refresh automatically every 7 days while Background Notifications remain enabled.
-  - **Disabling push, Stealth Mode, or replacing identity:** Immediately calls iOS `unregisterForRemoteNotifications()`, wipes local extension state, and sends a signed `POST /v1/unregister` request to remove the `(public key, token)` mapping from the gateway (best-effort if the device is offline).
-  - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 15 seconds for a freshly wiped Tor runtime when Tor is enabled, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network).
+  - **Disabling push or turning on Stealth Mode:** Immediately calls iOS `unregisterForRemoteNotifications()`, wipes local extension state, and sends a signed `POST /v1/unregister` request to remove the `(public key, token)` mapping from the gateway (best-effort if the device is offline).
+  - **Replacing identity (Recovery Kit restore, or linking this device to another device's identity):** When the public key changes, sends a best-effort signed `POST /v1/unregister` request for the old public key. If Background Notifications stay on, the device then registers its token again under the new public key.
+  - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 75 seconds for a freshly wiped Tor runtime, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network). If Tor is turned off, panic wipe sends no revocation, so the mapping stays on the gateway until Apple APNs rejects the token or the 30-day inactivity TTL expires.
   - **App uninstall or missed offline revocation:** iOS provides no uninstall callback, so a mapping that could not be unregistered immediately remains on the gateway until either Apple APNs rejects a subsequent delivery (`410` / `Unregistered` / `BadDeviceToken`, which triggers immediate server-side deletion) or the **30-day inactivity TTL** expires.
 
 ### With Nostr Relays, Internet Gateways, Blossom Servers, and Cashu Mints
@@ -167,7 +169,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 - **In-memory public timelines, active connections, and Offline Crew Mode pins:** until the app closes, state is cleared, or (for Crew pins) the beacon's TTL expires (default 30 minutes).
 - **Encrypted private chat history (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
-- **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
+- **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe with Tor on), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
 - **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first.
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
@@ -179,13 +181,13 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 ## Your Controls
 
-- **Panic wipe:** Trigger Panic Wipe in Settings (or triple-tap the top header bar in Stealth Mode) to synchronously cancel in-flight media work, clear local keys, encrypted private history, sessions, preferences, groups, Crew pins, queues, carried mail, public archives, board data, Cashu wallet data, linked-device records, shared notification extension data, and media managed by the app, unregister APNs locally, and send a best-effort push gateway revocation.
+- **Panic wipe:** Trigger Panic Wipe in Settings (or triple-tap the top header bar in Stealth Mode) to synchronously cancel in-flight media work, clear local keys, encrypted private history, sessions, preferences, groups, Crew pins, queues, carried mail, public archives, board data, Cashu wallet data, linked-device records, shared notification extension data, and media managed by the app, unregister APNs locally, and, when Tor is on, send a best-effort push gateway revocation.
 - **Notification previews:** Hidden by default, so lock-screen alerts do not show message text, sender names, or geohashes. Full previews can be turned on in settings.
 - **App-switcher privacy cover (iOS):** On by default. You can turn it off for standard persisted chats in Everyday Mode when private history is enabled; it is always active in Stealth Mode, whenever private history is RAM-only (globally or for an active per-conversation RAM-only chat), and while Crew Radar or Backup & Linked Devices is open.
 - **Clearing a conversation:** Clearing the mesh timeline also deletes the recent public gossip this device had stored on disk.
 - **Feature controls:** Background Notifications, Offline Crew Mode location sharing, Tor routing, location channels, mesh bridge, internet gateway, and related internet behaviors can be disabled in the app. Some already-published relay data cannot be recalled.
 - **System permissions:** Bluetooth, location, microphone, camera, photo-library, and notification permissions can be revoked in system settings.
-- **No account:** Permissionless Tech operates no user account database. If you opted in to Background Notifications and want your push registration removed immediately, turn off Background Notifications in Settings (or trigger Panic Wipe) while online, or let it expire automatically after 30 days of inactivity.
+- **No account:** Permissionless Tech operates no user account database. If you opted in to Background Notifications and want your push registration removed immediately, turn off Background Notifications in Settings (or trigger Panic Wipe with Tor on) while online, or let it expire automatically after 30 days of inactivity.
 
 ## What Permissionless Tech Does Not Do
 
