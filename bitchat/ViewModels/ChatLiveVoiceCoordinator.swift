@@ -780,10 +780,21 @@ final class ChatLiveVoiceCoordinator {
             do {
                 _ = try await blossomMediaService.downloadAndDecryptBlob(
                     descriptor,
-                    allowDiskCache: true
+                    allowDiskCache: true,
+                    // The chat can become RAM-only, lose trust or lose the row
+                    // while this waits, so check again right before the write.
+                    mayWriteDisk: { [weak self, weak context] in
+                        guard let self, let context else { return false }
+                        return self.allowsAutomaticUpgrade(of: upgradedMessage, in: targetPeerID)
+                            && context.containsPrivateMessage(withID: messageID, in: targetPeerID)
+                    }
                 )
+            } catch BlossomMediaError.diskCacheDisabled {
+                // Nothing went to disk. Drop the copy held in memory too.
+                blossomMediaService.invalidateEncryptedMediaCache(for: descriptor)
+                return
             } catch {
-                // Offline, unreachable Blossom, or disabled disk cache: keep the replayable local live capture.
+                // Offline or unreachable Blossom: keep the replayable local live capture.
                 return
             }
             guard let self,

@@ -618,6 +618,34 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    @Test("upgrade sweep runs again after a legacy file could not be deleted")
+    func upgradeSweepRetriesAfterAFailedDelete() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-sweep-retry-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: isolatedCache.path)
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                defer { BlossomMediaService.clearEncryptedRemoteMediaCache() }
+                let legacy = isolatedCache.appendingPathComponent("\(String(repeating: "b", count: 64)).jpg")
+                try Data("legacy".utf8).write(to: legacy)
+
+                // A read-only folder makes the delete fail.
+                try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: isolatedCache.path)
+                BlossomMediaService.purgeLegacyDecryptedCacheFilesIfNeeded()
+                #expect(FileManager.default.fileExists(atPath: legacy.path))
+
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: isolatedCache.path)
+                BlossomMediaService.purgeLegacyDecryptedCacheFilesIfNeeded()
+                #expect(!FileManager.default.fileExists(atPath: legacy.path))
+            }
+        }
+    }
+
     @Test("upgrade sweep and pruneDecryptedCache purge pre-upgrade legacy files while keeping valid v2- files")
     func upgradeSweepAndPrunePurgeLegacyFilesWhileKeepingValidV2Files() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

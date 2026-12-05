@@ -1922,6 +1922,116 @@ struct ChatLiveVoiceCoordinatorTests {
         }
     }
 
+    @Test @MainActor func remoteAudioUpgradeLeavesNoFileWhenTrustIsLostMidDownload() async throws {
+        final class DownloadGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<(Data, Int), any Error>?
+            func pause(_ cont: CheckedContinuation<(Data, Int), any Error>) { lock.withLock { continuation = cont } }
+            var isStarted: Bool { lock.withLock { continuation != nil } }
+            func resume(returning value: (Data, Int)) {
+                let cont = lock.withLock { () -> CheckedContinuation<(Data, Int), any Error>? in
+                    defer { continuation = nil }
+                    return continuation
+                }
+                cont?.resume(returning: value)
+            }
+        }
+
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("live-voice-upgrade-trust-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (store, _, cleanup) = try makeTempStore()
+                defer { cleanup() }
+
+                let alice = PeerID(str: "aaaabbbbcccc0001")
+                let suite = "live-voice-upgrade-trust-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                let plaintext = Data("trust-lost-voice-note".utf8)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                let gate = DownloadGate()
+                let blossom = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            try await withCheckedThrowingContinuation { gate.pause($0) }
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                let context = MockChatLiveVoiceContext()
+                context.nicknamesByPeerID = [alice: "alice"]
+                context.trustedRemoteMediaPeers.insert(alice)
+                context.diskCacheAllowedPeers.insert(alice)
+                let coordinator = ChatLiveVoiceCoordinator(
+                    context: context,
+                    fileStore: store,
+                    blossomMediaService: blossom,
+                    sweepsOnInit: false,
+                    idleTimeoutSeconds: 60
+                )
+                coordinator.liveVoiceEnabled = { true }
+                coordinator.isStealthMode = { false }
+
+                let burstID = makeBurstID(0xE9)
+                send(try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
+                send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0x35, count: 40)]))), to: coordinator, from: alice)
+                send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: alice)
+
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice_\(burstID.hexEncodedString()).m4a",
+                    s: plaintext.count
+                )
+                let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+                #expect(coordinator.absorbFinalizedVoiceNote(BitchatMessage(
+                    id: "remote-trust",
+                    sender: "alice",
+                    content: marker,
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: alice
+                )))
+                #expect(await TestHelpers.waitUntil({ gate.isStarted }, timeout: TestConstants.settleTimeout))
+
+                context.trustedRemoteMediaPeers.remove(alice)
+                // A copy that is already there shows when the download has ended:
+                // the coordinator removes it.
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(
+                    plaintext: plaintext,
+                    descriptor: descriptor,
+                    defaults: defaults,
+                    allowDiskCache: true
+                ))
+                gate.resume(returning: (sealed.ciphertext, 200))
+                #expect(await TestHelpers.waitUntil(
+                    { BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+                #expect(!context.upsertedMessages.contains { $0.message.content == marker })
+                withExtendedLifetime(coordinator) {}
+            }
+        }
+    }
+
     @Test @MainActor func remoteAudioUpgradeDoesNotTrapWhenContextDeallocatesMidDownload() async throws {
         final class DownloadGate: @unchecked Sendable {
             private let lock = NSLock()

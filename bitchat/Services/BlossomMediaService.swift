@@ -720,18 +720,24 @@ final class BlossomMediaService {
               isDirectory.boolValue else {
             return
         }
-        let urls = (try? FileManager.default.contentsOfDirectory(
+        guard let urls = try? FileManager.default.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
-        )) ?? []
+        ) else { return }
+        var removedAll = true
         for url in urls where !url.lastPathComponent.hasPrefix(decryptedCacheFilenamePrefix) {
             let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
             if (try? FileManager.default.removeItem(at: url)) != nil {
                 purgeDecodedCaches(targets: purgeTargets)
+            } else {
+                removedAll = false
             }
         }
-        legacySweepState.markSwept(scope: scope)
+        // Not marked after a failed delete, so a later cache access tries again.
+        if removedAll {
+            legacySweepState.markSwept(scope: scope)
+        }
     }
 
     /// Prunes decrypted cache files on disk, removing all legacy non-`v2-`
@@ -1041,9 +1047,12 @@ final class BlossomMediaService {
     /// When `allowDiskCache` is false OR Stealth/RAM-only history mode is active
     /// (`!PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)`), keeps
     /// the decrypted bytes strictly in memory (`cachedFileURL == nil`).
+    /// `mayWriteDisk` is the caller's own rule. It is asked right before a
+    /// write, because the rule can change while the download waits.
     func downloadAndDecryptData(
         _ descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true
+        allowDiskCache: Bool = true,
+        mayWriteDisk: (@MainActor () -> Bool)? = nil
     ) async throws -> (plaintext: Data, cachedFileURL: URL?) {
         let generation = panicGeneration
         let scope = Self.cacheScopeKey()
@@ -1061,7 +1070,7 @@ final class BlossomMediaService {
             return (data, cached)
         }
         if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
-            if effectiveAllowDiskCache {
+            if effectiveAllowDiskCache, mayWriteDisk?() ?? true {
                 let localURL = Self.precacheDecryptedFile(
                     plaintext: ramCached,
                     descriptor: descriptor,
@@ -1152,8 +1161,11 @@ final class BlossomMediaService {
             throw CancellationError()
         }
         // Re-evaluate persistence policy after async work so switching into Stealth
-        // Mode mid-download never writes decrypted plaintext to disk.
-        let canWriteDiskNow = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        // Mode mid-download never writes decrypted plaintext to disk. There is no
+        // await between this check and the write.
+        let canWriteDiskNow = allowDiskCache
+            && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+            && (mayWriteDisk?() ?? true)
         let stored: (wroteDisk: Bool, localURL: URL?)? = Self.cacheState.performStoreIfCurrent(
             scope: scope,
             wipeGen: wipeGeneration,
@@ -1198,13 +1210,18 @@ final class BlossomMediaService {
     /// history is active.
     func downloadAndDecryptBlob(
         _ descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true
+        allowDiskCache: Bool = true,
+        mayWriteDisk: (@MainActor () -> Bool)? = nil
     ) async throws -> URL {
         guard allowDiskCache,
               PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
             throw BlossomMediaError.diskCacheDisabled
         }
-        let (_, localURL) = try await downloadAndDecryptData(descriptor, allowDiskCache: true)
+        let (_, localURL) = try await downloadAndDecryptData(
+            descriptor,
+            allowDiskCache: true,
+            mayWriteDisk: mayWriteDisk
+        )
         guard let localURL else {
             throw BlossomMediaError.diskCacheDisabled
         }

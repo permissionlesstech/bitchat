@@ -289,6 +289,12 @@ final class EncryptedHistoryStore: ObservableObject {
         timers[peerID] ?? .off
     }
 
+    /// `true` when media of this chat must not go to disk: the chat is RAM-only,
+    /// or the timers are not loaded yet and every timer still reads `.off`.
+    func requiresMemoryOnlyMedia(for peerID: PeerID) -> Bool {
+        isLoadInFlight || loadUnavailable || timer(for: peerID).duration == 0
+    }
+
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
         let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {

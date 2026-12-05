@@ -239,7 +239,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
         PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
-            && disappearingTimer(for: peerID).duration != 0
+            && !encryptedHistoryStore.requiresMemoryOnlyMedia(for: peerID)
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {

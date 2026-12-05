@@ -916,7 +916,11 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         asyncReader.loadAsync { _ in
             asyncLoaded.fulfill()
         }
+        // Until the load ends every timer reads `.off`, so media stays in memory.
+        XCTAssertTrue(asyncReader.requiresMemoryOnlyMedia(for: carol))
         await fulfillment(of: [asyncLoaded], timeout: TestConstants.settleTimeout)
+        XCTAssertFalse(asyncReader.requiresMemoryOnlyMedia(for: carol))
+        XCTAssertTrue(asyncReader.requiresMemoryOnlyMedia(for: alice))
         XCTAssertEqual(asyncReader.timer(for: alice), .ephemeral)
         XCTAssertEqual(asyncReader.timer(for: bob), .ephemeral)
         XCTAssertEqual(asyncReader.timer(for: carol), .hours24)
@@ -950,6 +954,7 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         }
         await fulfillment(of: [initialLockedLoad], timeout: TestConstants.settleTimeout)
         XCTAssertTrue(lockedReader.isLoadUnavailable)
+        XCTAssertTrue(lockedReader.requiresMemoryOnlyMedia(for: carol))
         XCTAssertEqual(recoveryTransitionCount, 0)
 
         let recovered = expectation(description: "protected-data unlock restores ephemeral timers")
