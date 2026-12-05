@@ -276,8 +276,10 @@ final class PeerListModel {
                 results.append(row)
                 continue
             }
-            // Never surface RAM-only message text in inbox search snippets.
-            guard row.disappearingTimer != .ephemeral else { continue }
+            // Never surface RAM-only message text (or unverified previews while
+            // durable timers are still loading) in inbox search snippets.
+            guard row.disappearingTimer != .ephemeral,
+                  !chatViewModel.encryptedHistoryStore.hasPendingTimerLoad else { continue }
             ensureDirectIndexes()
             if let snippet = latestMatchingMessageSnippet(
                 for: row,
@@ -423,6 +425,15 @@ final class PeerListModel {
             .store(in: &cancellables)
 
         chatViewModel.encryptedHistoryStore.$timers
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.setNeedsRefresh(.inbox)
+            }
+            .store(in: &cancellables)
+
+        chatViewModel.encryptedHistoryStore.$hasPendingTimerLoad
+            .dropFirst()
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh(.inbox)
@@ -665,14 +676,30 @@ final class PeerListModel {
         return fingerprint
     }
 
+    private static func fallbackSubtitle(for reachability: InboxChatRow.Reachability) -> String {
+        switch reachability {
+        case .meshConnected: return InboxStrings.nearbyBLE
+        case .meshReachable: return InboxStrings.meshRelayed
+        case .nostr: return InboxStrings.nostrReady
+        case .offline, .group: return InboxStrings.offline
+        }
+    }
+
     private static func inboxPreview(
-        for message: BitchatMessage,
+        for message: BitchatMessage?,
         sender: String? = nil,
-        timer: DisappearingTimer
+        timer: DisappearingTimer,
+        timersPendingLoad: Bool,
+        fallback: String
     ) -> String {
-        timer == .ephemeral
-            ? DisappearingTimer.ephemeral.shortLabel
-            : MessageInteractionCodec.formattedPreview(for: message.content, sender: sender)
+        guard let message else { return fallback }
+        if timer == .ephemeral {
+            return DisappearingTimer.ephemeral.shortLabel
+        }
+        if timersPendingLoad {
+            return fallback
+        }
+        return MessageInteractionCodec.formattedPreview(for: message.content, sender: sender)
     }
 
     private func buildInboxRows(
@@ -690,6 +717,7 @@ final class PeerListModel {
             message.isOwn(myPeerID: myPeerID, myGeoChatPeerID: nil)
         }
 
+        let timersPendingLoad = chatViewModel.encryptedHistoryStore.hasPendingTimerLoad
         let timerLookup = chatViewModel.makeDisappearingTimerLookup { [self] noiseKey in
             cachedFingerprint(forNoiseKey: noiseKey)
         }
@@ -700,12 +728,17 @@ final class PeerListModel {
             let lastMsg = conversations.conversationsByID[.directPeer(group.peerID)].flatMap {
                 MessageInteractionCodec.latestPreviewMessage(in: $0.messages, isCurrentUser: isCurrentUser)
             }
-            let preview = lastMsg.map {
-                Self.inboxPreview(for: $0, sender: $0.sender, timer: chatTimer)
-            } ?? String(
+            let fallback = String(
                 format: InboxStrings.groupMembersFormat,
                 locale: .current,
                 group.memberCount
+            )
+            let preview = Self.inboxPreview(
+                for: lastMsg,
+                sender: lastMsg?.sender,
+                timer: chatTimer,
+                timersPendingLoad: timersPendingLoad,
+                fallback: fallback
             )
             let key = group.peerID.id
             rowsByKey[key] = InboxChatRow(
@@ -814,20 +847,19 @@ final class PeerListModel {
                 reachability = .offline
             }
 
-            let fallbackSubtitle: String
-            switch reachability {
-            case .meshConnected: fallbackSubtitle = InboxStrings.nearbyBLE
-            case .meshReachable: fallbackSubtitle = InboxStrings.meshRelayed
-            case .nostr: fallbackSubtitle = InboxStrings.nostrReady
-            case .offline, .group: fallbackSubtitle = InboxStrings.offline
-            }
+            let fallbackSubtitle = Self.fallbackSubtitle(for: reachability)
 
             let chatTimer = timerLookup.timer(
                 for: targetPeerID,
                 alternatePeerID: peerID,
                 fingerprint: fingerprint
             )
-            let subtitle = lastMsg.map { Self.inboxPreview(for: $0, timer: chatTimer) } ?? fallbackSubtitle
+            let subtitle = Self.inboxPreview(
+                for: lastMsg,
+                timer: chatTimer,
+                timersPendingLoad: timersPendingLoad,
+                fallback: fallbackSubtitle
+            )
 
             let row = InboxChatRow(
                 peerID: targetPeerID,
@@ -909,7 +941,12 @@ final class PeerListModel {
                 alternatePeerID: meshRow?.peerID,
                 fingerprint: fingerprint
             )
-            let subtitle = Self.inboxPreview(for: lastMsg, timer: chatTimer)
+            let subtitle = Self.inboxPreview(
+                for: lastMsg,
+                timer: chatTimer,
+                timersPendingLoad: timersPendingLoad,
+                fallback: Self.fallbackSubtitle(for: reachability)
+            )
             rowsByKey[key] = InboxChatRow(
                 peerID: meshRow?.peerID ?? peerID,
                 pinKey: key,
