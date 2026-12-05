@@ -83,6 +83,13 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         }
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        lock.withLock {
+            storage = storage.filter { !$0.key.hasPrefix(prefix) }
+            return true
+        }
+    }
+
     func deleteAllKeychainData() -> Bool {
         lock.withLock {
             _deleteAllCallCount += 1

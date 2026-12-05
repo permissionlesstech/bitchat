@@ -283,6 +283,61 @@ struct GroupStoreTests {
         #expect(reloaded.groups.isEmpty)
     }
 
+    /// A RAM-only launch knows no group IDs (they were only in the deleted
+    /// file), so it deletes every group key by name. Other keys stay.
+    @Test func ramOnlyLaunchDeletesKeysOfGroupsFromAnEarlierLaunch() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let everyday = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let first = try #require(everyday.createGroup(named: "one", creator: makeMember(seed: 0xC1)))
+        let second = try #require(everyday.createGroup(named: "two", creator: makeMember(seed: 0xC2)))
+        #expect(keychain.saveIdentityKey(Data([0x01]), forKey: "noiseStaticKey"))
+        AppSupportFileStore.drainPendingWrites()
+
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+        _ = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+
+        for group in [first, second] {
+            #expect(keychain.getIdentityKey(forKey: "groupKey-\(group.groupID.hexEncodedString())") == nil)
+        }
+        #expect(keychain.getIdentityKey(forKey: "noiseStaticKey") == Data([0x01]))
+    }
+
+    /// A switch to RAM-only while the roster could not load (the store key is
+    /// locked, so no group is in memory) still deletes the group keys.
+    @Test func switchToRamOnlyDeletesKeysOfGroupsThatDidNotLoad() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let writer = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        let group = try #require(writer.createGroup(named: "locked", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
+        let groupKeyName = "groupKey-\(group.groupID.hexEncodedString())"
+
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["groupStoreEncryptionKey"]
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(store.groups.isEmpty)
+        #expect(keychain.getIdentityKey(forKey: groupKeyName) != nil)
+
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+        notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+
+        let deleted = await TestHelpers.waitUntil { keychain.getIdentityKey(forKey: groupKeyName) == nil }
+        #expect(deleted)
+    }
+
     @Test func removeGroupDeletesItsKey() throws {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)

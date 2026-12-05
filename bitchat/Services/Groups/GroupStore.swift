@@ -98,6 +98,8 @@ final class GroupStore: ObservableObject {
 
     private nonisolated static let sealedMagic = Data("BCGS1\0".utf8)
     private nonisolated static let encryptionKeychainKey = "groupStoreEncryptionKey"
+    /// Start of every per-group key name; see `keychainKey(for:)`.
+    private nonisolated static let groupKeyPrefix = "groupKey-"
 
     /// All groups this device is a member of, in creation/join order.
     @Published private(set) var groups: [BitchatGroup] = []
@@ -185,6 +187,9 @@ final class GroupStore: ObservableObject {
                 }
             }
             _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+            // Group IDs from an earlier Everyday launch are only in the deleted
+            // file, so their keys go by name prefix.
+            _ = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
         } else if loadSynchronously {
             loadFromDisk()
         } else {
@@ -613,7 +618,7 @@ final class GroupStore: ObservableObject {
     // MARK: - Internals
 
     private nonisolated static func keychainKey(for groupID: Data) -> String {
-        "groupKey-\(groupID.hexEncodedString())"
+        "\(groupKeyPrefix)\(groupID.hexEncodedString())"
     }
 
     /// Structural invariants every stored group satisfies: a well-sized ID,
@@ -716,6 +721,8 @@ final class GroupStore: ObservableObject {
             needsPersistAfterLoad = false
             loadUnavailable = false
             cachedEncryptionKey = nil
+            // Delete by prefix: groups with a pending or failed load are not in `groups`.
+            _ = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
             _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
             for group in groups {
                 _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
