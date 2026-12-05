@@ -69,50 +69,19 @@
         return pairs;
       }
 
-      const storageKey = 'bitchat_invite_params:' + (isCrew ? '/crew' : '/invite');
       const hashRaw = location.hash.length > 1 ? location.hash.slice(1) : '';
       const searchRaw = location.search.length > 1 ? location.search.slice(1) : '';
       let pairs = extractAllowedParams(hashRaw);
       if (pairs.length === 0) {
         pairs = extractAllowedParams(searchRaw);
       }
-      if (pairs.length === 0) {
-        try {
-          const saved = sessionStorage.getItem(storageKey);
-          if (saved) {
-            pairs = extractAllowedParams(saved);
-          }
-        } catch (_) {
-          // Ignore unavailable storage contexts.
-        }
-      }
 
+      // Leave the address bar as it is. Released apps read only `?` links, so a
+      // copied `#` link would not work for them. A reload keeps the invite.
       const encodedParams = pairs.join('&');
       const openBtn = document.getElementById('open-app');
       if (openBtn) {
         openBtn.href = encodedParams ? scheme + '?' + encodedParams : scheme;
-      }
-
-      if (encodedParams) {
-        try {
-          sessionStorage.setItem(storageKey, encodedParams);
-        } catch (_) {
-          // Ignore unavailable storage contexts.
-        }
-        const targetHash = '#' + encodedParams;
-        if (location.search || location.hash !== targetHash) {
-          try {
-            history.replaceState(null, '', location.pathname + targetHash);
-          } catch (_) {
-            // Ignore restricted history contexts.
-          }
-        }
-      } else if (location.search) {
-        try {
-          history.replaceState(null, '', location.pathname);
-        } catch (_) {
-          // Ignore restricted history contexts.
-        }
       }
     })();
   </script>
