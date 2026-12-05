@@ -30,13 +30,18 @@ struct AddFriendSheet: View {
     @State private var cameraUnavailable = false
 
     let onInviteAccepted: (PeerID) -> Void
+    /// The sheet opened to confirm a link, not to scan one.
+    private let opensWithInviteLink: Bool
 
     init(
         initialTab: Tab = .myInvite,
+        initialInput: String = "",
         onInviteAccepted: @escaping (PeerID) -> Void = { _ in }
     ) {
         _selectedTab = State(initialValue: initialTab)
+        _inviteInput = State(initialValue: initialInput)
         self.onInviteAccepted = onInviteAccepted
+        self.opensWithInviteLink = !initialInput.isEmpty
     }
 
     var body: some View {
@@ -162,33 +167,37 @@ struct AddFriendSheet: View {
 
     private var addFriendContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ZStack {
-                CameraScannerView(
-                    isActive: selectedTab == .addFriend,
-                    onUnavailable: { cameraUnavailable = true }
-                ) { scanned in
-                    handleCandidate(scanned)
-                }
-                if cameraUnavailable {
-                    VStack(spacing: 6) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 28))
-                            .foregroundColor(palette.secondary)
-                        Text(String(localized: "friend_invite.camera_unavailable", defaultValue: "Camera unavailable — paste an invite link below.", comment: "Hint when camera permission is unavailable in Add Friend"))
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.secondary)
-                            .multilineTextAlignment(.center)
+            // The scanner asks for camera access as soon as it exists, so do not
+            // create it when the sheet only confirms an opened link.
+            if !opensWithInviteLink {
+                ZStack {
+                    CameraScannerView(
+                        isActive: selectedTab == .addFriend,
+                        onUnavailable: { cameraUnavailable = true }
+                    ) { scanned in
+                        handleCandidate(scanned)
                     }
-                    .padding()
+                    if cameraUnavailable {
+                        VStack(spacing: 6) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 28))
+                                .foregroundColor(palette.secondary)
+                            Text(String(localized: "friend_invite.camera_unavailable", defaultValue: "Camera unavailable — paste an invite link below.", comment: "Hint when camera permission is unavailable in Add Friend"))
+                                .bitchatFont(size: 12)
+                                .foregroundColor(palette.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding()
+                    }
                 }
+                .frame(height: 220)
+                .background(palette.cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                        .stroke(palette.cardBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
             }
-            .frame(height: 220)
-            .background(palette.cardBackground)
-            .overlay(
-                RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
-                    .stroke(palette.cardBorder, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
 
             VStack(alignment: .leading, spacing: 8) {
                 ThemedSectionLabel(text: String(localized: "friend_invite.paste_label", defaultValue: "Or paste an invite link", comment: "Header above paste invite field").uppercased())
@@ -245,5 +254,54 @@ struct AddFriendSheet: View {
         case .failure(let error):
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// Shows the Add Friend sheet for an invite link that was opened from a URL.
+///
+/// Attach it to each surface that can be on top (the main screen and the chat
+/// sheet). Only the active one takes the link. A link waits while no surface is
+/// active, for example behind the welcome sheet.
+struct PendingFriendInviteSheet: ViewModifier {
+    private struct Invite: Identifiable {
+        let id: String
+    }
+
+    @Environment(AppChromeModel.self) private var appChromeModel
+    @State private var invite: Invite?
+
+    let isActive: Bool
+    var onInviteAccepted: (PeerID) -> Void = { _ in }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: appChromeModel.pendingFriendInviteLink, initial: true) { _, _ in
+                takePendingLink()
+            }
+            .onChange(of: isActive) { _, _ in
+                takePendingLink()
+            }
+            .sheet(item: $invite) { shown in
+                AddFriendSheet(
+                    initialTab: .addFriend,
+                    initialInput: shown.id,
+                    onInviteAccepted: onInviteAccepted
+                )
+                .environment(appChromeModel)
+                .onAppear { appChromeModel.isConfirmingFriendInvite = true }
+                .onDisappear {
+                    // A newer link replaces this sheet with another one. The
+                    // alert must not get in between the two.
+                    appChromeModel.isConfirmingFriendInvite = invite != nil && invite?.id != shown.id
+                }
+            }
+    }
+
+    private func takePendingLink() {
+        guard isActive, let link = appChromeModel.consumePendingFriendInviteLink() else { return }
+        // Set before the sheet appears: consuming the link must not let the
+        // Bluetooth alert in.
+        appChromeModel.isConfirmingFriendInvite = true
+        invite = Invite(id: link)
     }
 }

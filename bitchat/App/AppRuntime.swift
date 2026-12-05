@@ -347,8 +347,10 @@ final class AppRuntime {
             checkForSharedContent()
             return
         }
-        if let invite = FriendInvite.parse(url: url) {
-            _ = chatViewModel.acceptFriendInvite(invite)
+        if FriendInvite.parse(url: url) != nil {
+            // Show the invite in Add Friend; its Add button accepts it, the
+            // same step as for a pasted link.
+            appChromeModel.requestFriendInviteConfirmation(url.absoluteString)
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
