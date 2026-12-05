@@ -77,7 +77,7 @@ struct AppRuntimeDependencies {
     }
     var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
     var syncPendingCashuWithMints: () async -> Void = {
-        await CashuWalletStore.shared.syncPendingWithMints()
+        await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
     }
     #if os(iOS)
     var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping @MainActor @Sendable () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in

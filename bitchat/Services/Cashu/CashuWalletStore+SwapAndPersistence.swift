@@ -332,11 +332,28 @@ extension CashuWalletStore {
         }
     }
 
-    func recoverPendingSwaps(generation gen: UInt64) async {
+    /// After an attempt, an intent that is still pending waits 1, 2, 4… minutes (up to a
+    /// day) before the next one; a resolved intent drops its backoff.
+    func noteSwapRecoveryAttempt(intentID: String, generation gen: UInt64) {
+        guard wipeGeneration == gen else { return }
+        guard pendingSwaps.contains(where: { $0.id == intentID }) else {
+            swapRecoveryBackoff[intentID] = nil
+            return
+        }
+        let attempts = (swapRecoveryBackoff[intentID]?.attempts ?? 0) + 1
+        let delay = min(Self.swapRecoveryMaxDelay, Self.swapRecoveryBaseDelay * pow(2, Double(min(attempts - 1, 20))))
+        swapRecoveryBackoff[intentID] = (attempts, now().addingTimeInterval(delay))
+    }
+
+    func recoverPendingSwaps(generation gen: UInt64, respectingBackoff: Bool = false) async {
         let intents = pendingSwaps
         for intent in intents {
             guard wipeGeneration == gen else { return }
             guard !isIntentActive(intent) else { continue }
+            if respectingBackoff, let backoff = swapRecoveryBackoff[intent.id], now() < backoff.nextAttemptAt {
+                continue
+            }
+            defer { noteSwapRecoveryAttempt(intentID: intent.id, generation: gen) }
             do {
                 let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
 
