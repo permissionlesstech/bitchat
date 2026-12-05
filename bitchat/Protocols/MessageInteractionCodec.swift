@@ -46,6 +46,45 @@ enum MessageInteractionCodec {
     static let maxSnippetLength = 80
     static let reactionTargetPrefixLength = 8
 
+    /// Fixed preview labels emitted by `makeSnippet` for media and Cashu
+    /// messages across all shipped locales, so `SpamFilter` can avoid grouping
+    /// replies to different peers' attachments across mixed-locale clients.
+    static let fixedPreviewLabels: [String] = [
+        PreviewStrings.voice,
+        PreviewStrings.photo,
+        PreviewStrings.file,
+        "Cashu ecash",
+        // Shipped voice_preview translations (Localizable.xcstrings)
+        "የድምፅ መልዕክት", "رسالة صوتية", "Səsli mesaj", "Галасавое паведамленне",
+        "Гласово съобщение", "ভয়েস বার্তা", "پەیامی دەنگی", "Hlasová zpráva",
+        "Talebesked", "Sprachnachricht", "Φωνητικό μήνυμα", "Voice message",
+        "Mensaje de voz", "پیام صوتی", "Ääniviesti", "Mensaheng boses", "Message vocal",
+        "વૉઇસ મેસેજ", "Saƙon murya", "הודעה קולית", "वॉइस संदेश", "Glasovna poruka",
+        "Hangüzenet", "Pesan suara", "Messaggio vocale", "音声メッセージ",
+        "ხმოვანი შეტყობინება", "Дауыстық хабарлама", "សារសំឡេង", "ಧ್ವನಿ ಸಂದೇಶ",
+        "음성 메시지", "ശബ്ദ സന്ദേശം", "व्हॉइस संदेश", "Mesej suara", "အသံမက်ဆေ့ချ်",
+        "Talemelding", "भ्वाइस सन्देश", "Spraakbericht", "ਵੌਇਸ ਸੁਨੇਹਾ",
+        "Wiadomość głosowa", "غږیز پیغام", "Mensagem de voz", "Mesaj vocal",
+        "Голосовое сообщение", "හඬ පණිවිඩය", "Гласовна порука", "Röstmeddelande",
+        "Ujumbe wa sauti", "குரல் செய்தி", "వాయిస్ సందేశం", "ข้อความเสียง",
+        "Sesli mesaj", "Голосове повідомлення", "صوتی پیغام", "Ovozli xabar",
+        "Tin nhắn thoại", "語音訊息", "语音消息",
+        // Shipped photo_preview translations (Localizable.xcstrings)
+        "ፎቶ", "صورة", "Foto", "Фота", "Снимка", "ছবি", "وێنە", "Fotka", "Φωτογραφία",
+        "Photo", "عکس", "Kuva", "Larawan", "ફોટો", "Hoto", "תמונה", "फ़ोटो",
+        "Fotografija", "Fénykép", "写真", "ფოტო", "Фото", "រូបភាព", "ಫೋಟೋ", "사진",
+        "ഫോട്ടോ", "फोटो", "ဓာတ်ပုံ", "Bilde", "ਫ਼ੋਟੋ", "Zdjęcie", "انځور", "Fotografia",
+        "Fotografie", "ඡායාරූපය", "Фотографија", "Bild", "Picha", "புகைப்படம்", "ఫోటో",
+        "รูปภาพ", "Fotoğraf", "تصویر", "Rasm", "Ảnh", "相片", "照片",
+        // Shipped message.preview.file translations (Localizable.xcstrings)
+        "ፋይል", "ملف", "Fayl", "Файл", "ফাইল", "پەڕگە", "Soubor", "Fil", "Datei",
+        "Αρχείο", "File", "Archivo", "فایل", "Tiedosto", "Fichier", "ફાઇલ", "Fayil",
+        "קובץ", "फ़ाइल", "Datoteka", "Fájl", "Berkas", "ファイル", "ფაილი", "ឯកសារ", "ಫೈಲ್",
+        "파일", "ഫയൽ", "फाइल", "Fail", "ဖိုင်", "Bestand", "ਫ਼ਾਈਲ", "Plik", "Arquivo",
+        "Ficheiro", "Fișier", "ගොනුව", "Датотека", "Faili", "கோப்பு", "ఫైల్", "ไฟล์",
+        "Dosya", "فائل", "Tệp", "檔案", "文件"
+    ]
+
     private enum PreviewStrings {
         static let reactedWithSender = String(
             localized: "message.preview.reacted_with_sender",

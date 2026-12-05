@@ -135,4 +135,23 @@ struct PublicMessagePipelineTests {
         #expect(delegate.committed.isEmpty)
         #expect(delegate.recordedContentKeys.isEmpty)
     }
+
+    @Test @MainActor
+    func flush_allowsSameSenderDistinctRepliesToLongNicknameWithinDedupWindow() {
+        let pipeline = PublicMessagePipeline()
+        let delegate = TestPipelineDelegate()
+        pipeline.delegate = delegate
+
+        let now = Date()
+        let longNickname = String(
+            "north-ridge-station-alpha-bravo-charlie-delta-echo-foxtrot-golf-hotel-india-juliet-kilo-lima-mike-november-oscar-papa-quebec-romeo-sierra-tango-uniform-victor-whiskey-xray-yankee-zulu-creek-summit-valley-harbor-beacon-cedar-maple-spruce-lantern-compass-meadow-bridge"
+                .prefix(String.maxNicknameUTF8Bytes)
+        )
+        #expect(longNickname.utf8.count == String.maxNicknameUTF8Bytes)
+        pipeline.enqueue(makeMessage(id: "r1", content: "> @\(longNickname): thread\nfirst reply", timestamp: now), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "r2", content: "> @\(longNickname): thread\nsecond reply", timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        #expect(delegate.messages(in: .mesh).map(\.id) == ["r1", "r2"])
+    }
 }

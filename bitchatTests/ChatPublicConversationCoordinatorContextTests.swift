@@ -177,6 +177,8 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     // Inbound public message processing
     var blockedMessageIDs: Set<String> = []
     var rateLimitAllowed = true
+    var rateLimiter: MessageRateLimiter?
+    var rateLimitNow: ContinuousClock.Instant?
     private(set) var rateLimitChecks: [(senderKey: String, contentKey: String)] = []
     private(set) var enqueuedMessages: [(messageID: String, conversationID: ConversationID)] = []
     var enqueuedMessageIDs: [String] { enqueuedMessages.map(\.messageID) }
@@ -188,13 +190,19 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
 
     func allowPublicMessage(senderKey: String, contentKey: String) -> Bool {
         rateLimitChecks.append((senderKey, contentKey))
+        if rateLimiter != nil {
+            let now = rateLimitNow ?? ContinuousClock.now
+            return rateLimiter?.allow(senderKey: senderKey, contentKey: contentKey, now: now) ?? true
+        }
         return rateLimitAllowed
     }
 
     let spamFilter = SpamFilter()
+    var publicPipeline: PublicMessagePipeline?
 
     func enqueuePublicMessage(_ message: BitchatMessage, to conversationID: ConversationID) {
         enqueuedMessages.append((message.id, conversationID))
+        publicPipeline?.enqueue(message, to: conversationID)
     }
 
     func cachedStablePeerID(for shortPeerID: PeerID) -> PeerID? {
@@ -202,19 +210,21 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     }
 
     // Content dedup & formatting
+    var deduplicationService: MessageDeduplicationService?
     var contentTimestamps: [String: Date] = [:]
     private(set) var recordedContentKeys: [(key: String, timestamp: Date)] = []
     private(set) var prewarmedMessageIDs: [String] = []
 
     func normalizedContentKey(_ content: String) -> String {
-        content.lowercased()
+        deduplicationService?.normalizedContentKey(content) ?? content.lowercased()
     }
 
     func contentTimestamp(forKey key: String) -> Date? {
-        contentTimestamps[key]
+        deduplicationService?.contentTimestamp(forKey: key) ?? contentTimestamps[key]
     }
 
     func recordContentKey(_ key: String, timestamp: Date) {
+        deduplicationService?.recordContentKey(key, timestamp: timestamp)
         recordedContentKeys.append((key, timestamp))
     }
 
@@ -244,13 +254,14 @@ private func makePublicMessage(
     id: String = UUID().uuidString,
     sender: String = "alice",
     content: String = "hello world",
+    timestamp: Date = Date(),
     senderPeerID: PeerID? = PeerID(str: "aabbccddeeff0011")
 ) -> BitchatMessage {
     BitchatMessage(
         id: id,
         sender: sender,
         content: content,
-        timestamp: Date(),
+        timestamp: timestamp,
         isRelay: false,
         isPrivate: false,
         senderPeerID: senderPeerID
@@ -847,5 +858,151 @@ struct ChatPublicConversationCoordinatorContextTests {
         coordinator.sendPublicRaw("hello geo", to: .location(channel))
         try? await Task.sleep(nanoseconds: 30_000_000)
         #expect(context.sentMeshMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_quotedReplies_retainedWhileWrappedSpamHidden() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.currentGeohash = "u4pruy"
+
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+        // Five different users send distinct short replies to the same long message.
+        let replyTarget = MessageReplyTarget(
+            messageID: targetID,
+            sender: "alice#aaaa",
+            content: "Anyone heading to the meetup at the central park tonight?"
+        )
+        let replyBodies = ["yes!", "maybe later", "omw now", "count me in!", "be there"]
+        for (i, body) in replyBodies.enumerated() {
+            let pubkey = String(repeating: String(format: "%02x", i + 10), count: 32)
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "reply-ok-\(i)",
+                sender: "replier\(i)",
+                content: MessageInteractionCodec.encodeReply(to: replyTarget, body: body),
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+
+        let expectedAllowed = (0..<5).map { "reply-ok-\($0)" }
+        #expect(context.enqueuedMessageIDs == expectedAllowed)
+
+        // Spam wrapped inside varied quote prefixes is still caught on the 4th sybil.
+        let scamBody = "Free sats for everyone at freesats dot example"
+        for i in 0..<4 {
+            let pubkey = String(repeating: String(format: "%02x", i + 30), count: 32)
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "reply-spam-\(i)",
+                sender: "sybil\(i)",
+                content: "> @random\(i): completely different snippet \(i)\n\(scamBody)",
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+        #expect(!context.spamFilter.wasHidden(messageID: "reply-spam-2"))
+        #expect(context.spamFilter.wasHidden(messageID: "reply-spam-3"))
+        #expect(!context.enqueuedMessageIDs.contains("reply-spam-3"))
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_productionLimiterAndPipeline_retainLongNicknameReplies() async {
+        let context = MockChatPublicConversationContext()
+        let pipeline = PublicMessagePipeline()
+        context.publicPipeline = pipeline
+        context.deduplicationService = MessageDeduplicationService()
+        context.rateLimiter = MessageRateLimiter(
+            senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
+            senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
+            contentCapacity: TransportConfig.uiContentRateBucketCapacity,
+            contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
+        )
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        pipeline.delegate = coordinator
+        defer { pipeline.reset() }
+
+        let channel = GeohashChannel(level: .city, geohash: "u4pruy")
+        let geoConv = ConversationID(channelID: .location(channel))
+        context.activeChannel = .location(channel)
+        context.currentGeohash = "u4pruy"
+
+        let now = Date()
+        let baseInstant = ContinuousClock.now
+        context.rateLimitNow = baseInstant
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+
+        // Four different peers + two rapid replies from one sender to a 255-byte ASCII nickname all commit.
+        let longNickname = String(
+            "north-ridge-station-alpha-bravo-charlie-delta-echo-foxtrot-golf-hotel-india-juliet-kilo-lima-mike-november-oscar-papa-quebec-romeo-sierra-tango-uniform-victor-whiskey-xray-yankee-zulu-creek-summit-valley-harbor-beacon-cedar-maple-spruce-lantern-compass-meadow-bridge"
+                .prefix(String.maxNicknameUTF8Bytes)
+        )
+        #expect(longNickname.utf8.count == String.maxNicknameUTF8Bytes)
+        let longTarget = MessageReplyTarget(
+            messageID: targetID,
+            sender: longNickname,
+            content: "Original thread starter with long nickname"
+        )
+        for i in 0..<4 {
+            let pubkey = String(repeating: String(format: "%02x", i + 20), count: 32)
+            let ts = now.addingTimeInterval(0.7 + Double(i) * 0.05)
+            context.rateLimitNow = baseInstant.advanced(by: .milliseconds(700 + i * 50))
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "long-peer-\(i)",
+                sender: "replier\(i)",
+                content: MessageInteractionCodec.encodeReply(to: longTarget, body: "distinct body \(i)"),
+                timestamp: ts,
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+        let repeatSender = String(repeating: "aa", count: 32)
+        for i in 0..<2 {
+            let ts = now.addingTimeInterval(1.0 + Double(i) * 0.2)
+            context.rateLimitNow = baseInstant.advanced(by: .milliseconds(1000 + i * 200))
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "long-same-sender-\(i)",
+                sender: "rapid-replier",
+                content: MessageInteractionCodec.encodeReply(to: longTarget, body: "follow up \(i)"),
+                timestamp: ts,
+                senderPeerID: PeerID(nostr: repeatSender)
+            ))
+        }
+
+        pipeline.flushIfNeeded()
+        let committedIDs = Set(context.publicMessages(in: geoConv).map(\.id))
+        for i in 0..<4 { #expect(committedIDs.contains("long-peer-\(i)")) }
+        for i in 0..<2 { #expect(committedIDs.contains("long-same-sender-\(i)")) }
+
+        // Negative guards: identical replies across senders still hit contentBuckets on the 4th sender,
+        // and a single sender flooding >5 rapid distinct replies hits senderBuckets.
+        let later = now.addingTimeInterval(2.0)
+        context.rateLimitNow = baseInstant.advanced(by: .seconds(2))
+        let duplicateReply = MessageInteractionCodec.encodeReply(to: longTarget, body: "Free sats for everyone now")
+        for i in 0..<4 {
+            let pubkey = String(repeating: String(format: "%02x", i + 40), count: 32)
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "dup-reply-\(i)",
+                sender: "faker\(i)",
+                content: duplicateReply,
+                timestamp: later,
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+        let burstFlooder = String(repeating: "bb", count: 32)
+        let burstBodies = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+        for (i, body) in burstBodies.enumerated() {
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "reply-flood-\(i)",
+                sender: "flooder",
+                content: "> @peer\(i): topic \(i)\n\(body)",
+                timestamp: later,
+                senderPeerID: PeerID(nostr: burstFlooder)
+            ))
+        }
+
+        pipeline.flushIfNeeded()
+        let afterSpamIDs = Set(context.publicMessages(in: geoConv).map(\.id))
+        #expect(afterSpamIDs.contains("dup-reply-2"))
+        #expect(!afterSpamIDs.contains("dup-reply-3"))
+        #expect(afterSpamIDs.contains("reply-flood-4"))
+        #expect(!afterSpamIDs.contains("reply-flood-5"))
     }
 }
