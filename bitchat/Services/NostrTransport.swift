@@ -483,13 +483,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
     }
 
-    /// True when we know a valid Nostr npub for `peerID` (even if one-sided)
-    /// so `[FAVORITED]`/`[UNFAVORITED]` notifications can still be delivered.
-    func canSendFavoriteNotification(to peerID: PeerID) -> Bool {
+    private func cachedFavoriteNotificationNpub(for peerID: PeerID) -> String? {
         let short = peerID.toShort()
         return queue.sync {
-            favoriteNotificationNpubs[peerID] != nil || favoriteNotificationNpubs[short] != nil
+            let favoriteNpub = favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
+            let isMutualFavorite = reachablePeers.contains(peerID) || reachableShortPeers.contains(short)
+            if isMutualFavorite, let favoriteNpub {
+                return favoriteNpub
+            }
+            // Prefer verified supplemental routes over a one-sided favorite entry,
+            // matching `resolveRecipientNpub(for:)`.
+            let additionalNpub = additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
+            return additionalNpub ?? favoriteNpub
         }
+    }
+
+    /// True when we know a valid Nostr npub for `peerID` (even if one-sided
+    /// or learned via supplemental 1:1 routes) so `[FAVORITED]`/`[UNFAVORITED]`
+    /// notifications can still be delivered.
+    func canSendFavoriteNotification(to peerID: PeerID) -> Bool {
+        cachedFavoriteNotificationNpub(for: peerID) != nil
+    }
+
+    /// Returns a normalized Bech32 `npub1...` for `peerID` when currently
+    /// resolvable from favorites or supplemental 1:1 Nostr routes, so callers
+    /// queuing favorite toggles while offline can snapshot it before removal.
+    @MainActor
+    func favoriteNotificationNpub(for peerID: PeerID) -> String? {
+        cachedFavoriteNotificationNpub(for: peerID) ?? resolveRecipientNpub(for: peerID)
     }
 
     var hasConnectedDMRelay: Bool {
@@ -605,18 +626,32 @@ final class NostrTransport: Transport, @unchecked Sendable {
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        sendFavoriteNotification(to: peerID, isFavorite: isFavorite, recipientNpubOverride: nil)
+    }
+
+    /// Sends `[FAVORITED]` or `[UNFAVORITED]` over Nostr, using
+    /// `recipientNpubOverride` when a queued offline toggle flushes after the
+    /// peer's favorite or route entry was removed from persistence.
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, recipientNpubOverride: String?) {
         let generation = dependencies.ackPacer.currentGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
         // the favorite entry from persistence (e.g. unfavoriting a one-sided
         // favorite deletes the record on the very next line).
-        let short = peerID.toShort()
-        let cachedNpub = queue.sync {
-            favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
+        let cachedNpub = cachedFavoriteNotificationNpub(for: peerID)
+        let overrideNpub: String?
+        if let recipientNpubOverride {
+            guard let normalized = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubOverride) else {
+                SecureLogger.error("NostrTransport: invalid favorite notification npub override", category: .nostr)
+                return
+            }
+            overrideNpub = normalized
+        } else {
+            overrideNpub = nil
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
-            guard let recipientNpub = cachedNpub ?? resolveRecipientNpub(for: peerID),
+            guard let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
             let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"

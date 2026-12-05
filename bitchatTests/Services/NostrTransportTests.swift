@@ -396,6 +396,95 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Favorite notification supports snapshotted npub override after removal")
+    @MainActor
+    func sendFavoriteNotificationWithOverrideDeliversWithoutStoredFavorite() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let storedRecipient = try NostrIdentity.generate()
+        let overrideRecipient = try NostrIdentity.generate()
+        let noiseKey = Data((104..<136).map(UInt8.init))
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        var favorites: [Data: FavoriteRelationship] = [
+            noiseKey: FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: storedRecipient.npub,
+                peerNickname: "Snapshotted",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                sendEvent: { probe.record(event: $0) }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        let snapshottedNpub = try #require(transport.favoriteNotificationNpub(for: fullPeerID))
+        #expect(snapshottedNpub == storedRecipient.npub)
+
+        // Delete the favorite entry before sending.
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        #expect(!transport.canSendFavoriteNotification(to: fullPeerID))
+        #expect(transport.favoriteNotificationNpub(for: fullPeerID) == nil)
+
+        // Snapshotted override still delivers [UNFAVORITED].
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: snapshottedNpub)
+        let didSendFirst = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.settleTimeout)
+        try #require(didSendFirst)
+        let firstResult = try decodeEmbeddedPayload(from: try #require(probe.sentEvents.first), recipient: storedRecipient)
+        let firstPM = try decodePrivateMessage(from: firstResult.payload)
+        #expect(firstPM.content == "[UNFAVORITED]:\(sender.npub)")
+
+        // Explicit override also takes precedence when present.
+        favorites[noiseKey] = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: storedRecipient.npub,
+            peerNickname: "Snapshotted"
+        )
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: overrideRecipient.npub)
+        let didSendSecond = await TestHelpers.waitUntil({ probe.sentEvents.count == 2 }, timeout: TestConstants.settleTimeout)
+        try #require(didSendSecond)
+        let secondResult = try decodeEmbeddedPayload(from: probe.sentEvents[1], recipient: overrideRecipient)
+        let secondPM = try decodePrivateMessage(from: secondResult.payload)
+        #expect(secondPM.content == "[UNFAVORITED]:\(sender.npub)")
+
+        // Invalid non-nil override fails closed rather than falling back to live lookup.
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: "not-a-valid-npub")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(probe.sentEvents.count == 2)
+
+        // Verified supplemental route wins over a stale one-sided favorite npub.
+        favorites[noiseKey] = FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: storedRecipient.npub,
+            peerNickname: "Snapshotted",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 1),
+            lastUpdated: Date(timeIntervalSince1970: 2)
+        )
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        transport.updateAdditionalNostrRoutes([fullPeerID: overrideRecipient.publicKeyHex])
+        #expect(transport.favoriteNotificationNpub(for: fullPeerID) == overrideRecipient.npub)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Delivery ACK encodes delivered payload type")
     @MainActor
     func sendDeliveryAckEmitsDeliveredAck() async throws {
