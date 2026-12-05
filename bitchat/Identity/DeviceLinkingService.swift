@@ -3,9 +3,10 @@
 // bitchat
 //
 // Mac ↔ iPhone linked identity & multi-device sync:
-// - Primary device generates a short-lived (5 min) 120-bit pairing code + `bitchat://link?...`
-//   QR/code carrying the identity bundle sealed with HKDF-SHA256(secret || salt || expiry).
-// - Secondary device (Mac or iPhone) scans/pastes the link code + enters the
+// - Primary device generates a short-lived (5 min) 120-bit pairing code + a
+//   `bitchat://link?...` link code carrying the identity bundle sealed with
+//   HKDF-SHA256(secret || salt || expiry).
+// - Secondary device (Mac or iPhone) pastes the link code + enters the
 //   pairing code shown on the primary device to atomically adopt the exact same
 //   Noise X25519, Ed25519, and Nostr secp256k1 identity + contacts + groups.
 // - Tracks linked devices in Keychain (`identity_linkedDevicesV1`, wiped on panic)
@@ -81,7 +82,7 @@ final class DeviceLinkingService: ObservableObject {
     static let offerLifetimeSeconds: TimeInterval = 5 * 60
     /// Shared upper bound enforced on both offer generation and link decoding so
     /// established identities with many contacts/groups round-trip reliably while
-    /// untrusted paste/QR inputs remain bounded before URL/Base64URL decoding.
+    /// untrusted pasted inputs remain bounded before URL/Base64URL decoding.
     static let maxLinkCodeUTF8Bytes = 512 * 1024
     static let linkedDevicesKey = "linkedDevicesV1"
 
@@ -155,15 +156,6 @@ final class DeviceLinkingService: ObservableObject {
         let expiresAt = currentDate.addingTimeInterval(Self.offerLifetimeSeconds)
         let expiresEpoch = Int64(expiresAt.timeIntervalSince1970)
 
-        struct LinkEnvelope: Codable {
-            let sourceDeviceID: String
-            let sourceDeviceName: String
-            let sourcePlatform: String
-            let expiresAtEpoch: Int64
-            let payload: IdentityBackupPayload
-            let prekeysV1: Data?
-        }
-
         let envelope = LinkEnvelope(
             sourceDeviceID: sessionID,
             sourceDeviceName: sourceDeviceName,
@@ -213,13 +205,23 @@ final class DeviceLinkingService: ObservableObject {
         )
     }
 
+    /// The sealed link payload. One type for seal and open, so the two sides cannot drift.
+    private struct LinkEnvelope: Codable {
+        let sourceDeviceID: String
+        let sourceDeviceName: String
+        let sourcePlatform: String
+        let expiresAtEpoch: Int64
+        let payload: IdentityBackupPayload
+        let prekeysV1: Data?
+    }
+
     // MARK: - Secondary Device: Open & Adopt Identity
 
     func openLinkCode(
         _ rawCode: String,
         pin rawPin: String
     ) throws -> (payload: IdentityBackupPayload, sourceDevice: LinkedDeviceRecord) {
-        // Reject oversized QR/URI strings before trimming, URL parsing, or Base64URL allocation.
+        // Reject oversized pasted link strings before trimming, URL parsing, or Base64URL allocation.
         guard rawCode.utf8.count <= Self.maxLinkCodeUTF8Bytes else {
             throw DeviceLinkError.invalidCode
         }
@@ -255,15 +257,6 @@ final class DeviceLinkingService: ObservableObject {
         }
         let key = Self.deriveLinkKey(secret: normalizedSecret, salt: salt, expiresAtEpoch: expiresEpoch)
         let aad = Self.linkAAD(salt: salt, expiresAtEpoch: expiresEpoch)
-
-        struct LinkEnvelope: Codable {
-            let sourceDeviceID: String
-            let sourceDeviceName: String
-            let sourcePlatform: String
-            let expiresAtEpoch: Int64
-            let payload: IdentityBackupPayload
-            let prekeysV1: Data?
-        }
 
         var plaintext: Data
         do {
