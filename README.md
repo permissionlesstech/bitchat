@@ -34,7 +34,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote 1:1 DMs (and voice notes in private groups; group photo attachments are not yet enabled in the composer) are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
 - **Push-to-Talk / Walkie-Talkie**: Live hold-to-talk audio over Bluetooth mesh
 - **Cashu Ecash Wallet**: Optional Chaumian ecash wallet (NUT-01/02/03/07/09/12) routed over Tor
-- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes with a 24-character PIN (`DeviceLinkingService`)
+- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes with a 24-character pairing code (`DeviceLinkingService`)
 - **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)

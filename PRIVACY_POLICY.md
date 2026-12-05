@@ -1,6 +1,6 @@
 # bitchat Privacy Policy
 
-*Last updated: November 2026*
+*Last updated: December 2026*
 
 ## Our Commitment
 
@@ -19,7 +19,7 @@ bitchat is designed for private, account-free communication. This policy describ
 1. **Identity, cryptographic keys, and linked devices**
    - Noise, signing, group, prekey, and optional Nostr identity material is generated locally.
    - Secret keys and linked-device metadata are stored in the system keychain as device-only items. Public keys are shared when required for messaging, verification, groups, or Nostr events.
-   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted pairing code (`bitchat://link`) and 24-character PIN. Keys are never uploaded to a Permissionless Tech server.
+   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted link code (`bitchat://link`) and a 24-character pairing code. Keys are never uploaded to a Permissionless Tech server.
    - Keys remain until they are rotated, removed by the relevant feature, or erased with panic wipe. Because operating-system keychains can outlive an uninstall, bitchat records a non-secret install marker and deletes surviving app keys before use after a later reinstall.
 
 2. **Nickname, preferences, and relationships**
@@ -30,7 +30,7 @@ bitchat is designed for private, account-free communication. This policy describ
 
 3. **Private group state**
    - Group names, rosters, co-admin lists, creator identity, Crew Mode flag, and key epoch are stored as protected files in Application Support.
-   - Current group keys are stored in the keychain. Group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
+   - Current group keys are stored in the keychain. In Everyday Mode with local history on, group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
    - In Stealth Mode, or when local history is turned off, group state and group keys stay in RAM only; the group file and the keychain group keys are deleted.
 
 4. **Encrypted private chat history (Everyday Mode) and disappearing timers**
@@ -106,9 +106,9 @@ If you enable Background Notifications:
 - **How notifications are delivered:** The gateway subscribes to public Nostr DM relays for `kind 1059` gift wraps addressed (`#p`) to registered public keys. When an event arrives, the gateway sends a generic APNs alert (`"New private message"`) along with the event ID and opaque already-encrypted `kind 1059` ciphertext (when the whole push payload fits in 4,000 bytes) to Apple APNs. Your device's Notification Service Extension decrypts the payload locally in-place to apply your preview, blocklist, and mute settings. Neither Permissionless Tech nor Apple can read message plaintext or sender identity.
 - **Retention and removal:**
   - **30-day inactivity TTL:** Gateway registrations expire automatically after **30 days** without refresh. Active devices refresh automatically every 7 days while Background Notifications remain enabled.
-  - **Disabling push or Stealth Mode:** Immediately calls iOS `unregisterForRemoteNotifications()`, wipes local extension state, and sends a signed `POST /v1/unregister` request to remove the `(public key, token)` mapping from the gateway (best-effort if the device is offline).
-  - **Replacing identity (Recovery Kit restore or device linking):** Sends a signed `POST /v1/unregister` request for the old public key. If Background Notifications stay on, the device then registers its token again under the new public key.
-  - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 75 seconds for a freshly wiped Tor runtime, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network). If Tor is turned off, panic wipe sends no revocation, so the mapping stays on the gateway as described below.
+  - **Disabling push or turning on Stealth Mode:** Immediately calls iOS `unregisterForRemoteNotifications()`, wipes local extension state, and sends a signed `POST /v1/unregister` request to remove the `(public key, token)` mapping from the gateway (best-effort if the device is offline).
+  - **Replacing identity (Recovery Kit restore, or linking this device to another device's identity):** When the public key changes, sends a best-effort signed `POST /v1/unregister` request for the old public key. If Background Notifications stay on, the device then registers its token again under the new public key.
+  - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 75 seconds for a freshly wiped Tor runtime, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network). If Tor is turned off, panic wipe sends no revocation, so the mapping stays on the gateway until Apple APNs rejects the token or the 30-day inactivity TTL expires.
   - **App uninstall or missed offline revocation:** iOS provides no uninstall callback, so a mapping that could not be unregistered immediately remains on the gateway until either Apple APNs rejects a subsequent delivery (`410` / `Unregistered` / `BadDeviceToken`, which triggers immediate server-side deletion) or the **30-day inactivity TTL** expires.
 
 ### With Nostr Relays, Internet Gateways, Blossom Servers, and Cashu Mints
