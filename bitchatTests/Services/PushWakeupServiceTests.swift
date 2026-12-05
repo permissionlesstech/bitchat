@@ -319,6 +319,50 @@ struct PushWakeupServiceTests {
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
     }
 
+    @Test @MainActor func disablingPushOfflineRetriesTheGatewayUnregisterLater() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-unregister-retry-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let online = MutableFlag(true)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
+
+        // Push is turned off while offline, so the unregister cannot go out.
+        online.value = false
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+
+        // Back online, the next refresh sends it, so the gateway does not keep the device.
+        online.value = true
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
     @Test @MainActor func switchingGatewayUnregistersPreviousBeforeRegisteringReplacement() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-switch-gw-\(UUID().uuidString)"

@@ -373,7 +373,8 @@ final class PushWakeupService: ObservableObject {
             PushNotificationExtensionBridge.clearAll()
             dependencies.unregisterSystemPushRegistration()
             if !unregisterTarget.isEmpty {
-                await unregisterFromGateway(gatewayURL: unregisterTarget)
+                let confirmed = await unregisterFromGateway(gatewayURL: unregisterTarget)
+                PushWakeupSettings.setPendingUnregisterGatewayURL(confirmed ? "" : unregisterTarget, in: defaults)
             }
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
@@ -417,11 +418,15 @@ final class PushWakeupService: ObservableObject {
         let configured = PushWakeupSettings.gatewayURL(in: defaults)
         let target = !registered.isEmpty ? registered : configured
         if !target.isEmpty {
-            await unregisterFromGateway(gatewayURL: target)
+            let confirmed = await unregisterFromGateway(gatewayURL: target)
+            PushWakeupSettings.setPendingUnregisterGatewayURL(confirmed ? "" : target, in: defaults)
         }
         PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
-        _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
-        hasDeviceToken = false
+        // Keep the token only while an unregister still waits; the retry needs it.
+        if PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults).isEmpty {
+            _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
+            hasDeviceToken = false
+        }
         state = .disabled
     }
 
@@ -649,6 +654,7 @@ final class PushWakeupService: ObservableObject {
     /// has succeeded yet or `registrationRefreshInterval` (7 days) has elapsed,
     /// keeping active devices inside the gateway's 30-day inactivity TTL.
     func refreshRegistrationIfNeeded() async {
+        await retryPendingUnregisterIfNeeded()
         guard !dependencies.isStealthMode(),
               PushWakeupSettings.isEnabled(in: defaults) else {
             return
@@ -829,14 +835,32 @@ final class PushWakeupService: ObservableObject {
         state = .failed(lastErrorDescription)
     }
 
+    /// Retries an unregister that failed while push was off (offline, Tor not
+    /// ready), so the gateway does not keep this device until its 30-day expiry.
+    func retryPendingUnregisterIfNeeded() async {
+        let pending = PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults)
+        guard !pending.isEmpty, !PushWakeupSettings.isEnabled(in: defaults) else { return }
+        let confirmed = loadStoredDeviceTokenHex() == nil
+            ? true // nothing left to revoke
+            : await unregisterFromGateway(gatewayURL: pending)
+        guard confirmed, !PushWakeupSettings.isEnabled(in: defaults) else { return }
+        PushWakeupSettings.setPendingUnregisterGatewayURL("", in: defaults)
+        if dependencies.isStealthMode() {
+            _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
+            hasDeviceToken = false
+        }
+    }
+
+    /// Returns true when the gateway confirmed the unregister.
+    @discardableResult
     func unregisterFromGateway(
         gatewayURL explicitGatewayURL: String? = nil,
         identity explicitIdentity: NostrIdentity? = nil
-    ) async {
+    ) async -> Bool {
         let gen = wipeGeneration
         guard let tokenHex = loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
-            return
+            return false
         }
         let candidate = explicitGatewayURL ?? {
             let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
@@ -847,25 +871,25 @@ final class PushWakeupService: ObservableObject {
         guard let baseURL = CashuMintClient.validatedMintBaseURL(rawGateway, allowOnion: torEnabled),
               await dependencies.isNetworkActivationAllowed(),
               wipeGeneration == gen else {
-            return
+            return false
         }
         if torEnabled {
-            guard await dependencies.awaitTorReady() else { return }
+            guard await dependencies.awaitTorReady() else { return false }
             guard wipeGeneration == gen,
                   await dependencies.isNetworkActivationAllowed(),
                   wipeGeneration == gen else {
-                return
+                return false
             }
         }
         let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
-        guard let endpointURL = URL(string: endpointString) else { return }
+        guard let endpointURL = URL(string: endpointString) else { return false }
 
         struct UnregisterBody: Encodable {
             let token: String
             let pubkey: String
         }
         guard let bodyData = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex)) else {
-            return
+            return false
         }
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
@@ -881,7 +905,8 @@ final class PushWakeupService: ObservableObject {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         request.httpBody = bodyData
-        _ = try? await dependencies.performRequest(request)
+        guard let result = try? await dependencies.performRequest(request) else { return false }
+        return (200..<300).contains(result.1.statusCode)
     }
 
     // MARK: - Background Silent Push & BGAppRefresh Fetch Orchestration
