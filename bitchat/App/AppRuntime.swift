@@ -598,7 +598,8 @@ final class AppRuntime {
     func handleNotificationResponse(
         identifier: String,
         actionIdentifier: String = UNNotificationDefaultActionIdentifier,
-        userInfo: [AnyHashable: Any]
+        userInfo: [AnyHashable: Any],
+        isRemote: Bool = false
     ) {
         guard chatViewModel.networkActivationAllowed else { return }
         if actionIdentifier == NotificationService.waveActionID {
@@ -662,7 +663,9 @@ final class AppRuntime {
             return
         }
 
-        if let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
+        // Only the app's own local notifications carry a deep link. A remote push
+        // must not accept invites, add favorites or open URLs on tap.
+        if !isRemote, let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
             if url.scheme?.lowercased() == "bitchat" {
                 handleOpenURL(url)
             } else {
