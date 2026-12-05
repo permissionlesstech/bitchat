@@ -509,6 +509,32 @@ struct GroupStoreTests {
         #expect(store.key(forGroupID: doomed.groupID) == nil)
     }
 
+    @Test func formerGroupCountsOnlyAfterTheRosterLoads() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let kept = try #require(initial.createGroup(named: "kept", creator: makeMember(seed: 0x71)))
+        let left = try #require(initial.createGroup(named: "left", creator: makeMember(seed: 0x73)))
+        initial.removeGroup(withID: left.groupID)
+        AppSupportFileStore.drainPendingWrites()
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
+        // Until the roster loads, no group counts as former.
+        #expect(!store.isFormerGroup(left.peerID))
+
+        let settled = await TestHelpers.waitUntil({ store.hasCompleteRosterState }, timeout: TestConstants.longTimeout)
+        #expect(settled)
+        #expect(store.isFormerGroup(left.peerID))
+        #expect(!store.isFormerGroup(kept.peerID))
+        #expect(!store.isFormerGroup(PeerID(str: "0011223344556677")))
+    }
+
     @Test func asyncLoadIsInvalidatedByPanicWipeBeforeCompletion() async throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()

@@ -936,6 +936,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         _ = transportEventCoordinator
         _ = peerListCoordinator
 
+        self.encryptedHistoryStore.isFormerGroup = { [weak groupStore = self.groupStore] peerID in
+            groupStore?.isFormerGroup(peerID) ?? false
+        }
+
         if networkActivationAllowed {
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()

@@ -301,11 +301,16 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
+    /// Groups you are no longer in. Their timers are kept, so a new invite stays
+    /// RAM-only, but they do not need the app-switcher cover.
+    var isFormerGroup: (PeerID) -> Bool = { _ in false }
+
     /// `true` while any chat is RAM-only (`.ephemeral`): its text can show in an
     /// open chat or the inbox, or arrive during a background wake. Also `true`
     /// until persisted timers load, because every timer reads `.off` until then.
     var needsAppSwitcherCover: Bool {
-        isLoadInFlight || loadUnavailable || timers.values.contains(.ephemeral)
+        isLoadInFlight || loadUnavailable
+            || timers.contains { $0.value == .ephemeral && !isFormerGroup($0.key) }
     }
 
     /// Moves a disappearing timer when a conversation migrates from one peer ID
