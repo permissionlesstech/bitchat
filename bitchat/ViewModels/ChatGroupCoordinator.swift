@@ -15,6 +15,52 @@ extension ChatViewModel: ChatGroupNoiseSessionProviding {}
 @MainActor
 final class ChatGroupCoordinator {
     nonisolated static let bufferedMessageTTLSeconds: TimeInterval = 60
+
+    /// A roster or admin change that this device made. `before` and `after`
+    /// are the group around the original change. `epoch` and `key` belong to
+    /// the latest state this device signed for it.
+    private struct OwnGroupChange {
+        let before: BitchatGroup
+        let after: BitchatGroup
+        let epoch: UInt32
+        let key: Data
+        /// How many times the change was already sent again at a newer epoch.
+        let resends: Int
+
+        /// The members and admins of `base` with this change made again: the
+        /// members it removed and the admins it demoted are taken out, and the
+        /// members it added and the admins it promoted are put in.
+        func applied(to base: BitchatGroup) -> (members: [GroupMember], admins: [String]) {
+            let beforeMembers = Set(before.members.map(\.fingerprint))
+            let removedMembers = beforeMembers.subtracting(after.members.map(\.fingerprint))
+            var members = base.members.filter { !removedMembers.contains($0.fingerprint) }
+            for member in after.members where !beforeMembers.contains(member.fingerprint)
+                && !members.contains(where: { $0.fingerprint == member.fingerprint }) {
+                members.append(member)
+            }
+            let beforeAdmins = Set(before.adminFingerprints)
+            let demotedAdmins = beforeAdmins.subtracting(after.adminFingerprints)
+            var admins = base.adminFingerprints.filter { !demotedAdmins.contains($0) }
+            for admin in after.adminFingerprints where !beforeAdmins.contains(admin) && !admins.contains(admin) {
+                admins.append(admin)
+            }
+            return (members, admins)
+        }
+
+        /// True when `group` already has this change.
+        func isApplied(to group: BitchatGroup) -> Bool {
+            let (members, admins) = applied(to: group)
+            let memberFingerprints = Set(members.map(\.fingerprint))
+            return memberFingerprints == Set(group.members.map(\.fingerprint))
+                && Set(admins.filter(memberFingerprints.contains)).union([group.creatorFingerprint])
+                    == Set(group.adminFingerprints).union([group.creatorFingerprint])
+        }
+    }
+
+    /// Each re-send is a new rotation sent to every member, so an admin whose
+    /// keys keep winning the tie-break can trigger only this many.
+    private static let maxOwnChangeResends = 3
+
     typealias RetryScheduler = (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Task<Void, Never>
 
     private weak var context: (any ChatGroupContext)?
@@ -23,6 +69,10 @@ final class ChatGroupCoordinator {
     private let keyDelivery: GroupKeyDelivery
     private let crewRadarStore: CrewRadarStore
     private var wipeGeneration: UInt64 = 0
+    /// This device's last change to each group, kept in memory only. If another
+    /// admin's change at the same epoch wins over it, the change is sent again
+    /// at the next epoch.
+    private var ownGroupChanges: [Data: OwnGroupChange] = [:]
 
     private lazy var messages = GroupMessageDelivery(
         context: context,
@@ -65,6 +115,7 @@ final class ChatGroupCoordinator {
         keyDelivery.didDisconnectNostrRelay()
         inbox.resetForPanic()
         messages.resetForPanic()
+        ownGroupChanges.removeAll()
     }
 
     // MARK: - Commands
@@ -299,8 +350,9 @@ final class ChatGroupCoordinator {
             groupID: group.groupID,
             members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
-        ) else { return false }
-        return keyDelivery.distributeRotation(for: rotated, key: newKey, change: .roles)
+        ), keyDelivery.distributeRotation(for: rotated, key: newKey, change: .roles) else { return false }
+        rememberOwnChange(before: group, after: rotated, key: newKey)
+        return true
     }
 
     /// Demotes a co-admin (cannot demote the founder) and distributes an epoch rotation.
@@ -318,8 +370,9 @@ final class ChatGroupCoordinator {
             groupID: group.groupID,
             members: enrichedRoutingMembers(group.members, preserving: group.members, forGroupID: group.groupID),
             adminFingerprints: admins
-        ) else { return false }
-        return keyDelivery.distributeRotation(for: rotated, key: newKey, change: .roles)
+        ), keyDelivery.distributeRotation(for: rotated, key: newKey, change: .roles) else { return false }
+        rememberOwnChange(before: group, after: rotated, key: newKey)
+        return true
     }
 
     func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
@@ -388,6 +441,7 @@ final class ChatGroupCoordinator {
               keyDelivery.distributeRotation(for: updated, key: key, change: .invite(newMember, meshPeerID: meshPeerID)) else {
             return .error(message: String(localized: "system.group.invite_failed", comment: "Error when building or signing a group invite fails"))
         }
+        rememberOwnChange(before: group, after: updated, key: key)
 
         return .success(message: String(
             format: String(localized: "system.group.invited", comment: "System message after inviting someone; placeholders are the nickname and the group name"),
@@ -414,6 +468,7 @@ final class ChatGroupCoordinator {
               keyDelivery.distributeRotation(for: rotated, key: newKey, change: .remove(member)) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
         }
+        rememberOwnChange(before: group, after: rotated, key: newKey)
         return .success(message: String(
             format: String(localized: "system.group.removed_member", comment: "System message after removing a member and rotating the key; placeholder is the nickname"),
             locale: .current,
@@ -584,22 +639,7 @@ private extension ChatGroupCoordinator {
             return
         }
         let existing = context.groupStore.group(withID: state.groupID)
-        // Resolve the authenticated sender's Noise fingerprint over BLE or Nostr.
-        let senderFingerprint: String? = {
-            if let direct = context.meshFingerprint(for: peerID) {
-                return direct
-            }
-            if let existing,
-               let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased() {
-                if let matchedAdmin = existing.members.first(where: {
-                    existing.isAdmin(fingerprint: $0.fingerprint)
-                        && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
-                }) {
-                    return matchedAdmin.fingerprint
-                }
-            }
-            return nil
-        }()
+        let senderFingerprint = authenticatedSenderFingerprint(for: peerID, amongAdminsOf: existing)
 
         // For an existing group, require the authenticated sender to be an admin
         // pinned in the STORED group AND match `state.signerFingerprint`.
@@ -610,6 +650,7 @@ private extension ChatGroupCoordinator {
               senderFingerprint == state.signerFingerprint,
               (authorizedAdmins?.contains(senderFingerprint) ?? (senderFingerprint == state.creatorFingerprint || state.adminFingerprints.contains(senderFingerprint))) else {
             SecureLogger.warning("Dropping group state from unauthorized sender \(peerID.id.prefix(8))…", category: .security)
+            sendOwnChangeAgainIfDemotedAdminRaced(state, from: peerID)
             return
         }
         guard !context.isFingerprintBlocked(senderFingerprint) else {
@@ -760,5 +801,103 @@ private extension ChatGroupCoordinator {
 
         inbox.drainMessagesAwaitingMembership()
         inbox.drainBufferedGroupMessages(forGroupID: state.groupID)
+        if replacedConcurrentKey {
+            sendOwnChangeAgainIfItLost(groupID: state.groupID, epoch: state.epoch)
+        }
+    }
+
+    /// The authenticated sender's Noise fingerprint: the live mesh session's,
+    /// or over Nostr, the admin of `group` whose Nostr key sent the payload.
+    func authenticatedSenderFingerprint(for peerID: PeerID, amongAdminsOf group: BitchatGroup?) -> String? {
+        guard let context else { return nil }
+        if let direct = context.meshFingerprint(for: peerID) {
+            return direct
+        }
+        guard let group, let senderNostrHex = context.senderNostrPubkeyHex(for: peerID)?.lowercased() else {
+            return nil
+        }
+        return group.members.first {
+            group.isAdmin(fingerprint: $0.fingerprint) && $0.nostrPubkeyHex?.lowercased() == senderNostrHex
+        }?.fingerprint
+    }
+
+    func rememberOwnChange(before: BitchatGroup, after: BitchatGroup, key: Data) {
+        ownGroupChanges[after.groupID] = OwnGroupChange(before: before, after: after, epoch: after.epoch, key: key, resends: 0)
+    }
+
+    /// Another admin's state at the epoch of my last change won the tie-break,
+    /// so every member that sees both states drops my change. Make the change
+    /// again on top of the winning state at the next epoch, unless the winner
+    /// already has it or no longer lists me as an admin.
+    func sendOwnChangeAgainIfItLost(groupID: Data, epoch: UInt32) {
+        guard let context else { return }
+        guard let change = ownGroupChanges[groupID],
+              change.epoch == epoch,
+              change.resends < Self.maxOwnChangeResends,
+              let winner = context.groupStore.group(withID: groupID),
+              winner.isAdmin(fingerprint: context.myNoiseFingerprint()),
+              !change.isApplied(to: winner) else { return }
+        sendOwnChangeAgain(change, onto: winner)
+    }
+
+    /// My last change demoted or removed an admin, and a state that admin
+    /// signed at the same epoch arrives. If its key sorts first, members that
+    /// got it first keep it and drop mine in the tie-break, and members that
+    /// got mine first reject it, so the group splits. Send my own state again
+    /// at the next epoch, which every member accepts. That admin's state is
+    /// never applied here, so none of its other changes spread under my signature.
+    func sendOwnChangeAgainIfDemotedAdminRaced(_ state: GroupStatePayload, from peerID: PeerID) {
+        guard let context else { return }
+        guard let change = ownGroupChanges[state.groupID],
+              change.resends == 0,
+              state.epoch == change.epoch,
+              state.key.lexicographicallyPrecedes(change.key),
+              let current = context.groupStore.group(withID: state.groupID),
+              current.epoch == change.epoch,
+              context.groupStore.key(forGroupID: state.groupID) == change.key,
+              change.before.isAdmin(fingerprint: state.signerFingerprint),
+              !change.after.isAdmin(fingerprint: state.signerFingerprint),
+              !context.isFingerprintBlocked(state.signerFingerprint),
+              authenticatedSenderFingerprint(for: peerID, amongAdminsOf: change.before) == state.signerFingerprint,
+              change.before.hasSameCreator(as: state.asGroup),
+              let signer = change.before.members.first(where: { $0.fingerprint == state.signerFingerprint }),
+              state.verifyAuthorizedSignature(
+                  authorizedAdmins: Set(change.before.adminFingerprints).union([change.before.creatorFingerprint]),
+                  pinnedSignerSigningKey: signer.signingKey
+              ) else { return }
+        sendOwnChangeAgain(change, onto: current)
+    }
+
+    /// Makes `change` again on top of `base` at the next epoch and sends the
+    /// new state: as an invite to the members the change added, as a key
+    /// update to the other members, and as a removal notice to members of
+    /// `base` that it takes out.
+    private func sendOwnChangeAgain(_ change: OwnGroupChange, onto base: BitchatGroup) {
+        guard let context else { return }
+        let (members, admins) = change.applied(to: base)
+        guard let (rotated, key) = context.groupStore.rotateKey(
+            groupID: base.groupID,
+            members: enrichedRoutingMembers(members, preserving: base.members, forGroupID: base.groupID),
+            adminFingerprints: admins
+        ) else {
+            SecureLogger.warning("Could not send a lost group change again at epoch \(base.epoch &+ 1)", category: .session)
+            return
+        }
+        let added = Set(change.after.members.map(\.fingerprint)).subtracting(change.before.members.map(\.fingerprint))
+        guard keyDelivery.distributeRotation(for: rotated, key: key, change: .again(
+            invited: rotated.members.filter { added.contains($0.fingerprint) },
+            removed: base.members.filter { !rotated.isMember(fingerprint: $0.fingerprint) }
+        )) else {
+            SecureLogger.warning("Could not send a lost group change again at epoch \(rotated.epoch)", category: .session)
+            return
+        }
+        ownGroupChanges[base.groupID] = OwnGroupChange(
+            before: change.before,
+            after: change.after,
+            epoch: rotated.epoch,
+            key: key,
+            resends: change.resends + 1
+        )
+        SecureLogger.info("Sent a group change again at epoch \(rotated.epoch) after a concurrent change won", category: .session)
     }
 }
