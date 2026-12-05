@@ -2257,6 +2257,47 @@ struct CashuWalletTests {
         #expect(restarted.isTokenClaimed(tokAllValid12))
         #expect(restarted.transactions.filter { $0.memo == "all-valid-12" }.count == 1)
     }
+
+    @Test @MainActor func sendMintChoiceSkipsMintThatInputFeesMakeShort() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-mint-choice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: try MockCashuMint()
+        )
+        let feeMint = CashuProtocol.canonicalMintURL("https://fee-mint.example.com")
+        let freeMint = CashuProtocol.canonicalMintURL("https://free-mint.example.com")
+        let keysetID = "00aa00aa00aa00aa"
+        func unspent(_ mintURL: String, _ amount: Int, _ secret: String) -> StoredCashuProof {
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: CashuProof(id: keysetID, amount: amount, secret: secret, C: "02" + String(repeating: "0", count: 64)),
+                status: .unspent,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: nil
+            )
+        }
+
+        // Neither mint has an exact 127 subset. The fee mint has the larger balance (129),
+        // but 1 sat per input leaves at most 126; the free mint (128) can pay.
+        store.proofs = [
+            unspent(feeMint, 64, "fee-1"),
+            unspent(feeMint, 64, "fee-2"),
+            unspent(feeMint, 1, "fee-3"),
+            unspent(freeMint, 128, "free-1")
+        ]
+        store.cachedKeysetFees = [feeMint: [keysetID: 1000], freeMint: [keysetID: 0]]
+
+        #expect(store.selectMintForSend(amount: 127, unit: "sat") == freeMint)
+    }
 }
 
 private actor WireCheckStateStubMint {
