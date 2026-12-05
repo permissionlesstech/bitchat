@@ -25,7 +25,7 @@ bitchat is a decentralized, peer-to-peer messaging application for secure, priva
 Two transports implement a common `Transport` interface and are coordinated by a `MessageRouter`:
 
 * **BLE mesh** — every device is simultaneously a GATT central and peripheral, relaying packets in a controlled flood. No infrastructure, pairing, or accounts.
-* **Nostr** — private messages to mutual favorites travel in standard **NIP-17 / NIP-44 v2 / NIP-59** gift-wrapped encrypted envelopes alongside BitChat's legacy `v2:` format for backward compatibility (§5.3), over Tor by default where enabled, bridging separate meshes through the internet.
+* **Nostr** — private messages travel in gift-wrapped envelopes: BitChat's `v2:` format by default, and standard **NIP-17 / NIP-44 v2 / NIP-59** for peers that have sent that format and for linked-device self-copies (§5.3), over Tor by default where enabled, bridging separate meshes through the internet.
 
 The router prefers a live mesh link, falls back to Nostr, and engages the courier system when neither can deliver promptly.
 
