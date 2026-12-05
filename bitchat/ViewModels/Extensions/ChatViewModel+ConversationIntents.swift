@@ -544,6 +544,33 @@ extension ChatViewModel {
         )
     }
 
+    /// True when this device already stores a Nostr pubkey for `noiseKey` that
+    /// differs from `nostrPubkey`: in Favorites, in the Nostr route store, or
+    /// as a verified group binding. Invite bundles, invite links and crew links
+    /// do not replace a stored npub. Only a Noise session for `noiseKey` may
+    /// change it.
+    @MainActor
+    func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool {
+        let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey)
+        var storedHexes: [String] = []
+        if let favoriteHex = FavoritesPersistenceService.nostrPubkeyHex(
+            from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+        ) {
+            storedHexes.append(favoriteHex)
+        }
+        if let routeHex = nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) {
+            storedHexes.append(routeHex)
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+               let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) {
+                storedHexes.append(verifiedHex)
+            }
+        }
+        return storedHexes.contains { $0 != incomingHex }
+    }
+
     @MainActor
     func acceptFriendInvite(_ invite: FriendInvite) -> Result<PeerID, FriendInviteError> {
         let myNoiseKey = meshService.noiseStaticPublicKeyData()
@@ -552,6 +579,10 @@ extension ChatViewModel {
         }
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
+        }
+        if storedNostrPubkeyDiffers(forNoiseKey: invite.noisePublicKey, from: invite.nostrNpub) {
+            SecureLogger.warning("🚫 Rejecting invite link with a different npub for a known Noise key", category: .security)
+            return .failure(.invalidLink)
         }
 
         let fingerprint = invite.noiseFingerprint

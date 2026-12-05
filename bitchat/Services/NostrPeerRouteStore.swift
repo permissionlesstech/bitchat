@@ -98,11 +98,15 @@ final class NostrPeerRouteStore: ObservableObject {
         routes[noiseKey]?.peerNickname
     }
 
+    /// - Parameter authenticatedOverNoise: `true` only when the binding arrived
+    ///   over a Noise session (or Noise-sealed courier mail) for
+    ///   `noisePublicKey`. Without it, a stored route to a different npub stays.
     @discardableResult
     func upsert(
         noisePublicKey: Data,
         nostrPubkey: String,
         nickname: String,
+        authenticatedOverNoise: Bool = false,
         now: Date = Date()
     ) -> Bool {
         guard noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
@@ -114,6 +118,18 @@ final class NostrPeerRouteStore: ObservableObject {
         }
         // Prevent hijacking a Nostr pubkey already bound to another Noise key.
         if let existingOwner = noiseKeyByNostrHex[hex], existingOwner != noisePublicKey {
+            return false
+        }
+        // Only a Noise session for this key may change its stored npub.
+        if !authenticatedOverNoise,
+           let existing = routes[noisePublicKey],
+           existing.nostrPubkeyHex != hex {
+            return false
+        }
+        // Without Noise, a new route does not push out an older one.
+        if !authenticatedOverNoise,
+           routes[noisePublicKey] == nil,
+           routes.count >= Self.maxRoutes {
             return false
         }
         let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
