@@ -618,6 +618,45 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    @Test("media stays in memory until the chat timers are loaded")
+    func mediaStaysInMemoryUntilChatTimersAreLoaded() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-timer-load-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("private-chats.sealed")
+        let keychain = MockKeychain()
+        let peer = PeerID(str: String(repeating: "ab", count: 32))
+
+        func makeStore(readData: (@Sendable (URL) throws -> Data)? = nil) -> EncryptedHistoryStore {
+            EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: fileURL,
+                persistenceEnabledProvider: { true },
+                notificationCenter: NotificationCenter(),
+                readData: readData
+            )
+        }
+        let writer = makeStore()
+        writer.setTimer(.hours24, for: peer)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // Still loading: every timer reads `.off`.
+        let loading = makeStore()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            loading.loadAsync { _ in done.resume() }
+            #expect(loading.requiresMemoryOnlyMedia(for: peer))
+        }
+        #expect(!loading.requiresMemoryOnlyMedia(for: peer))
+
+        // The file cannot be read, for example while the device is locked.
+        let locked = makeStore(readData: { _ in
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        })
+        #expect(locked.load() == nil)
+        #expect(locked.requiresMemoryOnlyMedia(for: peer))
+    }
+
     @Test("upgrade sweep runs again after a legacy file could not be deleted")
     func upgradeSweepRetriesAfterAFailedDelete() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
