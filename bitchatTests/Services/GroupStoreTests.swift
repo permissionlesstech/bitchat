@@ -261,12 +261,12 @@ struct GroupStoreTests {
         #expect(storedRetiredKey() == firstKey)
 
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
-        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == nil }, timeout: TestConstants.longTimeout))
+        #expect(await TestHelpers.waitUntil { storedRetiredKey() == nil })
         // The live session can still open copies sealed before the rotation.
         #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: now) == firstKey)
 
         PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
-        #expect(await TestHelpers.waitUntil({ storedRetiredKey() == firstKey }, timeout: TestConstants.longTimeout))
+        #expect(await TestHelpers.waitUntil { storedRetiredKey() == firstKey })
     }
 
     @Test func unreadableRetiredKeysAreNotOverwritten() throws {
@@ -324,7 +324,7 @@ struct GroupStoreTests {
             now: { later }
         )
 
-        #expect(await TestHelpers.waitUntil({ keychain.getIdentityKey(forKey: item) == nil }, timeout: TestConstants.longTimeout))
+        #expect(await TestHelpers.waitUntil { keychain.getIdentityKey(forKey: item) == nil })
         #expect(relaunched.group(withID: group.groupID) != nil)
     }
 
@@ -349,7 +349,7 @@ struct GroupStoreTests {
 
         clock = clock.addingTimeInterval(GroupOutboxStore.messageTTLSeconds + 60)
 
-        #expect(await TestHelpers.waitUntil({ keychain.getIdentityKey(forKey: item) == nil }, timeout: TestConstants.longTimeout))
+        #expect(await TestHelpers.waitUntil { keychain.getIdentityKey(forKey: item) == nil })
         withExtendedLifetime(store) {}
     }
 
