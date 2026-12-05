@@ -6,6 +6,7 @@
 //
 
 import BitSecp256k1
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -210,5 +211,109 @@ struct NIP44v2Tests {
             recipientIdentity: own
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
+    }
+
+    @Test func encryptDecryptHandlesPaddingBoundariesAndMaxLength() throws {
+        let sec1 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000001"))
+        let sec2 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000002"))
+        let key2 = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: sec2)
+        let convKey = try NIP44v2.conversationKey(privateKey: sec1, peerXOnlyPublicKey: key2.xonlyPublicKey)
+
+        for size in [1, 31, 32, 33, 256, 257, 1024, NIP44v2.maxPlaintextSize] {
+            let plaintext = String(repeating: "x", count: size)
+            let encrypted = try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
+            let decrypted = try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey)
+            #expect(decrypted == plaintext)
+        }
+
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.encrypt(plaintext: "", conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.encrypt(
+                plaintext: String(repeating: "x", count: NIP44v2.maxPlaintextSize + 1),
+                conversationKey: convKey
+            )
+        }
+    }
+
+    @Test func helpersSupportNonZeroStartIndexSlices() throws {
+        let backing = Data([0xAA, 0xBB, 0xCC]) + Data((0..<96).map { UInt8($0 &+ 1) }) + Data([0xDD])
+        let prkSlice = backing[3..<35]
+        let nonceSlice = backing[35..<67]
+        let ptSlice = backing[67..<99]
+
+        #expect(prkSlice.startIndex == 3)
+        #expect(nonceSlice.startIndex == 35)
+        #expect(ptSlice.startIndex == 67)
+
+        let keysFromSlice = try NIP44v2.messageKeys(conversationKey: prkSlice, nonce: nonceSlice)
+        let keysFromZeroBased = try NIP44v2.messageKeys(conversationKey: Data(prkSlice), nonce: Data(nonceSlice))
+        #expect(keysFromSlice.chachaKey == keysFromZeroBased.chachaKey)
+        #expect(keysFromSlice.chachaNonce == keysFromZeroBased.chachaNonce)
+        #expect(keysFromSlice.hmacKey == keysFromZeroBased.hmacKey)
+
+        let expandedSlice = NIP44v2.hkdfExpandSHA256(prk: prkSlice, info: nonceSlice, outputByteCount: 76)
+        #expect(expandedSlice == keysFromSlice.chachaKey + keysFromSlice.chachaNonce + keysFromSlice.hmacKey)
+
+        let padded = try NIP44v2.pad(ptSlice)
+        let paddedBacking = Data([0x99, 0x88]) + padded
+        let paddedSlice = paddedBacking[2...]
+        #expect(paddedSlice.startIndex == 2)
+        #expect(try NIP44v2.unpad(paddedSlice) == Data(ptSlice))
+
+        let xorFromSlice = NIP44v2.chacha20XOR(
+            data: ptSlice,
+            key: keysFromSlice.chachaKey,
+            nonce: keysFromSlice.chachaNonce
+        )
+        let xorFromZeroBased = NIP44v2.chacha20XOR(
+            data: Data(ptSlice),
+            key: keysFromZeroBased.chachaKey,
+            nonce: keysFromZeroBased.chachaNonce
+        )
+        #expect(xorFromSlice == xorFromZeroBased)
+
+        let encrypted = try NIP44v2.encrypt(
+            plaintext: "slice-nonce-roundtrip",
+            conversationKey: prkSlice,
+            nonce: nonceSlice
+        )
+        #expect(try NIP44v2.decrypt(payload: encrypted, conversationKey: prkSlice) == "slice-nonce-roundtrip")
+    }
+
+    @Test func decryptRejectsTamperedPaddingAndInvalidUTF8() throws {
+        let sec1 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000001"))
+        let sec2 = try #require(Data(hexString: "0000000000000000000000000000000000000000000000000000000000000002"))
+        let key2 = try BitSecp256k1.SchnorrPrivateKey(dataRepresentation: sec2)
+        let convKey = try NIP44v2.conversationKey(privateKey: sec1, peerXOnlyPublicKey: key2.xonlyPublicKey)
+        let nonce = Data(repeating: 0x22, count: 32)
+        let keys = try NIP44v2.messageKeys(conversationKey: convKey, nonce: nonce)
+
+        func sealRawPadded(_ padded: Data) -> String {
+            let ciphertext = NIP44v2.chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce)
+            var hmac = HMAC<SHA256>(key: SymmetricKey(data: keys.hmacKey))
+            hmac.update(data: nonce)
+            hmac.update(data: ciphertext)
+            let mac = Data(hmac.finalize())
+            var payload = Data([NIP44v2.version])
+            payload.append(nonce)
+            payload.append(ciphertext)
+            payload.append(mac)
+            return payload.base64EncodedString()
+        }
+
+        // Non-zero trailing padding byte
+        var badPadByte = try NIP44v2.pad(Data("hi".utf8))
+        badPadByte[badPadByte.count - 1] = 0x01
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.decrypt(payload: sealRawPadded(badPadByte), conversationKey: convKey)
+        }
+
+        // Invalid UTF-8 inside valid padding
+        let invalidUTF8 = try NIP44v2.pad(Data([0xFF, 0xFE, 0xFD]))
+        #expect(throws: NIP44v2.Error.invalidUTF8) {
+            _ = try NIP44v2.decrypt(payload: sealRawPadded(invalidUTF8), conversationKey: convKey)
+        }
     }
 }
