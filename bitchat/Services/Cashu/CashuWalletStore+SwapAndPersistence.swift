@@ -1059,10 +1059,25 @@ extension CashuWalletStore {
     }
 
     func recordTransaction(_ tx: CashuWalletTransaction) {
-        transactions.insert(tx, at: 0)
-        if transactions.count > Self.maxTransactions {
-            transactions.removeLast(transactions.count - Self.maxTransactions)
+        var updated = transactions
+        updated.insert(tx, at: 0)
+        transactions = Self.trimmedHistory(updated)
+    }
+
+    /// Drops the oldest entries over `maxTransactions`, but never a send that can
+    /// still be reclaimed: its record is the only way back to those proofs.
+    static func trimmedHistory(_ history: [CashuWalletTransaction]) -> [CashuWalletTransaction] {
+        var excess = history.count - maxTransactions
+        guard excess > 0 else { return history }
+        var keptNewestLast: [CashuWalletTransaction] = []
+        for tx in history.reversed() {
+            if excess > 0 && !tx.isReclaimablePendingSend {
+                excess -= 1
+                continue
+            }
+            keptNewestLast.append(tx)
         }
+        return keptNewestLast.reversed()
     }
 
     // MARK: - Encrypted Persistence
