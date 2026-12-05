@@ -328,6 +328,36 @@ struct GroupStoreTests {
         #expect(relaunched.group(withID: group.groupID) != nil)
     }
 
+    @Test func asyncLoadReadsRetiredKeysOffTheMainThread() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let rotated = try #require(store.createGroup(named: "rotated", creator: creator))
+        let quiet = try #require(store.createGroup(named: "quiet", creator: creator))
+        #expect(store.rotateKey(groupID: rotated.groupID, members: [creator]) != nil)
+        AppSupportFileStore.drainPendingWrites()
+        let items = Set([rotated, quiet].map { "groupRetiredKeys-\($0.groupID.hexEncodedString())" })
+        let readsBeforeRelaunch = keychain.mainThreadReadKeys.count
+
+        let relaunched = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: false
+        )
+        #expect(await relaunched.waitForInboundState())
+        #expect(relaunched.retiredKey(forGroupID: rotated.groupID, epoch: rotated.epoch, at: Date()) != nil)
+
+        #expect(items.isDisjoint(with: keychain.mainThreadReadKeys.dropFirst(readsBeforeRelaunch)))
+    }
+
     @Test func expiredRetiredKeysAreDeletedWhileTheAppRuns() async throws {
         let keychain = MockKeychain()
         let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()

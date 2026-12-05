@@ -25,6 +25,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
     private var _loadCallCount = 0
+    private var _mainThreadReadKeys: [String] = []
+
+    /// Identity keys that `getIdentityKeyWithResult` read on the main thread.
+    var mainThreadReadKeys: [String] { lock.withLock { _mainThreadReadKeys } }
 
     var simulatedReadError: KeychainReadResult? {
         get { lock.withLock { _simulatedReadError } }
@@ -107,6 +111,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
         lock.withLock {
             _getIdentityKeyCallCount += 1
+            if Thread.isMainThread { _mainThreadReadKeys.append(key) }
             if let simulated = simulatedReadFaultLocked(forKey: key) {
                 return simulated
             }

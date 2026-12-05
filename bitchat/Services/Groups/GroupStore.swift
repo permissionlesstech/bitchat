@@ -717,13 +717,19 @@ final class GroupStore: ObservableObject {
             return cached
         }
         guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return [] }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.retiredKeysKeychainKey(for: groupID)) {
+        let stored = Self.retiredKeys(
+            in: keychain.getIdentityKeyWithResult(forKey: Self.retiredKeysKeychainKey(for: groupID))
+        )
+        retiredKeysByGroupID[groupID] = stored
+        return stored
+    }
+
+    /// The retired keys a keychain read holds, or nil when the read failed.
+    private nonisolated static func retiredKeys(in read: KeychainReadResult) -> [RetiredKey]? {
+        switch read {
         case .success(let data):
-            let decoded = (try? JSONDecoder().decode([RetiredKey].self, from: data)) ?? []
-            retiredKeysByGroupID[groupID] = decoded
-            return decoded
+            return (try? JSONDecoder().decode([RetiredKey].self, from: data)) ?? []
         case .itemNotFound:
-            retiredKeysByGroupID[groupID] = []
             return []
         case .accessDenied, .deviceLocked, .authenticationFailed, .otherError:
             return nil
@@ -1073,6 +1079,7 @@ final class GroupStore: ObservableObject {
             enum PreloadedResult {
                 case loaded(
                     pairs: [(BitchatGroup, Data)],
+                    retiredKeys: [Data: [RetiredKey]],
                     removedMemberships: [RemovedMembership],
                     verifiedBindings: [Data: [String: VerifiedMemberNostrBinding]],
                     participatedIDs: Set<Data>,
@@ -1128,12 +1135,18 @@ final class GroupStore: ObservableObject {
 
                     var pairs: [(BitchatGroup, Data)] = []
                     pairs.reserveCapacity(envelope.groups.count)
+                    // Read here too, so the purge after the load stays off the keychain.
+                    // A failed read leaves no entry and is read again later.
+                    var retired: [Data: [RetiredKey]] = [:]
                     var seenIDs = Set<Data>()
                     for group in envelope.groups {
                         guard Self.isWellFormed(group), seenIDs.insert(group.groupID).inserted else { continue }
                         switch keychainRef.getIdentityKeyWithResult(forKey: Self.keychainKey(for: group.groupID)) {
                         case .success(let keyData):
                             pairs.append((group, keyData))
+                            retired[group.groupID] = Self.retiredKeys(
+                                in: keychainRef.getIdentityKeyWithResult(forKey: Self.retiredKeysKeychainKey(for: group.groupID))
+                            )
                         case .itemNotFound:
                             continue
                         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
@@ -1161,6 +1174,7 @@ final class GroupStore: ObservableObject {
                     }
                     return .loaded(
                         pairs: pairs,
+                        retiredKeys: retired,
                         removedMemberships: envelope.removedMemberships,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
@@ -1179,7 +1193,7 @@ final class GroupStore: ObservableObject {
                 var shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
                 switch preloaded {
-                case .loaded(let pairs, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
+                case .loaded(let pairs, let retired, let removals, let bindings, let participatedIDs, let pendingDeliveries, let encryptionKey, let migratedFromPlaintext):
                     if let encryptionKey {
                         self.cachedEncryptionKey = encryptionKey
                     }
@@ -1203,6 +1217,7 @@ final class GroupStore: ObservableObject {
                             self.reconcilePendingKeyDeliveries(for: group)
                         }
                         self.keyCache[group.groupID] = keyData
+                        self.retiredKeysByGroupID[group.groupID] = retired[group.groupID]
                         loaded.append(group)
                     }
                     self.loadUnavailable = false
