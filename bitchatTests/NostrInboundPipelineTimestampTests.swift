@@ -24,6 +24,18 @@ struct NostrInboundPipelineTimestampTests {
         #expect(NostrInboundPipeline.isPlausibleRumorTimestamp(nowSeconds + skew - 60, now: now))
     }
 
+    @Test("Account inbox since reaches a back-dated wrap of the oldest accepted rumor")
+    func inboxSinceReachesBackdatedWrapOfOldestAcceptedRumor() throws {
+        let oldestAcceptedRumor = nowSeconds - lookback - skew
+        #expect(NostrInboundPipeline.isPlausibleRumorTimestamp(oldestAcceptedRumor, now: now))
+
+        // NIP-59 back-dates the outer wrap by up to 48 h from the send time.
+        let wrapCreatedAt = oldestAcceptedRumor - 48 * 60 * 60
+        let filter = GeohashSubscriptionManager.accountInboxFilter(pubkey: String(repeating: "a", count: 64), now: now)
+        let since = try #require(filter.since)
+        #expect(wrapCreatedAt >= since)
+    }
+
     @Test("Future-dated and stale rumor timestamps are rejected")
     func rejectsImplausibleTimestamps() {
         #expect(!NostrInboundPipeline.isPlausibleRumorTimestamp(nowSeconds + skew + 60, now: now))
