@@ -95,31 +95,183 @@ extension String {
         return found
     }
 
-    // Extract Lightning payloads (scheme, BOLT11, LNURL). Returned as lightning:<payload>
+    private static let lightningUnconditionalTrailingDelimiters = Set(".,;:!?>\"'`”’“‘…»›")
+
+    private static func trimLightningTrailingDelimiters(_ raw: String) -> Substring {
+        var parenDepth = 0
+        var bracketDepth = 0
+        var braceDepth = 0
+        var lastKeptEnd = raw.startIndex
+
+        for index in raw.indices {
+            let ch = raw[index]
+            let keep: Bool
+            switch ch {
+            case "(":
+                parenDepth += 1
+                keep = true
+            case ")":
+                keep = parenDepth > 0
+                if keep { parenDepth -= 1 }
+            case "[":
+                bracketDepth += 1
+                keep = true
+            case "]":
+                keep = bracketDepth > 0
+                if keep { bracketDepth -= 1 }
+            case "{":
+                braceDepth += 1
+                keep = true
+            case "}":
+                keep = braceDepth > 0
+                if keep { braceDepth -= 1 }
+            default:
+                keep = !lightningUnconditionalTrailingDelimiters.contains(ch)
+            }
+            if keep {
+                lastKeptEnd = raw.index(after: index)
+            }
+        }
+        return raw[..<lastKeptEnd]
+    }
+
+    private static func normalizeLightningURI(_ raw: String) -> String? {
+        let trimmed = trimLightningTrailingDelimiters(raw)
+        guard trimmed.count > "lightning:".count else { return nil }
+        let payload = trimmed.dropFirst("lightning:".count)
+        return "lightning:\(normalizeLightningPayload(payload))"
+    }
+
+    private static func normalizeLightningPayload(
+        _ payload: Substring,
+        allowFallbackQuery: Bool = true
+    ) -> String {
+        guard let queryIndex = payload.firstIndex(of: "?") else {
+            return normalizeLightningPayloadBody(payload)
+        }
+        let body = payload[..<queryIndex]
+        let normalizedBody = normalizeLightningPayloadBody(body)
+        let query = payload[payload.index(after: queryIndex)...]
+        guard allowFallbackQuery else {
+            return "\(normalizedBody)?\(query)"
+        }
+        var rebuiltQuery = ""
+        rebuiltQuery.reserveCapacity(query.utf8.count)
+        var isFirst = true
+        for param in query.split(separator: "&", omittingEmptySubsequences: false) {
+            if isFirst {
+                isFirst = false
+            } else {
+                rebuiltQuery.append("&")
+            }
+            if param.count >= 10, param.prefix(10).lowercased() == "lightning=" {
+                let value = param.dropFirst(10)
+                rebuiltQuery.append("lightning=")
+                rebuiltQuery.append(normalizeLightningPayload(value, allowFallbackQuery: false))
+            } else {
+                rebuiltQuery.append(contentsOf: param)
+            }
+        }
+        return "\(normalizedBody)?\(rebuiltQuery)"
+    }
+
+    private static func normalizeLightningPayloadBody(_ body: Substring) -> String {
+        guard !body.isEmpty else { return "" }
+        if body.contains("://"), var components = URLComponents(string: String(body)) {
+            components.scheme = components.scheme?.lowercased()
+            components.percentEncodedHost = components.percentEncodedHost?.lowercased()
+            return components.string ?? String(body)
+        }
+        if !body.contains("@") {
+            let lower = body.lowercased()
+            if isBech32LightningPayload(lower) {
+                return lower
+            }
+        } else if let atIndex = body.lastIndex(of: "@") {
+            let local = body[..<atIndex]
+            let domain = body[body.index(after: atIndex)...].lowercased()
+            return "\(local)@\(domain)"
+        }
+        return String(body)
+    }
+
+    private static func isBech32LightningPayload(_ lower: String) -> Bool {
+        if lower.hasPrefix("lnurl1")
+            || lower.hasPrefix("lno1")
+            || lower.hasPrefix("lnr1")
+            || lower.hasPrefix("lni1") {
+            return true
+        }
+        for hrp in ["lnbcrt", "lntbs", "lnbc", "lntb", "lnsb"] where lower.hasPrefix(hrp) {
+            if let next = lower.dropFirst(hrp.count).first, next.isASCII, next.isNumber {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Extract up to `max` distinct Lightning payloads (scheme, BOLT11, LNURL).
+    // Returned as `lightning:<payload>` URIs with scheme, host, and bech32 payloads normalized to lowercase.
     func extractLightningLinks(max: Int = 3) -> [String] {
-        guard MessageFormattingEngine.scanContentHints(in: self).hasLightning else {
+        guard max > 0, MessageFormattingEngine.scanContentHints(in: self).hasLightning else {
             return []
         }
-        var results: [String] = []
         let ns = self as NSString
         let full = NSRange(location: 0, length: ns.length)
-        // lightning: scheme
-        for m in MessageFormattingEngine.Patterns.lightningScheme.matches(in: self, range: full) {
-            let s = ns.substring(with: m.range(at: 0))
-            results.append(s)
-            if results.count >= max { return results }
+        var candidates: [(location: Int, link: String)] = []
+        var schemeRanges: [NSRange] = []
+
+        // Collect `lightning:` URIs first so overlapping BOLT11/LNURL matches
+        // inside a `lightning:...` token (e.g. URI or fallback query) are skipped.
+        for m in MessageFormattingEngine.Patterns.lightningScheme.matches(in: self, range: full)
+        where m.numberOfRanges > 0 {
+            let range = m.range(at: 0)
+            schemeRanges.append(range)
+            let raw = ns.substring(with: range)
+            if let normalized = Self.normalizeLightningURI(raw) {
+                candidates.append((range.location, normalized))
+            }
         }
-        // BOLT11
-        for m in MessageFormattingEngine.Patterns.bolt11.matches(in: self, range: full) {
-            let s = ns.substring(with: m.range(at: 0))
-            results.append("lightning:\(s)")
-            if results.count >= max { return results }
+
+        // `schemeRanges` is sorted ascending and disjoint (from NSRegularExpression),
+        // so binary search bounds overlap checks to O(log S) per bare payload.
+        func overlapsScheme(_ range: NSRange) -> Bool {
+            var low = 0
+            var high = schemeRanges.count - 1
+            let rangeEnd = range.location + range.length
+            while low <= high {
+                let mid = (low + high) / 2
+                let candidate = schemeRanges[mid]
+                let candidateEnd = candidate.location + candidate.length
+                if candidateEnd <= range.location {
+                    low = mid + 1
+                } else if rangeEnd <= candidate.location {
+                    high = mid - 1
+                } else {
+                    return true
+                }
+            }
+            return false
         }
-        // LNURL bech32
-        for m in MessageFormattingEngine.Patterns.lnurl.matches(in: self, range: full) {
-            let s = ns.substring(with: m.range(at: 0))
-            results.append("lightning:\(s)")
-            if results.count >= max { return results }
+
+        for pattern in [MessageFormattingEngine.Patterns.bolt11, MessageFormattingEngine.Patterns.lnurl] {
+            for m in pattern.matches(in: self, range: full) where m.numberOfRanges > 0 {
+                let range = m.range(at: 0)
+                guard !overlapsScheme(range) else { continue }
+                let payload = ns.substring(with: range).lowercased()
+                candidates.append((range.location, "lightning:\(payload)"))
+            }
+        }
+
+        candidates.sort { $0.location < $1.location }
+
+        // Dedup normalized URIs: one chip per distinct link prevents SwiftUI
+        // duplicate ForEach IDs and preserves chip slots up to `max`.
+        var results: [String] = []
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate.link).inserted {
+            results.append(candidate.link)
+            if results.count >= max { break }
         }
         return results
     }
