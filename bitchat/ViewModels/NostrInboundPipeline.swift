@@ -745,10 +745,11 @@ final class NostrInboundPipeline: @unchecked Sendable {
 
             let convKey: PeerID
             if isGeohashDM {
-                convKey = PeerID(nostr_: senderPubkey)
-                if let geohash {
-                    context.registerGeoDMGeohash(geohash, for: convKey)
-                }
+                // Keyed by geohash and sender, so a location DM never joins
+                // the sender's account DM thread or another location's thread.
+                guard let geohash else { return }
+                convKey = PeerID(nostr_: senderPubkey, geohash: geohash)
+                context.registerGeoDMGeohash(geohash, for: convKey)
             } else {
                 guard !context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased()) else { return }
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2

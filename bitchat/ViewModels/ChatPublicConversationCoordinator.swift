@@ -233,8 +233,14 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             context.removePublicMessages(fromGeohash: gh, where: predicate)
         }
 
-        // The store intent no-ops when no such chat exists.
-        context.removePrivateChat(PeerID(nostr_: hex))
+        // The store intent no-ops when no such chat exists. Location DM
+        // threads are keyed per geohash, so remove each one mapped to `hex`.
+        let mappedThreads = context.nostrKeyMapping.compactMap { peerID, pubkey in
+            peerID.isGeoDM && pubkey.lowercased() == hex ? peerID : nil
+        }
+        for peerID in Set(mappedThreads).union([PeerID(nostr_: hex)]) {
+            context.removePrivateChat(peerID)
+        }
 
         context.removeNostrKeyMappings(matchingPubkeyHexLowercased: hex)
 

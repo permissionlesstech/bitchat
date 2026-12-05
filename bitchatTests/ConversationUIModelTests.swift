@@ -472,10 +472,10 @@ struct ConversationUIModelTests {
         let uiModel = makeUIModel(for: viewModel)
         #expect(await Self.switchAndSettle(to: Self.locationChannel, in: viewModel, uiModel: uiModel))
         let stranger = try NostrIdentity.generate()
-        let conversation = PeerID(nostr_: stranger.publicKeyHex)
-        viewModel.registerNostrKeyMapping(stranger.publicKeyHex, for: conversation)
+        let conversation = PeerID(nostr_: stranger.publicKeyHex, geohash: Self.geohash)
 
-        viewModel.startPrivateChat(with: conversation)
+        viewModel.startGeohashDM(withPubkeyHex: stranger.publicKeyHex, inGeohash: Self.geohash)
+        #expect(viewModel.selectedPrivateChatPeer == conversation)
         uiModel.sendMessage("hi stranger")
 
         let sent = try #require(Self.privateRow("hi stranger", with: conversation, of: viewModel))

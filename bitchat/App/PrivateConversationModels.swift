@@ -403,12 +403,19 @@ final class PrivateConversationModel {
         let isGeoPeer = peerID.isGeoDM || peerID.isGeoChat
         if isGeoPeer {
             let fullHex = chatViewModel.fullNostrHex(forSenderPeerID: peerID)
+            let activeGeohash: String? = {
+                if case .location(let channel) = locationChannelsModel.selectedChannel {
+                    return channel.geohash
+                }
+                return nil
+            }()
             let convPeerID: PeerID? = {
                 if let explicitConversationPeerID, !explicitConversationPeerID.isGroup, explicitConversationPeerID.isGeoDM {
                     return explicitConversationPeerID
                 }
                 if peerID.isGeoDM { return peerID }
-                return fullHex.map { PeerID(nostr_: $0) }
+                guard let fullHex, let activeGeohash else { return nil }
+                return PeerID(nostr_: fullHex, geohash: activeGeohash)
             }()
             let resolvedGeoName = chatViewModel.geohashDisplayName(for: peerID)
             let displayName: String
@@ -423,12 +430,6 @@ final class PrivateConversationModel {
             }
             let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
             let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
-            let activeGeohash: String? = {
-                if case .location(let channel) = locationChannelsModel.selectedChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
             return ContactProfileSummary(
                 conversationPeerID: convPeerID,
                 displayName: displayName,
