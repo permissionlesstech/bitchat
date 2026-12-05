@@ -3987,6 +3987,264 @@ struct PushGatewayTests {
         }
     }
 
+    @Test func unupgradedPeerCountsRemoteAliasGroupsAsOneLogicalEntryAcrossFullAndPaginatedSync() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-remote-alias-groups-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("receiver.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oldKey = SymmetricKey(data: Data("remote-alias-old-key".utf8))
+        let newKey = SymmetricKey(data: Data("remote-alias-new-key".utf8))
+        let token = "9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba"
+        let pubkeys = (1...5).map { idx in String(repeating: String(format: "b%x", idx), count: 32) }
+        let events = (1...5).map { idx in String(repeating: String(format: "c%x", idx), count: 32) }
+
+        let rotatingSender = RegistrationStore(
+            maxTombstones: 4,
+            maxSeenEvents: 4,
+            recordTombstones: true,
+            digestKey: newKey,
+            fallbackDigestKeys: [oldKey],
+            now: { baseDate }
+        )
+        // Un-upgraded receivers have NO local dual-write keys (`fallbackDigestKeys: []`).
+        let fullReceiver = RegistrationStore(
+            persistenceURL: persistURL,
+            maxTombstones: 4,
+            maxSeenEvents: 4,
+            recordTombstones: true,
+            digestKey: oldKey,
+            fallbackDigestKeys: [],
+            now: { baseDate }
+        )
+        let pagedReceiver = RegistrationStore(
+            maxTombstones: 4,
+            maxSeenEvents: 4,
+            recordTombstones: true,
+            digestKey: oldKey,
+            fallbackDigestKeys: [],
+            now: { baseDate }
+        )
+
+        // Steady-state snapshot with no alias groups omits alias-group JSON fields completely.
+        let emptyEncoded = try String(
+            decoding: JSONEncoder().encode(fullReceiver.snapshot(now: baseDate)),
+            as: UTF8.self
+        )
+        #expect(!emptyEncoded.contains("tombstoneAliasGroups"))
+        #expect(!emptyEncoded.contains("seenEventAliasGroups"))
+
+        // Sender writes 4 logical deletions and 4 logical deliveries (8 raw entries each).
+        for i in 0..<4 {
+            let t = baseDate.addingTimeInterval(Double(i + 1))
+            _ = rotatingSender.unregister(pubkeyHex: pubkeys[i], token: token, now: t)
+            rotatingSender.markDelivered(eventID: events[i], deviceToken: token, now: t)
+        }
+        let senderSnap4 = rotatingSender.snapshot(now: baseDate.addingTimeInterval(10))
+        #expect(senderSnap4.tombstones.count == 8)
+        #expect(senderSnap4.tombstoneAliasGroups?.count == 4)
+        #expect(senderSnap4.seenEventIDs.count == 8)
+        #expect(senderSnap4.seenEventAliasGroups?.count == 4)
+
+        // Full snapshot sync + paginated sync (limit: 3 splits alias pairs across pages):
+        // BOTH un-upgraded receivers must retain all 4 logical deletions (8 raw) & 4 logical deliveries (8 raw).
+        _ = fullReceiver.merge(snapshot: senderSnap4, now: baseDate.addingTimeInterval(10))
+        let pushPages = rotatingSender.snapshotPagesForPush(limit: 3, now: baseDate.addingTimeInterval(10))
+        #expect(pushPages.count >= 3)
+        for page in pushPages {
+            _ = pagedReceiver.merge(snapshot: page, now: baseDate.addingTimeInterval(10))
+        }
+
+        for receiver in [fullReceiver, pagedReceiver] {
+            let snap = receiver.snapshot(now: baseDate.addingTimeInterval(10))
+            #expect(snap.tombstones.count == 8)
+            #expect(snap.tombstoneAliasGroups?.count == 4)
+            #expect(snap.seenEventIDs.count == 8)
+            #expect(snap.seenEventAliasGroups?.count == 4)
+            for i in 0..<4 {
+                let staleDevice = DeviceRegistration(
+                    token: token,
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: baseDate
+                )
+                #expect(!receiver.applyRemoteRegister(pubkeyHex: pubkeys[i], device: staleDevice, now: baseDate.addingTimeInterval(10)))
+                #expect(receiver.hasDelivered(eventID: events[i], deviceToken: token, now: baseDate.addingTimeInterval(10)))
+                #expect(!receiver.tryBeginDelivery(eventID: events[i], deviceToken: token, now: baseDate.addingTimeInterval(10)))
+            }
+        }
+
+        // Reloading the un-upgraded receiver from disk preserves alias groups & full logical capacity.
+        fullReceiver.flush()
+        let reloadedReceiver = RegistrationStore(
+            persistenceURL: persistURL,
+            maxTombstones: 4,
+            maxSeenEvents: 4,
+            recordTombstones: true,
+            digestKey: oldKey,
+            fallbackDigestKeys: [],
+            now: { baseDate.addingTimeInterval(11) }
+        )
+        let reloadedSnap = reloadedReceiver.snapshot(now: baseDate.addingTimeInterval(11))
+        #expect(reloadedSnap.tombstones.count == 8)
+        #expect(reloadedSnap.seenEventIDs.count == 8)
+
+        // Sender adds a 5th logical deletion & delivery -> receiver evicts BOTH aliases of index 0
+        // atomically and retains all 8 raw entries for indices 1...4.
+        let t5 = baseDate.addingTimeInterval(12)
+        _ = rotatingSender.unregister(pubkeyHex: pubkeys[4], token: token, now: t5)
+        rotatingSender.markDelivered(eventID: events[4], deviceToken: token, now: t5)
+        _ = reloadedReceiver.merge(snapshot: rotatingSender.snapshot(now: t5), now: t5)
+
+        let snapAfter5 = reloadedReceiver.snapshot(now: t5)
+        #expect(snapAfter5.tombstones.count == 8)
+        #expect(snapAfter5.tombstones[rotatingSender.tombstoneKey(pubkeyHex: pubkeys[0], token: token)] == nil)
+        #expect(snapAfter5.tombstones[reloadedReceiver.tombstoneKey(pubkeyHex: pubkeys[0], token: token)] == nil)
+        #expect(snapAfter5.seenEventIDs.count == 8)
+        #expect(snapAfter5.seenEventIDs[rotatingSender.deliveryKey(eventID: events[0], deviceToken: token)] == nil)
+        #expect(snapAfter5.seenEventIDs[reloadedReceiver.deliveryKey(eventID: events[0], deviceToken: token)] == nil)
+        for i in 1..<5 {
+            #expect(snapAfter5.tombstones[rotatingSender.tombstoneKey(pubkeyHex: pubkeys[i], token: token)] != nil)
+            #expect(snapAfter5.tombstones[reloadedReceiver.tombstoneKey(pubkeyHex: pubkeys[i], token: token)] != nil)
+            #expect(snapAfter5.seenEventIDs[rotatingSender.deliveryKey(eventID: events[i], deviceToken: token)] != nil)
+            #expect(snapAfter5.seenEventIDs[reloadedReceiver.deliveryKey(eventID: events[i], deviceToken: token)] != nil)
+        }
+
+        // Malformed oversized alias group (>8 keys) is rejected cleanly and still bounded by cap.
+        let bogusKeys = (0..<10).map { idx in String(repeating: String(format: "%02x", idx + 0x20), count: 32) }
+        let bogusSnapshot = RegistrationSnapshot(
+            devicesByPubkey: [:],
+            tombstones: Dictionary(uniqueKeysWithValues: bogusKeys.enumerated().map { ($1, t5.addingTimeInterval(Double($0 + 1))) }),
+            seenEventIDs: [:],
+            tombstoneAliasGroups: [bogusKeys]
+        )
+        let boundedPeer = RegistrationStore(
+            maxTombstones: 4,
+            maxSeenEvents: 4,
+            recordTombstones: true,
+            digestKey: oldKey,
+            fallbackDigestKeys: [],
+            now: { t5 }
+        )
+        _ = boundedPeer.merge(snapshot: bogusSnapshot, now: t5)
+        let boundedSnap = boundedPeer.snapshot(now: t5)
+        #expect(boundedSnap.tombstones.count == 4)
+        #expect(boundedSnap.tombstoneAliasGroups == nil)
+    }
+
+    @Test func startupPlaintextScrubRetriesWhenDiskInitiallyUnwritable() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-scrub-retry-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            _ = tempDir.path.withCString { chmod($0, mode_t(0o700)) }
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let pub = String(repeating: "d9", count: 32)
+        let tok = "cafebabedeadbeef0123456789abcdefcafebabedeadbeef0123456789abcdef"
+        let ev = String(repeating: "e8", count: 32)
+        let legacySnapshot = RegistrationSnapshot(
+            devicesByPubkey: [:],
+            tombstones: ["\(pub):\(tok)": baseDate],
+            seenEventIDs: ["\(ev):\(tok)": baseDate]
+        )
+        let legacyData = try JSONEncoder().encode(legacySnapshot)
+        let keyMaterial = Data("scrub-retry-cluster-key".utf8)
+
+        // --- A. Automatic retry after transient startup scrub write failure (platform/UID-independent) ---
+        let autoRetryURL = tempDir.appendingPathComponent("auto-retry.json")
+        try legacyData.write(to: autoRetryURL, options: .atomic)
+        let autoWritable = LockedValue(false)
+        let autoStore = RegistrationStore(
+            persistenceURL: autoRetryURL,
+            persistDebounceInterval: 0.02,
+            failedPersistRetryInterval: 0.05,
+            recordTombstones: true,
+            digestKeyMaterial: keyMaterial,
+            snapshotWriter: { snap, url in
+                guard autoWritable.value else { return false }
+                return RegistrationStore.writeSnapshot(snap, to: url)
+            },
+            now: { baseDate.addingTimeInterval(30) }
+        )
+        // Startup scrub write failed -> store MUST stay dirty and disk still holds legacy plaintext.
+        #expect(autoStore.hasPendingPersist)
+        #expect(autoStore.diskWriteCount == 0)
+        let beforeAutoRetryDisk = try String(contentsOf: autoRetryURL, encoding: .utf8)
+        #expect(beforeAutoRetryDisk.localizedCaseInsensitiveContains(pub))
+        #expect(beforeAutoRetryDisk.localizedCaseInsensitiveContains(tok))
+
+        // Disk becomes writable -> scheduled retry writes scrubbed snapshot with zero manual calls.
+        autoWritable.value = true
+        try await waitUntil(timeout: 2.0) {
+            !autoStore.hasPendingPersist && autoStore.diskWriteCount >= 1
+        }
+        let afterAutoRetryDisk = try String(contentsOf: autoRetryURL, encoding: .utf8)
+        #expect(!afterAutoRetryDisk.localizedCaseInsensitiveContains(pub))
+        #expect(!afterAutoRetryDisk.localizedCaseInsensitiveContains(tok))
+
+        // --- B. Explicit flush recovery when disk becomes writable ---
+        let flushRetryURL = tempDir.appendingPathComponent("flush-retry.json")
+        try legacyData.write(to: flushRetryURL, options: .atomic)
+        let flushWritable = LockedValue(false)
+        let flushStore = RegistrationStore(
+            persistenceURL: flushRetryURL,
+            persistDebounceInterval: 0.02,
+            failedPersistRetryInterval: 60.0,
+            recordTombstones: true,
+            digestKeyMaterial: keyMaterial,
+            snapshotWriter: { snap, url in
+                guard flushWritable.value else { return false }
+                return RegistrationStore.writeSnapshot(snap, to: url)
+            },
+            now: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(flushStore.hasPendingPersist)
+        // Flushing while still unwritable keeps `hasPendingPersist == true`.
+        flushStore.flush()
+        #expect(flushStore.hasPendingPersist)
+
+        flushWritable.value = true
+        flushStore.flush()
+        #expect(!flushStore.hasPendingPersist)
+        #expect(flushStore.diskWriteCount == 1)
+        let afterFlushDisk = try String(contentsOf: flushRetryURL, encoding: .utf8)
+        #expect(!afterFlushDisk.localizedCaseInsensitiveContains(pub))
+        #expect(!afterFlushDisk.localizedCaseInsensitiveContains(tok))
+
+        // --- C. Real POSIX read-only directory test when running non-root ---
+        if geteuid() != 0 {
+            let roDir = tempDir.appendingPathComponent("readonly-dir", isDirectory: true)
+            let roURL = roDir.appendingPathComponent("registrations.json")
+            try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+            try legacyData.write(to: roURL, options: .atomic)
+            defer { _ = roDir.path.withCString { chmod($0, mode_t(0o700)) } }
+            #expect(roDir.path.withCString { chmod($0, mode_t(0o500)) } == 0)
+
+            let roStore = RegistrationStore(
+                persistenceURL: roURL,
+                persistDebounceInterval: 0.02,
+                failedPersistRetryInterval: 60.0,
+                recordTombstones: true,
+                digestKeyMaterial: keyMaterial,
+                now: { baseDate.addingTimeInterval(30) }
+            )
+            #expect(roStore.hasPendingPersist)
+
+            #expect(roDir.path.withCString { chmod($0, mode_t(0o700)) } == 0)
+            roStore.flush()
+            #expect(!roStore.hasPendingPersist)
+            let afterRODisk = try String(contentsOf: roURL, encoding: .utf8)
+            #expect(!afterRODisk.localizedCaseInsensitiveContains(pub))
+            #expect(!afterRODisk.localizedCaseInsensitiveContains(tok))
+        }
+    }
+
     @Test func internalPortIsolationRoutesClusterSyncOffPublicPortAndFly6PNDialsInternalPort() async throws {
         // 1. Fly 6PN config built with INTERNAL_PORT (8788) dials peers on port 8788.
         let secret = "explicit-internal-port-secret"

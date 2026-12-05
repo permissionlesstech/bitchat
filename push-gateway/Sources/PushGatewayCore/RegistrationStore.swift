@@ -60,21 +60,33 @@ public struct RegistrationSnapshot: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
     public let seenEventIDs: [String: Date]
+    /// Optional alias groups linking dual-written tombstone digests that represent the same
+    /// logical deletion during key rotation. Omitted (`nil`) in steady state.
+    public let tombstoneAliasGroups: [[String]]?
+    /// Optional alias groups linking dual-written delivery dedup digests that represent the same
+    /// logical delivery during key rotation. Omitted (`nil`) in steady state.
+    public let seenEventAliasGroups: [[String]]?
 
     enum CodingKeys: String, CodingKey {
         case devicesByPubkey
         case tombstones
         case seenEventIDs
+        case tombstoneAliasGroups
+        case seenEventAliasGroups
     }
 
     public init(
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
         tombstones: [String: Date] = [:],
-        seenEventIDs: [String: Date] = [:]
+        seenEventIDs: [String: Date] = [:],
+        tombstoneAliasGroups: [[String]]? = nil,
+        seenEventAliasGroups: [[String]]? = nil
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
         self.seenEventIDs = seenEventIDs
+        self.tombstoneAliasGroups = (tombstoneAliasGroups?.isEmpty == false) ? tombstoneAliasGroups : nil
+        self.seenEventAliasGroups = (seenEventAliasGroups?.isEmpty == false) ? seenEventAliasGroups : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -82,6 +94,10 @@ public struct RegistrationSnapshot: Codable, Equatable, Sendable {
         self.devicesByPubkey = try container.decode([String: [DeviceRegistration]].self, forKey: .devicesByPubkey)
         self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
         self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
+        let decodedTombstoneGroups = try container.decodeIfPresent([[String]].self, forKey: .tombstoneAliasGroups)
+        let decodedSeenGroups = try container.decodeIfPresent([[String]].self, forKey: .seenEventAliasGroups)
+        self.tombstoneAliasGroups = (decodedTombstoneGroups?.isEmpty == false) ? decodedTombstoneGroups : nil
+        self.seenEventAliasGroups = (decodedSeenGroups?.isEmpty == false) ? decodedSeenGroups : nil
     }
 
     public var isEmpty: Bool {
@@ -143,12 +159,16 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
     public let seenEventIDs: [String: Date]
+    public let tombstoneAliasGroups: [[String]]?
+    public let seenEventAliasGroups: [[String]]?
     public let nextCursor: ClusterSyncCursor?
 
     enum CodingKeys: String, CodingKey {
         case devicesByPubkey
         case tombstones
         case seenEventIDs
+        case tombstoneAliasGroups
+        case seenEventAliasGroups
         case nextCursor
     }
 
@@ -156,11 +176,15 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
         tombstones: [String: Date] = [:],
         seenEventIDs: [String: Date] = [:],
+        tombstoneAliasGroups: [[String]]? = nil,
+        seenEventAliasGroups: [[String]]? = nil,
         nextCursor: ClusterSyncCursor? = nil
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
         self.seenEventIDs = seenEventIDs
+        self.tombstoneAliasGroups = (tombstoneAliasGroups?.isEmpty == false) ? tombstoneAliasGroups : nil
+        self.seenEventAliasGroups = (seenEventAliasGroups?.isEmpty == false) ? seenEventAliasGroups : nil
         self.nextCursor = nextCursor
     }
 
@@ -169,6 +193,10 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         self.devicesByPubkey = try container.decode([String: [DeviceRegistration]].self, forKey: .devicesByPubkey)
         self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
         self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
+        let decodedTombstoneGroups = try container.decodeIfPresent([[String]].self, forKey: .tombstoneAliasGroups)
+        let decodedSeenGroups = try container.decodeIfPresent([[String]].self, forKey: .seenEventAliasGroups)
+        self.tombstoneAliasGroups = (decodedTombstoneGroups?.isEmpty == false) ? decodedTombstoneGroups : nil
+        self.seenEventAliasGroups = (decodedSeenGroups?.isEmpty == false) ? decodedSeenGroups : nil
         self.nextCursor = try container.decodeIfPresent(ClusterSyncCursor.self, forKey: .nextCursor)
     }
 
@@ -176,7 +204,9 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         RegistrationSnapshot(
             devicesByPubkey: devicesByPubkey,
             tombstones: tombstones,
-            seenEventIDs: seenEventIDs
+            seenEventIDs: seenEventIDs,
+            tombstoneAliasGroups: tombstoneAliasGroups,
+            seenEventAliasGroups: seenEventAliasGroups
         )
     }
 }
@@ -222,10 +252,13 @@ public final class RegistrationStore: @unchecked Sendable {
     public static let defaultMaxTombstones = 50_000
     public static let defaultMaxSeenEvents = 8192
     public static let defaultPersistDebounceInterval: TimeInterval = 0.25
+    public static let defaultFailedPersistRetryInterval: TimeInterval = 5.0
     public static let defaultSyncPageLimit = 1_000
     public static let maxSyncPageLimit = 2_000
     public static let defaultMaxSyncPageBytes = 1_500_000
     public static let standaloneDigestKeyFilename = ".digest-key"
+    private static let maxAliasesPerGroup = 8
+    private static let maxAliasExpansionFactor = 4
     private static let readPruneMinIntervalSeconds: TimeInterval = 1.0
     private static let defaultDigestKeyMaterial = Data("bitchat-push-gateway-default-digest-key-v1".utf8)
     private static let digestHKDFSalt = Data("bitchat-push-gateway-store-keys-v1".utf8)
@@ -236,6 +269,8 @@ public final class RegistrationStore: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.store-io")
     private let persistenceURL: URL?
     private let persistDebounceInterval: TimeInterval
+    private let failedPersistRetryInterval: TimeInterval
+    private let snapshotWriter: @Sendable (RegistrationSnapshot, URL) -> Bool
     public let registrationTTL: TimeInterval
     public let tombstoneTTL: TimeInterval
     public let seenEventTTL: TimeInterval
@@ -272,7 +307,7 @@ public final class RegistrationStore: @unchecked Sendable {
     private static let maxDevicesPerPubkey = 8
     private static let inFlightDeliveryTTL: TimeInterval = 60
 
-    public init(
+    public convenience init(
         persistenceURL: URL? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
         tombstoneTTL: TimeInterval? = nil,
@@ -286,6 +321,44 @@ public final class RegistrationStore: @unchecked Sendable {
         digestKeyMaterial: Data? = nil,
         fallbackDigestKeys: [SymmetricKey] = [],
         dualWriteFallbackKeys: [SymmetricKey]? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.init(
+            persistenceURL: persistenceURL,
+            registrationTTL: registrationTTL,
+            tombstoneTTL: tombstoneTTL,
+            seenEventTTL: seenEventTTL,
+            maxPubkeys: maxPubkeys,
+            maxTombstones: maxTombstones,
+            maxSeenEvents: maxSeenEvents,
+            persistDebounceInterval: persistDebounceInterval,
+            failedPersistRetryInterval: Self.defaultFailedPersistRetryInterval,
+            recordTombstones: recordTombstones,
+            digestKey: digestKey,
+            digestKeyMaterial: digestKeyMaterial,
+            fallbackDigestKeys: fallbackDigestKeys,
+            dualWriteFallbackKeys: dualWriteFallbackKeys,
+            snapshotWriter: { RegistrationStore.writeSnapshot($0, to: $1) },
+            now: now
+        )
+    }
+
+    internal init(
+        persistenceURL: URL? = nil,
+        registrationTTL: TimeInterval = defaultRegistrationTTL,
+        tombstoneTTL: TimeInterval? = nil,
+        seenEventTTL: TimeInterval = defaultSeenEventTTL,
+        maxPubkeys: Int = defaultMaxPubkeys,
+        maxTombstones: Int = defaultMaxTombstones,
+        maxSeenEvents: Int = defaultMaxSeenEvents,
+        persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
+        failedPersistRetryInterval: TimeInterval = defaultFailedPersistRetryInterval,
+        recordTombstones: Bool = true,
+        digestKey: SymmetricKey? = nil,
+        digestKeyMaterial: Data? = nil,
+        fallbackDigestKeys: [SymmetricKey] = [],
+        dualWriteFallbackKeys: [SymmetricKey]? = nil,
+        snapshotWriter: @escaping @Sendable (RegistrationSnapshot, URL) -> Bool = { RegistrationStore.writeSnapshot($0, to: $1) },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         let resolvedPrimaryKey: SymmetricKey
@@ -322,6 +395,8 @@ public final class RegistrationStore: @unchecked Sendable {
         let resolvedRegistrationTTL = max(60, registrationTTL)
         self.persistenceURL = persistenceURL
         self.persistDebounceInterval = max(0.01, persistDebounceInterval)
+        self.failedPersistRetryInterval = max(0.01, failedPersistRetryInterval)
+        self.snapshotWriter = snapshotWriter
         self.registrationTTL = resolvedRegistrationTTL
         self.tombstoneTTL = max(resolvedRegistrationTTL, tombstoneTTL ?? resolvedRegistrationTTL)
         self.seenEventTTL = max(60, seenEventTTL)
@@ -339,8 +414,16 @@ public final class RegistrationStore: @unchecked Sendable {
         load()
     }
 
+    deinit {
+        scheduledPersistWorkItem?.cancel()
+    }
+
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
+    }
+
+    internal var hasPendingPersist: Bool {
+        lock.withLock { isDirty }
     }
 
     /// Synchronously flushes any pending coalesced registration snapshot to disk outside `lock`
@@ -354,7 +437,14 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         pendingItem?.cancel()
         ioQueue.sync {
-            self.writeSnapshotToDiskIfDirty()
+            self.writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: false)
+        }
+        // If disk was still unavailable during flush, keep retrying asynchronously so an idle
+        // gateway eventually persists pending state (including startup plaintext scrubs).
+        lock.withLock {
+            if isDirty {
+                schedulePersistLocked(delay: failedPersistRetryInterval)
+            }
         }
     }
 
@@ -573,11 +663,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let current = now ?? clock()
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: true)
-            return RegistrationSnapshot(
-                devicesByPubkey: devicesByPubkey,
-                tombstones: tombstones,
-                seenEventIDs: seenEventTimestamps
-            )
+            return makeSnapshotLocked()
         }
     }
 
@@ -593,6 +679,8 @@ public final class RegistrationStore: @unchecked Sendable {
             // Apply tombstones first so deletions win deterministically over older devices.
             // Accepts both modern 64-char HMAC digests and legacy plaintext `pubkey:token`
             // entries from rolling-upgrade peers, always normalizing to hashed digests locally.
+            // Defer tombstone trimming until incoming alias groups are registered so a receiver
+            // without local dual-write keys counts each remote alias group as one logical deletion.
             for (rawKey, deletedAt) in remote.tombstones {
                 let normalizedDigests = normalizeIncomingTombstoneKeys(rawKey)
                 guard let firstDigest = normalizedDigests.first else { continue }
@@ -600,10 +688,17 @@ public final class RegistrationStore: @unchecked Sendable {
                     digestKey: firstDigest,
                     extraWriteDigests: Array(normalizedDigests.dropFirst()),
                     deletedAt: deletedAt,
-                    at: current
+                    at: current,
+                    deferTrim: true
                 ) {
                     mutated = true
                 }
+            }
+            if registerIncomingTombstoneAliasGroupsLocked(remote.tombstoneAliasGroups) {
+                mutated = true
+            }
+            if trimTombstonesLocked() {
+                mutated = true
             }
 
             for (rawPubkey, devices) in remote.devicesByPubkey {
@@ -633,6 +728,9 @@ public final class RegistrationStore: @unchecked Sendable {
                     registerSeenAliasGroupLocked(normalizedKeys)
                 }
             }
+            if registerIncomingSeenAliasGroupsLocked(remote.seenEventAliasGroups) {
+                mutated = true
+            }
             if trimSeenEventsLocked() {
                 mutated = true
             }
@@ -646,6 +744,25 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             return changed
         }
+    }
+
+    private static func aliasGroups(
+        forKeys keys: [String],
+        inMap groupByKey: [String: [String]]
+    ) -> [[String]]? {
+        guard !groupByKey.isEmpty, !keys.isEmpty else { return nil }
+        var seen: Set<[String]> = []
+        var result: [[String]] = []
+        for key in keys {
+            if let group = groupByKey[key], group.count >= 2, seen.insert(group).inserted {
+                result.append(group)
+            }
+        }
+        guard !result.isEmpty else { return nil }
+        result.sort { lhs, rhs in
+            lhs.lexicographicallyPrecedes(rhs)
+        }
+        return result
     }
 
     /// Builds a bounded, cursor-paginated `/internal/sync` response page safely below `maxEncodedBytes`,
@@ -667,13 +784,14 @@ public final class RegistrationStore: @unchecked Sendable {
         let afterSeen = cursor?.afterSeenEvent
         let seenExhausted = cursor?.seenEventsExhausted ?? false
 
-        let (pubEntries, hasExtraPub, tombEntries, hasExtraTomb, seenEntries, hasExtraSeen): (
-            [(String, [DeviceRegistration])],
-            Bool,
-            [(String, Date)],
-            Bool,
-            [(String, Date)],
-            Bool
+        let (
+            pubEntries, hasExtraPub,
+            tombEntries, hasExtraTomb, tombGroupByKey,
+            seenEntries, hasExtraSeen, seenGroupByKey
+        ): (
+            [(String, [DeviceRegistration])], Bool,
+            [(String, Date)], Bool, [String: [String]],
+            [(String, Date)], Bool, [String: [String]]
         ) = lock.withLock {
             pruneIfDueLocked(at: current, persistIfChanged: true)
 
@@ -694,6 +812,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
             let tSlice: [(String, Date)]
             let tMore: Bool
+            var tGroups: [String: [String]] = [:]
             if tombExhausted {
                 tSlice = []
                 tMore = false
@@ -705,10 +824,20 @@ public final class RegistrationStore: @unchecked Sendable {
                 tSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
                     tombstones[k].map { (k, $0) }
                 }
+                if !tombstoneKeysByGroupID.isEmpty {
+                    for (k, _) in tSlice {
+                        if let gid = tombstoneAliasGroupIDByKey[k],
+                           let members = tombstoneKeysByGroupID[gid],
+                           members.count >= 2 {
+                            tGroups[k] = members.sorted()
+                        }
+                    }
+                }
             }
 
             let sSlice: [(String, Date)]
             let sMore: Bool
+            var sGroups: [String: [String]] = [:]
             if seenExhausted {
                 sSlice = []
                 sMore = false
@@ -720,9 +849,18 @@ public final class RegistrationStore: @unchecked Sendable {
                 sSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
                     seenEventTimestamps[k].map { (k, $0) }
                 }
+                if !seenKeysByGroupID.isEmpty {
+                    for (k, _) in sSlice {
+                        if let gid = seenAliasGroupIDByKey[k],
+                           let members = seenKeysByGroupID[gid],
+                           members.count >= 2 {
+                            sGroups[k] = members.sorted()
+                        }
+                    }
+                }
             }
 
-            return (pSlice, pMore, tSlice, tMore, sSlice, sMore)
+            return (pSlice, pMore, tSlice, tMore, tGroups, sSlice, sMore, sGroups)
         }
 
         let encoder = JSONEncoder()
@@ -750,10 +888,14 @@ public final class RegistrationStore: @unchecked Sendable {
                 nextCursor = nil
             }
 
+            let pageTombGroups = Self.aliasGroups(forKeys: tTake.map(\.0), inMap: tombGroupByKey)
+            let pageSeenGroups = Self.aliasGroups(forKeys: sTake.map(\.0), inMap: seenGroupByKey)
             let response = ClusterSyncResponse(
                 devicesByPubkey: Dictionary(uniqueKeysWithValues: pTake),
                 tombstones: Dictionary(uniqueKeysWithValues: tTake),
                 seenEventIDs: Dictionary(uniqueKeysWithValues: sTake),
+                tombstoneAliasGroups: pageTombGroups,
+                seenEventAliasGroups: pageSeenGroups,
                 nextCursor: nextCursor
             )
             let encoded = (try? encoder.encode(response)) ?? Data("{}".utf8)
@@ -781,6 +923,26 @@ public final class RegistrationStore: @unchecked Sendable {
         let pubKeys = full.devicesByPubkey.keys.sorted()
         let tombKeys = full.tombstones.keys.sorted()
         let seenKeys = full.seenEventIDs.keys.sorted()
+
+        var tombGroupByKey: [String: [String]] = [:]
+        if let groups = full.tombstoneAliasGroups {
+            for group in groups where group.count >= 2 {
+                let sortedGroup = group.sorted()
+                for key in sortedGroup {
+                    tombGroupByKey[key] = sortedGroup
+                }
+            }
+        }
+        var seenGroupByKey: [String: [String]] = [:]
+        if let groups = full.seenEventAliasGroups {
+            for group in groups where group.count >= 2 {
+                let sortedGroup = group.sorted()
+                for key in sortedGroup {
+                    seenGroupByKey[key] = sortedGroup
+                }
+            }
+        }
+
         let encoder = JSONEncoder()
 
         var pages: [RegistrationSnapshot] = []
@@ -803,20 +965,24 @@ public final class RegistrationStore: @unchecked Sendable {
 
                 var tDict: [String: Date] = [:]
                 tDict.reserveCapacity(tEnd - tIdx)
-                for k in tombKeys[tIdx..<tEnd] {
+                let pageTombKeySlice = Array(tombKeys[tIdx..<tEnd])
+                for k in pageTombKeySlice {
                     if let v = full.tombstones[k] { tDict[k] = v }
                 }
 
                 var sDict: [String: Date] = [:]
                 sDict.reserveCapacity(sEnd - sIdx)
-                for k in seenKeys[sIdx..<sEnd] {
+                let pageSeenKeySlice = Array(seenKeys[sIdx..<sEnd])
+                for k in pageSeenKeySlice {
                     if let v = full.seenEventIDs[k] { sDict[k] = v }
                 }
 
                 let candidate = RegistrationSnapshot(
                     devicesByPubkey: pDict,
                     tombstones: tDict,
-                    seenEventIDs: sDict
+                    seenEventIDs: sDict,
+                    tombstoneAliasGroups: Self.aliasGroups(forKeys: pageTombKeySlice, inMap: tombGroupByKey),
+                    seenEventAliasGroups: Self.aliasGroups(forKeys: pageSeenKeySlice, inMap: seenGroupByKey)
                 )
                 let encodedCount = (try? encoder.encode(candidate).count) ?? 0
                 if encodedCount <= safeMaxBytes || step <= 1 {
@@ -1299,13 +1465,46 @@ public final class RegistrationStore: @unchecked Sendable {
         seenKeysByEventID[indexedBase, default: []].insert(key)
     }
 
+    private func makeSnapshotLocked() -> RegistrationSnapshot {
+        let exportedTombstoneGroups: [[String]]?
+        if tombstoneKeysByGroupID.isEmpty {
+            exportedTombstoneGroups = nil
+        } else {
+            let groups = tombstoneKeysByGroupID.values
+                .filter { $0.count >= 2 }
+                .map { $0.sorted() }
+                .sorted { $0.lexicographicallyPrecedes($1) }
+            exportedTombstoneGroups = groups.isEmpty ? nil : groups
+        }
+        let exportedSeenGroups: [[String]]?
+        if seenKeysByGroupID.isEmpty {
+            exportedSeenGroups = nil
+        } else {
+            let groups = seenKeysByGroupID.values
+                .filter { $0.count >= 2 }
+                .map { $0.sorted() }
+                .sorted { $0.lexicographicallyPrecedes($1) }
+            exportedSeenGroups = groups.isEmpty ? nil : groups
+        }
+        return RegistrationSnapshot(
+            devicesByPubkey: devicesByPubkey,
+            tombstones: tombstones,
+            seenEventIDs: seenEventTimestamps,
+            tombstoneAliasGroups: exportedTombstoneGroups,
+            seenEventAliasGroups: exportedSeenGroups
+        )
+    }
+
     private func removeSeenKeyLocked(_ key: String) {
         seenEventTimestamps.removeValue(forKey: key)
         if let groupID = seenAliasGroupIDByKey.removeValue(forKey: key),
            var group = seenKeysByGroupID[groupID] {
             group.remove(key)
-            if group.isEmpty {
+            if group.count < 2 {
                 seenKeysByGroupID.removeValue(forKey: groupID)
+                for remaining in group {
+                    seenAliasGroupIDByKey.removeValue(forKey: remaining)
+                }
             } else {
                 seenKeysByGroupID[groupID] = group
             }
@@ -1321,16 +1520,25 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private func registerSeenAliasGroupLocked(_ keys: [String]) {
-        guard keys.count > 1 else { return }
+    @discardableResult
+    private func registerSeenAliasGroupLocked(_ keys: [String]) -> Bool {
+        guard keys.count >= 2, keys.count <= Self.maxAliasesPerGroup else { return false }
         let uniqueKeys = Set(keys)
-        guard uniqueKeys.count > 1 else { return }
+        guard uniqueKeys.count >= 2, uniqueKeys.count <= Self.maxAliasesPerGroup else { return false }
+        if let first = uniqueKeys.first,
+           let existingID = seenAliasGroupIDByKey[first],
+           seenKeysByGroupID[existingID] == uniqueKeys {
+            return false
+        }
         for key in uniqueKeys {
             if let oldGroupID = seenAliasGroupIDByKey.removeValue(forKey: key),
                var oldGroup = seenKeysByGroupID[oldGroupID] {
                 oldGroup.remove(key)
-                if oldGroup.isEmpty {
+                if oldGroup.count < 2 {
                     seenKeysByGroupID.removeValue(forKey: oldGroupID)
+                    for remaining in oldGroup {
+                        seenAliasGroupIDByKey.removeValue(forKey: remaining)
+                    }
                 } else {
                     seenKeysByGroupID[oldGroupID] = oldGroup
                 }
@@ -1342,6 +1550,27 @@ public final class RegistrationStore: @unchecked Sendable {
         for key in uniqueKeys {
             seenAliasGroupIDByKey[key] = groupID
         }
+        return true
+    }
+
+    @discardableResult
+    private func registerIncomingSeenAliasGroupsLocked(_ groups: [[String]]?) -> Bool {
+        guard let groups, !groups.isEmpty else { return false }
+        var mutated = false
+        for rawGroup in groups {
+            guard rawGroup.count >= 2, rawGroup.count <= Self.maxAliasesPerGroup else { continue }
+            var presentKeys: [String] = []
+            presentKeys.reserveCapacity(rawGroup.count)
+            for key in rawGroup {
+                if seenEventTimestamps[key] != nil, !presentKeys.contains(key) {
+                    presentKeys.append(key)
+                }
+            }
+            if presentKeys.count >= 2, registerSeenAliasGroupLocked(presentKeys) {
+                mutated = true
+            }
+        }
+        return mutated
     }
 
     @discardableResult
@@ -1350,8 +1579,11 @@ public final class RegistrationStore: @unchecked Sendable {
         if let groupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
            var group = tombstoneKeysByGroupID[groupID] {
             group.remove(key)
-            if group.isEmpty {
+            if group.count < 2 {
                 tombstoneKeysByGroupID.removeValue(forKey: groupID)
+                for remaining in group {
+                    tombstoneAliasGroupIDByKey.removeValue(forKey: remaining)
+                }
             } else {
                 tombstoneKeysByGroupID[groupID] = group
             }
@@ -1359,16 +1591,25 @@ public final class RegistrationStore: @unchecked Sendable {
         return removed
     }
 
-    private func registerTombstoneAliasGroupLocked(_ keys: [String]) {
-        guard keys.count > 1 else { return }
+    @discardableResult
+    private func registerTombstoneAliasGroupLocked(_ keys: [String]) -> Bool {
+        guard keys.count >= 2, keys.count <= Self.maxAliasesPerGroup else { return false }
         let uniqueKeys = Set(keys)
-        guard uniqueKeys.count > 1 else { return }
+        guard uniqueKeys.count >= 2, uniqueKeys.count <= Self.maxAliasesPerGroup else { return false }
+        if let first = uniqueKeys.first,
+           let existingID = tombstoneAliasGroupIDByKey[first],
+           tombstoneKeysByGroupID[existingID] == uniqueKeys {
+            return false
+        }
         for key in uniqueKeys {
             if let oldGroupID = tombstoneAliasGroupIDByKey.removeValue(forKey: key),
                var oldGroup = tombstoneKeysByGroupID[oldGroupID] {
                 oldGroup.remove(key)
-                if oldGroup.isEmpty {
+                if oldGroup.count < 2 {
                     tombstoneKeysByGroupID.removeValue(forKey: oldGroupID)
+                    for remaining in oldGroup {
+                        tombstoneAliasGroupIDByKey.removeValue(forKey: remaining)
+                    }
                 } else {
                     tombstoneKeysByGroupID[oldGroupID] = oldGroup
                 }
@@ -1380,6 +1621,27 @@ public final class RegistrationStore: @unchecked Sendable {
         for key in uniqueKeys {
             tombstoneAliasGroupIDByKey[key] = groupID
         }
+        return true
+    }
+
+    @discardableResult
+    private func registerIncomingTombstoneAliasGroupsLocked(_ groups: [[String]]?) -> Bool {
+        guard recordTombstones, let groups, !groups.isEmpty else { return false }
+        var mutated = false
+        for rawGroup in groups {
+            guard rawGroup.count >= 2, rawGroup.count <= Self.maxAliasesPerGroup else { continue }
+            var presentKeys: [String] = []
+            presentKeys.reserveCapacity(rawGroup.count)
+            for key in rawGroup {
+                if tombstones[key] != nil, !presentKeys.contains(key) {
+                    presentKeys.append(key)
+                }
+            }
+            if presentKeys.count >= 2, registerTombstoneAliasGroupLocked(presentKeys) {
+                mutated = true
+            }
+        }
+        return mutated
     }
 
     private func insertInFlightKeyLocked(_ key: String, eventID: String, at timestamp: Date) {
@@ -1657,12 +1919,22 @@ public final class RegistrationStore: @unchecked Sendable {
         return removed
     }
 
+    private var logicalSeenEventCountLocked: Int {
+        seenKeysByGroupID.count + (seenEventTimestamps.count - seenAliasGroupIDByKey.count)
+    }
+
+    private var logicalTombstoneCountLocked: Int {
+        tombstoneKeysByGroupID.count + (tombstones.count - tombstoneAliasGroupIDByKey.count)
+    }
+
     @discardableResult
     private func trimSeenEventsLocked() -> Bool {
-        let aliasMultiplier = 1 + dualWriteDeliveryHMACKeys.count
-        let (scaledCap, overflow) = maxSeenEvents.multipliedReportingOverflow(by: aliasMultiplier)
-        let effectiveMaxEntries = overflow ? Int.max : scaledCap
-        guard seenEventTimestamps.count > effectiveMaxEntries else { return false }
+        let rawFactor = max(Self.maxAliasExpansionFactor, 1 + dualWriteDeliveryHMACKeys.count)
+        let (hardRawCap, overflow) = maxSeenEvents.multipliedReportingOverflow(by: rawFactor)
+        let effectiveHardRawCap = overflow ? Int.max : hardRawCap
+        guard logicalSeenEventCountLocked > maxSeenEvents || seenEventTimestamps.count > effectiveHardRawCap else {
+            return false
+        }
 
         let sortedOldest = seenEventTimestamps.sorted { lhs, rhs in
             if lhs.value != rhs.value {
@@ -1672,7 +1944,9 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         var trimmed = false
         for (key, _) in sortedOldest {
-            guard seenEventTimestamps.count > effectiveMaxEntries else { break }
+            guard logicalSeenEventCountLocked > maxSeenEvents || seenEventTimestamps.count > effectiveHardRawCap else {
+                break
+            }
             guard seenEventTimestamps[key] != nil else { continue }
             if let groupID = seenAliasGroupIDByKey[key],
                let siblings = seenKeysByGroupID[groupID] {
@@ -1689,10 +1963,12 @@ public final class RegistrationStore: @unchecked Sendable {
 
     @discardableResult
     private func trimTombstonesLocked() -> Bool {
-        let aliasMultiplier = 1 + dualWriteTombstoneHMACKeys.count
-        let (scaledCap, overflow) = maxTombstones.multipliedReportingOverflow(by: aliasMultiplier)
-        let effectiveMaxEntries = overflow ? Int.max : scaledCap
-        guard tombstones.count > effectiveMaxEntries else { return false }
+        let rawFactor = max(Self.maxAliasExpansionFactor, 1 + dualWriteTombstoneHMACKeys.count)
+        let (hardRawCap, overflow) = maxTombstones.multipliedReportingOverflow(by: rawFactor)
+        let effectiveHardRawCap = overflow ? Int.max : hardRawCap
+        guard logicalTombstoneCountLocked > maxTombstones || tombstones.count > effectiveHardRawCap else {
+            return false
+        }
 
         let sortedOldest = tombstones.sorted { lhs, rhs in
             if lhs.value != rhs.value {
@@ -1702,7 +1978,9 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         var trimmed = false
         for (pairKey, _) in sortedOldest {
-            guard tombstones.count > effectiveMaxEntries else { break }
+            guard logicalTombstoneCountLocked > maxTombstones || tombstones.count > effectiveHardRawCap else {
+                break
+            }
             guard tombstones[pairKey] != nil else { continue }
             if let groupID = tombstoneAliasGroupIDByKey[pairKey],
                let siblings = tombstoneKeysByGroupID[groupID] {
@@ -1784,7 +2062,8 @@ public final class RegistrationStore: @unchecked Sendable {
         digestKey: String,
         extraWriteDigests: [String] = [],
         deletedAt: Date,
-        at current: Date
+        at current: Date,
+        deferTrim: Bool = false
     ) -> Bool {
         guard !isTombstoneExpired(deletedAt, at: current) else { return false }
 
@@ -1836,7 +2115,7 @@ public final class RegistrationStore: @unchecked Sendable {
             if keysToRecord.count > 1 {
                 registerTombstoneAliasGroupLocked(keysToRecord)
             }
-            if insertedNew {
+            if insertedNew && !deferTrim {
                 _ = trimTombstonesLocked()
             }
         }
@@ -1948,6 +2227,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 for group in migratedTombstoneGroups {
                     registerTombstoneAliasGroupLocked(group)
                 }
+                _ = registerIncomingTombstoneAliasGroupsLocked(decodedSnapshot.tombstoneAliasGroups)
 
                 // Migrate & scrub any legacy plaintext `<eventID>:<deviceToken>` seenEventIDs.
                 seenEventTimestamps = [:]
@@ -1985,18 +2265,15 @@ public final class RegistrationStore: @unchecked Sendable {
                         }
                     }
                 }
+                _ = registerIncomingSeenAliasGroupsLocked(decodedSnapshot.seenEventAliasGroups)
 
                 pubkeySetGeneration &+= 1
                 _ = trimSeenEventsLocked()
                 _ = trimTombstonesLocked()
                 let removedOnPrune = pruneLocked(at: current, persistIfChanged: !scrubbedLegacyOrDisallowed)
                 if scrubbedLegacyOrDisallowed {
-                    isDirty = false
-                    scrubSnapshotToPersistImmediately = RegistrationSnapshot(
-                        devicesByPubkey: devicesByPubkey,
-                        tombstones: tombstones,
-                        seenEventIDs: seenEventTimestamps
-                    )
+                    isDirty = true
+                    scrubSnapshotToPersistImmediately = makeSnapshotLocked()
                 } else if removedOnPrune > 0 {
                     // Already scheduled by pruneLocked above.
                 }
@@ -2011,7 +2288,11 @@ public final class RegistrationStore: @unchecked Sendable {
                 devicesByPubkey = normalizedDevices
                 rebuildDeviceIndexLocked()
                 tombstones = [:]
+                tombstoneAliasGroupIDByKey = [:]
+                tombstoneKeysByGroupID = [:]
                 seenEventTimestamps = [:]
+                seenAliasGroupIDByKey = [:]
+                seenKeysByGroupID = [:]
                 seenKeysByEventID = [:]
                 eventIDBySeenKey = [:]
                 pubkeySetGeneration &+= 1
@@ -2021,9 +2302,27 @@ public final class RegistrationStore: @unchecked Sendable {
 
         // Immediately rewrite `/data/registrations.json` on startup when legacy plaintext
         // tombstones or `<eventID>:<deviceToken>` entries were scrubbed so disk stays clean.
+        // If disk is temporarily unwritable, keep `isDirty = true` and schedule a retry so an
+        // idle gateway does not leave legacy plaintext on disk indefinitely.
         if let scrubSnapshotToPersistImmediately {
+            var persisted = false
             ioQueue.sync {
-                _ = Self.writeSnapshot(scrubSnapshotToPersistImmediately, to: url)
+                persisted = self.snapshotWriter(scrubSnapshotToPersistImmediately, url)
+            }
+            if persisted {
+                lock.withLock {
+                    isDirty = false
+                    completedDiskWrites += 1
+                }
+            } else {
+                fputs(
+                    "WARNING: failed to persist scrubbed registration snapshot to \(url.path) during startup; keeping store dirty and scheduling retry.\n",
+                    stderr
+                )
+                lock.withLock {
+                    isDirty = true
+                    schedulePersistLocked(delay: failedPersistRetryInterval)
+                }
             }
         }
     }
@@ -2031,35 +2330,47 @@ public final class RegistrationStore: @unchecked Sendable {
     private func persistLocked() {
         guard persistenceURL != nil else { return }
         isDirty = true
-        guard scheduledPersistWorkItem == nil else { return }
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.writeSnapshotToDiskIfDirty()
-        }
-        scheduledPersistWorkItem = workItem
-        ioQueue.asyncAfter(deadline: .now() + persistDebounceInterval, execute: workItem)
+        schedulePersistLocked(delay: persistDebounceInterval)
     }
 
-    private func writeSnapshotToDiskIfDirty() {
+    private func schedulePersistLocked(delay: TimeInterval) {
+        guard persistenceURL != nil else { return }
+        guard scheduledPersistWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: true)
+        }
+        scheduledPersistWorkItem = workItem
+        ioQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func writeSnapshotToDiskIfDirty(scheduleRetryOnFailure: Bool) {
         guard let url = persistenceURL else { return }
         let snapshotToWrite: RegistrationSnapshot? = lock.withLock {
             scheduledPersistWorkItem = nil
             guard isDirty else { return nil }
             isDirty = false
-            return RegistrationSnapshot(
-                devicesByPubkey: devicesByPubkey,
-                tombstones: tombstones,
-                seenEventIDs: seenEventTimestamps
-            )
+            return makeSnapshotLocked()
         }
         guard let snapshot = snapshotToWrite else { return }
-        if Self.writeSnapshot(snapshot, to: url) {
+        if snapshotWriter(snapshot, url) {
             lock.withLock {
                 completedDiskWrites += 1
+            }
+        } else {
+            fputs(
+                "WARNING: failed to persist registration snapshot to \(url.path); keeping store dirty for retry.\n",
+                stderr
+            )
+            lock.withLock {
+                isDirty = true
+                if scheduleRetryOnFailure {
+                    schedulePersistLocked(delay: failedPersistRetryInterval)
+                }
             }
         }
     }
 
-    private static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
+    internal static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
         do {
             let dir = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(
