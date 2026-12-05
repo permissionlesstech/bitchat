@@ -324,4 +324,113 @@ struct MessageFormattingEngineTests {
             "lightning:\(invoice)?callback=https://Example.COM/CbAbC&label=CoffeeForAlice&lightning=\(lnurl)"
         ])
     }
+
+    @Test func extractLightningLinks_handlesMarkdownAndCorruptedSchemePayloads() {
+        let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
+        let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserx"
+
+        #expect("**lightning:\(lnurl)**".extractLightningLinks() == ["lightning:\(lnurl)"])
+        #expect("**LIGHTNING:\(lnurl.uppercased())**".extractLightningLinks() == ["lightning:\(lnurl)"])
+        #expect("*lightning:\(lnurl)*".extractLightningLinks() == ["lightning:\(lnurl)"])
+        #expect("lightning:\(invoice)_".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("~~lightning:\(invoice)~~".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("Did you pay lightning:\(invoice)?".extractLightningLinks() == ["lightning:\(invoice)"])
+        let bolt12Offer = "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrc2q"
+        let signet = "lntbs10u1pjsignetinvoice0000000000000000000000000000000000000000000"
+
+        #expect("lightning:\(lnurl)—check".extractLightningLinks() == ["lightning:\(lnurl)"])
+        #expect("lightning:\(invoice)⚡".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("lightning:\(bolt12Offer)⚡".extractLightningLinks() == ["lightning:\(bolt12Offer)"])
+        #expect("lightning:\(signet)—check".extractLightningLinks() == ["lightning:\(signet)"])
+        #expect("lightning:\(invoice)—@alice".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("[lightning:\(invoice)](https://example.com)".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("[lightning:https://example.com/pay](https://example.com)".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("[Pay](lightning:https://example.com/pay)⚡".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("(lightning:https://example.com/pay),".appending(invoice).extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:\(invoice)"
+        ])
+        #expect("(lightning:alice@example.com),".appending(invoice).extractLightningLinks() == [
+            "lightning:alice@example.com",
+            "lightning:\(invoice)"
+        ])
+        #expect("<lightning:https://example.com/pay>,\(invoice)".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:\(invoice)"
+        ])
+        #expect("lightning:https://Alice@Example.COM:badport/PayToken".extractLightningLinks() == [
+            "lightning:https://Alice@Example.COM:badport/PayToken"
+        ])
+        #expect("lightning:***".extractLightningLinks().isEmpty)
+        #expect("lightning:?".extractLightningLinks().isEmpty)
+    }
+
+    @Test func extractLightningLinks_preservesLegalPunctuationInURLFormPayloads() {
+        let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
+        let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserx"
+        let bangURL = "lightning:lnurlp://example.com/pay?token=AbC!"
+        let plainURL = "lightning:lnurlp://example.com/pay?token=AbC"
+
+        #expect("Pay \(bangURL)".extractLightningLinks() == [bangURL])
+        #expect("\(bangURL) and \(plainURL)".extractLightningLinks() == [bangURL, plainURL])
+        #expect("Pay (\(bangURL))".extractLightningLinks() == [bangURL])
+        #expect("Pay (\(bangURL)).".extractLightningLinks() == [bangURL])
+        #expect("Pay <\(bangURL)>".extractLightningLinks() == [bangURL])
+        #expect("Pay <\(bangURL)>.".extractLightningLinks() == [bangURL])
+        #expect("Pay <LIGHTNING:HTTPS://Example.COM/pay>.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay `lightning:https://example.com/pay`.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay \"lightning:https://example.com/pay\".".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay “lightning:https://example.com/pay”.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay (lightning:https://example.com/wiki/Lightning_(Bitcoin)).".extractLightningLinks() == [
+            "lightning:https://example.com/wiki/Lightning_(Bitcoin)"
+        ])
+        #expect("Pay (lightning:lnurlp://example.com/pay), or lightning:lnurlp://example.com/pay".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay"
+        ])
+        #expect("Pay (lightning:\(invoice)?label=Coffee).".extractLightningLinks() == [
+            "lightning:\(invoice)?label=Coffee"
+        ])
+        #expect("Pay `lightning:\(invoice)?lightning=\(lnurl.uppercased())`.".extractLightningLinks() == [
+            "lightning:\(invoice)?lightning=\(lnurl)"
+        ])
+        #expect("Pay lightning:lnurlp://example.com/pay?token=AbC.".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay?token=AbC."
+        ])
+        #expect("Pay lightning:\(invoice)?label=Coffee!".extractLightningLinks() == [
+            "lightning:\(invoice)?label=Coffee!"
+        ])
+    }
+
+    @Test func extractLightningLinks_preservesCaseSensitiveQueryKeysInURLFormPayloads() {
+        let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserx"
+        let upperKeyURL = "lightning:lnurlp://example.com/pay?LIGHTNING=AbC"
+        let lowerKeyURL = "lightning:lnurlp://example.com/pay?lightning=AbC"
+
+        #expect(upperKeyURL.extractLightningLinks() == [upperKeyURL])
+        #expect("\(upperKeyURL) \(lowerKeyURL)".extractLightningLinks() == [upperKeyURL, lowerKeyURL])
+        #expect("LIGHTNING:LNURLP://Example.COM/pay?LIGHTNING=AbC \(upperKeyURL)".extractLightningLinks() == [
+            upperKeyURL
+        ])
+        #expect("lightning:https://example.com/pay?LIGHTNING=AbC".extractLightningLinks() == [
+            "lightning:https://example.com/pay?LIGHTNING=AbC"
+        ])
+        #expect("lightning:Alice@Example.COM?LIGHTNING=AbC".extractLightningLinks() == [
+            "lightning:Alice@example.com?LIGHTNING=AbC"
+        ])
+        #expect("lightning:?LIGHTNING=\(lnurl.uppercased())".extractLightningLinks() == [
+            "lightning:?lightning=\(lnurl)"
+        ])
+    }
 }

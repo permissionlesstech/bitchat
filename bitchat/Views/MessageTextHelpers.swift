@@ -95,9 +95,71 @@ extension String {
         return found
     }
 
-    private static let lightningUnconditionalTrailingDelimiters = Set(".,;:!?>\"'`”’“‘…»›")
+    private static let lightningURLInvalidTrailingDelimiters = Set(">\"`”’“‘…»›")
+    private static let lightningNonURLTrailingDelimiters = Set(".,;:!?>\"'`”’“‘…»›*_~")
 
-    private static func trimLightningTrailingDelimiters(_ raw: String) -> Substring {
+    private static func hasURLScheme(_ body: Substring) -> Bool {
+        guard let separator = body.range(of: "://") else { return false }
+        let scheme = body[..<separator.lowerBound]
+        guard let first = scheme.first, first.isASCII, first.isLetter else { return false }
+        return scheme.dropFirst().allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".")
+        }
+    }
+
+    private static func usesURLTrailingDelimiterRules(_ payload: Substring) -> Bool {
+        if let queryIndex = payload.firstIndex(of: "?") {
+            if hasURLScheme(payload[..<queryIndex]) {
+                return true
+            }
+            let query = payload[payload.index(after: queryIndex)...]
+            return query.contains { ch in
+                !lightningNonURLTrailingDelimiters.contains(ch)
+                    && ch != ")" && ch != "]" && ch != "}"
+            }
+        }
+        return hasURLScheme(payload)
+    }
+
+    private static func isLightningAddress(_ body: Substring) -> Bool {
+        guard let atIndex = body.firstIndex(of: "@"),
+              atIndex == body.lastIndex(of: "@") else {
+            return false
+        }
+        let local = body[..<atIndex]
+        let domain = body[body.index(after: atIndex)...]
+        guard !local.isEmpty, !domain.isEmpty, domain.contains(".") else {
+            return false
+        }
+        let localValid = local.utf8.allSatisfy { byte in
+            (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+                || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+                || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+                || byte == UInt8(ascii: ".")
+                || byte == UInt8(ascii: "_")
+                || byte == UInt8(ascii: "-")
+                || byte == UInt8(ascii: "+")
+        }
+        guard localValid else { return false }
+        let domainValid = domain.utf8.allSatisfy { byte in
+            (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+                || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+                || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+                || byte == UInt8(ascii: ".")
+                || byte == UInt8(ascii: "-")
+        }
+        guard domainValid,
+              let first = domain.first, first.isASCII, first.isLetter || first.isNumber,
+              let last = domain.last, last.isASCII, last.isLetter || last.isNumber else {
+            return false
+        }
+        return true
+    }
+
+    private static func trimLightningTrailingDelimiters(
+        _ raw: String,
+        usesURLRules: Bool
+    ) -> Substring {
         var parenDepth = 0
         var bracketDepth = 0
         var braceDepth = 0
@@ -105,28 +167,41 @@ extension String {
 
         for index in raw.indices {
             let ch = raw[index]
+            if lightningURLInvalidTrailingDelimiters.contains(ch) {
+                break
+            }
+
             let keep: Bool
             switch ch {
             case "(":
                 parenDepth += 1
                 keep = true
             case ")":
-                keep = parenDepth > 0
-                if keep { parenDepth -= 1 }
+                if parenDepth == 0 {
+                    return raw[..<lastKeptEnd]
+                }
+                parenDepth -= 1
+                keep = true
             case "[":
                 bracketDepth += 1
                 keep = true
             case "]":
-                keep = bracketDepth > 0
-                if keep { bracketDepth -= 1 }
+                if bracketDepth == 0 {
+                    return raw[..<lastKeptEnd]
+                }
+                bracketDepth -= 1
+                keep = true
             case "{":
                 braceDepth += 1
                 keep = true
             case "}":
-                keep = braceDepth > 0
-                if keep { braceDepth -= 1 }
+                if braceDepth == 0 {
+                    return raw[..<lastKeptEnd]
+                }
+                braceDepth -= 1
+                keep = true
             default:
-                keep = !lightningUnconditionalTrailingDelimiters.contains(ch)
+                keep = usesURLRules || !lightningNonURLTrailingDelimiters.contains(ch)
             }
             if keep {
                 lastKeptEnd = raw.index(after: index)
@@ -135,11 +210,29 @@ extension String {
         return raw[..<lastKeptEnd]
     }
 
-    private static func normalizeLightningURI(_ raw: String) -> String? {
-        let trimmed = trimLightningTrailingDelimiters(raw)
+    private static func normalizeLightningURI(_ raw: String) -> (link: String, trimmedUTF16Length: Int)? {
+        guard raw.count > "lightning:".count else { return nil }
+        let rawPayload = raw.dropFirst("lightning:".count)
+        let usesURLRules = usesURLTrailingDelimiterRules(rawPayload)
+        let trimmed = trimLightningTrailingDelimiters(raw, usesURLRules: usesURLRules)
         guard trimmed.count > "lightning:".count else { return nil }
         let payload = trimmed.dropFirst("lightning:".count)
-        return "lightning:\(normalizeLightningPayload(payload))"
+        let body = payload.firstIndex(of: "?").map { payload[..<$0] } ?? payload
+        if !hasURLScheme(body), !isLightningAddress(body) {
+            let lowerBody = body.lowercased()
+            if hasBech32LightningPrefix(lowerBody), !isBech32LightningPayload(lowerBody) {
+                let cleanPrefix = body.prefix { ch in
+                    ch.isASCII && (ch.isLetter || ch.isNumber)
+                }
+                let lowerPrefix = cleanPrefix.lowercased()
+                guard cleanPrefix.count >= 20, isBech32LightningPayload(lowerPrefix) else {
+                    return nil
+                }
+                let prefixLength = "lightning:".utf16.count + cleanPrefix.utf16.count
+                return ("lightning:\(lowerPrefix)", prefixLength)
+            }
+        }
+        return ("lightning:\(normalizeLightningPayload(payload))", trimmed.utf16.count)
     }
 
     private static func normalizeLightningPayload(
@@ -152,7 +245,9 @@ extension String {
         let body = payload[..<queryIndex]
         let normalizedBody = normalizeLightningPayloadBody(body)
         let query = payload[payload.index(after: queryIndex)...]
-        guard allowFallbackQuery else {
+        let supportsFallbackQuery = allowFallbackQuery
+            && (body.isEmpty || isBech32LightningPayload(normalizedBody))
+        guard supportsFallbackQuery else {
             return "\(normalizedBody)?\(query)"
         }
         var rebuiltQuery = ""
@@ -177,25 +272,27 @@ extension String {
 
     private static func normalizeLightningPayloadBody(_ body: Substring) -> String {
         guard !body.isEmpty else { return "" }
-        if body.contains("://"), var components = URLComponents(string: String(body)) {
-            components.scheme = components.scheme?.lowercased()
-            components.percentEncodedHost = components.percentEncodedHost?.lowercased()
-            return components.string ?? String(body)
-        }
-        if !body.contains("@") {
-            let lower = body.lowercased()
-            if isBech32LightningPayload(lower) {
-                return lower
+        if hasURLScheme(body) {
+            if var components = URLComponents(string: String(body)) {
+                components.scheme = components.scheme?.lowercased()
+                components.percentEncodedHost = components.percentEncodedHost?.lowercased()
+                return components.string ?? String(body)
             }
-        } else if let atIndex = body.lastIndex(of: "@") {
+            return String(body)
+        }
+        if isLightningAddress(body), let atIndex = body.lastIndex(of: "@") {
             let local = body[..<atIndex]
             let domain = body[body.index(after: atIndex)...].lowercased()
             return "\(local)@\(domain)"
         }
+        let lower = body.lowercased()
+        if isBech32LightningPayload(lower) {
+            return lower
+        }
         return String(body)
     }
 
-    private static func isBech32LightningPayload(_ lower: String) -> Bool {
+    private static func hasBech32LightningPrefix(_ lower: String) -> Bool {
         if lower.hasPrefix("lnurl1")
             || lower.hasPrefix("lno1")
             || lower.hasPrefix("lnr1")
@@ -210,6 +307,14 @@ extension String {
         return false
     }
 
+    private static func isBech32LightningPayload(_ lower: String) -> Bool {
+        hasBech32LightningPrefix(lower)
+            && lower.utf8.allSatisfy { byte in
+                (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+                    || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+            }
+    }
+
     // Extract up to `max` distinct Lightning payloads (scheme, BOLT11, LNURL).
     // Returned as `lightning:<payload>` URIs with scheme, host, and bech32 payloads normalized to lowercase.
     func extractLightningLinks(max: Int = 3) -> [String] {
@@ -222,14 +327,15 @@ extension String {
         var schemeRanges: [NSRange] = []
 
         // Collect `lightning:` URIs first so overlapping BOLT11/LNURL matches
-        // inside a `lightning:...` token (e.g. URI or fallback query) are skipped.
+        // inside a valid `lightning:...` token (e.g. URI or fallback query) are skipped.
         for m in MessageFormattingEngine.Patterns.lightningScheme.matches(in: self, range: full)
         where m.numberOfRanges > 0 {
             let range = m.range(at: 0)
-            schemeRanges.append(range)
             let raw = ns.substring(with: range)
             if let normalized = Self.normalizeLightningURI(raw) {
-                candidates.append((range.location, normalized))
+                let trimmedRange = NSRange(location: range.location, length: normalized.trimmedUTF16Length)
+                schemeRanges.append(trimmedRange)
+                candidates.append((range.location, normalized.link))
             }
         }
 
