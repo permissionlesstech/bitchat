@@ -1137,11 +1137,25 @@ public final class RegistrationStore: @unchecked Sendable {
             )
         }
 
+        var previousPEMVariants: [String] = []
+        if let rawPrevious, let trimmedPrevious, rawPrevious.contains("-----BEGIN") {
+            previousPEMVariants.append(rawPrevious)
+            if trimmedPrevious != rawPrevious {
+                previousPEMVariants.append(trimmedPrevious)
+            }
+            let trimmedWithNewline = trimmedPrevious + "\n"
+            if !previousPEMVariants.contains(trimmedWithNewline) {
+                previousPEMVariants.append(trimmedWithNewline)
+            }
+        }
+
         var dualWriteCandidates: [SymmetricKey] = []
-        if clusterEnabled, let rawPrevious, let trimmedPrevious {
-            if rawPrevious.contains("-----BEGIN") {
-                let derivedRaw = ClusterAuth.deriveToken(fromPrivateKeyPEM: rawPrevious)
-                dualWriteCandidates.append(SymmetricKey(data: Data(derivedRaw.utf8)))
+        if clusterEnabled, let trimmedPrevious {
+            if !previousPEMVariants.isEmpty {
+                for pemVariant in previousPEMVariants {
+                    let derived = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemVariant)
+                    dualWriteCandidates.append(SymmetricKey(data: Data(derived.utf8)))
+                }
             } else {
                 dualWriteCandidates.append(SymmetricKey(data: Data(trimmedPrevious.utf8)))
             }
@@ -1156,16 +1170,8 @@ public final class RegistrationStore: @unchecked Sendable {
 
         var readCandidates: [SymmetricKey] = dualWriteFallbacks
         if let rawPrevious, let trimmedPrevious {
-            if rawPrevious.contains("-----BEGIN") {
-                var pemVariants = [rawPrevious]
-                if trimmedPrevious != rawPrevious {
-                    pemVariants.append(trimmedPrevious)
-                }
-                let trimmedWithNewline = trimmedPrevious + "\n"
-                if !pemVariants.contains(trimmedWithNewline) {
-                    pemVariants.append(trimmedWithNewline)
-                }
-                for pemVariant in pemVariants {
+            if !previousPEMVariants.isEmpty {
+                for pemVariant in previousPEMVariants {
                     let derived = ClusterAuth.deriveToken(fromPrivateKeyPEM: pemVariant)
                     readCandidates.append(SymmetricKey(data: Data(derived.utf8)))
                     readCandidates.append(SymmetricKey(data: Data(pemVariant.utf8)))

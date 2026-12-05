@@ -3821,7 +3821,8 @@ struct PushGatewayTests {
         #expect(unupgradedPeer.hasDelivered(eventID: ev2, deviceToken: tok2, now: baseDate.addingTimeInterval(30)))
 
         // Even if an operator's shell stripped the trailing newline from STORE_DIGEST_KEY_PREVIOUS,
-        // read fallback still matches the untrimmed PEM digests persisted on disk.
+        // read fallback matches untrimmed PEM digests AND dual-write emits the reconstructed
+        // newline-terminated PEM digest so still-running old peers match new tombstones & deliveries.
         let trimmedPrevKeys = RegistrationStore.resolveDigestKeys(
             explicitDigestKey: "new-explicit-key",
             previousDigestKey: oldPEMRaw.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3839,6 +3840,24 @@ struct PushGatewayTests {
         )
         #expect(reloadedWithTrimmedPrev.hasDelivered(eventID: ev1, deviceToken: tok1, now: baseDate.addingTimeInterval(45)))
         #expect(!reloadedWithTrimmedPrev.applyRemoteRegister(pubkeyHex: pub1, device: dev1, now: baseDate.addingTimeInterval(45)))
+
+        let pub3 = String(repeating: "e6", count: 32)
+        let tok3 = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let ev3 = String(repeating: "f7", count: 32)
+        let dev3 = DeviceRegistration(token: tok3, platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: baseDate)
+        let oldNewlinePeer = RegistrationStore(
+            recordTombstones: true,
+            digestKey: oldKeys.primary,
+            fallbackDigestKeys: [],
+            now: { baseDate.addingTimeInterval(45) }
+        )
+        oldNewlinePeer.register(pubkeyHex: pub3, device: dev3, now: baseDate)
+        _ = reloadedWithTrimmedPrev.unregister(pubkeyHex: pub3, token: tok3, now: baseDate.addingTimeInterval(45))
+        reloadedWithTrimmedPrev.markDelivered(eventID: ev3, deviceToken: tok3, now: baseDate.addingTimeInterval(45))
+        #expect(oldNewlinePeer.merge(snapshot: reloadedWithTrimmedPrev.snapshot(now: baseDate.addingTimeInterval(45)), now: baseDate.addingTimeInterval(45)))
+        #expect(oldNewlinePeer.pubkeyCount == 0)
+        #expect(!oldNewlinePeer.applyRemoteRegister(pubkeyHex: pub3, device: dev3, now: baseDate.addingTimeInterval(45)))
+        #expect(oldNewlinePeer.hasDelivered(eventID: ev3, deviceToken: tok3, now: baseDate.addingTimeInterval(45)))
     }
 
     @Test func standaloneDigestKeyWarnsWhenJoiningClusterWithoutExplicitStoreDigestKey() throws {
@@ -4028,9 +4047,8 @@ struct PushGatewayTests {
         )
 
         // Steady-state snapshot with no alias groups omits alias-group JSON fields completely.
-        let emptyEncoded = try String(
-            decoding: JSONEncoder().encode(fullReceiver.snapshot(now: baseDate)),
-            as: UTF8.self
+        let emptyEncoded = try #require(
+            String(data: JSONEncoder().encode(fullReceiver.snapshot(now: baseDate)), encoding: .utf8)
         )
         #expect(!emptyEncoded.contains("tombstoneAliasGroups"))
         #expect(!emptyEncoded.contains("seenEventAliasGroups"))
