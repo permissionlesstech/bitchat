@@ -76,6 +76,9 @@ final class NostrRelayManager: ObservableObject {
     var defaultRelays: [String] = []
     var defaultRelaySet: Set<String> = []
 
+    /// False while network activation is blocked; `sendEvent` then drops events.
+    var isNetworkActivationAllowed: Bool { dependencies.activationAllowed() }
+
     func reloadDefaultRelays() {
         var seen = Set<String>()
         defaultRelays = (Self.builtInRelays + dependencies.customRelays())
