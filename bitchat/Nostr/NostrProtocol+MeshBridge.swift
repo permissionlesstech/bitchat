@@ -247,10 +247,11 @@ extension NostrProtocol {
         return url
     }
 
-    /// Rejects local, private, loopback, link-local, documentation, multicast,
-    /// trailing-dot local, IPv6-zone-scoped, NAT64-embedded private IPv4, and
-    /// non-canonical IPv4 literals (hex/octal/integer/short forms accepted by
-    /// Darwin `getaddrinfo`).
+    /// Rejects local, single-label, private, loopback, link-local, site-local,
+    /// documentation, multicast, trailing-dot local, IPv6-zone-scoped, special
+    /// IPv6 (IPv4-compatible/mapped/translated, NAT64, Teredo, 6to4, ORCHID,
+    /// benchmarking, discard), and non-canonical IPv4 literals (hex/octal/
+    /// integer/short forms accepted by Darwin `getaddrinfo`).
     static func isDisallowedRemoteHost(_ rawHost: String) -> Bool {
         let trimmed = rawHost.lowercased()
         let unbracketed: String
@@ -259,15 +260,28 @@ extension NostrProtocol {
         } else {
             unbracketed = trimmed
         }
-        // Reject IPv6 zone identifiers (e.g. `fe80::1%en0` / `%25en0`) and
-        // normalize trailing DNS root dot so `localhost.` cannot bypass checks.
+        // Reject IPv6 zone identifiers (e.g. `fe80::1%en0` / `%25en0`) before
+        // parsing and normalize trailing DNS root dot so `localhost.` cannot
+        // bypass checks.
         guard !unbracketed.isEmpty, !unbracketed.contains("%") else {
             return true
         }
         let host = unbracketed.hasSuffix(".") ? String(unbracketed.dropLast()) : unbracketed
+        // `URL.host` decodes percent escapes, but the network stack maps the
+        // name later: it drops invisible characters and folds full-width ones.
+        // Compare only plain ASCII names; `:` is only for IPv6 literals.
+        // International names arrive as punycode (`xn--`).
+        let plainScalars = "abcdefghijklmnopqrstuvwxyz0123456789-._:".unicodeScalars
+        guard host.unicodeScalars.allSatisfy({ plainScalars.contains($0) }),
+              !host.contains(":") || isValidIPv6Literal(host) else {
+            return true
+        }
         guard !host.isEmpty,
               !host.hasSuffix("."),
               host != "localhost",
+              host != "local",
+              host != "internal",
+              host != "home.arpa",
               !host.hasSuffix(".localhost"),
               !host.hasSuffix(".local"),
               !host.hasSuffix(".internal"),
@@ -275,7 +289,21 @@ extension NostrProtocol {
               !isNonGlobalIPAddress(host) else {
             return true
         }
+        // Reject single-label / dotless hostnames (e.g. `intranet`, `metadata`,
+        // `router`) while preserving valid global IPv6 literals.
+        if !host.contains(".") {
+            return !isValidIPv6Literal(host)
+        }
         return false
+    }
+
+    private static func isValidIPv6Literal(_ host: String) -> Bool {
+        #if canImport(Darwin)
+        var addr6 = in6_addr()
+        return host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1
+        #else
+        return host.contains(":")
+        #endif
     }
 
     /// Detects legacy/non-dotted-decimal IPv4 notations (`0x7f000001`,
@@ -335,36 +363,63 @@ extension NostrProtocol {
         if host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
             let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
             guard bytes.count == 16 else { return true }
-            // Unspecified (::) and loopback (::1)
-            let first15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
-            if first15Zero && (bytes[15] == 0 || bytes[15] == 1) {
+            // Unspecified (::), loopback (::1), and deprecated IPv4-compatible ::/96
+            if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+                return true
+            }
+            // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+            if bytes[0..<8].allSatisfy({ $0 == 0 })
+                && bytes[8] == 0xFF && bytes[9] == 0xFF
+                && bytes[10] == 0 && bytes[11] == 0 {
+                return true
+            }
+            // Discard-only 100::/64 (RFC 6666)
+            if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) {
+                return true
+            }
+            // Local-use NAT64 64:ff9b:1::/48 (RFC 8215)
+            if bytes[0] == 0x00 && bytes[1] == 0x64
+                && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4] == 0x00 && bytes[5] == 0x01 {
                 return true
             }
             // Unique local addresses fc00::/7
             if (bytes[0] & 0xFE) == 0xFC {
                 return true
             }
-            // Link-local fe80::/10
-            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+            // Link-local fe80::/10 and deprecated site-local fec0::/10
+            if bytes[0] == 0xFE && ((bytes[1] & 0xC0) == 0x80 || (bytes[1] & 0xC0) == 0xC0) {
                 return true
             }
             // Multicast ff00::/8
             if bytes[0] == 0xFF {
                 return true
             }
-            // Documentation 2001:db8::/32
-            if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 {
-                return true
+            // Special 2001::/16 ranges: Teredo (2001::/32), benchmarking (2001:2::/48),
+            // ORCHID (2001:10::/28), ORCHIDv2 (2001:20::/28), documentation (2001:db8::/32)
+            if bytes[0] == 0x20 && bytes[1] == 0x01 {
+                if bytes[2] == 0x00 && bytes[3] == 0x00 {
+                    return true
+                }
+                if bytes[2] == 0x00 && bytes[3] == 0x02 && bytes[4] == 0x00 && bytes[5] == 0x00 {
+                    return true
+                }
+                if bytes[2] == 0x00 && ((bytes[3] & 0xF0) == 0x10 || (bytes[3] & 0xF0) == 0x20) {
+                    return true
+                }
+                if bytes[2] == 0x0D && bytes[3] == 0xB8 {
+                    return true
+                }
             }
             // IPv4-mapped IPv6 ::ffff:0:0/96
             let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
                 && bytes[10] == 0xFF
                 && bytes[11] == 0xFF
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48
-            let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            let isNAT64WellKnown = bytes[0] == 0x00 && bytes[1] == 0x64
                 && bytes[2] == 0xFF && bytes[3] == 0x9B
-                && ((bytes[4..<12].allSatisfy { $0 == 0 }) || (bytes[4] == 0x00 && bytes[5] == 0x01))
-            if isIPv4Mapped || isNAT64 {
+                && bytes[4..<12].allSatisfy { $0 == 0 }
+            if isIPv4Mapped || isNAT64WellKnown {
                 let v4 = (UInt32(bytes[12]) << 24)
                     | (UInt32(bytes[13]) << 16)
                     | (UInt32(bytes[14]) << 8)
