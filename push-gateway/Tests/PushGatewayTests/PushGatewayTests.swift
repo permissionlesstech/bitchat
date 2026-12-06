@@ -2378,7 +2378,7 @@ struct PushGatewayTests {
     }
 
     @Test("RelayWatcher safely drops out-of-range and non-integer created_at timestamps without trapping")
-    func relayWatcherDropsOutOfRangeCreatedAtWithoutTrapping() throws {
+    func relayWatcherDropsOutOfRangeCreatedAtWithoutTrapping() async throws {
         let p256 = P256.Signing.PrivateKey()
         let delivered = LockedList<String>()
         let apns = try APNSClient(
@@ -2389,7 +2389,7 @@ struct PushGatewayTests {
                 privateKeyPEM: p256.pemRepresentation
             ),
             sendRequest: { req in
-                delivered.append(req.url?.absoluteString ?? "")
+                delivered.append(req.value(forHTTPHeaderField: "apns-collapse-id") ?? "")
                 let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (Data(), resp)
             }
@@ -2415,6 +2415,21 @@ struct PushGatewayTests {
             #expect(!store.hasSeenEvent(eventID), "created_at \(literal) must be dropped")
         }
         #expect(delivered.snapshot.isEmpty)
+
+        // A fresh gift wrap signed over the integer N but sent as N.5: a truncating
+        // conversion would rebuild the signed ID and deliver it. The control is the
+        // same kind of event sent with its integer created_at.
+        let nowEpoch = Int(Date().timeIntervalSince1970)
+        let (signedFrame, fractionalID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [recipient], createdAt: nowEpoch, content: "fractional")
+        let integerField = "\"created_at\":\(nowEpoch)"
+        try #require(signedFrame.contains(integerField))
+        let fractionalFrame = signedFrame.replacingOccurrences(of: integerField, with: "\"created_at\":\(nowEpoch).5")
+        let (controlFrame, controlID) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [recipient], createdAt: nowEpoch, content: "control")
+        watcher.handleRelayMessage(fractionalFrame)
+        watcher.handleRelayMessage(controlFrame)
+        try await waitUntil { delivered.snapshot.contains(controlID) }
+        #expect(delivered.snapshot == [controlID])
+        #expect(!store.hasSeenEvent(fractionalID))
     }
 
     @Test func httpParserStatusTextAndRouterErrorPaths() async throws {
@@ -2425,6 +2440,7 @@ struct PushGatewayTests {
         let parsed = try #require(PushGatewayRouter.parseHTTPRequest(rawPost))
         #expect(parsed.method == "POST")
         #expect(parsed.path == "/v1/register")
+        #expect(parsed.query == "foo=1")
         #expect(parsed.header("HOST") == "push.example.com")
         #expect(parsed.header("x-custom") == "abc")
         #expect(parsed.body == Data("{\"a\":1}".utf8))
@@ -2522,7 +2538,18 @@ struct PushGatewayTests {
             body: body,
             createdAt: nowSec
         )
-        #expect(throws: NIP98Error.self) {
+        let verifiedCustomPort = try NIP98Verifier.verify(
+            authorizationHeader: customPortAuth,
+            expectedMethod: "POST",
+            expectedPath: "/v1/register",
+            allowedOrigins: [],
+            requestHost: "push.example.com:8443",
+            requestBody: body,
+            requirePayloadHash: true,
+            now: now
+        )
+        #expect(verifiedCustomPort == pubkeyHex)
+        #expect(throws: NIP98Error.urlMismatch) {
             _ = try NIP98Verifier.verify(
                 authorizationHeader: customPortAuth,
                 expectedMethod: "POST",
