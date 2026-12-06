@@ -1372,16 +1372,13 @@ struct GossipSyncManagerTests {
 
             func buildFrame(ttl: UInt8, signature: Data?) -> Data {
                 var frame = Data([1, MessageType.message.rawValue, ttl])
-                var tsBE = timestamp.bigEndian
-                withUnsafeBytes(of: &tsBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.appendBigEndian(timestamp)
                 var flags = BinaryProtocol.Flags.isCompressed
                 if signature != nil { flags |= BinaryProtocol.Flags.hasSignature }
                 frame.append(flags)
-                var lenBE = UInt16(2 + stored.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.appendBigEndian(UInt16(2 + stored.count))
                 frame.append(senderData)
-                var origBE = UInt16(payload.count).bigEndian
-                withUnsafeBytes(of: &origBE) { frame.append($0.bindMemory(to: UInt8.self)) }
+                frame.appendBigEndian(UInt16(payload.count))
                 frame.append(stored)
                 if let signature { frame.append(signature) }
                 return frame
@@ -1410,14 +1407,9 @@ struct GossipSyncManagerTests {
 
         // Budget of 500 bytes holds both decoded payloads (400B) if wire bytes
         // were ignored, but only one packet when retained compressed bytes (405B) are charged.
-        var config = GossipSyncManager.Config()
+        var config = silentSyncConfig()
         config.seenCapacity = 10
         config.messageByteBudget = 500
-        config.messageSyncIntervalSeconds = 0
-        config.fragmentSyncIntervalSeconds = 0
-        config.fileTransferSyncIntervalSeconds = 0
-        config.prekeyBundleSyncIntervalSeconds = 0
-        config.boardSyncIntervalSeconds = 0
 
         let manager = GossipSyncManager(
             myPeerID: myPeerID,
@@ -1462,6 +1454,143 @@ struct GossipSyncManagerTests {
         #expect(!restoredPackets[0].signingPreimagesForVerification().contains {
             signingKey.publicKey.isValidSignature(sig1, for: $0)
         })
+
+        // An oversized newest entry in the archive is skipped (not fatal to the
+        // newest-first scan) so an older message that fits the budget survives
+        // and the trimmed archive is rewritten cleanly.
+        let olderSmall = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: nowMs - 3_000,
+            payload: Data("compact older message".utf8),
+            signature: nil,
+            ttl: 3
+        )
+        var tighterConfig = config
+        tighterConfig.messageByteBudget = 350
+        archive.save([
+            try #require(olderSmall.toBinaryData(padding: false)),
+            try #require(pkt2.toBinaryData(padding: false))
+        ])
+        let skippedNewest = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: tighterConfig,
+            requestSyncManager: RequestSyncManager(),
+            archive: GossipMessageArchive(fileURL: archiveURL)
+        )
+        let keptAfterSkip = await withCheckedContinuation { continuation in
+            skippedNewest.collectPublicMessagePackets { continuation.resume(returning: $0) }
+        }
+        #expect(keptAfterSkip.map(\.payload) == [olderSmall.payload])
+        let rewritten = GossipMessageArchive(fileURL: archiveURL).load().compactMap { BitchatPacket.from($0) }
+        #expect(rewritten.map(\.payload) == [olderSmall.payload])
+    }
+
+    @Test func duplicatePacketIDIgnoresLargerWireEncodingAndUpgradesToSmallerOne() throws {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderData = Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+
+        func makeStoredBlockGroupFrame(
+            payload: Data,
+            timestamp: UInt64,
+            emptyStoredBlocks: Int
+        ) throws -> BitchatPacket {
+            var deflate = Data()
+            for _ in 0..<emptyStoredBlocks {
+                deflate.append(contentsOf: [0x00, 0x00, 0x00, 0xFF, 0xFF])
+            }
+            let len = UInt16(payload.count)
+            deflate.append(0x01)
+            deflate.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8), UInt8(~len & 0xFF), UInt8((~len) >> 8)])
+            deflate.append(payload)
+
+            var frame = Data([1, MessageType.groupMessage.rawValue, 3])
+            frame.appendBigEndian(timestamp)
+            frame.append(BinaryProtocol.Flags.isCompressed)
+            frame.appendBigEndian(UInt16(2 + deflate.count))
+            frame.append(senderData)
+            frame.appendBigEndian(UInt16(payload.count))
+            frame.append(deflate)
+            return try #require(BinaryProtocol.decode(frame))
+        }
+
+        let payload1 = Data(repeating: 0x41, count: 64)
+        let payload2 = Data(repeating: 0x42, count: 160)
+        let compact1 = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: nowMs - 2_000,
+            payload: payload1,
+            signature: nil,
+            ttl: 3
+        )
+        let compact2 = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: nowMs - 1_000,
+            payload: payload2,
+            signature: nil,
+            ttl: 3
+        )
+        // Same idHex as compact1 (64B payload), padded with 30 empty stored blocks -> 64 + 219 = 283B retained.
+        let bloated1 = try makeStoredBlockGroupFrame(
+            payload: payload1,
+            timestamp: compact1.timestamp,
+            emptyStoredBlocks: 30
+        )
+        #expect(PacketIdUtil.computeId(bloated1) == PacketIdUtil.computeId(compact1))
+        #expect(bloated1.retainedPayloadBytes == 283)
+
+        var config = silentSyncConfig()
+        config.groupMessageCapacity = 10
+        config.groupMessageByteBudget = 300
+
+        // 1. Oldest-slot self-eviction & peer eviction defense: compact1 (64B) +
+        // compact2 (160B) = 224B <= 300B. Re-seeing compact1 wrapped as 283B
+        // must not overwrite compact1, evict compact1 from order[orderHead], or
+        // replace the compact frame served on REQUEST_SYNC.
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager()
+        )
+        manager.onPublicPacketSeen(compact1)
+        manager.onPublicPacketSeen(compact2)
+        manager.onPublicPacketSeen(bloated1)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+        let syncReq = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
+        manager.handleRequestSync(from: PeerID(str: "AAAAAAAAAAAAAAAA"), request: syncReq)
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.count == 2)
+        let served1 = try #require(delegate.packets.first { $0.payload == payload1 })
+        #expect(served1.retainedPayloadBytes == 64)
+
+        // 2. Reverse arrival order: if the bloated copy arrives first (283B) and
+        // the compact copy (64B) arrives later, PacketStore upgrades in place and
+        // reclaims the 219B slack so compact2 (160B) also fits without eviction.
+        let upgradeManager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager()
+        )
+        upgradeManager.onPublicPacketSeen(bloated1)
+        upgradeManager.onPublicPacketSeen(compact1)
+        upgradeManager.onPublicPacketSeen(compact2)
+        upgradeManager._performMaintenanceSynchronously(now: Date())
+
+        let upgradeDelegate = RecordingDelegate()
+        upgradeManager.delegate = upgradeDelegate
+        upgradeManager.handleRequestSync(from: PeerID(str: "BBBBBBBBBBBBBBBB"), request: syncReq)
+        upgradeManager._performMaintenanceSynchronously(now: Date())
+        #expect(upgradeDelegate.packets.count == 2)
+        let upgradedServed1 = try #require(upgradeDelegate.packets.first { $0.payload == payload1 })
+        #expect(upgradedServed1.retainedPayloadBytes == 64)
     }
 
 }
