@@ -4,11 +4,16 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "plans/**"
-      - "LICENSE"
+    # Executable golden fixtures in docs/*-test-vectors.json are asserted by
+    # BitFoundationTests and bitchatTests, so main pushes touching them must
+    # still run Build & Test while prose docs stay skipped.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "docs/*-test-vectors.json"
+      - "!plans/**"
+      - "!LICENSE"
   # Required checks must report for documentation-only pull requests too.
   pull_request:
   merge_group:
