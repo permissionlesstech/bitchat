@@ -379,7 +379,7 @@ enum IdentityRecoveryKit {
 
         if let groupStore {
             for item in payload.groups {
-                _ = groupStore.upsert(item.group, key: item.symmetricKey)
+                _ = groupStore.restoreFromBackup(item.group, key: item.symmetricKey)
             }
         }
 
