@@ -62,6 +62,13 @@ extension ChatViewModel {
         conversations.markUnread(.directPeer(peerID))
     }
 
+    /// Flags the peer's chat as unread while preserving the earliest unread
+    /// message boundary so opening the chat can land on the first unread row.
+    @MainActor
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
+        conversations.markUnread(.directPeer(peerID), firstUnreadMessageID: firstUnreadMessageID)
+    }
+
     /// Clears the peer's unread flag (store unread state only; read-receipt
     /// sending stays in `PrivateChatManager.markAsRead`).
     @MainActor

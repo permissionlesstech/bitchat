@@ -317,13 +317,24 @@ struct ContentPrivateChatSheetView: View {
         }
     }
 
-    @ViewBuilder
     private var privateConnectivityBanner: some View {
-        if appChromeModel.torBlocked,
-           let availability = privateConversationModel.selectedHeaderState?.availability,
-           availability == .nostrQueued || availability == .nostrAvailable {
-            ConnectivityStatusBanner(issue: .torBlocked)
+        let torIssue: ConnectivityIssue? = {
+            guard let availability = privateConversationModel.selectedHeaderState?.availability,
+                  availability == .nostrQueued || availability == .nostrAvailable else {
+                return nil
+            }
+            return ConnectivityIssue.resolveTorOnly(
+                torBlocked: appChromeModel.torBlocked,
+                torTransientStatus: appChromeModel.torTransientStatus
+            )
+        }()
+        return VStack(spacing: 0) {
+            if let torIssue {
+                ConnectivityStatusBanner(issue: torIssue)
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
     }
 
     @ViewBuilder

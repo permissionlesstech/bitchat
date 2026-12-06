@@ -422,4 +422,113 @@ struct MessageListScrollPolicyTests {
         )
         #expect(noneRendered == nil)
     }
+
+    @Test
+    func reaction_landsWhenAnEmptyTimelineReceivesItsFirstMessages() {
+        let emptyMark = Policy.TimelineMark(contextKey: "dm:alice", messages: [], windowCount: 150)
+
+        #expect(reaction(mark: emptyMark, timeline(0..<20), appended: 20, isAtBottom: true) == .land)
+        #expect(reaction(mark: emptyMark, timeline(0..<20), appended: 20, isAtBottom: false) == .land)
+    }
+
+    @Test
+    func canExpandWindow_blocksWhileLandingIsInFlight() {
+        #expect(!Policy.canExpandWindow(
+            isRestoringExpansion: false,
+            isLandingInFlight: true,
+            bottomSettledContextKey: "dm:alice",
+            contextKey: "dm:alice"
+        ))
+        #expect(Policy.canExpandWindow(
+            isRestoringExpansion: false,
+            isLandingInFlight: false,
+            bottomSettledContextKey: "dm:alice",
+            contextKey: "dm:alice"
+        ))
+    }
+
+    @Test
+    func needsBottomLanding_prefersViewportGeometryWhenAvailable() {
+        // Real UIScrollView geometry overrides LazyVStack prefetch onAppear:
+        // still scrolls if physically above maxY, skips if already at maxY.
+        #expect(Policy.needsBottomLanding(
+            newestRowID: "dm:a|m9",
+            bottomRowID: "dm:a|m9",
+            isBottomSentinelVisible: true,
+            isViewportAtBottom: false
+        ))
+        #expect(!Policy.needsBottomLanding(
+            newestRowID: "dm:a|m9",
+            bottomRowID: nil,
+            isBottomSentinelVisible: false,
+            isViewportAtBottom: true
+        ))
+        // Fallback when UIScrollView geometry is unavailable (macOS).
+        #expect(Policy.needsBottomLanding(
+            newestRowID: "dm:a|m9",
+            bottomRowID: "dm:a|m9",
+            isBottomSentinelVisible: false,
+            isViewportAtBottom: nil
+        ))
+        #expect(!Policy.needsBottomLanding(
+            newestRowID: "dm:a|m9",
+            bottomRowID: "dm:a|m9",
+            isBottomSentinelVisible: true,
+            isViewportAtBottom: nil
+        ))
+    }
+
+    @Test
+    func resolvedUnreadBoundary_skipsConsumedReactionsWhitespaceSystemAndSelfMessages() {
+        let messages: [BitchatMessage] = [
+            message(0, sender: "alice"),
+            message(1, sender: "alice"), // consumed reaction
+            message(2, sender: "alice", content: "   "),
+            message(3, sender: "system"),
+            message(4, sender: "me"),
+            message(5, sender: "alice"),
+            message(6, sender: "system"),
+            message(7, sender: "alice")
+        ]
+
+        let boundary = Policy.resolvedUnreadBoundary(
+            preferredMessageID: "m1",
+            in: messages,
+            consumedControlMessageIDs: ["m1"],
+            isSentByCurrentUser: { $0.sender == "me" }
+        )
+        #expect(boundary == Policy.UnreadBoundary(firstUnreadMessageID: "m5", unreadCount: 2))
+
+        // Only a consumed reaction after anchor -> no rendered unread boundary.
+        let reactionOnly = Policy.resolvedUnreadBoundary(
+            preferredMessageID: "m1",
+            in: [message(0, sender: "alice"), message(1, sender: "alice")],
+            consumedControlMessageIDs: ["m1"],
+            isSentByCurrentUser: { $0.sender == "me" }
+        )
+        #expect(reactionOnly == nil)
+    }
+
+    @Test
+    func landingTarget_usesUnreadDividerForPrivateOnly() {
+        let boundary = Policy.UnreadBoundary(firstUnreadMessageID: "m12", unreadCount: 4)
+
+        #expect(Policy.landingTarget(isPrivate: true, unreadBoundary: boundary) == .unreadDivider(messageID: "m12"))
+        #expect(Policy.landingTarget(isPrivate: true, unreadBoundary: nil) == .bottom)
+        #expect(Policy.landingTarget(isPrivate: false, unreadBoundary: boundary) == .bottom)
+    }
+
+    @Test
+    func windowCountIncludingMessage_widensOverLargeUnreadBacklog() {
+        let messages = timeline(0..<220)
+
+        // Unread message near index 20 needs 200 + 5 context rows.
+        #expect(Policy.windowCountIncludingMessage(current: 150, messageID: "m20", contextAbove: 5, in: messages) == 205)
+        // Unread message already inside the 150-row window leaves it unchanged.
+        #expect(Policy.windowCountIncludingMessage(current: 150, messageID: "m180", contextAbove: 5, in: messages) == 150)
+        // Clamped at timeline length.
+        #expect(Policy.windowCountIncludingMessage(current: 150, messageID: "m0", contextAbove: 5, in: messages) == 220)
+        // Unknown or nil anchor leaves current window untouched.
+        #expect(Policy.windowCountIncludingMessage(current: 150, messageID: nil, in: messages) == 150)
+    }
 }

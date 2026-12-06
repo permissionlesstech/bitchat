@@ -386,17 +386,19 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         get { locationPresenceStore.geoNicknames }
         set { locationPresenceStore.replaceGeoNicknames(newValue) }
     } // pubkeyHex(lowercased) -> nickname
-    // Show Tor status once per app launch
-    var torStatusAnnounced = false
-    // Track whether a Tor restart is pending so we only announce
-    // "tor restarted" after an actual restart, not the first launch.
-    var torRestartPending: Bool = false
-    // Announce a stalled bootstrap once per attempt, not once per poll.
-    var torStallAnnounced: Bool = false
-    // Live "tor is blocked" state for the connectivity banner. The system
-    // message above only reaches geohash timelines; this is the chrome-level
-    // signal that stays up until tor actually gets through.
+    // Live "tor is blocked" state for the connectivity banner. Stays up until
+    // Tor starts a fresh attempt or gets through.
     @Published var torBlocked: Bool = false
+    // Debounced transient Tor starting/restarting state surfaced as a subtle,
+    // self-dismissing banner on internet-dependent views (never written into
+    // chat history).
+    @Published var torTransientStatus: TorTransientStatus? = nil
+    // Un-debounced Tor activity so `.TorWillStart` emitted mid-restart does
+    // not downgrade `.restarting` to `.starting` or stretch the debounce.
+    var torPendingActivity: TorTransientStatus? = nil
+    var torTransientBannerDebounce: TimeInterval = TransportConfig.uiTorTransientBannerDebounceSeconds
+    var torTransientDebounceTask: Task<Void, Never>? = nil
+    var torTransientGeneration: UInt64 = 0
     var geoChannelCoordinator: GeoChannelCoordinator?
 
     // MARK: - Caches
@@ -530,8 +532,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var storeAuditLastAppendCount = 0
     var storeAuditLastTotalMessageCount = -1
     var storeAuditLastConversationCount = -1
-    // Announce Tor initial readiness once per launch to avoid duplicates
-    var torInitialReadyAnnounced: Bool = false
 
     // Track Nostr pubkey mappings for unknown senders
     // Single-writer: mutate only via `registerNostrKeyMapping` / `removeNostrKeyMappings` below.
@@ -736,31 +736,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 || selectedPrivateChatPeer == newPeerID else { return }
         selectedPrivateChatPeer = newPeerID
     }
-
-    /// Queues a system message for the next geohash channel visit. (Tiny
-    /// UI-flow queue formerly on `PublicTimelineStore`; it is notice text,
-    /// not conversation state, so it stays on the owner.)
-    @MainActor
-    func queueGeohashSystemMessage(_ content: String) {
-        pendingGeohashSystemMessages.append(content)
-    }
-
-    /// Drains the queued geohash system messages (single consumer:
-    /// `GeohashSubscriptionManager.switchLocationChannel`).
-    @MainActor
-    func drainPendingGeohashSystemMessages() -> [String] {
-        defer { pendingGeohashSystemMessages.removeAll(keepingCapacity: false) }
-        return pendingGeohashSystemMessages
-    }
-
-    @MainActor
-    func clearPendingGeohashSystemMessages() {
-        pendingGeohashSystemMessages.removeAll()
-    }
-
-    // Single-writer: mutate only via `queueGeohashSystemMessage(_:)`,
-    // `drainPendingGeohashSystemMessages()`, and `clearPendingGeohashSystemMessages()`.
-    private var pendingGeohashSystemMessages: [String] = []
 
     // MARK: - Initialization
 

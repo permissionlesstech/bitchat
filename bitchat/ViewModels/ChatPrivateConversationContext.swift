@@ -31,6 +31,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool
     func markPrivateChatUnread(_ peerID: PeerID)
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?)
     /// Reconciles the destination peer ID's disappearing timer with the source
     /// without removing the source (partial migrations).
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID)
@@ -155,6 +156,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
 }
 
 extension ChatPrivateConversationContext {
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
+        markPrivateChatUnread(peerID)
+    }
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }

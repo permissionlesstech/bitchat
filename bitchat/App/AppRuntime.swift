@@ -1,4 +1,5 @@
 import BitFoundation
+import BitLogger
 import Combine
 import Foundation
 import Observation
@@ -86,6 +87,7 @@ struct AppRuntimeDependencies {
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var notificationCenter: NotificationCenter = .default
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
     }
@@ -367,7 +369,7 @@ final class AppRuntime {
         }
 
         dependencies.startNetworkActivation()
-        announceInitialTorStatusIfNeeded()
+        syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
@@ -406,7 +408,9 @@ final class AppRuntime {
             if Geohash.isValidGeohash(geohash) {
                 appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
+                appChromeModel.requestPlaceChatMode()
                 locationChannelsModel.teleport(to: geohash)
+                publicChatModel.requestLanding()
                 dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
             }
         }
@@ -503,6 +507,7 @@ final class AppRuntime {
                     backgroundWakeOwnsTorForeground = false
                     dependencies.setTorAppForeground(false)
                     dependencies.torGoDormantOnBackground()
+                    chatViewModel.handleTorDidStop()
                 }
                 hasRebuiltTorSessionForBackgroundWake = false
             }
@@ -722,6 +727,7 @@ final class AppRuntime {
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidStop()
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
@@ -749,6 +755,7 @@ final class AppRuntime {
             let reconnectGen = foregroundTorReconnectGeneration
             dependencies.rebuildTorURLSession()
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidStop()
             dependencies.torEnsureRunningOnForeground()
             foregroundTorReconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -797,6 +804,7 @@ final class AppRuntime {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
+            conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
             return
         }
@@ -828,6 +836,7 @@ final class AppRuntime {
                         timestamp: createdAt
                     )
                 }
+                conversations.requestPrivateLanding()
                 clearDeliveredNotifications(forPrivatePeer: targetPeerID)
             }
             return
@@ -839,6 +848,7 @@ final class AppRuntime {
             chatViewModel.endPrivateChat()
             locationChannelsModel.select(.mesh)
             appChromeModel.requestRootTab(.nearby)
+            publicChatModel.requestLanding()
             dependencies.clearDeliveredNotifications([
                 NotificationService.nearbyThreadID,
                 NotificationService.meshMentionsThreadID
@@ -952,7 +962,14 @@ private extension AppRuntime {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] allowed in
-                guard allowed, let self, self.chatViewModel.networkActivationAllowed else { return }
+                guard let self else { return }
+                if !allowed {
+                    if !self.dependencies.activationAllowed() {
+                        self.chatViewModel.handleTorDidStop()
+                    }
+                    return
+                }
+                guard self.chatViewModel.networkActivationAllowed else { return }
                 self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 if self.isBackgroundedForWork {
                     self.hasDeferredBackgroundGeoWork = true
@@ -974,7 +991,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorWillRestart)
+        dependencies.notificationCenter.publisher(for: .TorWillRestart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -983,7 +1000,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorDidBecomeReady)
+        dependencies.notificationCenter.publisher(for: .TorDidBecomeReady)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -992,7 +1009,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorWillStart)
+        dependencies.notificationCenter.publisher(for: .TorWillStart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -1001,7 +1018,16 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorBootstrapDidStall)
+        dependencies.notificationCenter.publisher(for: .TorDidStop)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard self?.chatViewModel.networkActivationAllowed == true
+                else { return }
+                self?.chatViewModel.handleTorDidStop()
+            }
+            .store(in: &cancellables)
+
+        dependencies.notificationCenter.publisher(for: .TorBootstrapDidStall)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -1010,7 +1036,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorUserPreferenceChanged)
+        dependencies.notificationCenter.publisher(for: .TorUserPreferenceChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -1105,20 +1131,14 @@ private extension AppRuntime {
         chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
-    func announceInitialTorStatusIfNeeded() {
+    func syncInitialTorStatusIfNeeded() {
         if dependencies.torEnforced() &&
             dependencies.userTorEnabled() &&
-            !chatViewModel.torStatusAnnounced &&
-            dependencies.torIsAutoStartAllowed() {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.starting", comment: "System message when Tor is starting")
-            )
-        } else if !dependencies.torEnforced() && !chatViewModel.torStatusAnnounced {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.dev_bypass", comment: "System message when Tor bypass is enabled in development")
-            )
+            dependencies.torIsAutoStartAllowed() &&
+            !dependencies.torIsReady() {
+            chatViewModel.handleTorWillStart(torEnabled: true)
+        } else if !dependencies.torEnforced() {
+            SecureLogger.info("Development build: Tor bypass enabled.", category: .tor)
         }
     }
 

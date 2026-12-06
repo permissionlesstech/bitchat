@@ -21,6 +21,10 @@ final class AppChromeModel {
     /// Tor bootstrap has stalled (network likely blocks it); drives the
     /// connectivity banner. Mirrored from `ChatViewModel.torBlocked`.
     private(set) var torBlocked = false
+    /// Debounced live Tor starting/restarting state for the subtle transient
+    /// banner on internet-dependent views. Mirrored from
+    /// `ChatViewModel.torTransientStatus`.
+    private(set) var torTransientStatus: TorTransientStatus? = nil
     var showScreenshotPrivacyWarning = false
     /// Triple-tapping the logo asks first; the dialog lives on the header.
     var showPanicConfirmation = false
@@ -33,6 +37,9 @@ final class AppChromeModel {
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// Monotonic token incremented when a geohash notification/deep link needs
+    /// to ensure an already-open Place room switches from Feed back to Chat.
+    private(set) var requestPlaceChatModeToken: UInt = 0
     /// Lowercased geohash of the Places Chat currently visible on screen
     /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
@@ -77,6 +84,7 @@ final class AppChromeModel {
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
         self.bluetoothState = chatViewModel.bluetoothState
         self.torBlocked = chatViewModel.torBlocked
+        self.torTransientStatus = chatViewModel.torTransientStatus
         self.panicWipeBlocked = chatViewModel.panicRecoveryBlocked
 
         bind(privateInboxModel: privateInboxModel)
@@ -137,6 +145,10 @@ final class AppChromeModel {
 
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
+    }
+
+    func requestPlaceChatMode() {
+        requestPlaceChatModeToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped
@@ -245,6 +257,7 @@ final class AppChromeModel {
         mirror(chatViewModel.$bluetoothAlertMessage, to: \.bluetoothAlertMessage)
         mirror(chatViewModel.$bluetoothState, to: \.bluetoothState)
         mirror(chatViewModel.$torBlocked, to: \.torBlocked)
+        mirror(chatViewModel.$torTransientStatus, to: \.torTransientStatus)
         mirror(chatViewModel.$panicRecoveryBlocked, to: \.panicWipeBlocked)
     }
 

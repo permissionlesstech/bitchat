@@ -33,7 +33,6 @@ protocol GeohashSubscriptionContext: AnyObject {
     func refreshVisibleMessages(from channel: ChannelID?)
     func addPublicSystemMessage(_ content: String)
     func addGeohashSystemMessage(_ content: String, geohash: String)
-    func drainPendingGeohashSystemMessages() -> [String]
 
     // MARK: Nostr identity & dedup
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -257,12 +256,6 @@ final class GeohashSubscriptionManager {
 
         case .location:
             context.refreshVisibleMessages(from: channel)
-        }
-
-        if case .location = channel {
-            for content in context.drainPendingGeohashSystemMessages() {
-                context.addPublicSystemMessage(content)
-            }
         }
 
         let relayManager = relayManager(for: context)

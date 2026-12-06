@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import Foundation
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("AppRuntime Lifecycle, Deep Links & Push Seen-ID Tests")
@@ -28,6 +29,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         torEnforced: Bool = true,
         userTorEnabled: Bool = true,
         torAutoStartAllowed: Bool = true,
+        torIsReady: Bool = false,
         nostrConnected: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         clearedThreads: Box<[Set<String>]> = Box([]),
         crewInvites: Box<[(Data, String?, String)]> = Box([]),
@@ -72,6 +74,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in true }
         )
+        deps.torIsReady = { torIsReady }
+        deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
         deps.requestNotificationAuthorization = {}
@@ -105,6 +109,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         #expect(teleported)
         #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u4pru")]))
+
+        // 1-character geohash deep links (precision-1 globe cells) also teleport cleanly.
+        runtime.handleOpenURL(URL(string: "bitchat://geohash/U")!)
+        let expectedSingleCharChannel = ChannelID.location(GeohashChannel(level: .region, geohash: "u"))
+        let teleportedSingleChar = await TestHelpers.waitUntil(
+            { locationManager.selectedChannel == expectedSingleCharChannel },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(teleportedSingleChar)
+        #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u")]))
 
         // Invalid geohash link is ignored.
         let countBefore = clearedThreads.withLock { $0.count }
@@ -168,11 +182,11 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
         runtime.chatViewModel.setPanicRecoveryBlocked(false)
         #expect(runtime.chatViewModel.networkActivationAllowed)
-        #expect(!runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == nil)
         runtime.start()
         // Starting twice is idempotent.
         runtime.start()
-        #expect(runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == .starting)
 
         // Drive initial connect -> disconnect -> reconnect transitions.
         nostrSubject.send(true)
@@ -201,7 +215,57 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         runtimeBypass.chatViewModel.setPanicRecoveryBlocked(false)
         runtimeBypass.start()
-        #expect(runtimeBypass.chatViewModel.torStatusAnnounced)
+        #expect(runtimeBypass.chatViewModel.torPendingActivity == nil)
+        #expect(runtimeBypass.chatViewModel.torTransientStatus == nil)
+    }
+
+    @Test("Closing network activation or posting TorDidStop clears pending and visible transient Tor banners")
+    func activationGateClosingAndTorDidStopClearTransientBanner() async {
+        let loc = makeLocationManager()
+        let center = NotificationCenter()
+        let activationSubject = CurrentValueSubject<Bool, Never>(true)
+        var deps = makeDeps(
+            locationManager: loc,
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        deps.notificationCenter = center
+        deps.activationAllowed = { activationSubject.value }
+        deps.activationAllowedPublisher = { activationSubject.eraseToAnyPublisher() }
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.chatViewModel.setPanicRecoveryBlocked(false)
+        runtime.chatViewModel.torTransientBannerDebounce = 0.05
+        runtime.start()
+
+        // Wait for the initial `.starting` banner to surface.
+        let surfaced = await TestHelpers.waitUntil({ runtime.chatViewModel.torTransientStatus == .starting })
+        #expect(surfaced)
+
+        // Reachability drops -> activation gate closes -> transient banner clears immediately.
+        activationSubject.send(false)
+        let clearedOnGateClose = await TestHelpers.waitUntil({
+            runtime.chatViewModel.torTransientStatus == nil && runtime.chatViewModel.torPendingActivity == nil
+        })
+        #expect(clearedOnGateClose)
+
+        // Reopen activation and start a restart; verify `.TorDidStop` also clears an in-flight debounce.
+        activationSubject.send(true)
+        runtime.chatViewModel.handleTorWillRestart()
+        #expect(runtime.chatViewModel.torPendingActivity == .restarting)
+        center.post(name: .TorDidStop, object: nil)
+        let clearedOnStop = await TestHelpers.waitUntil({
+            runtime.chatViewModel.torPendingActivity == nil && runtime.chatViewModel.torTransientStatus == nil
+        })
+        #expect(clearedOnStop)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(runtime.chatViewModel.torTransientStatus == nil)
     }
 
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")
@@ -712,6 +776,86 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded.filter { $0 == "rebuildTorURLSession" }.count == 1)
         #expect(recorded.filter { $0 == "resetAllNostrConnections" }.count == 1)
         #expect(recorded.contains("torEnsureRunningOnForeground"))
+    }
+
+    @Test("Notification responses bump landing tokens and snapshot unread anchors even when the conversation is already open")
+    func notificationResponsesTriggerLandingAndUnreadAnchors() async {
+        let locationManager = makeLocationManager()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: locationManager)
+        )
+        let peerID = PeerID(str: "0102030405060708")
+        let convID = ConversationID.directPeer(peerID)
+
+        // Seed 2 read messages + 2 unread messages in the DM.
+        for i in 0..<4 {
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "dm-\(i)",
+                    sender: "Alice",
+                    content: "msg \(i)",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: convID
+            )
+        }
+        runtime.conversations.markUnread(convID, firstUnreadMessageID: "dm-2")
+
+        let initialPrivateToken = runtime.privateInboxModel.landingRequestToken
+        runtime.handleNotificationResponse(
+            identifier: "private-test-1",
+            userInfo: ["peerID": peerID.id]
+        )
+
+        #expect(runtime.privateInboxModel.selectedPeerID == peerID)
+        #expect(runtime.privateInboxModel.unreadAnchorMessageID(for: peerID) == "dm-2")
+        #expect(runtime.privateInboxModel.landingRequestToken == initialPrivateToken + 1)
+
+        // Tapping a second notification while the SAME DM is already open still bumps
+        // the landing token so an already-mounted sheet scrolls to the new message.
+        runtime.conversations.append(
+            BitchatMessage(
+                id: "dm-4",
+                sender: "Alice",
+                content: "arrived while backgrounded",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_010),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: convID
+        )
+        runtime.conversations.clearSessionUnreadAnchor(for: convID)
+        runtime.conversations.markUnread(convID, firstUnreadMessageID: "dm-4")
+
+        runtime.handleNotificationResponse(
+            identifier: "private-test-2",
+            userInfo: ["peerID": peerID.id]
+        )
+        #expect(runtime.privateInboxModel.unreadAnchorMessageID(for: peerID) == "dm-4")
+        #expect(runtime.privateInboxModel.landingRequestToken == initialPrivateToken + 2)
+
+        // Nearby mesh notification bumps the public landing token.
+        let initialPublicToken = runtime.publicChatModel.landingRequestToken
+        runtime.handleNotificationResponse(
+            identifier: "mention-mesh-1",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 1)
+
+        // Geohash notification switches Place mode back to chat and bumps public landing.
+        let initialPlaceModeToken = runtime.appChromeModel.requestPlaceChatModeToken
+        runtime.handleNotificationResponse(
+            identifier: "geo-activity-u4pru",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken + 1)
+        #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
     }
 }
 
