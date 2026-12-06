@@ -268,6 +268,156 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(eoseCount, 1)
     }
 
+    func test_disconnect_unblocksTorParkedEOSECallbacksWithoutDoubleFire() async {
+        let relayURL = "wss://tor-eose-disconnect.example"
+        let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "tor-parked-disconnect",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(context.scheduler.scheduled.count, 1)
+        XCTAssertEqual(eoseCount, 0)
+
+        context.manager.disconnect()
+        XCTAssertEqual(eoseCount, 1)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+
+        // Running the invalidated fallback timer and resolving Tor must not double-fire.
+        context.scheduler.runNext()
+        context.torWaiter.resolve(true)
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 1)
+    }
+
+    func test_resetAllConnections_whileTorBootstrapping_unblocksParkedEOSEAndReplaysSubscription() async throws {
+        let relayURL = "wss://tor-eose-reset.example"
+        let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        var eoseCount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "tor-parked-reset",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(eoseCount, 0)
+
+        context.manager.resetAllConnections()
+        XCTAssertEqual(eoseCount, 1)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+
+        // Pre-reset fallback timer is dead after connectionGeneration bumped.
+        context.scheduler.runNext()
+        await drainMainQueue()
+        XCTAssertEqual(eoseCount, 1)
+
+        // When Tor later finishes bootstrapping, the durable subscription still replays
+        // without double-firing the already-unblocked EOSE callback.
+        context.torWaiter.resolve(true)
+        let replayed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?
+                .sentStrings.contains { $0.contains("tor-parked-reset") } == true
+        }
+        XCTAssertTrue(replayed)
+
+        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "tor-parked-reset")
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(eoseCount, 1)
+    }
+
+    func test_dropRelayPools_withPruneIntent_unblocksParkedEOSEWhenSubscriptionRelaysEmpty() async {
+        let relayOne = "wss://tor-drop-one.example"
+        let relayTwo = "wss://tor-drop-two.example"
+        let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        var singleEOSECount = 0
+        var multiEOSECount = 0
+
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "tor-drop-single",
+            relayUrls: [relayOne],
+            handler: { _ in },
+            onEOSE: { singleEOSECount += 1 }
+        )
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "tor-drop-multi",
+            relayUrls: [relayOne, relayTwo],
+            handler: { _ in },
+            onEOSE: { multiEOSECount += 1 }
+        )
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 2)
+        XCTAssertEqual(context.scheduler.scheduled.count, 2)
+
+        context.manager.dropRelayPools([RelayPoolKey(url: relayOne)], pruneSubscriptionIntent: true)
+        XCTAssertEqual(singleEOSECount, 1)
+        XCTAssertEqual(multiEOSECount, 0)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertFalse(context.manager.hasRegisteredSubscription(id: "tor-drop-single"))
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "tor-drop-multi"))
+
+        // First fallback belonged to the already-unblocked single-relay subscription.
+        context.scheduler.runNext()
+        await drainMainQueue()
+        XCTAssertEqual(singleEOSECount, 1)
+        XCTAssertEqual(multiEOSECount, 0)
+
+        // Second fallback unblocks the remaining multi-relay subscription once.
+        context.scheduler.runNext()
+        let multiUnblocked = await waitUntil { multiEOSECount == 1 }
+        XCTAssertTrue(multiUnblocked)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+    }
+
+    func test_locationNotesManager_unblocksLoadingStateWhenNostrRelayManagerDisconnectsDuringTorBootstrap() async {
+        let relayURL = "wss://tor-notes-disconnect.example"
+        let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in [relayURL] },
+            subscribe: { filter, id, relays, handler, onEOSE in
+                context.manager.subscribe(
+                    filter: filter,
+                    id: id,
+                    relayUrls: relays,
+                    allowsEOSEGrace: true,
+                    handler: handler,
+                    onEOSE: onEOSE
+                )
+            },
+            unsubscribe: { context.manager.unsubscribe(id: $0) },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in try NostrIdentity.generate() },
+            now: { context.clock.now },
+            anyRelayConnected: { context.manager.isAnyRelayConnected(among: $0) }
+        )
+
+        let notesManager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        defer { notesManager.cancel() }
+
+        XCTAssertEqual(notesManager.state, .loading)
+        XCTAssertFalse(notesManager.initialLoadComplete)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+
+        context.manager.disconnect()
+        context.scheduler.runNext()
+        await drainMainQueue()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertTrue(notesManager.initialLoadComplete)
+        XCTAssertEqual(notesManager.state, .connecting)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+    }
+
     func test_sendEvent_survivesFailedTorWaitAndSendsWhenTorRecovers() async throws {
         let relayURL = "wss://tor-send-retry.example"
         let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
