@@ -10,21 +10,52 @@ import CoreBluetooth
 import SwiftUI
 import Tor
 
-/// The degraded state a banner should surface, in priority order. Bluetooth
+/// Transient Tor bootstrap or recovery state surfaced as a subtle,
+/// self-dismissing banner on internet-dependent screens rather than
+/// permanent chat timeline messages.
+enum TorTransientStatus: Equatable {
+    case starting
+    case restarting
+
+    var connectivityIssue: ConnectivityIssue {
+        switch self {
+        case .starting: return .torStarting
+        case .restarting: return .torRestarting
+        }
+    }
+}
+
+/// The connectivity state a banner should surface, in priority order. Bluetooth
 /// outranks tor: without the radio the app's core promise (mesh) is dead,
-/// while a tor stall only pauses internet features.
+/// while a tor stall or reconnect only pauses internet features.
 enum ConnectivityIssue: Equatable {
     case panicWipeBlocked
     case bluetoothOff
     case bluetoothDenied
     case bluetoothUnsupported
     case torBlocked
+    case torStarting
+    case torRestarting
+
+    /// True for informational, self-dismissing progress states rather than
+    /// degraded error conditions.
+    var isTransient: Bool {
+        self == .torStarting || self == .torRestarting
+    }
 
     /// Pure resolution so the banner's priority logic is testable without a
     /// view. `.unknown`/`.resetting` deliberately resolve to nil — the radio
     /// is still starting and a flash of "bluetooth is off" at launch would
     /// be the same false signal this banner exists to prevent.
-    static func resolve(bluetoothState: CBManagerState, torBlocked: Bool) -> ConnectivityIssue? {
+    ///
+    /// Pass `torTransientStatus` only on internet-dependent views (geochats,
+    /// Places, Nostr-routed DMs) so mesh-only screens never churn during
+    /// routine Tor reconnects.
+    static func resolve(
+        bluetoothState: CBManagerState,
+        torBlocked: Bool,
+        torTransientStatus: TorTransientStatus? = nil
+    ) -> ConnectivityIssue? {
         switch bluetoothState {
         case .poweredOff: return .bluetoothOff
         case .unauthorized: return .bluetoothDenied
@@ -32,7 +63,16 @@ enum ConnectivityIssue: Equatable {
         case .poweredOn, .unknown, .resetting: break
         @unknown default: break
         }
-        return torBlocked ? .torBlocked : nil
+        return resolveTorOnly(torBlocked: torBlocked, torTransientStatus: torTransientStatus)
+    }
+
+    /// Tor-only resolution for views whose connectivity banner ignores BLE.
+    static func resolveTorOnly(
+        torBlocked: Bool,
+        torTransientStatus: TorTransientStatus?
+    ) -> ConnectivityIssue? {
+        if torBlocked { return .torBlocked }
+        return torTransientStatus?.connectivityIssue
     }
 }
 
@@ -47,19 +87,20 @@ enum ConnectivityBannerAction: Equatable {
         case .bluetoothOff: return .openSettings(.bluetoothPower)
         case .bluetoothDenied: return .openSettings(.bluetooth)
         case .torBlocked: return .retryTor
-        case .panicWipeBlocked, .bluetoothUnsupported: return .none
+        case .panicWipeBlocked, .bluetoothUnsupported, .torStarting, .torRestarting: return .none
         }
     }
 }
 
-/// Persistent one-line banner under the header while connectivity is
-/// degraded or a panic wipe did not fully commit.
+/// One-line banner under the header for degraded connectivity, incomplete
+/// panic wipes, or transient Tor reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
     var onRetryTor: () -> Void = { TorManager.shared.retryBootstrap() }
+    @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
-    private var iconName: String {
+    private var iconName: String? {
         switch issue {
         case .panicWipeBlocked:
             return "exclamationmark.triangle.fill"
@@ -67,6 +108,8 @@ struct ConnectivityStatusBanner: View {
             return "network.slash"
         case .bluetoothOff, .bluetoothDenied, .bluetoothUnsupported:
             return "antenna.radiowaves.left.and.right.slash"
+        case .torStarting, .torRestarting:
+            return nil
         }
     }
 
@@ -102,6 +145,16 @@ struct ConnectivityStatusBanner: View {
                 defaultValue: "tor can't connect — internet features are paused. mesh still works.",
                 comment: "Persistent banner while Tor bootstrap has stalled, likely because the network blocks it"
             )
+        case .torStarting:
+            return String(
+                localized: "system.tor.starting",
+                comment: "Transient banner while Tor is starting"
+            )
+        case .torRestarting:
+            return String(
+                localized: "system.tor.restarting",
+                comment: "Transient banner while Tor is restarting"
+            )
         }
     }
 
@@ -132,9 +185,17 @@ struct ConnectivityStatusBanner: View {
     }
 
     private var label: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: iconName)
-                .bitchatFont(size: 11, weight: .semibold)
+        HStack(alignment: issue.isTransient ? .center : .firstTextBaseline, spacing: 6) {
+            if let iconName {
+                Image(systemName: iconName)
+                    .bitchatFont(size: 11, weight: .semibold)
+            } else {
+                ProgressView()
+                    .controlSize(.mini)
+                    #if os(iOS)
+                    .tint(palette.secondary)
+                    #endif
+            }
             Text(message)
                 .bitchatFont(size: 11)
                 .fixedSize(horizontal: false, vertical: true)
@@ -155,11 +216,32 @@ struct ConnectivityStatusBanner: View {
                 .fixedSize()
             }
         }
-        .foregroundColor(palette.alertRed)
+        .foregroundColor(issue.isTransient ? palette.secondary : palette.alertRed)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.red.opacity(0.12))
+        .background {
+            if issue.isTransient {
+                if theme.usesGlassChrome {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(palette.divider)
+                                .frame(height: 0.5)
+                        }
+                } else {
+                    palette.cardBackground
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(palette.divider)
+                                .frame(height: 0.5)
+                        }
+                }
+            } else {
+                Color.red.opacity(0.12)
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 }

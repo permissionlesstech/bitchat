@@ -821,24 +821,6 @@ struct ChatViewModelNostrExtensionTests {
     }
 }
 
-// MARK: - Geohash Queue Tests
-
-struct ChatViewModelGeohashQueueTests {
-
-    @Test @MainActor
-    func addGeohashOnlySystemMessage_queuesUntilLocationChannel() async {
-        let (viewModel, _) = makeTestableViewModel()
-        let geohash = "u4pruydq"
-
-        viewModel.addGeohashOnlySystemMessage("Queued system")
-        #expect(!viewModel.messages.contains { $0.content == "Queued system" })
-
-        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
-
-        #expect(viewModel.messages.contains { $0.content == "Queued system" })
-    }
-}
-
 // MARK: - GeoDM Tests
 
 struct ChatViewModelGeoDMTests {
@@ -1566,15 +1548,13 @@ struct ChatViewModelTorExtensionTests {
 
         defaults.set(false, forKey: key)
         viewModel.handleTorBootstrapDidStall()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        #expect(viewModel.torStallAnnounced == false)
+        #expect(viewModel.torBlocked == false)
 
         // The same stall with the preference on (the persisted default) is
-        // exactly what must still be announced.
+        // exactly what must still raise the connectivity banner.
         defaults.set(true, forKey: key)
         viewModel.handleTorBootstrapDidStall()
-        let announced = await TestHelpers.waitUntil({ viewModel.torStallAnnounced == true })
-        #expect(announced)
+        #expect(viewModel.torBlocked == true)
     }
 }
 

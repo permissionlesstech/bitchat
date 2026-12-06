@@ -491,7 +491,7 @@ public final class TorManager: ObservableObject {
             if self.isStarting { self.isStarting = false }
             if !self.bootstrapDidStall {
                 self.bootstrapDidStall = true
-                NotificationCenter.default.post(name: .TorBootstrapDidStall, object: nil)
+                self.notificationCenter.post(name: .TorBootstrapDidStall, object: nil)
             }
         }
 
@@ -793,6 +793,7 @@ public final class TorManager: ObservableObject {
             }
             return
         }
+        notificationCenter.post(name: .TorDidStop, object: nil)
         awaitingFreshStartAfterStop = true
         shutdownsInFlight += 1
         let executor = artiExecutor

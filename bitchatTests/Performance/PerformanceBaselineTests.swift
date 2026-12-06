@@ -698,7 +698,6 @@ private final class PerfNostrContext: ChatNostrContext {
     func flushPublicMessagePipeline() {}
     func refreshVisibleMessages(from channel: ChannelID?) {}
     func addPublicSystemMessage(_ content: String) {}
-    func drainPendingGeohashSystemMessages() -> [String] { [] }
     func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool { true }
 
     private(set) var handledPublicMessageCount = 0

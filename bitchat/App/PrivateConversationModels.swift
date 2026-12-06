@@ -16,6 +16,12 @@ final class PrivateInboxModel {
     private(set) var selectedPeerID: PeerID?
     private(set) var unreadPeerIDs: Set<PeerID> = []
     private(set) var selectedTimelineRevision: UInt64 = 0
+    /// Session-scoped unread anchor for the currently open DM/group so the
+    /// message list can show an unread divider and land on the first unread row.
+    private(set) var activeSessionUnreadAnchor: ConversationStore.SessionUnreadAnchor?
+    /// Monotonic token incremented when an open private timeline needs to
+    /// re-land (notification tap or async history restore finishing).
+    private(set) var landingRequestToken: UInt64 = 0
 
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -28,8 +34,24 @@ final class PrivateInboxModel {
         self.conversations = conversations
         self.selectedPeerID = conversations.selectedPrivatePeerID
         self.unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        self.activeSessionUnreadAnchor = conversations.activeSessionUnreadAnchor
+        self.landingRequestToken = conversations.privateLandingRequestToken
 
         bind()
+    }
+
+    func unreadAnchorMessageID(for peerID: PeerID?) -> String? {
+        guard let peerID,
+              let anchor = activeSessionUnreadAnchor,
+              anchor.conversationID == .directPeer(peerID) else {
+            return nil
+        }
+        return anchor.firstUnreadMessageID
+    }
+
+    func clearUnreadAnchor(for peerID: PeerID?) {
+        guard let peerID else { return }
+        conversations.clearSessionUnreadAnchor(for: .directPeer(peerID))
     }
 
     func messages(for peerID: PeerID?) -> [BitchatMessage] {
@@ -46,6 +68,22 @@ final class PrivateInboxModel {
             .sink { [weak self] peerID in
                 guard let self, self.selectedPeerID != peerID else { return }
                 self.selectedPeerID = peerID
+            }
+            .store(in: &cancellables)
+
+        conversations.$activeSessionUnreadAnchor
+            .dropFirst()
+            .sink { [weak self] anchor in
+                guard let self, self.activeSessionUnreadAnchor != anchor else { return }
+                self.activeSessionUnreadAnchor = anchor
+            }
+            .store(in: &cancellables)
+
+        conversations.$privateLandingRequestToken
+            .dropFirst()
+            .sink { [weak self] token in
+                guard let self, self.landingRequestToken != token else { return }
+                self.landingRequestToken = token
             }
             .store(in: &cancellables)
 

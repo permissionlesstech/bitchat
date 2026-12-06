@@ -78,6 +78,7 @@ protocol ChatGroupContext: AnyObject {
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
     func markPrivateChatUnread(_ peerID: PeerID)
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?)
     func removePrivateChat(_ peerID: PeerID)
     func startPrivateChat(with peerID: PeerID)
     func endPrivateChat()
@@ -92,6 +93,9 @@ protocol ChatGroupContext: AnyObject {
 }
 
 extension ChatGroupContext {
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
+        markPrivateChatUnread(peerID)
+    }
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
     func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
