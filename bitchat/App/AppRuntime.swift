@@ -791,16 +791,56 @@ final class AppRuntime {
         userInfo: [AnyHashable: Any],
         isRemote: Bool = false
     ) {
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: NotificationPayload(userInfo: userInfo),
+            isRemote: isRemote
+        )
+    }
+
+    func handleNotificationResponse(
+        identifier: String,
+        actionIdentifier: String = UNNotificationDefaultActionIdentifier,
+        payload: NotificationPayload,
+        isRemote: Bool = false
+    ) async {
+        guard chatViewModel.networkActivationAllowed else { return }
+        if actionIdentifier != NotificationService.waveActionID,
+           payload.handoffID != nil,
+           (chatViewModel.isInitialPrivateHistoryRestorePending
+            || !chatViewModel.groupStore.isInitialLoadSettled
+            || !chatViewModel.nostrPeerRouteStore.isInitialLoadSettled) {
+            // Cold-launched push taps can run before persisted Noise/Nostr
+            // bindings settle; wait so `accountDMConversationKey` opens the
+            // canonical 64-hex Noise thread instead of a split `nostr_` alias.
+            await chatViewModel.waitForBackgroundWakeStoresReady()
+            guard !Task.isCancelled else { return }
+        }
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: payload,
+            isRemote: isRemote
+        )
+    }
+
+    private func handleSettledNotificationResponse(
+        identifier: String,
+        actionIdentifier: String,
+        payload: NotificationPayload,
+        isRemote: Bool
+    ) {
         guard chatViewModel.networkActivationAllowed else { return }
         if actionIdentifier == NotificationService.waveActionID {
             chatViewModel.sendMeshWave()
             return
         }
 
-        if (userInfo["bitchat_wakeup"] as? Bool) != true,
-           userInfo["bitchat_handoff_id"] == nil,
+        if !payload.isWakeup,
+           payload.handoffID == nil,
            (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
-           let peerID = PeerID(str: userInfo["peerID"] as? String) {
+           let peerID = PeerID(str: payload.peerID) {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
@@ -809,10 +849,10 @@ final class AppRuntime {
             return
         }
 
-        if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["bitchat_handoff_id"] != nil {
+        if payload.isWakeup || payload.handoffID != nil {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
-            if let handoffID = userInfo["bitchat_handoff_id"] as? String,
+            if let handoffID = payload.handoffID,
                let currentIdentity = try? idBridge.getCurrentNostrIdentity(),
                let handoff = dependencies.consumePushAuthenticatedHandoff(
                    handoffID,
@@ -842,7 +882,7 @@ final class AppRuntime {
             return
         }
 
-        if let target = userInfo["target"] as? String,
+        if let target = payload.target,
            target == NotificationService.nearbyTargetValue {
             appChromeModel.dismissWalkieTalkie()
             chatViewModel.endPrivateChat()
@@ -858,7 +898,7 @@ final class AppRuntime {
 
         // Only the app's own local notifications carry a deep link. A remote push
         // must not accept invites, add favorites or open URLs on tap.
-        if !isRemote, let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
+        if !isRemote, let deepLink = payload.deepLink, let url = URL(string: deepLink) {
             if url.scheme?.lowercased() == "bitchat" {
                 handleOpenURL(url)
             } else {
@@ -871,18 +911,27 @@ final class AppRuntime {
         forNotificationIdentifier identifier: String,
         userInfo: [AnyHashable: Any]
     ) async -> UNNotificationPresentationOptions {
+        await presentationOptions(
+            forNotificationIdentifier: identifier,
+            payload: NotificationPayload(userInfo: userInfo)
+        )
+    }
+
+    func presentationOptions(
+        forNotificationIdentifier identifier: String,
+        payload: NotificationPayload
+    ) async -> UNNotificationPresentationOptions {
         // Suppress generic remote wake-up alerts while the app is already open
         // in the foreground (the live Nostr connection delivers the real message),
         // while still displaying explicit /v1/test-push probes.
-        if (userInfo["bitchat_silent_control"] as? Bool) == true {
+        if payload.isSilentControl {
             return []
         }
-        if (userInfo["bitchat_wakeup"] as? Bool) == true,
-           (userInfo["event_id"] as? String) != "test-push" {
+        if payload.isWakeup, payload.eventID != "test-push" {
             return []
         }
 
-        if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
+        if identifier.hasPrefix("private-"), let peerID = PeerID(str: payload.peerID) {
             if isActivelyViewingPrivatePeer(peerID) {
                 return []
             }
@@ -894,11 +943,11 @@ final class AppRuntime {
         }
 
         if identifier.hasPrefix("mention-") {
-            if let target = userInfo["target"] as? String,
+            if let target = payload.target,
                target == NotificationService.nearbyTargetValue {
                 return publicChatModel.isViewingNearbyMesh ? [] : [.banner, .sound]
             }
-            if let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+            if let geohash = geohashFromDeepLink(payload.deepLink),
                isActivelyViewingGeohashChat(geohash) {
                 return []
             }
@@ -906,7 +955,7 @@ final class AppRuntime {
         }
 
         if identifier.hasPrefix("geo-activity-"),
-           let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+           let geohash = geohashFromDeepLink(payload.deepLink),
            isActivelyViewingGeohashChat(geohash) {
             return []
         }
