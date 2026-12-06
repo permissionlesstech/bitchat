@@ -127,6 +127,7 @@ final class ChatViewModelBootstrapper {
         configureGateway()
         configureBridge()
         configureBridgeCourier()
+        configureTriBandRadio()
         bindTeleportState()
         registerObservers()
     }
@@ -813,6 +814,31 @@ private extension ChatViewModelBootstrapper {
             .store(in: &viewModel.cancellables)
 
         courier.refresh()
+    }
+
+    /// Wires the Tri-Band Radio Fabric (`UWBRangingService`, `WiFiBulkTransferService`,
+    /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
+    /// capability announces, private media delivery, and LoRa packet injection.
+    func configureTriBandRadio() {
+        guard let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
+        TriBandRadioCoordinator.shared.configure(
+            transport: triBandTransport,
+            localFingerprint: { [weak viewModel] in
+                viewModel?.meshService.noiseIdentityFingerprint()
+            },
+            isPeerBlocked: { [weak viewModel] peerID in
+                viewModel?.isPeerBlocked(peerID) ?? false
+            },
+            hasEstablishedNoiseSession: { [weak viewModel] peerID in
+                viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
+            },
+            peerFingerprint: { [weak viewModel] peerID in
+                viewModel?.getFingerprint(for: peerID)
+            },
+            onPeerVerifiedByUWB: { [weak viewModel] peerID in
+                viewModel?.verifyFingerprint(for: peerID)
+            }
+        )
     }
 
     @MainActor
