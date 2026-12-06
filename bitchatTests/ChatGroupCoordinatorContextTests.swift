@@ -413,6 +413,159 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.privateMessages(for: joined.peerID).map(\.id) == ["after-reinvite"])
     }
 
+    // MARK: Removal before the first invite
+
+    /// A context that holds no group yet. The creator, the attacker and the
+    /// co-admin candidate (`member`) hold authenticated Noise sessions with us.
+    private func makeContextWithoutGroup() -> (MockChatGroupContext, ChatGroupCoordinator) {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        context.fingerprintsByPeerID[attacker.peerID] = attacker.fingerprint
+        context.fingerprintsByPeerID[member.peerID] = member.fingerprint
+        return (context, coordinator)
+    }
+
+    private func expectNotJoined(_ context: MockChatGroupContext) {
+        #expect(context.groupStore.group(withID: groupID) == nil)
+        #expect(context.groupStore.key(forGroupID: groupID) == nil)
+        #expect(context.systemMessages.isEmpty)
+        #expect(context.unreadMarkedPeers.isEmpty)
+    }
+
+    @Test
+    func creatorRemovalBeforeFirstInviteBlocksTheDelayedInvite() throws {
+        let (context, coordinator) = makeContextWithoutGroup()
+        let invitedRoster = [creator.member, member.member, me.member]
+
+        // The creator removed us at epoch N + 1, and that state reached us
+        // before the invite for epoch N.
+        let removal = try creatorState(
+            epoch: joinedEpoch + 1,
+            members: [creator.member, member.member],
+            key: Data(count: BitchatGroup.keyLength)
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+        // We never held the group, so there is nothing to remove or announce.
+        #expect(context.removedPrivateChats.isEmpty)
+        expectNotJoined(context)
+
+        // The delayed invite at epoch N, and one at the removal epoch, stay out.
+        for epoch in [joinedEpoch, joinedEpoch + 1] {
+            let delayedInvite = try creatorState(epoch: epoch, members: invitedRoster, key: groupKey)
+            coordinator.handleGroupInvitePayload(from: creator.peerID, payload: delayedInvite)
+            expectNotJoined(context)
+        }
+
+        // A genuine re-invite at a higher epoch joins the group.
+        let reinviteKey = Data(repeating: 0x11, count: BitchatGroup.keyLength)
+        let reinvite = try creatorState(epoch: joinedEpoch + 2, members: invitedRoster, key: reinviteKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: reinvite)
+        let stored = try #require(context.groupStore.group(withID: groupID))
+        #expect(stored.epoch == joinedEpoch + 2)
+        #expect(context.groupStore.key(forGroupID: groupID) == reinviteKey)
+        #expect(context.systemMessages.count == 1) // the join notice
+
+        // The floor is spent: the group works as any other joined group.
+        let rotation = try creatorState(epoch: joinedEpoch + 3, members: invitedRoster, key: groupKey)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: rotation)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+    }
+
+    @Test
+    func delayedInviteIsAcceptedWhenNoRemovalForItsGroupArrived() throws {
+        let (context, coordinator) = makeContextWithoutGroup()
+
+        // A creator removal for a different group ID leaves this group alone.
+        let otherGroup = BitchatGroup(
+            groupID: Data(repeating: 0x99, count: BitchatGroup.groupIDLength),
+            name: "other crew",
+            epoch: joinedEpoch + 5,
+            members: [creator.member, member.member],
+            creatorFingerprint: creator.fingerprint
+        )
+        let otherPayload = try #require(GroupStatePayload.makeSigned(
+            group: otherGroup, key: Data(count: BitchatGroup.keyLength), sign: creator.sign
+        ))
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try #require(otherPayload.encode()))
+
+        // An invite that arrives late, at any epoch, still joins.
+        let invite = try creatorState(epoch: 1, members: [creator.member, me.member], key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == 1)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+        #expect(context.systemMessages.count == 1) // the join notice
+    }
+
+    @Test
+    func removalNamingAnotherCreatorDoesNotBlockTheRealInvite() throws {
+        let (context, coordinator) = makeContextWithoutGroup()
+
+        // The attacker names itself creator of the real group ID, signs with
+        // its own key, and uses the highest epoch. The checks that need no
+        // stored group accept this state, so the store keeps a floor for it.
+        let forgedRemoval = try statePayload(
+            epoch: .max,
+            members: [attacker.member, member.member],
+            creatorFingerprint: attacker.fingerprint,
+            key: Data(count: BitchatGroup.keyLength),
+            signedBy: attacker
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: attacker.peerID, payload: forgedRemoval)
+        #expect(context.groupStore.isRemoved(groupID: groupID, throughEpoch: 1, creator: attacker.member))
+
+        // The floor binds the attacker's own claim only.
+        #expect(!context.groupStore.isRemoved(groupID: groupID, throughEpoch: 1, creator: creator.member))
+        #expect(!context.groupStore.isRemoved(groupID: groupID, throughEpoch: 1))
+
+        // A group message for the real group is still buffered for its invite.
+        let message = try GroupCrypto.sealMessage(
+            content: "waiting for the invite", messageID: "waiting-for-invite",
+            senderNickname: creator.nickname, senderSigningKey: creator.member.signingKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000), groupID: groupID,
+            epoch: joinedEpoch, key: groupKey, sign: creator.sign
+        )
+        #expect(!coordinator.handleGroupMessagePayload(message, timestamp: Date(), viaNostr: true))
+
+        // The real creator's invite joins and opens the buffered message.
+        let invite = try creatorState(epoch: joinedEpoch, members: [creator.member, member.member, me.member], key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        let stored = try #require(context.groupStore.group(withID: groupID))
+        #expect(stored.creatorFingerprint == creator.fingerprint)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+        #expect(context.privateMessages(for: stored.peerID).map(\.id) == ["waiting-for-invite"])
+    }
+
+    @Test
+    func coAdminRemovalBeforeFirstInviteIsNotRecorded() throws {
+        let (context, coordinator) = makeContextWithoutGroup()
+
+        // A co-admin named in the state signs a removal. For a group we do not
+        // hold, no co-admin is pinned, so only the creator can set a floor.
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "trail crew",
+            epoch: joinedEpoch + 1,
+            members: [creator.member, member.member],
+            creatorFingerprint: creator.fingerprint,
+            adminFingerprints: [creator.fingerprint, member.fingerprint]
+        )
+        let payload = try #require(GroupStatePayload.makeSigned(
+            group: group,
+            key: Data(count: BitchatGroup.keyLength),
+            signerFingerprint: member.fingerprint,
+            sign: member.sign
+        ))
+        coordinator.handleGroupKeyUpdatePayload(from: member.peerID, payload: try #require(payload.encode()))
+        #expect(!context.groupStore.isRemoved(groupID: groupID, throughEpoch: joinedEpoch + 1, creator: creator.member))
+        #expect(!context.groupStore.isRemoved(groupID: groupID, throughEpoch: joinedEpoch + 1, creator: member.member))
+
+        let invite = try creatorState(epoch: joinedEpoch, members: [creator.member, member.member, me.member], key: groupKey)
+        coordinator.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(context.groupStore.group(withID: groupID)?.epoch == joinedEpoch)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+    }
+
     @Test
     func staleCreatorStateIsRejectedIncludingStaleRemoval() throws {
         let (context, coordinator, joined) = try makeJoinedGroup()

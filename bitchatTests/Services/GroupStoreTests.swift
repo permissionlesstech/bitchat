@@ -318,6 +318,98 @@ struct GroupStoreTests {
         #expect(restored.upsert(group, key: key))
     }
 
+    @Test func removalBeforeInviteSurvivesRestartAndBindsOnlyItsCreator() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let creator = makeMember(seed: 42)
+        let otherCreator = makeMember(seed: 43)
+        let groupID = Data(repeating: 0x07, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: 0x77, count: BitchatGroup.keyLength)
+        func group(by creator: GroupMember, epoch: UInt32) -> BitchatGroup {
+            BitchatGroup(
+                groupID: groupID, name: "trail", epoch: epoch,
+                members: [creator], creatorFingerprint: creator.fingerprint
+            )
+        }
+
+        let original = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        original.rememberRemovalBeforeInvite(groupID: groupID, creator: creator, epoch: 5)
+        AppSupportFileStore.drainPendingWrites()
+
+        let restored = GroupStore(
+            keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center, loadSynchronously: false
+        )
+        let ready = await restored.waitForInboundState()
+        #expect(ready)
+        #expect(restored.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
+        #expect(!restored.isRemoved(groupID: groupID, throughEpoch: 6, creator: creator))
+        // Another creator, or a caller with no creator, is not bound by it.
+        #expect(!restored.isRemoved(groupID: groupID, throughEpoch: 5, creator: otherCreator))
+        #expect(!restored.isRemoved(groupID: groupID, throughEpoch: 5))
+
+        #expect(!restored.upsert(group(by: creator, epoch: 5), key: key))
+        #expect(restored.group(withID: groupID) == nil)
+        // A genuine higher epoch is accepted and spends the floor.
+        #expect(restored.upsert(group(by: creator, epoch: 6), key: key))
+        #expect(!restored.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
+
+        // The floor for one creator does not block an invite from another.
+        let fresh = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        fresh.rememberRemovalBeforeInvite(groupID: groupID, creator: creator, epoch: 5)
+        #expect(fresh.upsert(group(by: otherCreator, epoch: 1), key: key))
+        // The other creator's group is now held, so a late floor is ignored.
+        fresh.rememberRemovalBeforeInvite(groupID: groupID, creator: otherCreator, epoch: 9)
+        #expect(!fresh.isRemoved(groupID: groupID, throughEpoch: 9, creator: otherCreator))
+    }
+
+    @Test func removalBeforeInviteIsClearedByWipe() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let creator = makeMember(seed: 42)
+        let groupID = Data(repeating: 0x07, count: BitchatGroup.groupIDLength)
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        store.rememberRemovalBeforeInvite(groupID: groupID, creator: creator, epoch: 5)
+        AppSupportFileStore.drainPendingWrites()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        store.wipe()
+        #expect(!store.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        #expect(!reloaded.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
+    }
+
+    @Test func creatorScopedRemovalsAreBoundedAndKeepHeldGroupRemovals() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let held = try #require(store.createGroup(named: "held", creator: makeMember(seed: 0xC1)))
+        store.removeGroup(withID: held.groupID, throughEpoch: held.epoch + 1)
+        #expect(store.isRemoved(groupID: held.groupID, throughEpoch: held.epoch + 1))
+
+        // A flood of floors for other group IDs evicts only creator-scoped floors.
+        let creator = makeMember(seed: 42)
+        func floorGroupID(_ index: Int) -> Data {
+            Data(repeating: UInt8(index), count: BitchatGroup.groupIDLength)
+        }
+        let flood = BitchatGroup.maxGroups + 8
+        for index in 1...flood {
+            store.rememberRemovalBeforeInvite(groupID: floorGroupID(index), creator: creator, epoch: 3)
+        }
+        #expect(!store.isRemoved(groupID: floorGroupID(1), throughEpoch: 3, creator: creator))
+        #expect(store.isRemoved(groupID: floorGroupID(flood), throughEpoch: 3, creator: creator))
+        #expect(store.isRemoved(groupID: held.groupID, throughEpoch: held.epoch + 1))
+    }
+
     @Test func upsertRejectsEmptyAndOversizedGroupNames() {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)

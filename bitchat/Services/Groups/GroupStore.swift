@@ -36,10 +36,43 @@ final class GroupStore: ObservableObject {
     }
 
     /// An epoch floor without a group key, roster, or conversation history.
+    ///
+    /// A floor recorded from a group this device held has no creator fields.
+    /// The creator was pinned then, so the floor holds against any claimant.
+    /// A floor learned before any invite has both creator fields. It holds only
+    /// against state naming that creator, so no other signer can use it to
+    /// block the real invite for the same group ID. Both fields are optional on
+    /// disk, so files written before they existed still decode.
     private struct RemovedMembership: Codable, Sendable {
         let groupID: Data
         let epoch: UInt32
+        let creatorFingerprint: String?
+        let creatorSigningKey: Data?
+
+        init(groupID: Data, epoch: UInt32, creator: GroupMember? = nil) {
+            self.groupID = groupID
+            self.epoch = epoch
+            self.creatorFingerprint = creator?.fingerprint
+            self.creatorSigningKey = creator?.signingKey
+        }
+
+        var isCreatorScoped: Bool { creatorFingerprint != nil && creatorSigningKey != nil }
+
+        /// A floor without a creator binds every claimant. A creator-scoped
+        /// floor binds only a claim by that creator (fingerprint and signing key).
+        func applies(to creator: GroupMember?) -> Bool {
+            guard isCreatorScoped else { return true }
+            return creator?.fingerprint == creatorFingerprint && creator?.signingKey == creatorSigningKey
+        }
+
+        func hasSameScope(as other: RemovedMembership) -> Bool {
+            creatorFingerprint == other.creatorFingerprint && creatorSigningKey == other.creatorSigningKey
+        }
     }
+
+    /// Cap for creator-scoped floors, which a stranger can create. They are
+    /// evicted among themselves, so they never push out a floor from a held group.
+    private static let maxCreatorScopedRemovals = BitchatGroup.maxGroups
 
     private struct PersistedEnvelope: Codable, Sendable {
         static let currentVersion = 1
@@ -224,8 +257,12 @@ final class GroupStore: ObservableObject {
         for waiter in waiters { waiter.resume(returning: ready) }
     }
 
-    func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
-        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch }
+    /// True when a recorded removal covers `epoch` of this group. A floor from
+    /// a held group covers any claimant. A floor learned before the invite
+    /// covers only `creator`, so a caller that has no creator to check (such as
+    /// a group message) ignores it.
+    func isRemoved(groupID: Data, throughEpoch epoch: UInt32, creator: GroupMember? = nil) -> Bool {
+        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch && $0.applies(to: creator) }
     }
 
     func group(withID groupID: Data) -> BitchatGroup? {
@@ -393,7 +430,7 @@ final class GroupStore: ObservableObject {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
             loadFromDisk()
         }
-        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch) { return false }
+        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch, creator: group.creator) { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -417,7 +454,9 @@ final class GroupStore: ObservableObject {
                 return false
             }
         }
-        removedMemberships.removeAll { $0.groupID == group.groupID }
+        // The state passed the floor check above, so the floors that bind this
+        // creator are spent. Floors learned for other creators stay.
+        removedMemberships.removeAll { $0.groupID == group.groupID && $0.applies(to: group.creator) }
         keyCache[group.groupID] = key
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
@@ -585,6 +624,22 @@ final class GroupStore: ObservableObject {
         locallyParticipatedGroupIDs.remove(groupID)
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
+        persist()
+    }
+
+    /// Records that `creator` removed this device at `epoch` of a group it never
+    /// held, because the removal reached us before the invite. The floor binds
+    /// only state naming this creator (fingerprint and signing key), so a later
+    /// invite at a higher epoch, or from another creator, still goes through.
+    /// The caller must have authenticated `creator` as the signer of the removal.
+    func rememberRemovalBeforeInvite(groupID: Data, creator: GroupMember, epoch: UInt32) {
+        guard creator.signingKey.count == 32 else { return }
+        if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            loadFromDisk()
+        }
+        guard group(withID: groupID) == nil,
+              !isRemoved(groupID: groupID, throughEpoch: epoch, creator: creator) else { return }
+        rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch, creator: creator))
         persist()
     }
 
@@ -777,13 +832,25 @@ final class GroupStore: ObservableObject {
 
     private func rememberRemoval(_ removal: RemovedMembership) {
         guard removal.groupID.count == BitchatGroup.groupIDLength else { return }
-        if let previous = removedMemberships.firstIndex(where: { $0.groupID == removal.groupID }) {
+        // One floor per group and creator scope, keeping the higher epoch.
+        if let previous = removedMemberships.firstIndex(where: {
+            $0.groupID == removal.groupID && $0.hasSameScope(as: removal)
+        }) {
             guard removedMemberships[previous].epoch < removal.epoch else { return }
             removedMemberships.remove(at: previous)
         }
+        if !removal.isCreatorScoped {
+            // A floor from a held group binds every creator, so it replaces the
+            // creator floors it covers.
+            removedMemberships.removeAll {
+                $0.groupID == removal.groupID && $0.isCreatorScoped && $0.epoch <= removal.epoch
+            }
+        }
         removedMemberships.append(removal)
-        if removedMemberships.count > BitchatGroup.maxGroups * 2 {
-            removedMemberships.removeFirst()
+        let limit = removal.isCreatorScoped ? Self.maxCreatorScopedRemovals : BitchatGroup.maxGroups * 2
+        while removedMemberships.filter({ $0.isCreatorScoped == removal.isCreatorScoped }).count > limit,
+              let oldest = removedMemberships.firstIndex(where: { $0.isCreatorScoped == removal.isCreatorScoped }) {
+            removedMemberships.remove(at: oldest)
         }
     }
 
