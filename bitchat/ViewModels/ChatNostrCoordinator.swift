@@ -47,10 +47,17 @@ final class ChatNostrCoordinator {
     let inbound: NostrInboundPipeline
     let subscriptions: GeohashSubscriptionManager
 
-    init(context: any ChatNostrContext) {
+    init(
+        context: any ChatNostrContext,
+        peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore()
+    ) {
         self.context = context
         let presence = GeoPresenceTracker(context: context)
-        let inbound = NostrInboundPipeline(context: context, presence: presence)
+        let inbound = NostrInboundPipeline(
+            context: context,
+            presence: presence,
+            peerInteropStore: peerInteropStore
+        )
         self.presence = presence
         self.inbound = inbound
         self.subscriptions = GeohashSubscriptionManager(context: context, inbound: inbound, presence: presence)
