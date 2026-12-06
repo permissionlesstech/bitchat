@@ -2091,6 +2091,15 @@ struct AppArchitectureTests {
         #expect(remuted)
         #expect(InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
 
+        // A remote push with a deep link is ignored on tap: only local notifications
+        // set one, so the open DM stays open and nothing is teleported or accepted.
+        runtime.handleNotificationResponse(
+            identifier: "remote-geo-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"],
+            isRemote: true
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
+
         // Tapping a geohash notification handles the internal deeplink in-process,
         // dismisses the open DM, teleports to the geohash, and clears its delivered alerts.
         runtime.handleNotificationResponse(
