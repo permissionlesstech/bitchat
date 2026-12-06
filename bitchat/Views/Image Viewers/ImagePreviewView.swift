@@ -197,6 +197,31 @@ enum ImagePreviewZoomPolicy {
         let progress = min(1.0, dragHeight / 300.0)
         return 1.0 - (progress * 0.14)
     }
+
+    static func isActiveDismissDrag(translation: CGSize) -> Bool {
+        translation.height > 0 && translation.height.isFinite && translation.width.isFinite
+    }
+
+    static func activeDismissOffset(for translation: CGSize) -> CGSize {
+        guard isActiveDismissDrag(translation: translation) else { return .zero }
+        return CGSize(
+            width: translation.width * 0.35,
+            height: translation.height
+        )
+    }
+
+    static func isSameFile(_ destination: URL, as source: URL) -> Bool {
+        let canonicalDestination = destination.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalSource = source.resolvingSymlinksInPath().standardizedFileURL
+        if canonicalDestination == canonicalSource {
+            return true
+        }
+        if let destID = try? destination.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+           let srcID = try? source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier {
+            return destID.isEqual(srcID)
+        }
+        return false
+    }
 }
 
 struct ImagePreviewView: View {
@@ -251,10 +276,7 @@ struct ImagePreviewView: View {
 
     private var effectiveDismissOffset: CGSize {
         guard isDismissDragActive, !isPinchActive else { return .zero }
-        return CGSize(
-            width: activeDismissTranslation.width * 0.35,
-            height: max(0, activeDismissTranslation.height)
-        )
+        return ImagePreviewZoomPolicy.activeDismissOffset(for: activeDismissTranslation)
     }
 
     private var backdropOpacity: Double {
@@ -385,15 +407,13 @@ struct ImagePreviewView: View {
                         .updating($isDismissDragActive) { value, state, _ in
                             #if os(iOS)
                             guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
-                            if state || (value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8) {
-                                state = true
-                            }
+                            state = ImagePreviewZoomPolicy.isActiveDismissDrag(translation: value.translation)
                             #endif
                         }
                         .updating($activeDismissTranslation) { value, state, _ in
                             #if os(iOS)
                             guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
-                            if value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8 || state != .zero {
+                            if ImagePreviewZoomPolicy.isActiveDismissDrag(translation: value.translation) {
                                 state = value.translation
                             }
                             #endif
@@ -413,12 +433,10 @@ struct ImagePreviewView: View {
                                 )
                             } else {
                                 #if os(iOS)
-                                if value.translation.height > 0,
-                                   abs(value.translation.height) >= abs(value.translation.width) * 0.8,
-                                   ImagePreviewZoomPolicy.shouldDismiss(
-                                       translation: value.translation,
-                                       predictedEndTranslation: value.predictedEndTranslation
-                                   ) {
+                                if ImagePreviewZoomPolicy.shouldDismiss(
+                                    translation: value.translation,
+                                    predictedEndTranslation: value.predictedEndTranslation
+                                ) {
                                     dismiss()
                                 }
                                 #endif
@@ -666,7 +684,7 @@ struct ImagePreviewView: View {
             panel.nameFieldStringValue = url.lastPathComponent
             panel.prompt = String(localized: "save", defaultValue: "Save", comment: "Save button label")
             if panel.runModal() == .OK, let destination = panel.url {
-                guard destination.standardizedFileURL != url.standardizedFileURL else {
+                guard !ImagePreviewZoomPolicy.isSameFile(destination, as: url) else {
                     return
                 }
                 do {
