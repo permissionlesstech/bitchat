@@ -139,7 +139,6 @@ enum PushNotificationExtensionBridge {
     #if os(iOS)
     static let keychainService = "\(BitchatApp.bundleID).pushExt"
     static let keychainAccount = "nostrPrivateKey"
-    static let keychainAccessGroupSuffix = "\(BitchatApp.bundleID).push"
     #endif
 
     static let hidePreviewsKey = "pushExt.hideMessagePreviews"
@@ -189,12 +188,14 @@ enum PushNotificationExtensionBridge {
     }
 
     #if os(iOS)
-    private static var resolvedKeychainAccessGroup: String? {
-        // Use Team ID prefix when available (matches $(AppIdentifierPrefix)chat.bitchat.push).
-        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty {
-            return "\(prefix)\(keychainAccessGroupSuffix)"
-        }
-        return nil
+    static func resolvedKeychainAccessGroup(
+        primaryService: String = BitchatApp.bundleID,
+        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+    ) -> String? {
+        KeychainManager.pushKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: appIdentifierPrefix
+        )
     }
     #endif
 
@@ -565,7 +566,8 @@ enum PushNotificationExtensionBridge {
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount
         ]
-        if let group = resolvedKeychainAccessGroup {
+        let accessGroup = resolvedKeychainAccessGroup()
+        if let group = accessGroup {
             matchQuery[kSecAttrAccessGroup as String] = group
         }
         let attrs: [String: Any] = [
@@ -591,7 +593,7 @@ enum PushNotificationExtensionBridge {
                 status = SecItemAdd(addQuery as CFDictionary, nil)
             }
         }
-        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(resolvedKeychainAccessGroup ?? "default"))", category: .push)
+        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(accessGroup ?? "default"))", category: .push)
         #endif
     }
 
@@ -602,7 +604,7 @@ enum PushNotificationExtensionBridge {
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount
         ]
-        if let group = resolvedKeychainAccessGroup {
+        if let group = resolvedKeychainAccessGroup() {
             query[kSecAttrAccessGroup as String] = group
             _ = SecItemDelete(query as CFDictionary)
             query.removeValue(forKey: kSecAttrAccessGroup as String)

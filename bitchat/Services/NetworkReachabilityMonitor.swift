@@ -155,12 +155,15 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
     private let initialReachable: Bool
     private var flushWorkItem: DispatchWorkItem?
     private var lastSatisfiedInterfaceSignature: NetworkInterfaceSignature?
+    /// Latest satisfied interface observed during a pending `false -> true` recovery.
+    private var pendingSatisfiedInterfaceSignature: NetworkInterfaceSignature?
     private var started = false
     private let now: () -> Date
 
     #if canImport(Network)
     private var monitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "chat.bitchat.reachability")
+    private var monitorGeneration: UInt64 = 0
     #endif
 
     init(debounceInterval: TimeInterval = 2.5, now: @escaping () -> Date = Date.init) {
@@ -188,6 +191,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         guard !started else { return }
         started = true
         #if canImport(Network)
+        let generation = monitorGeneration
         let monitor = NWPathMonitor()
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
@@ -195,7 +199,8 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
             let reachable = path.status != .unsatisfied
             let signature = reachable ? NetworkInterfaceSignature(path: path) : nil
             Task { @MainActor in
-                self?.ingest(reachable: reachable, interfaceSignature: signature)
+                guard let self, self.started, self.monitorGeneration == generation else { return }
+                self.ingest(reachable: reachable, interfaceSignature: signature)
             }
         }
         monitor.start(queue: monitorQueue)
@@ -210,6 +215,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         lastSatisfiedInterfaceSignature = nil
+        pendingSatisfiedInterfaceSignature = nil
         // Reset debounce state so stale `pending.since` timestamps from before
         // `stop()` (e.g. panic wipe) cannot immediately commit or fire a
         // spurious path-change event after restart.
@@ -218,6 +224,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
             subject.send(initialReachable)
         }
         #if canImport(Network)
+        monitorGeneration &+= 1
         monitor?.pathUpdateHandler = nil
         monitor?.cancel()
         monitor = nil
@@ -231,15 +238,18 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         flushWorkItem?.cancel()
         flushWorkItem = nil
         if let committed = debounce.observe(reachable: reachable, at: now()) {
-            if committed {
-                lastSatisfiedInterfaceSignature = interfaceSignature
-            } else {
-                lastSatisfiedInterfaceSignature = nil
-            }
-            publish(committed)
+            commitReachability(committed, interfaceSignature: interfaceSignature)
         } else if debounce.hasPendingChange {
+            if reachable {
+                if let interfaceSignature {
+                    pendingSatisfiedInterfaceSignature = interfaceSignature
+                }
+            } else {
+                pendingSatisfiedInterfaceSignature = nil
+            }
             scheduleFlush()
         } else if reachable && debounce.committed {
+            pendingSatisfiedInterfaceSignature = nil
             // Still committed-reachable, but either a brief (<debounce) offline
             // blip just cleared or the active interface changed (e.g. Wi-Fi ↔
             // Cellular). Notify listeners so failed/DNS-blocked relays can
@@ -258,6 +268,8 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
                 )
                 pathChangeSubject.send(interfaceChanged ? .interfaceChanged : .shortBlipRecovery)
             }
+        } else {
+            pendingSatisfiedInterfaceSignature = nil
         }
     }
 
@@ -265,10 +277,7 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if let committed = self.debounce.flush(at: self.now()) {
-                if !committed {
-                    self.lastSatisfiedInterfaceSignature = nil
-                }
-                self.publish(committed)
+                self.commitReachability(committed)
             }
         }
         flushWorkItem = work
@@ -276,6 +285,20 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
         // duplicate path updates re-enter here and must not restart the window.
         let delay = debounce.pendingRemaining(at: now()) ?? debounce.interval
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Applies a newly committed reachability transition and updates tracked interface state.
+    private func commitReachability(
+        _ reachable: Bool,
+        interfaceSignature: NetworkInterfaceSignature? = nil
+    ) {
+        if reachable {
+            lastSatisfiedInterfaceSignature = interfaceSignature ?? pendingSatisfiedInterfaceSignature
+        } else {
+            lastSatisfiedInterfaceSignature = nil
+        }
+        pendingSatisfiedInterfaceSignature = nil
+        publish(reachable)
     }
 
     private func publish(_ reachable: Bool) {

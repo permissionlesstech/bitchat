@@ -6,6 +6,7 @@
 //
 
 import Testing
+import Combine
 import Foundation
 import BitFoundation
 @testable import bitchat
@@ -373,6 +374,82 @@ struct UnifiedPeerServiceTests {
             _ = service.setBlocked(shortPeerID, blocked: false)
             #expect(!identity.isBlocked(fingerprint: noiseKey.sha256Fingerprint()))
             #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        }
+    }
+
+    @Test("Blocking a one-sided favorite cancels queued offline favorite notifications")
+    @MainActor
+    func setBlocked_cancelsQueuedOfflineFavoriteNotification() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let sender = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let noiseKey = Data(repeating: 0x3D, count: 32)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let fullPeerID = PeerID(hexData: noiseKey)
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let favoritesService = FavoritesPersistenceService.shared
+            let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+            #expect(favoritesService.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "blocked-offline-fav"
+            ))
+            defer {
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            var sentEvents: [NostrEvent] = []
+            let nostr = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: .default,
+                    loadFavorites: { favoritesService.favorites },
+                    favoriteStatusForNoiseKey: { favoritesService.getFavoriteStatus(for: $0) },
+                    favoriteStatusForPeerID: { favoritesService.getFavoriteStatus(forPeerID: $0) },
+                    currentIdentity: { sender },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { sentEvents.append($0) },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+                )
+            )
+            let router = MessageRouter(transports: [transport, nostr])
+            nostr.onRelayConnectivityChanged = { [weak router] connected in
+                if connected {
+                    router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+                }
+            }
+            defer { nostr.onRelayConnectivityChanged = nil }
+
+            let service = UnifiedPeerService(
+                meshService: transport,
+                identityManager: identity
+            )
+            service.messageRouter = router
+            let snapshots = [TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: "blocked-offline-fav",
+                isConnected: false,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            // Queue [FAVORITED] while offline, then block the peer before relays reconnect.
+            router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+            let fp = service.setBlocked(shortPeerID, blocked: true)
+            #expect(fp == noiseKey.sha256Fingerprint())
+            #expect(favoritesService.getFavoriteStatus(for: noiseKey) == nil)
+
+            // Reconnecting relays must not flush the canceled favorite control.
+            relaySubject.send(true)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            #expect(sentEvents.isEmpty)
+            withExtendedLifetime((service, router, nostr)) {}
         }
     }
 }

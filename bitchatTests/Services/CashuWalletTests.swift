@@ -33,6 +33,8 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var _checkStatesCallCount = 0
     var fetchKeysCallCount: Int { lock.withLock { _fetchKeysCallCount } }
     var checkStatesCallCount: Int { lock.withLock { _checkStatesCallCount } }
+    private var _restoreCallCount = 0
+    var restoreCallCount: Int { lock.withLock { _restoreCallCount } }
     private let lock = NSLock()
     private var privKeysByAmount: [Int: Data] = [:]
     private var pubKeysByAmount: [Int: String] = [:]
@@ -229,6 +231,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         mintURL _: String,
         outputs: [CashuBlindedMessage]
     ) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
+        lock.withLock { _restoreCallCount += 1 }
         if isOffline { throw CashuMintError.torUnavailable }
         if let overrideError = lock.withLock({ restoreOverrideError }) {
             throw overrideError
@@ -472,6 +475,47 @@ struct CashuWalletTests {
         await restartedStore.syncPendingWithMints()
         #expect(restartedStore.pendingSwaps.isEmpty)
         #expect(restartedStore.spendableBalance(unit: "sat") == 96)
+    }
+
+    @Test @MainActor func automaticSyncBacksOffFromAFailingMintButManualSyncRetries() async throws {
+        let mint = try MockCashuMint()
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-backoff-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint,
+            now: { clock }
+        )
+
+        // A swap whose response is lost leaves a pending intent for recovery.
+        let incoming = CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [try mint.mintProof(amount: 64)])
+        mint.dropNextSwapResponse = true
+        _ = try await store.claimToken(try CashuProtocol.encodeV4Token(incoming), attemptOnlineSwap: true)
+        #expect(store.pendingSwaps.count == 1)
+
+        // The mint keeps failing, so the intent stays pending.
+        mint.restoreOverrideError = .httpError(500)
+        await store.syncPendingWithMints(respectingRecoveryBackoff: true)
+        let afterFirst = mint.restoreCallCount
+        #expect(store.pendingSwaps.count == 1)
+
+        // An app activation right after does not contact the mint again.
+        await store.syncPendingWithMints(respectingRecoveryBackoff: true)
+        #expect(mint.restoreCallCount == afterFirst)
+
+        // After the backoff it tries again, and a manual sync always retries.
+        clock = clock.addingTimeInterval(CashuWalletStore.swapRecoveryBaseDelay + 1)
+        await store.syncPendingWithMints(respectingRecoveryBackoff: true)
+        #expect(mint.restoreCallCount == afterFirst + 1)
+        await store.syncPendingWithMints()
+        #expect(mint.restoreCallCount == afterFirst + 2)
     }
 
     @Test @MainActor func overflowingV3TokenAmountIsRejectedWithoutTrapping() async throws {
@@ -2256,6 +2300,47 @@ struct CashuWalletTests {
         #expect(restarted.transactions.first { $0.id == txAllValidID }?.state == .confirmed)
         #expect(restarted.isTokenClaimed(tokAllValid12))
         #expect(restarted.transactions.filter { $0.memo == "all-valid-12" }.count == 1)
+    }
+
+    @Test @MainActor func sendMintChoiceSkipsMintThatInputFeesMakeShort() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-mint-choice-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: try MockCashuMint()
+        )
+        let feeMint = CashuProtocol.canonicalMintURL("https://fee-mint.example.com")
+        let freeMint = CashuProtocol.canonicalMintURL("https://free-mint.example.com")
+        let keysetID = "00aa00aa00aa00aa"
+        func unspent(_ mintURL: String, _ amount: Int, _ secret: String) -> StoredCashuProof {
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: CashuProof(id: keysetID, amount: amount, secret: secret, C: "02" + String(repeating: "0", count: 64)),
+                status: .unspent,
+                dleqVerifiedOffline: false,
+                addedAt: Date(),
+                sentTokenID: nil
+            )
+        }
+
+        // Neither mint has an exact 127 subset. The fee mint has the larger balance (129),
+        // but 1 sat per input leaves at most 126; the free mint (128) can pay.
+        store.proofs = [
+            unspent(feeMint, 64, "fee-1"),
+            unspent(feeMint, 64, "fee-2"),
+            unspent(feeMint, 1, "fee-3"),
+            unspent(freeMint, 128, "free-1")
+        ]
+        store.cachedKeysetFees = [feeMint: [keysetID: 1000], freeMint: [keysetID: 0]]
+
+        #expect(store.selectMintForSend(amount: 127, unit: "sat") == freeMint)
     }
 }
 

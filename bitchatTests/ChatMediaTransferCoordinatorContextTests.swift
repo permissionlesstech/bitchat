@@ -260,6 +260,7 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
 
     var bleMediaReachableOverride: Bool?
     var nostrIdentityForMedia: NostrIdentity?
+    var allowsEncryptedMediaDiskCacheOverride: Bool?
     private(set) var sentRemoteEncryptedMediaMarkers: [(marker: String, peerID: PeerID)] = []
 
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool {
@@ -272,6 +273,10 @@ private final class MockChatMediaTransferContext: ChatMediaTransferContext {
 
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {
         sentRemoteEncryptedMediaMarkers.append((marker, peerID))
+    }
+
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        allowsEncryptedMediaDiskCacheOverride ?? PrivacyModeSettings.shouldPersistPrivateHistory()
     }
 }
 
@@ -2270,6 +2275,76 @@ struct ChatMediaTransferCoordinatorContextTests {
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(30))
             withExtendedLifetime(coordinator) {}
+        }
+    }
+
+    @Test @MainActor
+    func sendEncryptedRemoteMedia_ephemeralConversationSkipsDiskPrecache() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-ephemeral-send-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let senderIdentity = try NostrIdentity.generate()
+                let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
+                let suiteName = "blossom-ephemeral-send-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suiteName))
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                let blossom = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { request, _ in
+                            let body = try #require(request.httpBody)
+                            let hash = body.sha256Fingerprint()
+                            let json = "{\"url\":\"https://nostr.download/\(hash).bin\",\"sha256\":\"\(hash)\"}"
+                            return (Data(json.utf8), 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                let context = MockChatMediaTransferContext()
+                context.selectedPrivateChatPeer = remotePeer
+                context.bleMediaReachableOverride = false
+                context.nostrIdentityForMedia = senderIdentity
+                context.allowsEncryptedMediaDiskCacheOverride = false
+
+                let plaintext = Data("ephemeral-sender-voice-note".utf8)
+                let coordinator = ChatMediaTransferCoordinator(
+                    context: context,
+                    prepareVoiceNotePacket: { url in
+                        BitchatFilePacket(
+                            fileName: url.lastPathComponent,
+                            fileSize: UInt64(plaintext.count),
+                            mimeType: "audio/mp4",
+                            content: plaintext
+                        )
+                    },
+                    blossomMediaService: blossom
+                )
+
+                let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_ephemeral.m4a")
+                defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+                coordinator.sendVoiceNote(at: voiceURL)
+
+                #expect(await TestHelpers.waitUntil(
+                    { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+                    timeout: TestConstants.settleTimeout
+                ))
+                let sent = try #require(context.sentRemoteEncryptedMediaMarkers.first)
+                let descriptor = try #require(EncryptedRemoteMedia.parseMarker(from: sent.marker))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == plaintext)
+            }
         }
     }
 

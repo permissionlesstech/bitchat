@@ -32,7 +32,7 @@ struct PreviewKeychainManagerTests {
         ) == .clearStaleKeys)
     }
 
-    @Test("Accessibility migration covers custom services and retries after any incomplete update")
+    @Test("Accessibility migration covers custom services, excludes sharedContent, and retries after any incomplete update")
     func accessibilityMigrationCoversEveryApplicationOwnedService() {
         let primaryService = "chat.bitchat.test-primary"
         var visitedServices: [String] = []
@@ -50,10 +50,14 @@ struct PreviewKeychainManagerTests {
         #expect(!completed)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))
+        #expect(!visitedServices.contains("\(primaryService).sharedContent"))
+        #expect(!visitedServices.contains("chat.bitchat.sharedContent"))
         #expect(Set(visitedServices).count == visitedServices.count)
 
         let retryCompleted = KeychainManager
@@ -81,7 +85,11 @@ struct PreviewKeychainManagerTests {
         #expect(!partialCleanup)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
+            "\(primaryService).sharedContent",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
+            "chat.bitchat.sharedContent",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))

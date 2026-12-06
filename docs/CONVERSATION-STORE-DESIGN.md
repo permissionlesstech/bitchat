@@ -15,7 +15,7 @@ Deviations from the plan below, chosen at cutover:
 
 - **No `IdentityResolver` canonicalization layer.** Direct conversations stay
   keyed by raw routing `PeerID` (`ConversationID.directPeer`). The
-  coordinators' ephemeral↔stable mirroring/consolidation guarantees the
+  coordinators' ephemeral↔stable consolidation guarantees the
   selected peer's key always holds the full timeline, and no view enumerates
   direct conversations as a list — the legacy resolver-keyed dedup only ever
   fed `isEmpty`-style badge checks (identity-aware unread resolution lives in

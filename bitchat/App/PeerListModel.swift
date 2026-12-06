@@ -911,7 +911,7 @@ final class PeerListModel {
 
     /// Direct conversations with people absent from the rosters above:
     /// the offline passerby DM, the geoDM from a channel since left. Rows
-    /// mirrored under both an ephemeral and a stable peer ID collapse to
+    /// kept under both an ephemeral and a stable peer ID collapse to
     /// one row per identity (newest activity wins), matching how the
     /// private-chat coordinators consolidate on open.
     private func buildRecentChatRows(
