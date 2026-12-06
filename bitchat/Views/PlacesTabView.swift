@@ -229,12 +229,17 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 )
             } else {
                 ScrollView {
+                    let torIssue = ConnectivityIssue.resolveTorOnly(
+                        torBlocked: appChromeModel.torBlocked,
+                        torTransientStatus: appChromeModel.torTransientStatus
+                    )
                     VStack(alignment: .leading, spacing: 20) {
                         if appChromeModel.panicWipeBlocked {
                             ConnectivityStatusBanner(issue: .panicWipeBlocked)
                         }
-                        if appChromeModel.torBlocked {
-                            ConnectivityStatusBanner(issue: .torBlocked)
+                        if let torIssue {
+                            ConnectivityStatusBanner(issue: torIssue)
+                                .transition(.opacity)
                         }
 
                         locationPermissionCard
@@ -251,6 +256,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
                         teleportSection
                     }
+                    .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
                     .padding(16)
                 }
             }

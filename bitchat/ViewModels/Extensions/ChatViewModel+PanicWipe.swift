@@ -71,11 +71,7 @@ extension ChatViewModel {
         // single-writer ConversationStore; the derived `messages` view and
         // the legacy mirror empty with it)
         conversations.clearAll()
-        clearPendingGeohashSystemMessages()
-        torStatusAnnounced = false
-        torInitialReadyAnnounced = false
-        torRestartPending = false
-        torStallAnnounced = false
+        clearTorTransientActivity()
         torBlocked = false
         NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()

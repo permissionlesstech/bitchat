@@ -28,6 +28,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         torEnforced: Bool = true,
         userTorEnabled: Bool = true,
         torAutoStartAllowed: Bool = true,
+        torIsReady: Bool = false,
         nostrConnected: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         clearedThreads: Box<[Set<String>]> = Box([]),
         crewInvites: Box<[(Data, String?, String)]> = Box([]),
@@ -72,6 +73,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in true }
         )
+        deps.torIsReady = { torIsReady }
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
         deps.requestNotificationAuthorization = {}
@@ -168,11 +170,11 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
         runtime.chatViewModel.setPanicRecoveryBlocked(false)
         #expect(runtime.chatViewModel.networkActivationAllowed)
-        #expect(!runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == nil)
         runtime.start()
         // Starting twice is idempotent.
         runtime.start()
-        #expect(runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == .starting)
 
         // Drive initial connect -> disconnect -> reconnect transitions.
         nostrSubject.send(true)
@@ -201,7 +203,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         runtimeBypass.chatViewModel.setPanicRecoveryBlocked(false)
         runtimeBypass.start()
-        #expect(runtimeBypass.chatViewModel.torStatusAnnounced)
+        #expect(runtimeBypass.chatViewModel.torPendingActivity == nil)
+        #expect(runtimeBypass.chatViewModel.torTransientStatus == nil)
     }
 
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")

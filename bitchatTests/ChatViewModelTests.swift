@@ -958,17 +958,6 @@ struct ChatViewModelPublicConversationTests {
         #expect(viewModel.messages.isEmpty)
         #expect(viewModel.publicMessages(for: .mesh).isEmpty)
     }
-
-    @Test @MainActor
-    func queuedGeohashSystemMessages_drainOnce() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        viewModel.queueGeohashSystemMessage("first")
-        viewModel.queueGeohashSystemMessage("second")
-
-        #expect(viewModel.drainPendingGeohashSystemMessages() == ["first", "second"])
-        #expect(viewModel.drainPendingGeohashSystemMessages().isEmpty)
-    }
 }
 
 // MARK: - Peer Connection Tests

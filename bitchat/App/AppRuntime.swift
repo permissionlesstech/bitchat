@@ -1,4 +1,5 @@
 import BitFoundation
+import BitLogger
 import Combine
 import Foundation
 import Observation
@@ -367,7 +368,7 @@ final class AppRuntime {
         }
 
         dependencies.startNetworkActivation()
-        announceInitialTorStatusIfNeeded()
+        syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
@@ -503,6 +504,7 @@ final class AppRuntime {
                     backgroundWakeOwnsTorForeground = false
                     dependencies.setTorAppForeground(false)
                     dependencies.torGoDormantOnBackground()
+                    chatViewModel.handleTorDidGoDormant()
                 }
                 hasRebuiltTorSessionForBackgroundWake = false
             }
@@ -722,6 +724,7 @@ final class AppRuntime {
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidGoDormant()
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
@@ -749,6 +752,7 @@ final class AppRuntime {
             let reconnectGen = foregroundTorReconnectGeneration
             dependencies.rebuildTorURLSession()
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidGoDormant()
             dependencies.torEnsureRunningOnForeground()
             foregroundTorReconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1105,20 +1109,14 @@ private extension AppRuntime {
         chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
-    func announceInitialTorStatusIfNeeded() {
+    func syncInitialTorStatusIfNeeded() {
         if dependencies.torEnforced() &&
             dependencies.userTorEnabled() &&
-            !chatViewModel.torStatusAnnounced &&
-            dependencies.torIsAutoStartAllowed() {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.starting", comment: "System message when Tor is starting")
-            )
-        } else if !dependencies.torEnforced() && !chatViewModel.torStatusAnnounced {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.dev_bypass", comment: "System message when Tor bypass is enabled in development")
-            )
+            dependencies.torIsAutoStartAllowed() &&
+            !dependencies.torIsReady() {
+            chatViewModel.handleTorWillStart(torEnabled: true)
+        } else if !dependencies.torEnforced() {
+            SecureLogger.info("Development build: Tor bypass enabled.", category: .tor)
         }
     }
 

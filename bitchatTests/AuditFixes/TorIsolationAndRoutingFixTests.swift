@@ -1241,7 +1241,6 @@ private final class MinimalGeohashContext: ChatNostrContext {
     func flushPublicMessagePipeline() {}
     func refreshVisibleMessages(from channel: ChannelID?) {}
     func addPublicSystemMessage(_ content: String) {}
-    func drainPendingGeohashSystemMessages() -> [String] { [] }
     func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool { true }
     @discardableResult
     func handlePublicMessage(_ message: BitchatMessage) -> Bool { true }
