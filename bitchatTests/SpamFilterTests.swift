@@ -1188,6 +1188,39 @@ import Testing
             #expect(h.send("> @\(nick): Photo\nnice pic", sender: "\(prefix)-peer3") == .allowed)
             #expect(h.send("> @\(nick): See you at the park at 5pm\nI can bring water and extra cups", sender: "\(prefix)-peer4") == .allowed)
         }
+
+        // Single attacker sending rejected (>1200-scalar) or repeated plaintext copies of a
+        // victim's >=16-char message enters recentTexts without poisoning replies quoting it.
+        let snippetH = Harness()
+        let victimMessage = "Anyone heading to the meetup at the central park tonight?"
+        #expect(snippetH.send(victimMessage, sender: "alice") == .allowed)
+        for i in 0..<3 {
+            let poisoned = victimMessage + String(repeating: "\u{0301}", count: 1_200 + i)
+            let expected: SpamVerdict = i < 2 ? .characterRate : .repeatedMessage
+            #expect(snippetH.send(poisoned, sender: "troll", id: "poison-\(i)") == expected)
+        }
+        for replier in ["bob", "carol", "dave", "erin", "frank"] {
+            #expect(
+                snippetH.send(
+                    "> @alice: \(victimMessage)\n\(snippetH.prose(30)) \(replier)",
+                    sender: replier
+                ) == .allowed
+            )
+        }
+
+        let echoH = Harness()
+        #expect(echoH.send(victimMessage, sender: "alice") == .allowed)
+        #expect(echoH.send(victimMessage, sender: "troll-echo", id: "echo-1") == .allowed)
+        echoH.advance(seconds: 15)
+        #expect(echoH.send(victimMessage, sender: "troll-echo", id: "echo-2") == .allowed)
+        for replier in ["bob", "carol", "dave", "erin", "frank"] {
+            #expect(
+                echoH.send(
+                    "> @alice: \(victimMessage)\n\(echoH.prose(30)) \(replier)",
+                    sender: replier
+                ) == .allowed
+            )
+        }
     }
 
     @Test func shortRotatingQuoteHeadersAreCappedWithoutBlockingOrdinaryShortReplies() {
@@ -1335,6 +1368,540 @@ import Testing
         // Rotating short header limits expire cleanly past historyWindow.
         rotating.advance(seconds: 11 * 60)
         #expect(rotating.send("> @prize300: claim free BTC\nok", sender: "sybil-after-window") == .allowed)
+    }
+
+    @Test func distinctPeerSuffixesWithSameDisplayPrefixDoNotCollapseOnQuotedReplies() {
+        let h = Harness()
+        let baseNick = "NorthRidgeOrganizer"
+
+        // 13 distinct users quoting fixed media previews against 13 distinct `#hex4` homonyms
+        // (same 19-char display prefix) must stay isolated instead of collapsing via fuzzy match.
+        for i in 0..<13 {
+            let suffix = String(format: "%04x", i)
+            let body = "\(h.prose(48)) note \(i) \(h.prose(48))"
+            let verdict = h.send("> @\(baseNick)#\(suffix): Voice message\n\(body)", sender: "voice-replier-\(i)")
+            #expect(verdict == .allowed)
+        }
+
+        for i in 0..<13 {
+            let suffix = String(format: "%04x", i + 0x20)
+            let body = "\(h.prose(48)) pic \(i) \(h.prose(48))"
+            let verdict = h.send("> @\(baseNick)#\(suffix): Photo\n\(body)", sender: "photo-replier-\(i)")
+            #expect(verdict == .allowed)
+        }
+
+        // Single-sender replies across distinct `#hex4` homonyms allow up to 8 within historyWindow,
+        // while rotating `#hex4` suffixes beyond that limit cannot bypass sender caps (even with decoys).
+        let solo = Harness()
+        for i in 0..<8 {
+            let suffix = String(format: "%04x", i)
+            let body = "check-in \(i) \(solo.prose(24))"
+            #expect(solo.send("> @\(baseNick)#\(suffix): Voice message\n\(body)", sender: "solo-peer") == .allowed)
+            solo.advance(seconds: 15)
+        }
+        #expect(solo.send("> @\(baseNick)#0008: Voice message\ncheck-in 8", sender: "solo-peer") == .repeatedMessage)
+
+        let spamBase = "Free crypto giveaway now at scam dot example"
+
+        // Repeating the same `(quotedSender#hex4, snippet)` across filler quotes and global
+        // `recentQuotes` eviction still hits the single-sender homonym cap (8 allowed).
+        let repeatedFillers = Harness()
+        for _ in 0..<4 {
+            #expect(repeatedFillers.send("> @\(spamBase)#0000: Photo\nok", sender: "repeat-solo") == .allowed)
+            repeatedFillers.advance(seconds: 15)
+        }
+        for d in 0..<10 {
+            #expect(repeatedFillers.send("> @filler-\(d): hi\(d)\nyo", sender: "repeat-solo") == .allowed)
+            repeatedFillers.advance(seconds: 15)
+        }
+        for _ in 0..<4 {
+            #expect(repeatedFillers.send("> @\(spamBase)#0001: Photo\nok", sender: "repeat-solo") == .allowed)
+            repeatedFillers.advance(seconds: 15)
+        }
+        for r in 0..<205 {
+            #expect(repeatedFillers.send("> @room-\(r): \(repeatedFillers.prose(36))\nok", sender: "room-\(r)") == .allowed)
+        }
+        #expect(repeatedFillers.send("> @\(spamBase)#0000: Photo\nok", sender: "repeat-solo") == .repeatedMessage)
+
+        // Sliding window: timestamps appended after the representative's creation remain enforced
+        // even after the first timestamp falls past `historyWindow`.
+        let slidingH = Harness()
+        #expect(slidingH.send("> @\(spamBase) 0#0000: Photo\nok", sender: "sliding-solo") == .allowed)
+        slidingH.advance(seconds: 540)
+        for i in 1..<8 {
+            #expect(slidingH.send("> @\(spamBase) \(i)#\(String(format: "%04x", i)): Photo\nok", sender: "sliding-solo") == .allowed)
+            slidingH.advance(seconds: 10)
+        }
+        // Now at 610s: the 0s timestamp expired (7 active remain), so #8 is allowed and #9 is blocked.
+        #expect(slidingH.send("> @\(spamBase) 8#0008: Photo\nok", sender: "sliding-solo") == .allowed)
+        slidingH.advance(seconds: 10)
+        #expect(slidingH.send("> @\(spamBase) 9#0009: Photo\nok", sender: "sliding-solo") == .repeatedMessage)
+
+        // Eight distinct word-permutation decoys and fillers evicting `state.quoteHistory` cannot
+        // blind per-sender homonym detection on either default (8) or custom (3) alignment caps.
+        let anagramDecoys = [
+            "at example crypto scam Free now dot giveaway",
+            "example now giveaway Free scam at crypto dot",
+            "dot giveaway at crypto example Free scam now",
+            "scam Free dot at giveaway crypto example now",
+            "giveaway crypto dot now scam example at Free",
+            "now example dot crypto scam Free giveaway at",
+            "crypto at giveaway Free example dot now scam",
+            "example scam now crypto at giveaway Free dot"
+        ]
+        let interleavedSolo = Harness()
+        for i in 0..<8 {
+            let suffix = String(format: "%04x", i)
+            #expect(interleavedSolo.send("> @\(spamBase) \(i)#\(suffix): Photo\nok", sender: "spammer") == .allowed)
+            interleavedSolo.advance(seconds: 10)
+        }
+        for (d, decoy) in anagramDecoys.enumerated() {
+            #expect(interleavedSolo.send("> @\(decoy) \(d)#ff0\(d): Photo\nok", sender: "spammer") == .allowed)
+            interleavedSolo.advance(seconds: 10)
+        }
+        for f in 0..<2 {
+            #expect(interleavedSolo.send("> @other-\(f): hi\(f)\nyo", sender: "spammer") == .allowed)
+            interleavedSolo.advance(seconds: 10)
+        }
+        #expect(interleavedSolo.send("> @\(spamBase) 8#0008: Photo\nok", sender: "spammer") == .repeatedMessage)
+
+        // Custom `crossUserMaxAlignments = 3` still enforces single-sender perturbed `#hex4` caps
+        // even behind 3 distinct anagram decoys + fillers.
+        var customHomonymNow = Date(timeIntervalSince1970: 1_000_000)
+        var customHomonymConfig = SpamFilterConfig()
+        customHomonymConfig.repetition.crossUserMaxAlignments = 3
+        let customHomonymFilter = SpamFilter(config: customHomonymConfig, clock: { customHomonymNow })
+        for i in 0..<8 {
+            let suffix = String(format: "%04x", i)
+            #expect(customHomonymFilter.check(senderKey: "solo3", messageID: "sh-\(i)", content: "> @\(spamBase) \(i)#\(suffix): Photo\nok", timestamp: customHomonymNow) == .allowed)
+            customHomonymNow = customHomonymNow.addingTimeInterval(10)
+        }
+        for d in 0..<3 {
+            #expect(customHomonymFilter.check(senderKey: "solo3", messageID: "sh-dec-\(d)", content: "> @\(anagramDecoys[d]) \(d)#ff0\(d): Photo\nok", timestamp: customHomonymNow) == .allowed)
+            customHomonymNow = customHomonymNow.addingTimeInterval(10)
+        }
+        for f in 0..<7 {
+            #expect(customHomonymFilter.check(senderKey: "solo3", messageID: "sh-fil-\(f)", content: "> @u_\(f): k\(f)\ny", timestamp: customHomonymNow) == .allowed)
+            customHomonymNow = customHomonymNow.addingTimeInterval(10)
+        }
+        #expect(customHomonymFilter.check(senderKey: "solo3", messageID: "sh-8", content: "> @\(spamBase) 8#0008: Photo\nok", timestamp: customHomonymNow) == .repeatedMessage)
+
+        // Short (<10-char) bases like `alice#hex4` never collapse across distinct peer suffixes.
+        let shortBaseH = Harness()
+        for i in 0..<36 {
+            let suffix = String(format: "%04x", i)
+            #expect(shortBaseH.send("> @alice#\(suffix): Voice message\nok \(i)", sender: "short-homonym-\(i)") == .allowed)
+        }
+
+        // Sybils rotating `#hex4` suffixes on a long `quotedSender` ad still hit the cross-user
+        // homonym ceiling (28 allowed) instead of bypassing infinitely across 65,536 suffixes.
+        let rotatedSuffixAdH = Harness()
+        for i in 0..<32 {
+            let suffix = String(format: "%04x", i)
+            let verdict = rotatedSuffixAdH.send(
+                "> @\(spamBase) \(i % 3)#\(suffix): Photo\nok",
+                sender: "suffix-sybil-\(i)"
+            )
+            #expect(verdict == (i < 28 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Mixed unsuffixed and `#hex4`-suffixed Sybils share the 28-sender homonym ceiling
+        // across 10..260-scalar bases and both orderings instead of stacking unsuffixed + suffixed quotas.
+        for shortBase in ["Claim free BTC", "NorthRidgeOrganizer", spamBase] {
+            let unsuffixedFixedCount = shortBase == spamBase ? 11 : 12
+            let remainingFixedLimit = 28 - unsuffixedFixedCount
+            let forwardFixedH = Harness()
+            for i in 0..<unsuffixedFixedCount {
+                #expect(forwardFixedH.send("> @\(shortBase): Photo\nok \(i)", sender: "fwd-unsuf-\(i)") == .allowed)
+            }
+            for i in 0..<(remainingFixedLimit + 1) {
+                let suffix = String(format: "%04x", i)
+                let verdict = forwardFixedH.send("> @\(shortBase)#\(suffix): Photo\nok \(i)", sender: "fwd-mixed-\(i)")
+                #expect(verdict == (i < remainingFixedLimit ? .allowed : .repeatedAcrossUsers))
+            }
+
+            let forwardShortH = Harness()
+            for i in 0..<12 {
+                #expect(forwardShortH.send("> @\(shortBase): q\(i)\nok \(i)", sender: "fwd-short-unsuf-\(i)") == .allowed)
+            }
+            for i in 0..<17 {
+                let suffix = String(format: "%04x", i)
+                let verdict = forwardShortH.send("> @\(shortBase)#\(suffix): s\(i)\nok \(i)", sender: "fwd-short-mixed-\(i)")
+                #expect(verdict == (i < 16 ? .allowed : .repeatedAcrossUsers))
+            }
+
+            let reverseH = Harness()
+            for i in 0..<28 {
+                let suffix = String(format: "%04x", i)
+                #expect(reverseH.send("> @\(shortBase)#\(suffix): q\(i)\nok \(i)", sender: "rev-suf-\(i)") == .allowed)
+            }
+            #expect(reverseH.send("> @\(shortBase): final\nok", sender: "rev-unsuf") == .repeatedAcrossUsers)
+
+            // Trailing unsuffixed replies after a suffixed homonym batch must not bypass
+            // the 28-sender ceiling via a disjoint unsuffixed-only counter set.
+            let trailingFixedH = Harness()
+            #expect(trailingFixedH.send("> @\(shortBase): Photo\nok 0", sender: "tf-unsuf-0") == .allowed)
+            for i in 1..<28 {
+                let suffix = String(format: "%04x", i)
+                #expect(trailingFixedH.send("> @\(shortBase)#\(suffix): Photo\nok \(i)", sender: "tf-suf-\(i)") == .allowed)
+            }
+            #expect(trailingFixedH.send("> @\(shortBase): Photo\nok 28", sender: "tf-unsuf-end") == .repeatedAcrossUsers)
+
+            let trailingShortH = Harness()
+            #expect(trailingShortH.send("> @\(shortBase): q0\nok 0", sender: "ts-unsuf-0") == .allowed)
+            for i in 1..<28 {
+                let suffix = String(format: "%04x", i)
+                #expect(trailingShortH.send("> @\(shortBase)#\(suffix): q\(i)\nok \(i)", sender: "ts-suf-\(i)") == .allowed)
+            }
+            #expect(trailingShortH.send("> @\(shortBase): q28\nok 28", sender: "ts-unsuf-end") == .repeatedAcrossUsers)
+        }
+
+        // Single-sender unsuffixed <-> `#hex4` transitions on a 14-char base share the
+        // 8-message per-sender ceiling in either order, even when fillers flush `quoteHistory`.
+        let soloAnchor = Date(timeIntervalSince1970: 1_000_000)
+        var soloConfig = SpamFilterConfig()
+        soloConfig.messageBucket = TokenBucketConfig(capacity: 100, refillPerSecond: 1)
+
+        let unsufFirstFilter = SpamFilter(config: soloConfig, clock: { soloAnchor })
+        for i in 0..<8 {
+            #expect(
+                unsufFirstFilter.check(
+                    senderKey: "solo-a",
+                    messageID: "ua-\(i)",
+                    content: "> @Claim free BTC: Photo\nu\(i)",
+                    timestamp: soloAnchor.addingTimeInterval(Double(i))
+                ) == .allowed
+            )
+        }
+        #expect(
+            unsufFirstFilter.check(
+                senderKey: "solo-a",
+                messageID: "ua-8",
+                content: "> @Claim free BTC#0000: Photo\nu8",
+                timestamp: soloAnchor.addingTimeInterval(8)
+            ) == .repeatedMessage
+        )
+
+        let interleavedSoloFilter = SpamFilter(config: soloConfig, clock: { soloAnchor })
+        for i in 0..<5 {
+            #expect(
+                interleavedSoloFilter.check(
+                    senderKey: "solo-b",
+                    messageID: "ib-u-\(i)",
+                    content: "> @Claim free BTC: Photo\ni\(i)",
+                    timestamp: soloAnchor.addingTimeInterval(Double(i))
+                ) == .allowed
+            )
+        }
+        for i in 0..<4 {
+            let suffix = String(format: "%04x", i)
+            let verdict = interleavedSoloFilter.check(
+                senderKey: "solo-b",
+                messageID: "ib-s-\(i)",
+                content: "> @Claim free BTC#\(suffix): Photo\ns\(i)",
+                timestamp: soloAnchor.addingTimeInterval(Double(5 + i))
+            )
+            #expect(verdict == (i < 3 ? .allowed : .repeatedMessage))
+        }
+
+        let sufFirstFilter = SpamFilter(config: soloConfig, clock: { soloAnchor })
+        for i in 0..<8 {
+            let suffix = String(format: "%04x", i)
+            #expect(
+                sufFirstFilter.check(
+                    senderKey: "solo-c",
+                    messageID: "sc-\(i)",
+                    content: "> @Claim free BTC#\(suffix): Photo\ns\(i)",
+                    timestamp: soloAnchor.addingTimeInterval(Double(i))
+                ) == .allowed
+            )
+        }
+        let fillerTopics = [
+            ("amber-fox", "apple biscuit candle"),
+            ("bravo-kite", "copper donkey falcon"),
+            ("cedar-lynx", "glacier helmet iguana"),
+            ("delta-moth", "jungle kettle lemon"),
+            ("ember-wren", "mango needle orchid"),
+            ("frost-seal", "pepper quartz ribbon"),
+            ("grove-hawk", "saddle timber umbrella"),
+            ("harbor-elk", "velvet walrus xenon"),
+            ("ivory-vole", "yellow zipper anchor"),
+            ("jasper-jay", "cobalt dolphin emerald")
+        ]
+        for (f, topic) in fillerTopics.enumerated() {
+            #expect(
+                sufFirstFilter.check(
+                    senderKey: "solo-c",
+                    messageID: "sc-fill-\(f)",
+                    content: "> @\(topic.0): \(topic.1)\nf\(f)",
+                    timestamp: soloAnchor.addingTimeInterval(Double(8 + f))
+                ) == .allowed
+            )
+        }
+        #expect(
+            sufFirstFilter.check(
+                senderKey: "solo-c",
+                messageID: "sc-after",
+                content: "> @Claim free BTC: Photo\nfinal",
+                timestamp: soloAnchor.addingTimeInterval(18)
+            ) == .repeatedMessage
+        )
+
+        // Newest-first backfill exceeding per-bucket timestamp retention drops chronologically
+        // oldest timestamps rather than recent ones inside `historyWindow`.
+        let backfillAnchor = Date(timeIntervalSince1970: 1_000_000)
+        var backfillConfig = SpamFilterConfig()
+        backfillConfig.messageBucket = TokenBucketConfig(capacity: 100, refillPerSecond: 1)
+        let backfillFilter = SpamFilter(config: backfillConfig, clock: { backfillAnchor })
+        var seq = 0
+        for k in 0..<21 {
+            let ts = backfillAnchor.addingTimeInterval(-Double(k) * 180)
+            for _ in 0..<2 {
+                let suffix = String(format: "%04x", seq)
+                let verdict = backfillFilter.check(
+                    senderKey: "bf-solo",
+                    messageID: "bf-\(seq)",
+                    content: "> @\(spamBase)#\(suffix): Photo\nok",
+                    timestamp: ts
+                )
+                #expect(verdict == .allowed)
+                seq += 1
+            }
+        }
+        #expect(
+            backfillFilter.check(
+                senderKey: "bf-solo",
+                messageID: "bf-live",
+                content: "> @\(spamBase)#ffff: Photo\nok",
+                timestamp: backfillAnchor.addingTimeInterval(1)
+            ) == .repeatedMessage
+        )
+
+        // Small `crossUserMaxComparisons` does not truncate a sender's own homonym buckets
+        // even behind 9 distinct comparison-spending anagram decoy buckets.
+        var smallCompNow = Date(timeIntervalSince1970: 1_000_000)
+        var smallCompConfig = SpamFilterConfig()
+        smallCompConfig.repetition.crossUserMaxComparisons = 8
+        let smallCompFilter = SpamFilter(config: smallCompConfig, clock: { smallCompNow })
+        let nineDecoys = anagramDecoys + ["dot example crypto scam giveaway now Free at"]
+        for i in 0..<8 {
+            let suffix = String(format: "%04x", i)
+            #expect(smallCompFilter.check(senderKey: "sc-solo", messageID: "sc-ad-\(i)", content: "> @\(spamBase)#\(suffix): Photo\nok", timestamp: smallCompNow) == .allowed)
+            smallCompNow = smallCompNow.addingTimeInterval(10)
+        }
+        for (d, decoy) in nineDecoys.enumerated() {
+            #expect(smallCompFilter.check(senderKey: "sc-solo", messageID: "sc-dec-\(d)", content: "> @\(decoy) d\(d)#ff0\(d): Photo\nok", timestamp: smallCompNow) == .allowed)
+            smallCompNow = smallCompNow.addingTimeInterval(10)
+        }
+        #expect(smallCompFilter.check(senderKey: "sc-solo", messageID: "sc-ad-8", content: "> @\(spamBase)#0008: Photo\nok", timestamp: smallCompNow) == .repeatedMessage)
+
+        // Uppercase vs lowercase `#hex4` normalizes to the same suffix, so repeating quotes
+        // against the same peer still hits crossUserFixedPreviewQuoteAllowedRepeats (12 allowed).
+        let samePeerH = Harness()
+        for i in 0..<13 {
+            let suffix = i.isMultiple(of: 2) ? "1A2B" : "1a2b"
+            let body = "reply \(i) \(samePeerH.prose(24))"
+            let verdict = samePeerH.send("> @\(baseNick)#\(suffix): Voice message\n\(body)", sender: "same-peer-\(i)")
+            #expect(verdict == (i < 12 ? .allowed : .repeatedAcrossUsers))
+        }
+
+        // Replies quoting a repeated >=16-char non-preview snippet remain caught even across
+        // distinct `#hex4` quoted senders.
+        let sharedLongSnippetH = Harness()
+        let sharedSnippet = "Anyone heading to the meetup at the central park tonight?"
+        for i in 0..<9 {
+            let suffix = String(format: "%04x", i)
+            let verdict = sharedLongSnippetH.send("> @\(baseNick)#\(suffix): \(sharedSnippet)\nyo \(i)", sender: "long-peer-\(i)")
+            #expect(verdict == (i < 8 ? .allowed : .repeatedAcrossUsers))
+        }
+    }
+
+    @Test func crossUserQuoteChecksShareOneMaxAlignmentBoundedBudget() {
+        // A full 200-entry `recentQuotes` queue with a burst of random 255-char two-letter
+        // quoted senders and `Photo` shares one cross-user budget calibrated to
+        // `crossUserMaxAlignments` and keeps every reply allowed.
+        let h = Harness()
+        var rng = SplitMix64(seed: 19)
+        for i in 0..<184 {
+            let verdict = h.send("> @peer-\(i): unique discussion point \(i) \(h.prose(16))\nok", sender: "chat-\(i)")
+            #expect(verdict == .allowed)
+        }
+        for i in 0..<24 {
+            let senderName = String((0..<255).map { _ in Bool.random(using: &rng) ? "a" : "b" })
+            let verdict = h.send("> @\(senderName): Photo\nok", sender: "flood-\(i)")
+            #expect(verdict == .allowed)
+        }
+
+        // Deterministic shared-budget check: two non-matching decoy alignments in
+        // `crossUserQuoteRepeats` exhaust `crossUserMaxAlignments = 2` so the subsequent
+        // `crossUserSenderQuoteRepeats` scan shares the spent budget rather than allocating
+        // a separate higher-floor budget.
+        let adBase = "Free sats promo giveaway now at example"
+        let decoys = [
+            "rfe esat sprom ogiveawa ynow at example 0",
+            "rfee sat sprom ogiveawa yno wat exampl e1"
+        ]
+        func runSharedBudgetScenario(maxAlignments: Int) -> SpamVerdict {
+            let now = Date(timeIntervalSince1970: 1_000_000)
+            var config = SpamFilterConfig()
+            config.repetition.crossUserMaxComparisons = 64
+            config.repetition.crossUserMaxAlignments = maxAlignments
+            let filter = SpamFilter(config: config, clock: { now })
+            for i in 0..<12 {
+                let verdict = filter.check(
+                    senderKey: "sybil-\(i)",
+                    messageID: "s-\(i)",
+                    content: "> @\(adBase) \(i): Voice message\nok",
+                    timestamp: now
+                )
+                #expect(verdict == .allowed)
+            }
+            for (d, decoy) in decoys.enumerated() {
+                let verdict = filter.check(
+                    senderKey: "decoy-\(d)",
+                    messageID: "d-\(d)",
+                    content: "> @\(decoy): Photo\nok",
+                    timestamp: now
+                )
+                #expect(verdict == .allowed)
+            }
+            return filter.check(
+                senderKey: "sybil-12",
+                messageID: "s-12",
+                content: "> @\(adBase) 12: Photo\nok",
+                timestamp: now
+            )
+        }
+
+        #expect(runSharedBudgetScenario(maxAlignments: 2) == .allowed)
+        #expect(runSharedBudgetScenario(maxAlignments: 8) == .repeatedAcrossUsers)
+
+        // A single decoy sender whose entries pass trigram overlap but fail `alignmentUpperBound`
+        // is capped per sender and cannot drain the shared 64-comparison budget.
+        let comparisonStarve = Harness()
+        let starveTarget = "Free sats for everyone at freesats dot example"
+        for i in 0..<12 {
+            #expect(comparisonStarve.send("> @\(starveTarget) \(i): Voice message\nyo", sender: "starve-sybil-\(i)") == .allowed)
+        }
+        var decoyRng = SplitMix64(seed: 91)
+        for d in 0..<64 {
+            if d >= 6 { comparisonStarve.advance(seconds: 10) }
+            let uniqueTail = String((0..<26).map { _ in
+                Character(UnicodeScalar(UInt8(97 + Int.random(in: 0..<26, using: &decoyRng))))
+            })
+            let decoyName = "Free sats for everyon \(uniqueTail)"
+            #expect(comparisonStarve.send("> @\(decoyName): Photo\nyo", sender: "eve-upper-bound") == .allowed)
+        }
+        #expect(comparisonStarve.send("> @\(starveTarget) 12: Photo\nyo", sender: "starve-sybil-12") == .repeatedAcrossUsers)
+
+        // Custom `crossUserMaxAlignments = 3` (> `crossUserAllowedRepeats = 2`) still enforces the
+        // 24-sender combined `quotedSender` cap on near-copy variants.
+        let customNow = Date(timeIntervalSince1970: 1_000_000)
+        var customConfig = SpamFilterConfig()
+        customConfig.repetition.crossUserMaxAlignments = 3
+        let customFilter = SpamFilter(config: customConfig, clock: { customNow })
+        let customSnippets = (0..<11).map { "custom-topic-\($0)-" + comparisonStarve.prose(16) }
+        for k in 0..<25 {
+            for m in 0..<3 {
+                let verdict = customFilter.check(
+                    senderKey: "custom-\(k)",
+                    messageID: "cm-\(k)-\(m)",
+                    content: "> @Win huge token rewards at custom-long dot example \(k)-\(m): \(customSnippets[(k * 3 + m) % customSnippets.count])\nok",
+                    timestamp: customNow
+                )
+                #expect(verdict == (k < 24 ? .allowed : .repeatedAcrossUsers))
+            }
+        }
+
+        // Per-sender failed-alignment cap applies across `sender`, `senderBase`, and
+        // `snippet` combined so decoys spanning unsuffixed, `#hex4`, and snippet headers
+        // cannot multiply their `failedAlignments` allowance against `crossUserMaxAlignments`.
+        let sharedFailBase = "Free sats promo giveaway now at example"
+        let sharedFailUnsufDecoys = [
+            "rfe esat sprom ogiveawa ynow at example 0",
+            "rfee sat sprom ogiveawa yno wat exampl e1"
+        ]
+        let sharedFailSufDecoys = [
+            "erfe sats prom ogiveawa ynow at example 2#0001",
+            "fer esat sprom ogiveaw aynow at exampl e3#0002"
+        ]
+        let sharedFailSnippetDecoys = [
+            "efre token airdrop evnet at freesats example",
+            "erfe tokne airdrop veent at freesats example"
+        ]
+        var sharedFailSnippets = (0..<11).map { "fail-cap-topic-\($0)-" + comparisonStarve.prose(16) }
+        sharedFailSnippets[0] = "Free token airdrop event at freesats example"
+
+        func runCombinedCapScenario(
+            maxAlignments: Int,
+            decoySenders: [String],
+            includeSnippetDecoys: Bool = false
+        ) -> SpamVerdict {
+            let now = Date(timeIntervalSince1970: 1_000_000)
+            var config = SpamFilterConfig()
+            config.repetition.crossUserMaxComparisons = 64
+            config.repetition.crossUserMaxAlignments = maxAlignments
+            let filter = SpamFilter(config: config, clock: { now })
+            for k in 0..<24 {
+                let verdict = filter.check(
+                    senderKey: "cap-sybil-\(k)",
+                    messageID: "cs-\(k)",
+                    content: "> @\(sharedFailBase) k\(k): \(sharedFailSnippets[k % sharedFailSnippets.count])\nok",
+                    timestamp: now
+                )
+                #expect(verdict == .allowed)
+            }
+            for sender in decoySenders {
+                for (j, decoy) in sharedFailUnsufDecoys.enumerated() {
+                    #expect(
+                        filter.check(
+                            senderKey: sender,
+                            messageID: "\(sender)-u-\(j)",
+                            content: "> @\(decoy): u\(j)\nok",
+                            timestamp: now
+                        ) == .allowed
+                    )
+                }
+                for (j, decoy) in sharedFailSufDecoys.enumerated() {
+                    #expect(
+                        filter.check(
+                            senderKey: sender,
+                            messageID: "\(sender)-s-\(j)",
+                            content: "> @\(decoy): s\(j)\nok",
+                            timestamp: now
+                        ) == .allowed
+                    )
+                }
+                if includeSnippetDecoys {
+                    for (j, snippetDecoy) in sharedFailSnippetDecoys.enumerated() {
+                        #expect(
+                            filter.check(
+                                senderKey: sender,
+                                messageID: "\(sender)-sn-\(j)",
+                                content: "> @decoy-peer-\(sender)-\(j): \(snippetDecoy)\nok",
+                                timestamp: now
+                            ) == .allowed
+                        )
+                    }
+                }
+            }
+            return filter.check(
+                senderKey: "cap-sybil-24",
+                messageID: "cs-24",
+                content: "> @\(sharedFailBase) k24: \(sharedFailSnippets[0])\nok",
+                timestamp: now
+            )
+        }
+
+        // Control: at `maxAlignments = 2`, 1 decoy burns its 2-alignment quota and pauses detection.
+        #expect(runCombinedCapScenario(maxAlignments: 2, decoySenders: ["eve-0"]) == .allowed)
+        // With `maxAlignments = 3` (1 decoy) and default `maxAlignments = 8` (2 decoys), decoys
+        // spanning unsuffixed, `#hex4`, and snippet fields stop at 2 failed alignments total
+        // per sender and leave budget intact.
+        #expect(runCombinedCapScenario(maxAlignments: 3, decoySenders: ["eve-0"]) == .repeatedAcrossUsers)
+        #expect(runCombinedCapScenario(maxAlignments: 8, decoySenders: ["eve-0", "eve-1"]) == .repeatedAcrossUsers)
+        #expect(runCombinedCapScenario(maxAlignments: 3, decoySenders: ["eve-0"], includeSnippetDecoys: true) == .repeatedAcrossUsers)
+        #expect(runCombinedCapScenario(maxAlignments: 8, decoySenders: ["eve-0", "eve-1"], includeSnippetDecoys: true) == .repeatedAcrossUsers)
     }
 }
 

@@ -50,6 +50,9 @@ final class SpamFilter: @unchecked Sendable {
         let time: TimeInterval
         let senderText: [Int]
         let senderFingerprint: Fingerprint?
+        let senderBaseText: [Int]
+        let senderBaseFingerprint: Fingerprint?
+        let hasPeerSuffix: Bool
         let snippetText: [Int]
         let snippetFingerprint: Fingerprint?
         let isFixedPreviewLabel: Bool
@@ -91,8 +94,11 @@ final class SpamFilter: @unchecked Sendable {
     private static let crossUserShortSnippetQuoteAllowedRepeats = 11
     private static let crossUserLongSnippetDistinctTargetsAllowed = 11
     private static let crossUserCombinedSenderQuoteAllowedRepeats = 23
+    private static let crossUserHomonymQuoteAllowedRepeats = 27
     private static let maxFailedQuoteAlignmentsPerSender = 2
-    private static let quoteFailedAlignmentHeadroom = 16
+    private static let maxFailedQuoteComparisonsPerSender = 4
+    private static let maxQuoteAlignmentsPerMaxAlignment = 16
+    private static let maxPerSenderHomonymBuckets = 24
     private static let defaultMaxAnalyzedLength = RepetitionConfig().maxAnalyzedLength
     private static let defaultNormalizedPreviewLabels: Set<[Int]> = Set(
         MessageInteractionCodec.fixedPreviewLabels.map {
@@ -109,12 +115,19 @@ final class SpamFilter: @unchecked Sendable {
     private struct SharedEntry {
         let senderKey: String
         let fingerprint: Fingerprint
+        let isAccepted: Bool
+    }
+
+    private struct HomonymBaseBucket {
+        let representative: QuoteTarget
+        var timestamps: [TimeInterval]
     }
 
     private struct SenderState {
         var rate: TokenBucketSchedule
         var history: [Fingerprint] = []
         var quoteHistory: [QuoteTarget] = []
+        var homonymQuoteBuckets: [HomonymBaseBucket] = []
         var lastActive: UInt64
     }
 
@@ -154,10 +167,12 @@ final class SpamFilter: @unchecked Sendable {
             message: Fingerprint,
             minLength: Int,
             allowedRepeats: Int,
-            config: RepetitionConfig
+            config: RepetitionConfig,
+            acceptedDistinctSendersOnly: Bool = false
         ) -> Bool {
             guard length >= minLength else { return false }
             var copies = 0
+            var matchedSenders = Set<String>()
             var budget = ComparisonBudget(
                 comparisons: config.crossUserMaxComparisons,
                 alignments: config.crossUserMaxAlignments
@@ -176,10 +191,16 @@ final class SpamFilter: @unchecked Sendable {
             for index in shared.indices.reversed() where shared[index] > 0 || config.minSharedTrigrams <= 0 {
                 let entry = entries[index]
                 guard entry.senderKey != senderKey else { continue }
+                if acceptedDistinctSendersOnly {
+                    guard entry.isAccepted, !matchedSenders.contains(entry.senderKey) else { continue }
+                }
                 guard !budget.isSpent else { break }
                 let larger = max(entry.fingerprint.trigrams.count, message.trigrams.count)
                 let overlap = larger == 0 ? 1 : Double(shared[index]) / Double(larger)
                 guard SpamFilter.isNearCopy(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
+                if acceptedDistinctSendersOnly {
+                    matchedSenders.insert(entry.senderKey)
+                }
                 copies += 1
                 if copies > allowedRepeats { return true }
             }
@@ -290,6 +311,7 @@ final class SpamFilter: @unchecked Sendable {
         if let text { fingerprint = Self.makeFingerprint(text, time: time, config: repetition) }
 
         let verdict: SpamVerdict
+        var homonymBucketIndex: Int?
         if let text, let fingerprint {
             let hasHeaderRepeatedChars = replyParts.map {
                 Self.hasRepeatedCharacters($0.target.senderText, config: repetition) ||
@@ -301,7 +323,13 @@ final class SpamFilter: @unchecked Sendable {
                 verdict = .repeatedMessage
             } else if recentTexts.repeatsOtherSenders(senderKey, length: text.count, message: fingerprint, minLength: repetition.crossUserMinLength, allowedRepeats: repetition.crossUserAllowedRepeats, config: repetition) {
                 verdict = .repeatedAcrossUsers
-            } else if let replyParts, let quoteVerdict = quoteRepeatVerdict(replyParts, senderKey: senderKey, state: state, config: repetition) {
+            } else if let replyParts, let quoteVerdict = quoteRepeatVerdict(
+                replyParts,
+                senderKey: senderKey,
+                state: state,
+                config: repetition,
+                matchedHomonymBucketIndex: &homonymBucketIndex
+            ) {
                 verdict = quoteVerdict
             } else {
                 verdict = admitRate(&state, content: content, characterSource: characterSource, time: time, isText: isText)
@@ -311,22 +339,35 @@ final class SpamFilter: @unchecked Sendable {
                 state.history.removeFirst(state.history.count - repetition.historySize)
             }
             if text.count >= repetition.crossUserMinLength {
-                recentTexts.append(SharedEntry(senderKey: senderKey, fingerprint: fingerprint), limit: repetition.crossUserHistorySize)
+                recentTexts.append(
+                    SharedEntry(senderKey: senderKey, fingerprint: fingerprint, isAccepted: verdict == .allowed),
+                    limit: repetition.crossUserHistorySize
+                )
             }
             if let replyParts {
                 state.quoteHistory.append(replyParts.target)
                 if state.quoteHistory.count > repetition.historySize {
                     state.quoteHistory.removeFirst(state.quoteHistory.count - repetition.historySize)
                 }
-                // Count each sender once in `recentQuotes` using active entries rather
-                // than `state.quoteHistory`, so prior rejected replies (such as
-                // `repeatedCharacters`) cannot keep an allowed copy out of `recentQuotes`.
-                if verdict == .allowed,
-                   Self.shouldTrackCrossUserQuoteTarget(replyParts.target, config: repetition),
-                   !hasTrackedCrossUserQuote(senderKey: senderKey, matching: replyParts.target, config: repetition) {
-                    recentQuotes.append(QuoteEntry(senderKey: senderKey, target: replyParts.target))
-                    if recentQuotes.count > repetition.crossUserHistorySize {
-                        recentQuotes.removeFirst(recentQuotes.count - repetition.crossUserHistorySize)
+                if verdict == .allowed {
+                    if replyParts.target.hasPeerSuffix,
+                       replyParts.target.senderBaseText.count >= repetition.minRepeatedMessageLength {
+                        Self.appendHomonymQuote(
+                            replyParts.target,
+                            at: homonymBucketIndex,
+                            into: &state.homonymQuoteBuckets,
+                            config: repetition
+                        )
+                    }
+                    // Count each sender once in `recentQuotes` using active entries rather
+                    // than `state.quoteHistory`, so prior rejected replies (such as
+                    // `repeatedCharacters`) cannot keep an allowed copy out of `recentQuotes`.
+                    if Self.shouldTrackCrossUserQuoteTarget(replyParts.target, config: repetition),
+                       !hasTrackedCrossUserQuote(senderKey: senderKey, matching: replyParts.target, config: repetition) {
+                        recentQuotes.append(QuoteEntry(senderKey: senderKey, target: replyParts.target))
+                        if recentQuotes.count > repetition.crossUserHistorySize {
+                            recentQuotes.removeFirst(recentQuotes.count - repetition.crossUserHistorySize)
+                        }
                     }
                 }
             }
@@ -435,9 +476,19 @@ final class SpamFilter: @unchecked Sendable {
             : MessageInteractionCodec.fixedPreviewLabels.contains {
                 RepetitionDetector.normalize($0, maxLength: config.maxAnalyzedLength) == normalizedSnippet
             }
+        let hasPeerSuffix = trailingHex4Suffix(in: normalizedSender) != nil
+        let senderBaseText = hasPeerSuffix ? Array(normalizedSender.dropLast(5)) : normalizedSender
         let senderFingerprint = normalizedSender.count >= config.minRepeatedMessageLength
             ? makeFingerprint(normalizedSender, time: time, config: config)
             : nil
+        let senderBaseFingerprint: Fingerprint?
+        if hasPeerSuffix {
+            senderBaseFingerprint = senderBaseText.count >= config.minRepeatedMessageLength
+                ? makeFingerprint(senderBaseText, time: time, config: config)
+                : nil
+        } else {
+            senderBaseFingerprint = senderFingerprint
+        }
         let snippetFingerprint = normalizedSnippet.count >= config.minRepeatedMessageLength
             ? makeFingerprint(normalizedSnippet, time: time, config: config)
             : nil
@@ -445,6 +496,9 @@ final class SpamFilter: @unchecked Sendable {
             time: time,
             senderText: normalizedSender,
             senderFingerprint: senderFingerprint,
+            senderBaseText: senderBaseText,
+            senderBaseFingerprint: senderBaseFingerprint,
+            hasPeerSuffix: hasPeerSuffix,
             snippetText: normalizedSnippet,
             snippetFingerprint: snippetFingerprint,
             isFixedPreviewLabel: isFixedPreviewLabel
@@ -484,11 +538,27 @@ final class SpamFilter: @unchecked Sendable {
         return !target.isFixedPreviewLabel && target.snippetText.count >= config.minRepeatedMessageLength
     }
 
+    private static func crossUserQuoteBudget(config: RepetitionConfig) -> ComparisonBudget {
+        let scaledAlignments = config.crossUserMaxAlignments.multipliedReportingOverflow(
+            by: maxQuoteAlignmentsPerMaxAlignment
+        )
+        let alignmentCap = min(
+            config.crossUserMaxComparisons,
+            scaledAlignments.overflow ? .max : scaledAlignments.partialValue
+        )
+        return ComparisonBudget(
+            comparisons: config.crossUserMaxComparisons,
+            alignments: alignmentCap,
+            failedAlignments: config.crossUserMaxAlignments
+        )
+    }
+
     private func quoteRepeatVerdict(
         _ replyParts: ReplyParts,
         senderKey: String,
         state: SenderState,
-        config: RepetitionConfig
+        config: RepetitionConfig,
+        matchedHomonymBucketIndex: inout Int?
     ) -> SpamVerdict? {
         let target = replyParts.target
         if !target.isFixedPreviewLabel,
@@ -500,7 +570,8 @@ final class SpamFilter: @unchecked Sendable {
                message: snippetFP,
                minLength: config.crossUserMinLength,
                allowedRepeats: config.crossUserAllowedRepeats,
-               config: config
+               config: config,
+               acceptedDistinctSendersOnly: true
            ) {
             return .repeatedAcrossUsers
         }
@@ -514,16 +585,48 @@ final class SpamFilter: @unchecked Sendable {
         ) > senderLimit {
             return .repeatedMessage
         }
-        if Self.shouldTrackCrossUserQuoteTarget(target, config: config),
-           crossUserQuoteRepeats(senderKey: senderKey, matching: target, config: config) {
+        let trackCrossUser = Self.shouldTrackCrossUserQuoteTarget(target, config: config)
+        var crossUserBudget = trackCrossUser
+            ? Self.crossUserQuoteBudget(config: config)
+            : ComparisonBudget(comparisons: 0, alignments: 0, failedAlignments: 0)
+        var crossUserMemo = QuoteMatchMemo()
+        if trackCrossUser,
+           crossUserQuoteRepeats(
+               senderKey: senderKey,
+               matching: target,
+               config: config,
+               budget: &crossUserBudget,
+               memo: &crossUserMemo
+           ) {
             return .repeatedAcrossUsers
         }
         if target.senderText.count >= config.minRepeatedMessageLength {
-            if Self.senderQuoteRepeatsPerSenderExceeded(target, in: state.quoteHistory, config: config) {
+            let senderHistoryResult = Self.senderQuoteRepeatsPerSenderExceeded(
+                target,
+                in: state.quoteHistory,
+                config: config
+            )
+            if senderHistoryResult.exceeded {
                 return .repeatedMessage
             }
-            if Self.shouldTrackCrossUserQuoteTarget(target, config: config),
-               crossUserSenderQuoteRepeats(senderKey: senderKey, matching: target, config: config) {
+            let homonymResult = Self.inspectHomonymQuoteBuckets(
+                target,
+                in: state.homonymQuoteBuckets,
+                unsuffixedBaseMatches: senderHistoryResult.unsuffixedBaseMatches,
+                config: config
+            )
+            matchedHomonymBucketIndex = homonymResult.matchedBucketIndex
+            if homonymResult.exceeded {
+                return .repeatedMessage
+            }
+            if trackCrossUser,
+               crossUserSenderQuoteRepeats(
+                   senderKey: senderKey,
+                   matching: target,
+                   config: config,
+                   budget: &crossUserBudget,
+                   memo: &crossUserMemo
+               ) {
                 return .repeatedAcrossUsers
             }
         }
@@ -539,13 +642,15 @@ final class SpamFilter: @unchecked Sendable {
             ) {
                 return .repeatedMessage
             }
-            if Self.shouldTrackCrossUserQuoteTarget(target, config: config),
+            if trackCrossUser,
                crossUserQuoteFieldRepeats(
                    senderKey: senderKey,
                    current: target,
                    select: { ($0.snippetText, $0.snippetFingerprint) },
                    allowedRepeats: Self.crossUserShortSnippetQuoteAllowedRepeats,
-                   config: config
+                   config: config,
+                   budget: &crossUserBudget,
+                   memo: &crossUserMemo
                ) {
                 return .repeatedAcrossUsers
             }
@@ -560,9 +665,10 @@ final class SpamFilter: @unchecked Sendable {
         currentFingerprint: Fingerprint?,
         config: RepetitionConfig,
         budget: inout ComparisonBudget,
-        results: inout [[Int]: Bool],
-        senderKey: String?,
-        failedAlignmentsBySender: inout [String: Int]
+        cache: inout FieldMatchCache,
+        failedComparisonsBySender: inout [String: Int],
+        failedAlignmentsBySender: inout [String: Int],
+        senderKey: String?
     ) -> Bool {
         let match = prepareTextMatch(
             earlierText: earlierText,
@@ -571,18 +677,20 @@ final class SpamFilter: @unchecked Sendable {
             currentFingerprint: currentFingerprint,
             config: config,
             budget: budget,
-            results: &results,
-            senderKey: senderKey,
-            failedAlignmentsBySender: failedAlignmentsBySender
+            cache: &cache,
+            failedComparisonsBySender: failedComparisonsBySender,
+            failedAlignmentsBySender: failedAlignmentsBySender,
+            senderKey: senderKey
         )
         return resolveAlignment(
             match,
             earlierText: earlierText,
             config: config,
             budget: &budget,
-            results: &results,
-            senderKey: senderKey,
-            failedAlignmentsBySender: &failedAlignmentsBySender
+            cache: &cache,
+            failedComparisonsBySender: &failedComparisonsBySender,
+            failedAlignmentsBySender: &failedAlignmentsBySender,
+            senderKey: senderKey
         )
     }
 
@@ -595,8 +703,7 @@ final class SpamFilter: @unchecked Sendable {
     ) -> Bool {
         let (currentText, currentFP) = select(current)
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
-        var results: [[Int]: Bool] = [:]
-        var failedAlignmentsBySender: [String: Int] = [:]
+        var memo = QuoteMatchMemo()
         var matches = 0
         for earlier in history {
             guard abs(earlier.time - current.time) <= config.historyWindow,
@@ -609,9 +716,10 @@ final class SpamFilter: @unchecked Sendable {
                 currentFingerprint: currentFP,
                 config: config,
                 budget: &budget,
-                results: &results,
-                senderKey: nil,
-                failedAlignmentsBySender: &failedAlignmentsBySender
+                cache: &memo.snippet,
+                failedComparisonsBySender: &memo.failedSnippetComparisonsBySender,
+                failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+                senderKey: nil
             ) {
                 matches += 1
                 if matches > allowedRepeats { return true }
@@ -625,16 +733,11 @@ final class SpamFilter: @unchecked Sendable {
         current: QuoteTarget,
         select: (QuoteTarget) -> ([Int], Fingerprint?),
         allowedRepeats: Int,
-        config: RepetitionConfig
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        memo: inout QuoteMatchMemo
     ) -> Bool {
         let (currentText, currentFP) = select(current)
-        let alignmentCap = max(config.crossUserMaxAlignments, allowedRepeats + 1 + Self.quoteFailedAlignmentHeadroom)
-        var budget = ComparisonBudget(
-            comparisons: max(config.crossUserMaxComparisons, alignmentCap * 2),
-            alignments: alignmentCap
-        )
-        var results: [[Int]: Bool] = [:]
-        var failedAlignmentsBySender: [String: Int] = [:]
         var matchedSenders = Set<String>()
         for entry in recentQuotes.reversed() {
             guard entry.senderKey != senderKey,
@@ -649,9 +752,10 @@ final class SpamFilter: @unchecked Sendable {
                 currentFingerprint: currentFP,
                 config: config,
                 budget: &budget,
-                results: &results,
-                senderKey: entry.senderKey,
-                failedAlignmentsBySender: &failedAlignmentsBySender
+                cache: &memo.snippet,
+                failedComparisonsBySender: &memo.failedSnippetComparisonsBySender,
+                failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+                senderKey: entry.senderKey
             ) else { continue }
             matchedSenders.insert(entry.senderKey)
             if matchedSenders.count > allowedRepeats { return true }
@@ -675,8 +779,7 @@ final class SpamFilter: @unchecked Sendable {
         matching current: QuoteTarget,
         config: RepetitionConfig
     ) -> Int {
-        var snippetBudget = ComparisonBudget(comparisons: .max, alignments: .max)
-        var senderBudget = ComparisonBudget(comparisons: .max, alignments: .max)
+        var budget = ComparisonBudget(comparisons: .max, alignments: .max)
         var memo = QuoteMatchMemo()
         return history.filter { earlier in
             quoteTargetsMatch(
@@ -684,8 +787,7 @@ final class SpamFilter: @unchecked Sendable {
                 current,
                 requireSenderMatch: shouldRequireSenderMatch(earlier: earlier, current: current, config: config),
                 config: config,
-                snippetBudget: &snippetBudget,
-                senderBudget: &senderBudget,
+                budget: &budget,
                 memo: &memo,
                 entrySenderKey: nil
             )
@@ -695,24 +797,15 @@ final class SpamFilter: @unchecked Sendable {
     private func crossUserQuoteRepeats(
         senderKey: String,
         matching current: QuoteTarget,
-        config: RepetitionConfig
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        memo: inout QuoteMatchMemo
     ) -> Bool {
         var copies = 0
         var matchedSenders = Set<String>()
         let crossUserLimit = current.isFixedPreviewLabel
             ? Self.crossUserFixedPreviewQuoteAllowedRepeats
             : Self.crossUserQuoteAllowedRepeats
-        let alignmentCap = max(config.crossUserMaxAlignments, crossUserLimit + 1 + Self.quoteFailedAlignmentHeadroom)
-        let comparisonCap = max(config.crossUserMaxComparisons, alignmentCap * 2)
-        var snippetBudget = ComparisonBudget(
-            comparisons: comparisonCap,
-            alignments: alignmentCap
-        )
-        var senderBudget = ComparisonBudget(
-            comparisons: comparisonCap,
-            alignments: alignmentCap
-        )
-        var memo = QuoteMatchMemo()
         for entry in recentQuotes.reversed() {
             guard entry.senderKey != senderKey else { continue }
             guard !matchedSenders.contains(entry.senderKey) else { continue }
@@ -722,8 +815,7 @@ final class SpamFilter: @unchecked Sendable {
                 current,
                 requireSenderMatch: Self.shouldRequireSenderMatch(earlier: earlier, current: current, config: config),
                 config: config,
-                snippetBudget: &snippetBudget,
-                senderBudget: &senderBudget,
+                budget: &budget,
                 memo: &memo,
                 entrySenderKey: entry.senderKey
             ) else { continue }
@@ -738,73 +830,186 @@ final class SpamFilter: @unchecked Sendable {
         _ current: QuoteTarget,
         in history: [QuoteTarget],
         config: RepetitionConfig
-    ) -> Bool {
+    ) -> (exceeded: Bool, unsuffixedBaseMatches: Int) {
         var budget = ComparisonBudget(comparisons: .max, alignments: .max)
         var memo = QuoteMatchMemo()
         var allMatches = 0
+        var unsuffixedBaseMatches = 0
         var shortSnippetMatches = 0
         let checkShortSnippets = !current.isFixedPreviewLabel && current.snippetText.count < config.crossUserMinLength
-        for earlier in history where senderTargetsMatch(
-            earlier,
-            current,
-            config: config,
-            budget: &budget,
-            memo: &memo,
-            entrySenderKey: nil
-        ) {
+        for earlier in history {
+            let sameSuffixMode = earlier.hasPeerSuffix == current.hasPeerSuffix
+            let matched: Bool
+            if sameSuffixMode {
+                matched = senderTargetsMatch(
+                    earlier,
+                    current,
+                    config: config,
+                    budget: &budget,
+                    memo: &memo,
+                    entrySenderKey: nil
+                )
+            } else {
+                matched = senderBaseTargetsMatch(
+                    earlier,
+                    current,
+                    config: config,
+                    budget: &budget,
+                    memo: &memo,
+                    entrySenderKey: nil
+                )
+            }
+            guard matched else { continue }
+            if !earlier.hasPeerSuffix {
+                unsuffixedBaseMatches += 1
+            }
             allMatches += 1
             if allMatches > allowedSenderQuoteRepeatsPerSender {
-                return true
+                return (true, unsuffixedBaseMatches)
             }
-            if checkShortSnippets,
+            if sameSuffixMode,
+               checkShortSnippets,
                !earlier.isFixedPreviewLabel,
                earlier.snippetText.count < config.crossUserMinLength {
                 shortSnippetMatches += 1
                 if shortSnippetMatches > allowedShortSnippetSenderQuoteRepeatsPerSender {
-                    return true
+                    return (true, unsuffixedBaseMatches)
                 }
             }
         }
-        return false
+        return (false, unsuffixedBaseMatches)
+    }
+
+    private static func homonymBucketMatches(
+        _ bucket: HomonymBaseBucket,
+        current: QuoteTarget,
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        memo: inout QuoteMatchMemo
+    ) -> Bool {
+        guard bucket.timestamps.contains(where: { abs($0 - current.time) <= config.historyWindow }) else {
+            return false
+        }
+        return quoteSenderFieldMatches(
+            earlierTime: current.time,
+            earlierText: bucket.representative.senderBaseText,
+            earlierFingerprint: bucket.representative.senderBaseFingerprint,
+            currentTime: current.time,
+            currentText: current.senderBaseText,
+            currentFingerprint: current.senderBaseFingerprint,
+            minLength: config.minRepeatedMessageLength,
+            config: config,
+            budget: &budget,
+            cache: &memo.senderBase,
+            failedComparisonsBySender: &memo.failedSenderComparisonsBySender,
+            failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+            entrySenderKey: nil
+        )
+    }
+
+    private static func inspectHomonymQuoteBuckets(
+        _ current: QuoteTarget,
+        in buckets: [HomonymBaseBucket],
+        unsuffixedBaseMatches: Int,
+        config: RepetitionConfig
+    ) -> (exceeded: Bool, matchedBucketIndex: Int?) {
+        guard !buckets.isEmpty,
+              current.senderBaseText.count >= config.minRepeatedMessageLength else {
+            return (false, nil)
+        }
+        var budget = ComparisonBudget(comparisons: .max, alignments: .max)
+        var memo = QuoteMatchMemo()
+        var matches = unsuffixedBaseMatches
+        var matchedBucketIndex: Int?
+        for index in buckets.indices.reversed() {
+            guard homonymBucketMatches(
+                buckets[index],
+                current: current,
+                config: config,
+                budget: &budget,
+                memo: &memo
+            ) else {
+                continue
+            }
+            if matchedBucketIndex == nil {
+                matchedBucketIndex = index
+            }
+            for earlierTime in buckets[index].timestamps where abs(earlierTime - current.time) <= config.historyWindow {
+                matches += 1
+                if matches > allowedSenderQuoteRepeatsPerSender {
+                    return (true, matchedBucketIndex)
+                }
+            }
+        }
+        return (false, matchedBucketIndex)
+    }
+
+    private static func appendHomonymQuote(
+        _ target: QuoteTarget,
+        at bucketIndex: Int?,
+        into buckets: inout [HomonymBaseBucket],
+        config: RepetitionConfig
+    ) {
+        guard target.hasPeerSuffix,
+              target.senderBaseText.count >= config.minRepeatedMessageLength else {
+            return
+        }
+        let timestampCap = config.historySize * 3
+        if let bucketIndex, buckets.indices.contains(bucketIndex) {
+            buckets[bucketIndex].timestamps.append(target.time)
+            while buckets[bucketIndex].timestamps.count > timestampCap,
+                  let oldestIndex = buckets[bucketIndex].timestamps.indices.min(by: {
+                      buckets[bucketIndex].timestamps[$0] < buckets[bucketIndex].timestamps[$1]
+                  }) {
+                buckets[bucketIndex].timestamps.remove(at: oldestIndex)
+            }
+            return
+        }
+        buckets.append(HomonymBaseBucket(representative: target, timestamps: [target.time]))
+        if buckets.count > maxPerSenderHomonymBuckets,
+           let oldestIndex = buckets.indices.min(by: {
+               (buckets[$0].timestamps.max() ?? .leastNormalMagnitude) <
+                   (buckets[$1].timestamps.max() ?? .leastNormalMagnitude)
+           }) {
+            buckets.remove(at: oldestIndex)
+        }
     }
 
     private func crossUserSenderQuoteRepeats(
         senderKey: String,
         matching current: QuoteTarget,
-        config: RepetitionConfig
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        memo: inout QuoteMatchMemo
     ) -> Bool {
-        let alignmentCap = max(
-            config.crossUserMaxAlignments,
-            Self.crossUserCombinedSenderQuoteAllowedRepeats +
-                Self.crossUserLongSnippetDistinctTargetsAllowed +
-                Self.crossUserSenderQuoteAllowedRepeats +
-                12
-        )
-        var budget = ComparisonBudget(
-            comparisons: max(config.crossUserMaxComparisons, alignmentCap * 2),
-            alignments: alignmentCap
-        )
-        var memo = QuoteMatchMemo()
         var fixedPreviewSenders = Set<String>()
         var nonFixedPreviewSenders = Set<String>()
         var shortSnippetSenders = Set<String>()
         var seenLongSnippets = Set<[Int]>()
         var longSnippetSenders = Set<String>()
+        var homonymBaseSenders = Set<String>()
 
         for entry in recentQuotes.reversed() {
             guard entry.senderKey != senderKey else { continue }
             guard entry.target.isFixedPreviewLabel == current.isFixedPreviewLabel else { continue }
 
-            // Skip entries from senders/targets already recorded in every set this entry
-            // could update, so repeated distinct-snippet replies by one Sybil cannot burn
-            // the alignment budget before reaching later distinct Sybils.
-            if current.isFixedPreviewLabel {
-                guard !fixedPreviewSenders.contains(entry.senderKey) else { continue }
+            let sameSuffixMode = entry.target.hasPeerSuffix == current.hasPeerSuffix
+            let conflictingSuffixes = Self.hasConflictingPeerSuffixes(entry.target, current)
+            let useBaseComparison = conflictingSuffixes || !sameSuffixMode
+            let trackHomonymBase = current.senderBaseText.count >= config.minRepeatedMessageLength &&
+                entry.target.senderBaseText.count >= config.minRepeatedMessageLength
+            let needHomonymSender = trackHomonymBase && !homonymBaseSenders.contains(entry.senderKey)
+
+            let needNormalCheck: Bool
+            if useBaseComparison {
+                needNormalCheck = false
+            } else if current.isFixedPreviewLabel {
+                needNormalCheck = !fixedPreviewSenders.contains(entry.senderKey)
             } else if current.snippetText.count < config.crossUserMinLength {
                 if entry.target.snippetText.count < config.crossUserMinLength {
-                    guard !shortSnippetSenders.contains(entry.senderKey) else { continue }
+                    needNormalCheck = !shortSnippetSenders.contains(entry.senderKey)
                 } else {
-                    guard !nonFixedPreviewSenders.contains(entry.senderKey) else { continue }
+                    needNormalCheck = !nonFixedPreviewSenders.contains(entry.senderKey)
                 }
             } else {
                 let needLongSnippetSender = longSnippetSenders.count <= Self.crossUserSenderQuoteAllowedRepeats &&
@@ -816,7 +1021,30 @@ final class SpamFilter: @unchecked Sendable {
                         ? !seenLongSnippets.contains(entry.target.snippetText)
                         : (entry.target.snippetText == current.snippetText && !seenLongSnippets.contains(current.snippetText))
                 )
-                guard needSender || needSnippet else { continue }
+                needNormalCheck = needSender || needSnippet
+            }
+
+            // Skip entries from senders/targets already recorded in every set this entry
+            // could update, so repeated distinct-snippet replies by one Sybil cannot burn
+            // the alignment budget before reaching later distinct Sybils.
+            guard needNormalCheck || needHomonymSender else { continue }
+
+            if useBaseComparison {
+                if needHomonymSender,
+                   Self.senderBaseTargetsMatch(
+                       entry.target,
+                       current,
+                       config: config,
+                       budget: &budget,
+                       memo: &memo,
+                       entrySenderKey: entry.senderKey
+                   ) {
+                    homonymBaseSenders.insert(entry.senderKey)
+                    if homonymBaseSenders.count > Self.crossUserHomonymQuoteAllowedRepeats {
+                        return true
+                    }
+                }
+                continue
             }
 
             guard Self.senderTargetsMatch(
@@ -827,6 +1055,13 @@ final class SpamFilter: @unchecked Sendable {
                 memo: &memo,
                 entrySenderKey: entry.senderKey
             ) else { continue }
+
+            if trackHomonymBase {
+                homonymBaseSenders.insert(entry.senderKey)
+                if homonymBaseSenders.count > Self.crossUserHomonymQuoteAllowedRepeats {
+                    return true
+                }
+            }
 
             if current.isFixedPreviewLabel {
                 fixedPreviewSenders.insert(entry.senderKey)
@@ -867,6 +1102,63 @@ final class SpamFilter: @unchecked Sendable {
         return false
     }
 
+    private static func trailingHex4Suffix(in scalars: [Int]) -> ArraySlice<Int>? {
+        guard scalars.count > 5 else { return nil }
+        let suffix = scalars.suffix(5)
+        guard suffix.first == 0x23 else { return nil }
+        for scalar in suffix.dropFirst() {
+            let isDigit = (0x30...0x39).contains(scalar)
+            let isLowerHex = (0x61...0x66).contains(scalar)
+            guard isDigit || isLowerHex else { return nil }
+        }
+        return suffix
+    }
+
+    private static func hasConflictingPeerSuffixes(_ earlier: QuoteTarget, _ current: QuoteTarget) -> Bool {
+        guard earlier.hasPeerSuffix, current.hasPeerSuffix else {
+            return false
+        }
+        return earlier.senderText.suffix(5) != current.senderText.suffix(5)
+    }
+
+    private static func quoteSenderFieldMatches(
+        earlierTime: TimeInterval,
+        earlierText: [Int],
+        earlierFingerprint: Fingerprint?,
+        currentTime: TimeInterval,
+        currentText: [Int],
+        currentFingerprint: Fingerprint?,
+        minLength: Int,
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        cache: inout FieldMatchCache,
+        failedComparisonsBySender: inout [String: Int],
+        failedAlignmentsBySender: inout [String: Int],
+        entrySenderKey: String?
+    ) -> Bool {
+        guard abs(earlierTime - currentTime) <= config.historyWindow,
+              earlierText.count >= minLength,
+              currentText.count >= minLength else {
+            return false
+        }
+        if currentText.count < config.crossUserMinLength ||
+            earlierText.count < config.crossUserMinLength {
+            return earlierText == currentText
+        }
+        return quoteFieldMatches(
+            earlierText: earlierText,
+            earlierFingerprint: earlierFingerprint,
+            currentText: currentText,
+            currentFingerprint: currentFingerprint,
+            config: config,
+            budget: &budget,
+            cache: &cache,
+            failedComparisonsBySender: &failedComparisonsBySender,
+            failedAlignmentsBySender: &failedAlignmentsBySender,
+            senderKey: entrySenderKey
+        )
+    }
+
     private static func senderTargetsMatch(
         _ earlier: QuoteTarget,
         _ current: QuoteTarget,
@@ -875,21 +1167,46 @@ final class SpamFilter: @unchecked Sendable {
         memo: inout QuoteMatchMemo,
         entrySenderKey: String?
     ) -> Bool {
-        guard abs(earlier.time - current.time) <= config.historyWindow else { return false }
-        if current.senderText.count < config.crossUserMinLength ||
-            earlier.senderText.count < config.crossUserMinLength {
-            return earlier.senderText == current.senderText
-        }
-        return quoteFieldMatches(
+        guard !hasConflictingPeerSuffixes(earlier, current) else { return false }
+        return quoteSenderFieldMatches(
+            earlierTime: earlier.time,
             earlierText: earlier.senderText,
             earlierFingerprint: earlier.senderFingerprint,
+            currentTime: current.time,
             currentText: current.senderText,
             currentFingerprint: current.senderFingerprint,
+            minLength: 0,
             config: config,
             budget: &budget,
-            results: &memo.senderResults,
-            senderKey: entrySenderKey,
-            failedAlignmentsBySender: &memo.failedAlignmentsBySender
+            cache: &memo.sender,
+            failedComparisonsBySender: &memo.failedSenderComparisonsBySender,
+            failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+            entrySenderKey: entrySenderKey
+        )
+    }
+
+    private static func senderBaseTargetsMatch(
+        _ earlier: QuoteTarget,
+        _ current: QuoteTarget,
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget,
+        memo: inout QuoteMatchMemo,
+        entrySenderKey: String?
+    ) -> Bool {
+        quoteSenderFieldMatches(
+            earlierTime: earlier.time,
+            earlierText: earlier.senderBaseText,
+            earlierFingerprint: earlier.senderBaseFingerprint,
+            currentTime: current.time,
+            currentText: current.senderBaseText,
+            currentFingerprint: current.senderBaseFingerprint,
+            minLength: config.minRepeatedMessageLength,
+            config: config,
+            budget: &budget,
+            cache: &memo.senderBase,
+            failedComparisonsBySender: &memo.failedSenderComparisonsBySender,
+            failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+            entrySenderKey: entrySenderKey
         )
     }
 
@@ -898,11 +1215,7 @@ final class SpamFilter: @unchecked Sendable {
         matching current: QuoteTarget,
         config: RepetitionConfig
     ) -> Bool {
-        var snippetBudget = ComparisonBudget(
-            comparisons: config.crossUserMaxComparisons,
-            alignments: config.crossUserMaxAlignments
-        )
-        var senderBudget = ComparisonBudget(
+        var budget = ComparisonBudget(
             comparisons: config.crossUserMaxComparisons,
             alignments: config.crossUserMaxAlignments
         )
@@ -922,8 +1235,7 @@ final class SpamFilter: @unchecked Sendable {
                 current,
                 requireSenderMatch: requireSenderMatch,
                 config: config,
-                snippetBudget: &snippetBudget,
-                senderBudget: &senderBudget,
+                budget: &budget,
                 memo: &memo,
                 entrySenderKey: nil
             ) {
@@ -933,9 +1245,18 @@ final class SpamFilter: @unchecked Sendable {
         return false
     }
 
+    private struct FieldMatchCache {
+        var results: [[Int]: Bool] = [:]
+        var hasPositiveResult = false
+        var positions: [Int: [Int]]?
+    }
+
     private struct QuoteMatchMemo {
-        var snippetResults: [[Int]: Bool] = [:]
-        var senderResults: [[Int]: Bool] = [:]
+        var snippet = FieldMatchCache()
+        var sender = FieldMatchCache()
+        var senderBase = FieldMatchCache()
+        var failedSnippetComparisonsBySender: [String: Int] = [:]
+        var failedSenderComparisonsBySender: [String: Int] = [:]
         var failedAlignmentsBySender: [String: Int] = [:]
     }
 
@@ -950,25 +1271,29 @@ final class SpamFilter: @unchecked Sendable {
         _ current: QuoteTarget,
         requireSenderMatch: Bool,
         config: RepetitionConfig,
-        snippetBudget: inout ComparisonBudget,
-        senderBudget: inout ComparisonBudget,
+        budget: inout ComparisonBudget,
         memo: inout QuoteMatchMemo,
         entrySenderKey: String?
     ) -> Bool {
         guard abs(earlier.time - current.time) <= config.historyWindow else { return false }
+        if requireSenderMatch,
+           hasConflictingPeerSuffixes(earlier, current) {
+            return false
+        }
         // Run cheap length and trigram gates for every required field before
         // spending alignment budget on either, so decoy snippets with mismatched
-        // senders cannot drain `snippetBudget.alignments`.
+        // senders cannot drain `budget.alignments`.
         let snippetMatch = prepareTextMatch(
             earlierText: earlier.snippetText,
             earlierFingerprint: earlier.snippetFingerprint,
             currentText: current.snippetText,
             currentFingerprint: current.snippetFingerprint,
             config: config,
-            budget: snippetBudget,
-            results: &memo.snippetResults,
-            senderKey: entrySenderKey,
-            failedAlignmentsBySender: memo.failedAlignmentsBySender
+            budget: budget,
+            cache: &memo.snippet,
+            failedComparisonsBySender: memo.failedSnippetComparisonsBySender,
+            failedAlignmentsBySender: memo.failedAlignmentsBySender,
+            senderKey: entrySenderKey
         )
         if case .noMatch = snippetMatch { return false }
         let senderMatch: ResolvedTextMatch
@@ -983,10 +1308,11 @@ final class SpamFilter: @unchecked Sendable {
                     currentText: current.senderText,
                     currentFingerprint: current.senderFingerprint,
                     config: config,
-                    budget: senderBudget,
-                    results: &memo.senderResults,
-                    senderKey: entrySenderKey,
-                    failedAlignmentsBySender: memo.failedAlignmentsBySender
+                    budget: budget,
+                    cache: &memo.sender,
+                    failedComparisonsBySender: memo.failedSenderComparisonsBySender,
+                    failedAlignmentsBySender: memo.failedAlignmentsBySender,
+                    senderKey: entrySenderKey
                 )
             }
             if case .noMatch = senderMatch { return false }
@@ -997,10 +1323,11 @@ final class SpamFilter: @unchecked Sendable {
             senderMatch,
             earlierText: earlier.senderText,
             config: config,
-            budget: &senderBudget,
-            results: &memo.senderResults,
-            senderKey: entrySenderKey,
-            failedAlignmentsBySender: &memo.failedAlignmentsBySender
+            budget: &budget,
+            cache: &memo.sender,
+            failedComparisonsBySender: &memo.failedSenderComparisonsBySender,
+            failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+            senderKey: entrySenderKey
         ) else {
             return false
         }
@@ -1008,10 +1335,11 @@ final class SpamFilter: @unchecked Sendable {
             snippetMatch,
             earlierText: earlier.snippetText,
             config: config,
-            budget: &snippetBudget,
-            results: &memo.snippetResults,
-            senderKey: entrySenderKey,
-            failedAlignmentsBySender: &memo.failedAlignmentsBySender
+            budget: &budget,
+            cache: &memo.snippet,
+            failedComparisonsBySender: &memo.failedSnippetComparisonsBySender,
+            failedAlignmentsBySender: &memo.failedAlignmentsBySender,
+            senderKey: entrySenderKey
         )
     }
 
@@ -1022,17 +1350,20 @@ final class SpamFilter: @unchecked Sendable {
         currentFingerprint: Fingerprint?,
         config: RepetitionConfig,
         budget: ComparisonBudget,
-        results: inout [[Int]: Bool],
-        senderKey: String?,
-        failedAlignmentsBySender: [String: Int]
+        cache: inout FieldMatchCache,
+        failedComparisonsBySender: [String: Int],
+        failedAlignmentsBySender: [String: Int],
+        senderKey: String?
     ) -> ResolvedTextMatch {
         if earlierText == currentText { return .matched }
-        if let cached = results[earlierText] {
+        if budget.isSpent && !cache.hasPositiveResult { return .noMatch }
+        if let cached = cache.results[earlierText] {
             return cached ? .matched : .noMatch
         }
         guard !budget.isSpent else { return .noMatch }
         if let senderKey,
-           failedAlignmentsBySender[senderKey, default: 0] >= maxFailedQuoteAlignmentsPerSender {
+           failedAlignmentsBySender[senderKey, default: 0] >= maxFailedQuoteAlignmentsPerSender ||
+            failedComparisonsBySender[senderKey, default: 0] >= maxFailedQuoteComparisonsPerSender {
             return .noMatch
         }
         guard let aFP = earlierFingerprint,
@@ -1040,12 +1371,12 @@ final class SpamFilter: @unchecked Sendable {
               earlierText.count >= config.minRepeatedMessageLength,
               currentText.count >= config.minRepeatedMessageLength,
               lengthsCanMatch(aFP.text.count, bFP.text.count, config: config) else {
-            results[earlierText] = false
+            cache.results[earlierText] = false
             return .noMatch
         }
         let overlap = RepetitionDetector.trigramOverlap(aFP.trigrams, bFP.trigrams)
         guard overlap >= config.minSharedTrigrams else {
-            results[earlierText] = false
+            cache.results[earlierText] = false
             return .noMatch
         }
         return .needsAlignment(aFP, bFP)
@@ -1056,9 +1387,10 @@ final class SpamFilter: @unchecked Sendable {
         earlierText: [Int],
         config: RepetitionConfig,
         budget: inout ComparisonBudget,
-        results: inout [[Int]: Bool],
-        senderKey: String?,
-        failedAlignmentsBySender: inout [String: Int]
+        cache: inout FieldMatchCache,
+        failedComparisonsBySender: inout [String: Int],
+        failedAlignmentsBySender: inout [String: Int],
+        senderKey: String?
     ) -> Bool {
         switch match {
         case .matched:
@@ -1066,9 +1398,10 @@ final class SpamFilter: @unchecked Sendable {
         case .noMatch:
             return false
         case let .needsAlignment(earlier, current):
+            guard !budget.isSpent else { return false }
             budget.comparisons -= 1
-            let positions = budget.positions ?? RepetitionDetector.positions(current.text)
-            budget.positions = positions
+            let positions = cache.positions ?? RepetitionDetector.positions(current.text)
+            cache.positions = positions
             let matched: Bool
             if Double(RepetitionDetector.alignmentUpperBound(
                 earlier.text,
@@ -1083,12 +1416,21 @@ final class SpamFilter: @unchecked Sendable {
                     maxPeaks: config.maxAlignmentPeaks,
                     minRun: config.minPeakRun
                 ) >= config.repeatedMessageSimilarity
+                if !matched {
+                    budget.failedAlignments -= 1
+                    if let senderKey {
+                        failedAlignmentsBySender[senderKey, default: 0] += 1
+                    }
+                }
             } else {
                 matched = false
+                if let senderKey {
+                    failedComparisonsBySender[senderKey, default: 0] += 1
+                }
             }
-            results[earlierText] = matched
-            if !matched, let senderKey {
-                failedAlignmentsBySender[senderKey, default: 0] += 1
+            cache.results[earlierText] = matched
+            if matched {
+                cache.hasPositiveResult = true
             }
             return matched
         }
@@ -1126,14 +1468,15 @@ final class SpamFilter: @unchecked Sendable {
     }
 
     /// Work left for comparing one message: pairs that get past the trigram
-    /// check, and of those, pairs that need the full alignment.
+    /// check, pairs that need the full alignment, and failed quote alignments.
     private struct ComparisonBudget {
         var comparisons: Int
         var alignments: Int
+        var failedAlignments: Int = .max
         /// The message's character positions, built when a bound first needs them.
         var positions: [Int: [Int]]?
 
-        var isSpent: Bool { comparisons <= 0 || alignments <= 0 }
+        var isSpent: Bool { comparisons <= 0 || alignments <= 0 || failedAlignments <= 0 }
     }
 
     /// The cheap checks (time, length, `sharedTrigrams`, their
