@@ -2606,7 +2606,8 @@ struct MessageRouterTests {
         let shortID = PeerID(publicKey: noiseKey)
         let ble = MockTransport()
         ble.connectedPeers.insert(shortID)
-        ble.securePeers = [] // Noise handshake still running
+        ble.securePeers = []
+        ble.peerNoiseStates[shortID] = .handshaking // Noise handshake still running
         let nostr = MockTransport()
         nostr.reachablePeers.formUnion([shortID, stableID])
         nostr.promptDelivery = true
@@ -2649,6 +2650,7 @@ struct MessageRouterTests {
         // DM relay is up; the flush hands the message to BLE first.
         ble.connectedPeers.insert(shortID)
         ble.securePeers = []
+        ble.peerNoiseStates[shortID] = .handshaking
         nostr.reachablePeers.formUnion([shortID, stableID])
         nostr.promptDelivery = true
         router.flushOutbox(for: shortID)
@@ -2665,7 +2667,8 @@ struct MessageRouterTests {
         let shortID = PeerID(publicKey: noiseKey)
         let ble = MockTransport()
         ble.connectedPeers.insert(shortID)
-        ble.securePeers = [] // handshake never completes, e.g. a forged link
+        ble.securePeers = []
+        ble.peerNoiseStates[shortID] = .handshaking // never completes, e.g. a forged link
         let nostr = MockTransport()
         nostr.reachablePeers.formUnion([shortID, stableID])
         nostr.promptDelivery = true
@@ -2712,6 +2715,72 @@ struct MessageRouterTests {
             timeout: TestConstants.settleTimeout
         )
         #expect(failedOver)
+    }
+
+    @Test @MainActor
+    func sendPrivate_preHandshakeGraceReadsSessionStateByShortPeerID() async throws {
+        let noiseKey = Data(repeating: 0xE6, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(stableID)
+        ble.securePeers = []
+        // BLE keys Noise sessions by the short wire ID only.
+        ble.peerNoiseStates[shortID] = .handshaking
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false }),
+            connectedTransportFailoverDelaySeconds: 0.05,
+            handshakeFailoverGraceSeconds: 30
+        )
+
+        router.sendPrivate("To a favorite", to: stableID, recipientNickname: "Alice", messageID: "pre-hs-stable-1")
+        #expect(ble.sentPrivateMessages.map(\.messageID) == ["pre-hs-stable-1"])
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(nostr.sentPrivateMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func sendPrivate_preHandshakeFailoverSkipsGraceOnceSessionIsEstablished() async {
+        let noiseKey = Data(repeating: 0xE5, count: 32)
+        let stableID = PeerID(hexData: noiseKey)
+        let shortID = PeerID(publicKey: noiseKey)
+        let ble = MockTransport()
+        ble.connectedPeers.insert(shortID)
+        ble.securePeers = []
+        let nostr = MockTransport()
+        nostr.reachablePeers.formUnion([shortID, stableID])
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false }),
+            connectedTransportFailoverDelaySeconds: 0.05,
+            handshakeFailoverGraceSeconds: TestConstants.settleTimeout * 2
+        )
+
+        router.sendPrivate("Lost message 3", to: shortID, recipientNickname: "Alice", messageID: "pre-hs-established-1")
+        // Our side finished the handshake, but the peer never got message 3,
+        // so no ack comes and the mesh will not deliver this copy.
+        ble.peerNoiseStates[shortID] = .established
+        let failedOver = await TestHelpers.waitUntil(
+            { nostr.sentPrivateMessages.map(\.messageID) == ["pre-hs-established-1"] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failedOver)
+    }
+
+    @Test @MainActor
+    func handshakeFailoverGrace_coversInitiatorAndResponderTimeouts() {
+        // A lost message 3 keeps a responder waiting the full responder
+        // timeout, so the default must cover both roles.
+        #expect(MessageRouter.defaultHandshakeFailoverGraceSeconds >= NoiseSecurityConstants.ordinaryHandshakeTimeout)
+        #expect(MessageRouter.defaultHandshakeFailoverGraceSeconds >= NoiseSecurityConstants.ordinaryResponderHandshakeTimeout)
     }
 }
 
