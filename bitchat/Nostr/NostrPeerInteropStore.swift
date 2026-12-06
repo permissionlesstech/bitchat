@@ -38,6 +38,10 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     static let shared = NostrPeerInteropStore()
 
     private let lock = NSLock()
+    /// Not capped. Any key can send to the account inbox, so a cap lets new
+    /// senders remove a contact's mode. Without it, replies to that contact
+    /// use the wrong wire format, and the account thread stops being an
+    /// account DM. Saved history keeps only the modes of kept chats.
     private var modesByPubkey: [String: NostrPeerWireMode] = [:]
     private var dmRelaysByPubkey: [String: [String]] = [:]
     private static let maxTrackedPeers = 1024
@@ -48,14 +52,7 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     func recordMode(_ mode: NostrPeerWireMode, forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
-        lock.withLock {
-            if modesByPubkey.count >= Self.maxTrackedPeers && modesByPubkey[normalized] == nil {
-                if let firstKey = modesByPubkey.keys.first {
-                    modesByPubkey.removeValue(forKey: firstKey)
-                }
-            }
-            modesByPubkey[normalized] = mode
-        }
+        lock.withLock { modesByPubkey[normalized] = mode }
     }
 
     func mode(forPubkeyHex pubkeyHex: String) -> NostrPeerWireMode? {
