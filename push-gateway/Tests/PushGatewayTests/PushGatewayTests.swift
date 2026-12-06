@@ -1448,6 +1448,57 @@ struct PushGatewayTests {
         #expect(store.snapshot(now: baseNow.addingTimeInterval(3)).tombstones.count == 2)
     }
 
+    @Test func registerStoresOnlyAKnownPlatformName() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(now: { baseNow })
+        let router = PushGatewayRouter(store: store, apns: apns, allowedOrigins: ["https://push.bitchat.free"])
+
+        func register(_ key: BitSecp256k1.SchnorrPrivateKey, token: String, platform: String, at offset: Int) async throws -> String {
+            let pubkey = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: [
+                "token": token, "pubkey": pubkey, "bundle_id": "chat.bitchat", "platform": platform
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: "https://push.bitchat.free/v1/register",
+                method: "POST",
+                body: body,
+                createdAt: Int(baseNow.timeIntervalSince1970) + offset
+            )
+            let response = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": auth], body: body),
+                now: baseNow
+            )
+            #expect(response.statusCode == 200)
+            return pubkey
+        }
+
+        // An oversized free-form value is stored as the default name, not kept.
+        let bulky = try await register(
+            try BitSecp256k1.SchnorrPrivateKey(),
+            token: "deadbeef01020304",
+            platform: String(repeating: "x", count: 60_000),
+            at: 0
+        )
+        #expect(store.devices(forPubkeyHex: bulky, now: baseNow).map(\.platform) == ["ios"])
+
+        let mac = try await register(try BitSecp256k1.SchnorrPrivateKey(), token: "deadbeef05060708", platform: " macOS ", at: 1)
+        #expect(store.devices(forPubkeyHex: mac, now: baseNow).map(\.platform) == ["macos"])
+    }
+
     @Test func posixServerRestrictsInternalSyncBodyLimitToAuthorized6PNRequests() throws {
         let p256 = P256.Signing.PrivateKey()
         let apns = try APNSClient(
