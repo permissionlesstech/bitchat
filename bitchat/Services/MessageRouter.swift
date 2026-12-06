@@ -51,6 +51,9 @@ final class MessageRouter {
     private let courierDirectory: CourierDirectory
     private let outboxStore: MessageOutboxStore?
     private let connectedTransportFailoverDelaySeconds: TimeInterval
+    /// Extra wait before the unacked failover of a send made before the Noise
+    /// session exists: one lost handshake message is retried only after this.
+    private let handshakeFailoverGraceSeconds: TimeInterval
 
     /// Invoked whenever a retained private message is dropped without a
     /// delivery ack (attempt cap, TTL expiry, or per-peer overflow eviction)
@@ -190,13 +193,15 @@ final class MessageRouter {
         now: @escaping () -> Date = Date.init,
         courierDirectory: CourierDirectory? = nil,
         outboxStore: MessageOutboxStore? = nil,
-        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds
+        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds,
+        handshakeFailoverGraceSeconds: TimeInterval = NoiseSecurityConstants.ordinaryHandshakeTimeout
     ) {
         self.transports = transports
         self.now = now
         self.courierDirectory = courierDirectory ?? .favoritesBacked()
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
+        self.handshakeFailoverGraceSeconds = max(0, handshakeFailoverGraceSeconds)
         self.outbox = outboxStore?.load() ?? [:]
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
@@ -286,7 +291,7 @@ final class MessageRouter {
             secureTransmissions.remove(PeerMessageKey(peerID: peerID, messageID: messageID))
             transmit(message, for: peerID, using: transport, to: peerID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
-            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
+            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport, awaitingHandshake: true)
             return
         }
 
@@ -1173,7 +1178,12 @@ final class MessageRouter {
             secureTransmissions.remove(key)
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             onMessageSent?(message.messageID, peerID)
-            scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
+            scheduleConnectedFailoverIfNeeded(
+                messageID: message.messageID,
+                for: peerID,
+                excluding: transport,
+                awaitingHandshake: true
+            )
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
         }
 
@@ -1261,7 +1271,8 @@ final class MessageRouter {
     private func scheduleConnectedFailoverIfNeeded(
         messageID: String,
         for peerID: PeerID,
-        excluding transport: Transport
+        excluding transport: Transport,
+        awaitingHandshake: Bool = false
     ) {
         // A newer send replaces an older timer, even a Nostr send that arms
         // none; otherwise a stale mesh timer sends the same DM to Nostr again.
@@ -1271,7 +1282,11 @@ final class MessageRouter {
               transports.contains(where: { $0 !== transport }) else {
             return
         }
-        let delayNs = UInt64(connectedTransportFailoverDelaySeconds * 1_000_000_000)
+        // Before the Noise session exists, the count also covers the
+        // handshake, so wait for one lost-message retry first.
+        let delaySeconds = connectedTransportFailoverDelaySeconds
+            + (awaitingHandshake ? handshakeFailoverGraceSeconds : 0)
+        let delayNs = UInt64(delaySeconds * 1_000_000_000)
         connectedFailoverTasks[key] = Task { @MainActor [weak self, weak transport] in
             if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
