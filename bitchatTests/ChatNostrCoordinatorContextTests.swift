@@ -895,7 +895,7 @@ struct GeoPresenceTrackerTests {
             "battery at ten percent, heading to the charging tent",
             "rain is starting, bring a poncho if you have one",
             "who is going to the late set tonight",
-            "the shuttle back to town leaves every half hour",
+            "the shuttle back to town leaves every half hour"
         ]
         var events: [NostrEvent] = []
         for (i, line) in lines.enumerated() {

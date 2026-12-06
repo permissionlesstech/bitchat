@@ -48,7 +48,7 @@ import Testing
         "toilets near the east field are way less busy",
         "does anyone have a spare phone cable",
         "wifi is dead but this mesh thing works fine",
-        "sunset from the hill is really worth the walk",
+        "sunset from the hill is really worth the walk"
     ]
 
     @Test func trustWindowCoversTheMeshSyncWindow() {

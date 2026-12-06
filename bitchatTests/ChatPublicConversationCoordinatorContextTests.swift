@@ -824,7 +824,7 @@ struct ChatPublicConversationCoordinatorContextTests {
         "the shuttle back to town leaves every half hour",
         "found some keys on a red lanyard, at the info desk",
         "water refill station near camp b is working",
-        "great show, the drummer was amazing",
+        "great show, the drummer was amazing"
     ]
 
     /// Ten distinct lines from one sender, one every 20 minutes, from 300 to
