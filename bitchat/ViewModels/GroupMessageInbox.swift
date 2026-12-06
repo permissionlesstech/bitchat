@@ -11,7 +11,7 @@ final class GroupMessageInbox {
         let adminFingerprint: String
     }
 
-    private static let keySyncRequestCooldownSeconds: TimeInterval = 10
+    static let keySyncRequestCooldownSeconds: TimeInterval = 10
 
     private weak var context: (any ChatGroupContext)?
     private let now: () -> Date

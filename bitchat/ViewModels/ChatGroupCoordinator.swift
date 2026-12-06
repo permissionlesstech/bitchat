@@ -712,7 +712,16 @@ private extension ChatGroupCoordinator {
         } else {
             keyDelivery.clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
         }
-        inbox.resetKeySyncCooldown(forGroupID: state.groupID)
+        // Allow new key-sync requests only when this state changed the key. A
+        // state that changes nothing, such as an admin's answer to our own
+        // request, keeps the cooldown. Otherwise repeated envelopes with a
+        // higher epoch restart the requests on every answer.
+        let changedKey = isNewMembership
+            || replacedConcurrentKey
+            || state.epoch > (existing?.epoch ?? 0)
+        if changedKey {
+            inbox.resetKeySyncCooldown(forGroupID: state.groupID)
+        }
 
         if isNewMembership {
             let inviter = state.members.first { $0.fingerprint == state.creatorFingerprint }?.nickname
