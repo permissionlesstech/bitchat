@@ -16,18 +16,17 @@ import Testing
 /// verified by `WireFormatVectorTests` in `BitFoundationTests`).
 struct WireFormatAppVectorTests {
 
-    static let vectorFileURL = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent() // Protocols
-        .deletingLastPathComponent() // bitchatTests
-        .deletingLastPathComponent() // repo root
-        .appendingPathComponent("docs/wire-format-test-vectors.json")
-
-    private struct MissingVectorFile: Error, CustomStringConvertible {
-        let path: String
-        var description: String {
-            "docs/wire-format-test-vectors.json not found at \(path)."
+    private static let vectorFileURL: URL = {
+        if let override = ProcessInfo.processInfo.environment["BITCHAT_WIRE_VECTORS_PATH"],
+           !override.isEmpty {
+            return URL(fileURLWithPath: override)
         }
-    }
+        return URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Protocols
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("docs/wire-format-test-vectors.json")
+    }()
 
     private struct Vectors: Decodable {
         struct AnnouncementSection: Decodable {
@@ -62,6 +61,9 @@ struct WireFormatAppVectorTests {
             }
             let cases: [Case]
             let legacyPrivateFileAliasHex: String
+            let legacyPrivateFileBodyHex: String
+            let legacyPrivateFileCanonicalHex: String
+            let legacyPrivateFileCanonicalTypeByte: UInt8
         }
         struct FilePacketSection: Decodable {
             let fileName: String
@@ -71,6 +73,21 @@ struct WireFormatAppVectorTests {
             let encodedHex: String
         }
         struct FragmentationSection: Decodable {
+            struct RoutedV2Case: Decodable {
+                let fragmentIDHex: String
+                let chunkSize: Int
+                let originalType: UInt8
+                let ttl: UInt8
+                let timestampMillis: UInt64
+                let senderID: String
+                let recipientID: String
+                let directedNextHopID: String
+                let route: [String]
+                let innerPayloadHex: String
+                let innerFrameHex: String
+                let fragmentPayloadsHex: [String]
+                let fragmentFramesHex: [String]
+            }
             let fragmentIDHex: String
             let chunkSize: Int
             let originalType: UInt8
@@ -80,8 +97,11 @@ struct WireFormatAppVectorTests {
             let innerPayloadHex: String
             let innerFrameHex: String
             let fragmentPayloadsHex: [String]
+            let fragmentFramesHex: [String]
+            let routedV2: RoutedV2Case
         }
 
+        let schemaVersion: Int
         let announcementPacket: AnnouncementSection
         let authenticatedPeerStatePacket: AuthenticatedPeerStateSection
         let privateMessagePacket: PrivateMessageSection
@@ -90,23 +110,32 @@ struct WireFormatAppVectorTests {
         let fragmentation: FragmentationSection
     }
 
-    private static func loadVectors() throws -> Vectors {
-        guard FileManager.default.fileExists(atPath: vectorFileURL.path) else {
-            throw MissingVectorFile(path: vectorFileURL.path)
+    private let vectors: Vectors
+
+    init() throws {
+        self.vectors = try JSONDecoder().decode(
+            Vectors.self,
+            from: try Data(contentsOf: Self.vectorFileURL)
+        )
+    }
+
+    private static func hex(_ value: String, label: Comment? = nil) throws -> Data {
+        if let label {
+            return try #require(Data(hexString: value), label)
         }
-        return try JSONDecoder().decode(Vectors.self, from: try Data(contentsOf: vectorFileURL))
+        return try #require(Data(hexString: value))
     }
 
     @Test func announcementPacketsMatchVectors() throws {
-        let vectors = try Self.loadVectors()
+        #expect(vectors.schemaVersion == 1)
         for entry in vectors.announcementPacket.cases {
-            let noiseKey = try #require(Data(hexString: entry.noisePublicKey))
-            let signingKey = try #require(Data(hexString: entry.signingPublicKey))
+            let noiseKey = try Self.hex(entry.noisePublicKey)
+            let signingKey = try Self.hex(entry.signingPublicKey)
             let neighbors: [Data]? = try entry.directNeighbors.map { list in
-                try list.map { try #require(Data(hexString: $0)) }
+                try list.map { try Self.hex($0) }
             }
-            let caps = entry.capabilitiesRawValue.map { PeerCapabilities(rawValue: $0) }
-            let expected = try #require(Data(hexString: entry.encodedHex))
+            let caps = entry.capabilitiesRawValue.map(PeerCapabilities.init(rawValue:))
+            let expected = try Self.hex(entry.encodedHex)
 
             let packet = AnnouncementPacket(
                 nickname: entry.nickname,
@@ -129,10 +158,9 @@ struct WireFormatAppVectorTests {
     }
 
     @Test func authenticatedPeerStatePacketMatchesVector() throws {
-        let vectors = try Self.loadVectors()
         let section = vectors.authenticatedPeerStatePacket
-        let signingKey = try #require(Data(hexString: section.signingPublicKey))
-        let expected = try #require(Data(hexString: section.encodedHex))
+        let signingKey = try Self.hex(section.signingPublicKey)
+        let expected = try Self.hex(section.encodedHex)
         let caps = PeerCapabilities(rawValue: section.capabilitiesRawValue)
 
         let packet = AuthenticatedPeerStatePacket(capabilities: caps, signingPublicKey: signingKey)
@@ -141,9 +169,8 @@ struct WireFormatAppVectorTests {
     }
 
     @Test func privateMessagePacketMatchesVector() throws {
-        let vectors = try Self.loadVectors()
         let section = vectors.privateMessagePacket
-        let expected = try #require(Data(hexString: section.encodedHex))
+        let expected = try Self.hex(section.encodedHex)
 
         let packet = PrivateMessagePacket(messageID: section.messageID, content: section.content)
         #expect(packet.encode() == expected)
@@ -154,11 +181,10 @@ struct WireFormatAppVectorTests {
     }
 
     @Test func noisePayloadsMatchVectors() throws {
-        let vectors = try Self.loadVectors()
         for entry in vectors.noisePayload.cases {
             let type = try #require(NoisePayloadType(rawValue: entry.typeByte), "type \(entry.name)")
-            let body = try #require(Data(hexString: entry.bodyHex))
-            let expected = try #require(Data(hexString: entry.encodedHex))
+            let body = try Self.hex(entry.bodyHex)
+            let expected = try Self.hex(entry.encodedHex)
 
             let payload = NoisePayload(type: type, data: body)
             #expect(payload.encode() == expected, "encode \(entry.name)")
@@ -168,17 +194,24 @@ struct WireFormatAppVectorTests {
             #expect(decoded.data == body)
         }
 
-        let legacyAlias = try #require(Data(hexString: vectors.noisePayload.legacyPrivateFileAliasHex))
+        #expect(NoisePayloadType(rawValue: 0x09) == nil)
+        let legacyAlias = try Self.hex(vectors.noisePayload.legacyPrivateFileAliasHex)
+        let expectedAliasBody = try Self.hex(vectors.noisePayload.legacyPrivateFileBodyHex)
+        let expectedCanonical = try Self.hex(vectors.noisePayload.legacyPrivateFileCanonicalHex)
+        let expectedCanonicalType = try #require(
+            NoisePayloadType(rawValue: vectors.noisePayload.legacyPrivateFileCanonicalTypeByte)
+        )
         let decodedAlias = try #require(NoisePayload.decode(legacyAlias))
         #expect(decodedAlias.type == .privateFile)
-        #expect(decodedAlias.data == Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        #expect(decodedAlias.type == expectedCanonicalType)
+        #expect(decodedAlias.data == expectedAliasBody)
+        #expect(decodedAlias.encode() == expectedCanonical)
     }
 
     @Test func filePacketMatchesVector() throws {
-        let vectors = try Self.loadVectors()
         let section = vectors.filePacket
-        let content = try #require(Data(hexString: section.contentHex))
-        let expected = try #require(Data(hexString: section.encodedHex))
+        let content = try Self.hex(section.contentHex)
+        let expected = try Self.hex(section.encodedHex)
 
         let packet = BitchatFilePacket(
             fileName: section.fileName,
@@ -196,42 +229,106 @@ struct WireFormatAppVectorTests {
     }
 
     @Test func fragmentationPlanAndReassemblyMatchVectors() throws {
-        let vectors = try Self.loadVectors()
         let section = vectors.fragmentation
-        let senderID = try #require(Data(hexString: section.senderID))
-        let innerPayload = try #require(Data(hexString: section.innerPayloadHex))
-        let expectedInnerFrame = try #require(Data(hexString: section.innerFrameHex))
-        let fragmentID = try #require(Data(hexString: section.fragmentIDHex))
-        let expectedPayloads = try section.fragmentPayloadsHex.map { try #require(Data(hexString: $0)) }
-
-        let innerPacket = BitchatPacket(
-            type: section.originalType,
-            senderID: senderID,
+        try Self.verifyFragmentationCase(
+            version: 1,
+            originalType: section.originalType,
+            ttl: section.ttl,
+            timestampMillis: section.timestampMillis,
+            senderID: try Self.hex(section.senderID),
             recipientID: nil,
-            timestamp: section.timestampMillis,
+            directedPeer: nil,
+            route: nil,
+            innerPayload: try Self.hex(section.innerPayloadHex),
+            expectedInnerFrame: try Self.hex(section.innerFrameHex),
+            fragmentID: try Self.hex(section.fragmentIDHex),
+            chunkSize: section.chunkSize,
+            expectedPayloads: try section.fragmentPayloadsHex.map { try Self.hex($0) },
+            expectedOuterFrames: try section.fragmentFramesHex.map { try Self.hex($0) }
+        )
+
+        // SOURCE_ROUTING.md §5: source-routed packets fragment into v2 outer
+        // frames carrying the parent route and final recipientID even when
+        // directedPeer names an intermediate next-hop relay.
+        let routed = section.routedV2
+        try Self.verifyFragmentationCase(
+            version: 2,
+            originalType: routed.originalType,
+            ttl: routed.ttl,
+            timestampMillis: routed.timestampMillis,
+            senderID: try Self.hex(routed.senderID),
+            recipientID: try Self.hex(routed.recipientID),
+            directedPeer: PeerID(str: routed.directedNextHopID),
+            route: try routed.route.map { try Self.hex($0) },
+            innerPayload: try Self.hex(routed.innerPayloadHex),
+            expectedInnerFrame: try Self.hex(routed.innerFrameHex),
+            fragmentID: try Self.hex(routed.fragmentIDHex),
+            chunkSize: routed.chunkSize,
+            expectedPayloads: try routed.fragmentPayloadsHex.map { try Self.hex($0) },
+            expectedOuterFrames: try routed.fragmentFramesHex.map { try Self.hex($0) }
+        )
+    }
+
+    private static func verifyFragmentationCase(
+        version: UInt8,
+        originalType: UInt8,
+        ttl: UInt8,
+        timestampMillis: UInt64,
+        senderID: Data,
+        recipientID: Data?,
+        directedPeer: PeerID?,
+        route: [Data]?,
+        innerPayload: Data,
+        expectedInnerFrame: Data,
+        fragmentID: Data,
+        chunkSize: Int,
+        expectedPayloads: [Data],
+        expectedOuterFrames: [Data]
+    ) throws {
+        let innerPacket = BitchatPacket(
+            type: originalType,
+            senderID: senderID,
+            recipientID: recipientID,
+            timestamp: timestampMillis,
             payload: innerPayload,
             signature: nil,
-            ttl: section.ttl,
-            version: 1
+            ttl: ttl,
+            version: version,
+            route: route
         )
         #expect(innerPacket.toBinaryData(padding: false) == expectedInnerFrame)
 
         let plan = try #require(BLEOutboundFragmentPlanner.makePlan(
             packet: innerPacket,
             pad: false,
-            maxChunk: section.chunkSize,
-            directedPeer: nil,
-            defaultChunkSize: section.chunkSize,
+            maxChunk: chunkSize,
+            directedPeer: directedPeer,
+            defaultChunkSize: chunkSize,
             bleMaxMTU: 512,
             fragmentID: fragmentID
         ))
+        #expect(plan.fragmentVersion == version)
         #expect(plan.fragmentPackets.map(\.payload) == expectedPayloads)
+        #expect(plan.fragmentPackets.compactMap { $0.toBinaryData(padding: false) } == expectedOuterFrames)
 
+        // Decode the golden outer wire frames directly (rather than passing the
+        // local planner's in-memory structs) so MessageType.fragment (0x20),
+        // version, TTL, recipientID, and route inheritance are pinned on decode.
         var buffer = BLEFragmentAssemblyBuffer()
         var reassembled: Data?
         let now = Date(timeIntervalSince1970: 1_000)
-        for fragment in plan.fragmentPackets {
-            let header = try #require(BLEFragmentHeader(packet: fragment))
+        for outerFrame in expectedOuterFrames {
+            let decodedFragment = try #require(BinaryProtocol.decode(outerFrame))
+            #expect(decodedFragment.version == version)
+            #expect(decodedFragment.type == MessageType.fragment.rawValue)
+            #expect(decodedFragment.ttl == ttl)
+            #expect(decodedFragment.timestamp == timestampMillis)
+            #expect(decodedFragment.senderID == senderID)
+            #expect(decodedFragment.recipientID == recipientID)
+            #expect(decodedFragment.route == route)
+            #expect(decodedFragment.signature == nil)
+
+            let header = try #require(BLEFragmentHeader(packet: decodedFragment))
             switch buffer.append(header, maxInFlightAssemblies: 8, now: now) {
             case .stored:
                 break
@@ -241,6 +338,13 @@ struct WireFormatAppVectorTests {
                 Issue.record("Unexpected fragment assembly rejection")
             }
         }
-        #expect(reassembled == expectedInnerFrame)
+        let reassembledFrame = try #require(reassembled)
+        #expect(reassembledFrame == expectedInnerFrame)
+        let decodedInner = try #require(BinaryProtocol.decode(reassembledFrame))
+        #expect(decodedInner.version == version)
+        #expect(decodedInner.type == originalType)
+        #expect(decodedInner.recipientID == recipientID)
+        #expect(decodedInner.route == route)
+        #expect(decodedInner.payload == innerPayload)
     }
 }
