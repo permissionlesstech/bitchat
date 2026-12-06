@@ -96,9 +96,7 @@ extension ChatViewModel: ChatLifecycleContext {
         // evicted or pre-termination receipts would be permanently lost.
         // ChatViewModelBootstrapper re-scans the open chat when
         // `$isDMRelayConnected` or `$activationAllowed` becomes true.
-        networkActivationAllowed
-            && NetworkActivationService.shared.activationAllowed
-            && NostrRelayManager.shared.isDMRelayConnected
+        isNostrDMRelayConnected()
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {

@@ -98,7 +98,7 @@ final class MessageRouter {
         for (peerID, queue) in outbox {
             guard courierDirectory.noiseKey(peerID) != nil else { continue }
             let promptlyDeliverable = transports.contains {
-                $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
+                isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
             }
             guard !promptlyDeliverable else { continue }
             for message in queue where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
@@ -148,6 +148,9 @@ final class MessageRouter {
     /// Returns `true` when the target peer or Nostr recipient is blocked and
     /// must not receive favorite control signals (to prevent liveness leaks).
     var isFavoriteRecipientBlocked: ((_ peerID: PeerID, _ nostrNpub: String?) -> Bool)?
+    /// Returns `true` when Nostr DM delivery and retries are currently allowed
+    /// by app/privacy activation and panic-recovery state.
+    var isNostrDeliveryAllowed: (@MainActor () -> Bool)?
 
     private struct PendingFavoriteNotification {
         let isFavorite: Bool
@@ -231,12 +234,17 @@ final class MessageRouter {
 
     // MARK: - Transport Selection
 
+    private func isTransportAllowed(_ transport: Transport) -> Bool {
+        guard transport is NostrTransport else { return true }
+        return isNostrDeliveryAllowed?() ?? true
+    }
+
     private func reachableTransport(for peerID: PeerID) -> Transport? {
-        transports.first { $0.isPeerReachable(peerID) }
+        transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) }
     }
 
     private func connectedTransport(for peerID: PeerID) -> Transport? {
-        transports.first { $0.isPeerConnected(peerID) }
+        transports.first { isTransportAllowed($0) && $0.isPeerConnected(peerID) }
     }
 
     // MARK: - Message Sending
@@ -291,7 +299,7 @@ final class MessageRouter {
         }
 
         if let transport = transports.first(where: {
-            $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
+            isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
         }) {
             // Reachable without a direct connection: mesh first. Send over the
             // first prompt transport only (the mesh comes before Nostr) and arm
@@ -664,9 +672,9 @@ final class MessageRouter {
     /// is retried on the next read scan (chat open / foreground / reconnect).
     @discardableResult
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
-        let transport = transports.first { $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
+        let transport = transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverSecurely(to: peerID) }
             ?? connectedTransport(for: peerID)
-            ?? transports.first { $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }
+            ?? transports.first { isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID) }
         if let transport {
             SecureLogger.debug("Routing READ ack via \(type(of: transport)) to \(peerID.id.prefix(8))… id=\(receipt.originalMessageID.prefix(8))…", category: .routing)
             transport.sendReadReceipt(receipt, to: peerID)
@@ -739,7 +747,7 @@ final class MessageRouter {
             transport.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
             return true
         }
-        if let nostr = nostrTransport, nostr.hasConnectedDMRelay {
+        if (isNostrDeliveryAllowed?() ?? true), let nostr = nostrTransport, nostr.hasConnectedDMRelay {
             let canSendLive = nostr.canSendFavoriteNotification(to: peerID)
             let liveNpub = nostr.favoriteNotificationNpub(for: peerID)
             let fallbackNpub = FavoritesPersistenceService.normalizeNostrNpub(cachedNostrNpub)
@@ -854,6 +862,7 @@ final class MessageRouter {
         to sendPeerID: PeerID
     ) -> Bool {
         guard let nostr = transport as? NostrTransport else { return true }
+        guard isTransportAllowed(nostr) else { return false }
         let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard inFlightNostrPublishes[key] == nil else { return false }
         if let acceptedNpub = message.acceptedNostrRecipientNpub {
@@ -906,7 +915,9 @@ final class MessageRouter {
     /// fired while the relays were offline. Leave any *current* mesh attempt
     /// its ACK window, and never spend a mesh retry on a relay-only event.
     func retryUnconfirmedNostrMessages(onRelayReconnect: Bool = false) {
-        guard let nostr = nostrTransport, nostr.hasConnectedDMRelay else { return }
+        guard isNostrDeliveryAllowed?() ?? true,
+              let nostr = nostrTransport,
+              nostr.hasConnectedDMRelay else { return }
         if onRelayReconnect { flushPendingFavoriteNotifications() }
         let currentDate = now()
         var outboxChanged = false
@@ -1356,7 +1367,7 @@ final class MessageRouter {
         fallbackPeerID: PeerID?
     ) -> [(Transport, PeerID)] {
         var targets: [(Transport, PeerID)] = []
-        for transport in transports {
+        for transport in transports where isTransportAllowed(transport) {
             if transport.isPeerReachable(peerID) && transport.canDeliverPromptly(to: peerID) {
                 targets.append((transport, peerID))
             } else if let fallbackPeerID, fallbackPeerID != peerID,
@@ -1373,7 +1384,7 @@ final class MessageRouter {
         excluding disconnectedTransport: Transport
     ) -> [(Transport, PeerID)] {
         var targets: [(Transport, PeerID)] = []
-        for transport in transports where transport !== disconnectedTransport {
+        for transport in transports where transport !== disconnectedTransport && isTransportAllowed(transport) {
             if transport.isPeerConnected(peerID) || (transport.isPeerReachable(peerID) && transport.canDeliverPromptly(to: peerID)) {
                 targets.append((transport, peerID))
                 continue

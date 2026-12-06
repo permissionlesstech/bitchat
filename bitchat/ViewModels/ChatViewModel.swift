@@ -350,6 +350,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let keychain: KeychainManagerProtocol
     let panicRecoveryOperations: PanicRecoveryOperations
     let panicNetworkLifecycle: PanicNetworkLifecycle
+    let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
@@ -747,7 +748,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         conversations: ConversationStore? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
-        locationManager: LocationChannelManager = .shared
+        locationManager: LocationChannelManager = .shared,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
         let startSuspendedForRecovery: Bool
@@ -787,6 +790,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
             outboxStore: MessageOutboxStore(keychain: keychain),
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: nostrActivationAllowed,
             panicRecoveryOperations: panicRecoveryOperations,
             panicNetworkLifecycle: .live
         )
@@ -808,6 +813,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -820,7 +827,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
-            outboxStore: outboxStore
+            outboxStore: outboxStore,
+            nostrTransport: nostrTransport
         )
 
         self.keychain = keychain
@@ -828,8 +836,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
+        self.isNostrActivationAllowed = nostrActivationAllowed
         self.groupStore = GroupStore(
             keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests,
             loadSynchronously: TestEnvironment.isRunningTests
         )
         self.groupOutboxStore = GroupOutboxStore(
@@ -868,6 +878,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let readReceiptsDefaults = readReceiptsDefaults ?? Self.defaultReadReceiptsDefaults()
         self.readReceiptsDefaults = readReceiptsDefaults
         self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
+
+        self.messageRouter.isNostrDeliveryAllowed = { [weak self] in
+            guard let self else { return false }
+            return self.networkActivationAllowed && self.isNostrActivationAllowed()
+        }
 
         // Changes touching the ACTIVE public conversation invalidate the
         // derived `messages` cache before readers re-read it.
