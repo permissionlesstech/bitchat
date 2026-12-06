@@ -298,7 +298,8 @@ final class MessageRouter {
             // the same unacked failover as a connected send. A live multi-hop
             // peer acks in time; a peer that left the BLE retention window
             // does not, and the failover moves the same message ID to live
-            // Nostr. Relays see the DM only when the mesh did not deliver it.
+            // Nostr. Relays see the DM only when no ack arrives in time; a late
+            // mesh ack still leaves a relay copy, which receivers dedup by ID.
             enqueue(message, for: peerID)
             SecureLogger.info("Routing PM via \(type(of: transport)) (reachable/prompt) to \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…", category: .routing)
             transmit(message, for: peerID, using: transport, to: peerID)
