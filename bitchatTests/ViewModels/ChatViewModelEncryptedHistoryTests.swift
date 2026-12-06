@@ -318,6 +318,7 @@ struct ChatViewModelEncryptedHistoryTests {
                 content: "hello from push",
                 senderPubkeyHex: sender.publicKeyHex.uppercased(),
                 peerID: peerID,
+                recipientPubkeyHex: String(repeating: "ab", count: 32),
                 timestamp: Date()
             )
 
@@ -378,6 +379,162 @@ struct ChatViewModelEncryptedHistoryTests {
         }
         #expect(d2.object(forKey: "sentReadReceipts") == nil)
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("Thread read records survive a save and restore, and only for a thread that is saved")
+    func threadReadRecordsRoundTripPerThread() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-read-thread-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let locationPeer = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let otherThread = PeerID(nostr_: String(repeating: "b2", count: 32))
+        let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d1.removePersistentDomain(forName: s1) }
+        vm1.registerGeoDMGeohash("u4pru", for: locationPeer)
+        for id in ["read-1", "held-1"] {
+            _ = vm1.conversations.append(
+                BitchatMessage(id: id, sender: "alice", content: id, timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: locationPeer),
+                to: .directPeer(locationPeer)
+            )
+        }
+        vm1.markReadReceiptSent("read-1", in: locationPeer)
+        vm1.markReadReceiptWithheld("held-1", in: locationPeer)
+        // A record of a thread that is not saved must not reach the disk,
+        // even though another saved thread holds the same message ID. A plain
+        // record of an ID that only a `nostr_` thread holds stays off it too.
+        vm1.markReadReceiptSent("read-1", in: otherThread)
+        vm1.markReadReceiptSent("read-1")
+        #expect(await TestHelpers.waitUntil({
+            vm1.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }, timeout: TestConstants.settleTimeout))
+
+        let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        #expect(await TestHelpers.waitUntil(
+            { vm2.conversations.conversationsByID[.directPeer(locationPeer)]?.messages.count == 2 },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(vm2.scopedReadReceipts == [
+            ScopedReadReceipt(threadID: locationPeer.id, messageID: "read-1"),
+            ScopedReadReceipt(threadID: locationPeer.id, messageID: "held-1")
+        ])
+        #expect(vm2.scopedWithheldReadReceipts == [ScopedReadReceipt(threadID: locationPeer.id, messageID: "held-1")])
+        #expect(vm2.sentReadReceipts.isEmpty)
+        #expect(!vm2.hasHandledRead("read-1", in: otherThread))
+    }
+
+    /// A snapshot from before `nostr_` threads had their own read records
+    /// keeps every read in the plain set. Decoding moves a plain record into
+    /// the `nostr_` threads that hold its message, but only when no mesh or
+    /// Noise-key thread holds it too. A snapshot written now keeps its
+    /// records as they are, so the move never runs twice.
+    @Test("Decoding an older snapshot moves plain reads of nostr_ threads into those threads once")
+    func decodingOlderSnapshotMovesPlainReadsIntoNostrThreads() throws {
+        let locationPeer = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let meshPeer = PeerID(str: "0011223344556677")
+        func message(_ id: String, from peer: PeerID) -> BitchatMessage {
+            BitchatMessage(id: id, sender: "alice", content: id, timestamp: Date(timeIntervalSince1970: 1_000),
+                           isRelay: false, isPrivate: true, senderPeerID: peer)
+        }
+        let snapshot = EncryptedHistoryStore.Snapshot(
+            messagesByPeerID: [
+                locationPeer.id: ["geo-read", "geo-held", "shared-read"].map { message($0, from: locationPeer) },
+                meshPeer.id: [message("shared-read", from: meshPeer), message("mesh-read", from: meshPeer)]
+            ],
+            sentReadReceipts: ["geo-held", "geo-read", "mesh-read", "shared-read"],
+            withheldReadReceipts: ["geo-held"]
+        )
+        let encoded = try JSONEncoder().encode(snapshot)
+        var json = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        json.removeValue(forKey: "scopedReadReceipts")
+        json.removeValue(forKey: "scopedWithheldReadReceipts")
+        let olderData = try JSONSerialization.data(withJSONObject: json)
+
+        let decoded = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: olderData)
+        #expect(Set(decoded.scopedReadReceipts) == [
+            ScopedReadReceipt(threadID: locationPeer.id, messageID: "geo-read"),
+            ScopedReadReceipt(threadID: locationPeer.id, messageID: "geo-held")
+        ])
+        #expect(decoded.scopedWithheldReadReceipts == [ScopedReadReceipt(threadID: locationPeer.id, messageID: "geo-held")])
+        // A mesh thread also holds "shared-read", so it may be the one that was read.
+        #expect(Set(decoded.sentReadReceipts) == ["mesh-read", "shared-read"])
+        #expect(decoded.withheldReadReceipts.isEmpty)
+
+        // The current format keeps plain records as they are.
+        let current = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: encoded)
+        #expect(current.sentReadReceipts == snapshot.sentReadReceipts)
+        #expect(current.withheldReadReceipts == ["geo-held"])
+        #expect(current.scopedReadReceipts.isEmpty)
+    }
+
+    @Test("Deleting one nostr_ chat hides only that thread's copy of a message ID")
+    func deletingOneNostrChatKeepsOtherThreadsCopy() async throws {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let account = PeerID(nostr_: String(repeating: "c3", count: 32))
+        let mesh = PeerID(str: "0011223344556677")
+        for peer in [location, account, mesh] {
+            _ = vm.conversations.append(
+                BitchatMessage(id: "same-id", sender: "alice", content: "hi", timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: peer),
+                to: .directPeer(peer)
+            )
+        }
+
+        vm.deleteInboxConversation(peerID: location, pinKey: location.id, isGroup: false)
+
+        // A copy that arrives after the delete time passes the time cutoffs,
+        // so only the per-message tombstones decide.
+        let later = Date().addingTimeInterval(3_600)
+        #expect(vm.isDeletedPrivateMessage(messageID: "same-id", peerID: location, senderPubkey: nil, timestamp: later))
+        #expect(!vm.isDeletedPrivateMessage(messageID: "same-id", peerID: account, senderPubkey: nil, timestamp: later))
+        #expect(!vm.isDeletedPrivateMessage(messageID: "same-id", peerID: mesh, senderPubkey: nil, timestamp: later))
+        #expect(vm.conversations.conversationsByID[.directPeer(account)]?.containsMessage(withID: "same-id") == true)
+    }
+
+    @Test("Thread tombstones block only their own thread, also after a restart")
+    func threadTombstonesBlockOnlyTheirOwnThread() throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tombstone-thread-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let account = PeerID(nostr_: String(repeating: "c3", count: 32))
+        let mesh = PeerID(str: "0011223344556677")
+        let deletedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let later = deletedAt.addingTimeInterval(60)
+        func expectScopedTombstones(_ store: EncryptedHistoryStore) {
+            #expect(store.isDeletedPrivateMessage(messageID: "same-id", peerID: location, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "same-id", peerID: account, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "same-id", peerID: mesh, senderPubkey: nil, timestamp: later))
+            // A plain tombstone of a mesh thread does not reach a `nostr_` thread.
+            #expect(store.isDeletedPrivateMessage(messageID: "mesh-gone", peerID: mesh, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "mesh-gone", peerID: account, senderPubkey: nil, timestamp: later))
+        }
+
+        let store1 = EncryptedHistoryStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        store1.recordDeletedPrivateMessages(
+            messageIDs: ["mesh-gone"],
+            threadMessages: [.init(threadID: location.id, messageID: "same-id")],
+            keys: [location.id],
+            deletedAt: deletedAt
+        )
+        expectScopedTombstones(store1)
+        store1.save(from: ConversationStore(), nostrKeyMapping: [:], now: deletedAt, synchronous: true)
+
+        let store2 = EncryptedHistoryStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        #expect(store2.load(now: later) != nil)
+        expectScopedTombstones(store2)
     }
 
     @Test("changeAffectsDirectConversation filters partial delivery and non-direct events")

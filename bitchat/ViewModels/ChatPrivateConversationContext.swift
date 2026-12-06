@@ -2,6 +2,20 @@ import BitFoundation
 import BitLogger
 import Foundation
 
+/// One inbound Nostr DM as one local identity received it. The account key
+/// and each location key keep their own dedup and DELIVERED records, so a
+/// message ID sent to two identities never shows that one person owns both.
+struct NostrInboundDMKey: Hashable {
+    let messageID: String
+    // periphery:ignore - read only via the synthesized Hashable (set-key identity)
+    let recipientPubkeyHex: String
+
+    init(messageID: String, recipientPubkeyHex: String) {
+        self.messageID = messageID
+        self.recipientPubkeyHex = recipientPubkeyHex.lowercased()
+    }
+}
+
 /// The narrow surface `ChatPrivateConversationCoordinator` needs from its owner.
 ///
 /// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
@@ -15,7 +29,6 @@ import Foundation
 protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext, ChatAccountConversationMigrationContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
-    var sentReadReceipts: Set<String> { get }
     var selectedPrivateChatPeer: PeerID? { get }
     /// Whether the app is currently active in the foreground. A DM left open
     /// while the app is backgrounded or the phone is locked must not emit
@@ -38,8 +51,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Stores a cryptographically verified identity bundle received in a remote
     /// `[FAVORITED]` invite acceptance notification.
     func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite)
-    /// `true` when any private chat contains a message with `messageID`.
-    func privateChatsContainMessage(withID messageID: String) -> Bool
+    /// `true` when the private chat of one of `peerIDs` contains `messageID`.
+    func privateChatsContainMessage(withID messageID: String, inAnyOf peerIDs: [PeerID]) -> Bool
     /// `true` when `messageID` or its peer/pubkey was explicitly deleted by the user
     /// before/at `timestamp`, preventing Nostr 48h replay from resurrecting deleted chats.
     func isDeletedPrivateMessage(
@@ -52,18 +65,23 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// one of the authenticated peer's conversation aliases.
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool
 
-    /// Records that a read receipt is being sent for `messageID`.
+    /// Whether the read of `messageID` in `peerID`'s thread is handled (READ
+    /// sent or withheld). Location and account Nostr threads keep their own
+    /// records, so the same ID in another identity's thread is a separate read.
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records that a READ for `messageID` in `peerID`'s thread is being sent.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
-    func markReadReceiptSent(_ messageID: String) -> Bool
-    /// Records the read of `messageID` as handled without a READ (receipts off).
-    /// Returns `false` when the read was already recorded.
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records the read of `messageID` in `peerID`'s thread as handled without
+    /// a READ (receipts off). Returns `false` when the read was already recorded.
     @discardableResult
-    func markReadReceiptWithheld(_ messageID: String) -> Bool
-    /// Records that a GeoDM delivery ACK is being sent for `messageID`.
-    /// Returns `false` when one was already recorded — the caller must skip sending.
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records that the identity `identityPubkeyHex` is sending a Nostr
+    /// DELIVERED ack for `messageID`. Returns `false` when that identity
+    /// already recorded one — the caller must skip sending.
     @discardableResult
-    func markGeoDeliveryAckSent(_ messageID: String) -> Bool
+    func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
     /// Moves the open private chat to `newPeerID` when the current selection is
     /// one of the peer IDs being migrated away.
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
@@ -195,8 +213,8 @@ extension ChatPrivateConversationContext {
 
 extension ChatViewModel: ChatPrivateConversationContext {
     // `privateChats` and `notifyUIChanged()` are shared requirements with
-    // `ChatDeliveryContext`; the single-writer intent ops (`markReadReceiptSent`,
-    // `markReadReceiptWithheld`, `markGeoDeliveryAckSent`,
+    // `ChatDeliveryContext`; the single-writer intent ops (`hasHandledRead`,
+    // `markReadReceiptSent`, `markReadReceiptWithheld`, `markGeoDeliveryAckSent`,
     // `handOffSelectedPrivateChat`) live next to their
     // backing state in `ChatViewModel`. The remaining state members are
     // satisfied by existing `ChatViewModel` properties and methods.
@@ -428,5 +446,11 @@ extension ChatViewModel: ChatPrivateConversationContext {
 extension ChatPrivateConversationContext {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
         privateChats[peerID] ?? []
+    }
+
+    func privateChatsContainMessage(withID messageID: String, inAnyOf peerIDs: [PeerID]) -> Bool {
+        peerIDs.contains { peerID in
+            privateMessages(for: peerID).contains { $0.id == messageID }
+        }
     }
 }

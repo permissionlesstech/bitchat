@@ -169,6 +169,9 @@ private extension ChatViewModelBootstrapper {
             viewModel.pruneExpiredPrivateMessages(for: targetPeerID)
             viewModel.scheduleNextExpirationSweep()
         }
+        viewModel.privateChatManager.carryReadRecords = { [weak viewModel] sourcePeerID, targetPeerID in
+            viewModel?.carryReadRecords(from: sourcePeerID, to: targetPeerID)
+        }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow

@@ -833,6 +833,7 @@ final class AppRuntime {
                         content: content,
                         senderPubkeyHex: senderHex,
                         peerID: targetPeerID,
+                        recipientPubkeyHex: currentIdentity.publicKeyHex,
                         timestamp: createdAt
                     )
                 }
