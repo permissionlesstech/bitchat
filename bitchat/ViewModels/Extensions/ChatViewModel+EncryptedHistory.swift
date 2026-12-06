@@ -579,7 +579,7 @@ extension ChatViewModel {
                     let candidatePeers = [
                         aliases.noiseKeyPeerID,
                         aliases.noiseKeyPeerID?.toShort(),
-                        aliases.nostrPeerID,
+                        aliases.nostrPeerID
                     ].compactMap { $0 }
                     restoredAnchorID = candidatePeers.compactMap { restoredFirstUnreadByPeer[$0] }.first
                 }

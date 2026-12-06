@@ -502,6 +502,7 @@ struct PrivateChatManagerTests {
         store.setStablePeerID(PeerID(str: ""), forShortID: validShort)
         store.setStablePeerID(validShort, forShortID: validShort)
         store.setStablePeerID(validStable, forShortID: validStable)
+        store.setStablePeerID(validShort, forShortID: validStable)
         store.setStablePeerID(PeerID(nostr_: String(repeating: "a", count: 64)), forShortID: validShort)
         #expect(store.stablePeerID(forShortID: validShort) == nil)
         #expect(store.shortPeerID(forStablePeerID: validStable) == nil)

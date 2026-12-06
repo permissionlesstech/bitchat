@@ -402,7 +402,7 @@ struct ChatViewModelEncryptedHistoryTests {
     }
 
     @Test("Restoring disk history while viewing an open 1:1 chat withholds receipts when disabled and preserves multi-hop short ID")
-    func restoreIntoOpenDirectChatWithholdsReceiptsAndKeepsMultiHopShortID() async {
+    func restoreIntoOpenDirectChatWithholdsReceiptsAndKeepsMultiHopShortID() async throws {
         let keychain = MockKeychain()
         let noiseKey = Data((0..<32).map { UInt8($0 &+ 29) })
         let stablePeer = PeerID(hexData: noiseKey)
@@ -436,12 +436,12 @@ struct ChatViewModelEncryptedHistoryTests {
         // and verify restore folds stablePeer -> shortPeer, records session unread anchor,
         // and marks the message withheld so re-enabling receipts later never leaks a READ.
         let suite2 = "cvm-hist-open-\(UUID().uuidString)"
-        let d2 = UserDefaults(suiteName: suite2)!
+        let d2 = try #require(UserDefaults(suiteName: suite2))
         defer { d2.removePersistentDomain(forName: suite2) }
         PrivacyModeSettings.setSendReadReceipts(false, in: d2)
 
         let (vm2, _, _, _, _) = makeViewModel(keychain: keychain, historyURL: url, readReceiptsDefaults: d2)
-        let transport2 = vm2.meshService as! MockTransport
+        let transport2 = try #require(vm2.meshService as? MockTransport)
         transport2.reachablePeers.insert(shortPeer)
         transport2.updatePeerSnapshots([
             TransportPeerSnapshot(
