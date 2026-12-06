@@ -98,6 +98,166 @@ struct ProductPolishTests {
         #expect(summary.reactionsByMessageID[archivedEcho.id]?.first?.emoji == "👍")
     }
 
+    // MARK: - Reaction Cache Parity
+
+    @Test @MainActor func reactionCacheMatchesAggregateForInOrderTimeline() {
+        let first = parityLine("aaaa0001-first", from: "alice", "lunch?")
+        let second = parityLine("bbbb0002-second", from: "bob", "sure")
+        let timeline = [
+            first,
+            parityLine("r1", from: "bob", reactionText("👍", to: first)),
+            parityLine("r2", from: "me", reactionText("❤️", to: first)),
+            second,
+            parityLine("r3", from: "carol", reactionText("👍", to: second))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[first.id] == [
+            AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: false),
+            AggregatedReaction(emoji: "❤️", count: 1, includesCurrentUser: true)
+        ])
+        #expect(summary.reactionsByMessageID[second.id]?.map(\.emoji) == ["👍"])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenReactionArrivesBeforeTarget() {
+        let anchor = parityLine("cccc0003-anchor", from: "alice", "first")
+        let late = parityLine("dddd0004-late", from: "carol", "late target")
+        let timeline = [
+            anchor,
+            parityLine("r1", from: "bob", reactionText("🔥", to: late)),
+            late,
+            parityLine("r2", from: "me", reactionText("🔥", to: late))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[late.id] == [
+            AggregatedReaction(emoji: "🔥", count: 2, includesCurrentUser: true)
+        ])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenReactionTogglesOff() {
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+        let target = parityLine("abcd1234-full-id", from: "alice", "Dinner at 7?", peer: alice)
+        let second = parityLine("eeee0005-second", from: "alice", "Or at 8?", peer: alice)
+        // r1-r5 copy the Phase1FeaturesTests toggle timeline.
+        // r6 and r7 add and then remove the only reaction on the second line.
+        let timeline = [
+            target,
+            parityLine("r1", from: "bob", reactionText("👍", to: target), peer: bob),
+            parityLine("r2", from: "me", reactionText("👍", to: target), peer: alice),
+            parityLine("r3", from: "me", reactionText("❤️", to: target), peer: alice),
+            parityLine("r4", from: "me", reactionText("❤️", to: target), peer: alice),
+            parityLine("r5", from: "bob", "[react:deadbeef:🔥]", peer: bob),
+            second,
+            parityLine("r6", from: "bob", reactionText("🔥", to: second), peer: bob),
+            parityLine("r7", from: "bob", reactionText("🔥", to: second), peer: bob)
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[target.id] == [
+            AggregatedReaction(emoji: "👍", count: 2, includesCurrentUser: true)
+        ])
+        #expect(summary.reactionsByMessageID[second.id] == nil)
+        #expect(summary.consumedControlMessageIDs == ["r1", "r2", "r3", "r4", "r5", "r6", "r7"])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateForManyUsersWithOneEmoji() {
+        let target = parityLine("ffff0006-party", from: "alice", "party at 9")
+        let timeline = [
+            target,
+            parityLine("r1", from: "bob", reactionText("👍", to: target)),
+            parityLine("r2", from: "carol", reactionText("👍", to: target)),
+            parityLine("r3", from: "me", reactionText("👍", to: target)),
+            parityLine("r4", from: "dave", reactionText("👍", to: target)),
+            parityLine("r5", from: "carol", reactionText("👍", to: target))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[target.id] == [
+            AggregatedReaction(emoji: "👍", count: 3, includesCurrentUser: true)
+        ])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenOldestMessagesDropOut() {
+        let oldest = parityLine("1111aaaa-oldest", from: "alice", "old news")
+        let reacted = parityLine("2222bbbb-reacted", from: "bob", "still here")
+        let newer = parityLine("3333cccc-newer", from: "carol", "new message")
+        let newest = parityLine("4444dddd-newest", from: "alice", "last message")
+        let carolThumbs = parityLine("r1", from: "carol", reactionText("👍", to: reacted))
+        let fireOnOldest = parityLine("r2", from: "dave", reactionText("🔥", to: oldest))
+        let myThumbs = parityLine("r3", from: "me", reactionText("👍", to: newer))
+
+        // A fixed window of 4: each render drops the oldest line and adds one.
+        // Step 1 drops a line with no reactions; steps 2 and 3 drop a reacted target and a reaction.
+        let summary = expectReactionCacheParity([
+            [oldest, reacted, carolThumbs, newer],
+            [reacted, carolThumbs, newer, fireOnOldest],
+            [carolThumbs, newer, fireOnOldest, myThumbs],
+            [newer, fireOnOldest, myThumbs, newest]
+        ])
+
+        #expect(summary.reactionsByMessageID == [
+            newer.id: [AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: true)]
+        ])
+        #expect(summary.consumedControlMessageIDs == [fireOnOldest.id, myThumbs.id])
+    }
+
+    /// Gives the snapshots to one cache in order, as MessageListView does on each render.
+    /// Each result must equal aggregateReactions on the same messages.
+    private func expectReactionCacheParity(
+        _ snapshots: [[BitchatMessage]],
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) -> MessageInteractionCodec.ReactionSummary {
+        let isMe: (BitchatMessage) -> Bool = { $0.sender == "me" }
+        let cache = MessageReactionSummaryCache()
+        var latest = MessageInteractionCodec.ReactionSummary(reactionsByMessageID: [:], consumedControlMessageIDs: [])
+        for (step, messages) in snapshots.enumerated() {
+            latest = cache.summary(contextKey: "parity", messages: messages, isCurrentUser: isMe)
+            let expected = MessageInteractionCodec.aggregateReactions(in: messages, isCurrentUser: isMe)
+            #expect(latest.reactionsByMessageID == expected.reactionsByMessageID, "step \(step)", sourceLocation: sourceLocation)
+            #expect(latest.consumedControlMessageIDs == expected.consumedControlMessageIDs, "step \(step)", sourceLocation: sourceLocation)
+        }
+        // A new cache sees only the last snapshot, so it takes the full-build path.
+        if let messages = snapshots.last {
+            let fresh = MessageReactionSummaryCache().summary(contextKey: "parity", messages: messages, isCurrentUser: isMe)
+            let expected = MessageInteractionCodec.aggregateReactions(in: messages, isCurrentUser: isMe)
+            #expect(fresh.reactionsByMessageID == expected.reactionsByMessageID, "full build", sourceLocation: sourceLocation)
+            #expect(fresh.consumedControlMessageIDs == expected.consumedControlMessageIDs, "full build", sourceLocation: sourceLocation)
+        }
+        return latest
+    }
+
+    private func growingPrefixes(of timeline: [BitchatMessage]) -> [[BitchatMessage]] {
+        timeline.indices.map { Array(timeline[...$0]) }
+    }
+
+    /// Private lines have no mesh-ID aliases, so each target has one short ID.
+    private func parityLine(
+        _ id: String,
+        from sender: String,
+        _ content: String,
+        peer: PeerID? = nil
+    ) -> BitchatMessage {
+        BitchatMessage(
+            id: id,
+            sender: sender,
+            content: content,
+            timestamp: Date(timeIntervalSince1970: 1_730_000_300),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+    }
+
+    private func reactionText(_ emoji: String, to target: BitchatMessage) -> String {
+        MessageInteractionCodec.encodeReaction(emoji: emoji, toMessageID: target.id)
+    }
+
     // MARK: - Encrypted Remote Media
 
     @Test func encryptedRemoteMediaRoundTripAndTamperRejection() throws {
