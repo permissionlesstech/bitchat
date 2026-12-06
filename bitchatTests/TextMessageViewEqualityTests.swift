@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import BitFoundation
 @testable import bitchat
@@ -83,5 +84,55 @@ struct TextMessageViewEqualityTests {
         )
 
         #expect(before != after)
+    }
+
+    @Test
+    func togglingReactionHandlerAvailabilityComparesDifferent() {
+        let message = makeMessage()
+        let reactions = [AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: false)]
+
+        let enabled = TextMessageView(message: message, reactions: reactions, onToggleReaction: { _ in })
+        let disabled = TextMessageView(message: message, reactions: reactions, onToggleReaction: nil)
+
+        #expect(enabled != disabled)
+    }
+
+    @Test
+    func splitModeSuppressesPublicComposerActionsWhileDMIsOpen() {
+        let dmPeer = PeerID(str: "0102030405060708")
+
+        #expect(MessageRowView.allowsComposerActions(privatePeer: nil, selectedPrivatePeerID: nil))
+        #expect(!MessageRowView.allowsComposerActions(privatePeer: nil, selectedPrivatePeerID: dmPeer))
+        #expect(MessageRowView.allowsComposerActions(privatePeer: dmPeer, selectedPrivatePeerID: dmPeer))
+    }
+
+    @Test
+    func messageRowEqualityReflectsSplitComposerTargetAndBlockTarget() {
+        let message = makeMessage()
+        let dmPeer = PeerID(str: "0102030405060708")
+        let geo = GeohashChannel(level: .city, geohash: "u4pruy")
+        let makeRow = { (actionsTarget: Bool, blockTarget: ConversationTarget?) in
+            MessageRowView(
+                message: message,
+                deliveryStatus: .sent,
+                privatePeer: nil,
+                reactions: [],
+                isHighlighted: false,
+                actionsTargetThisList: actionsTarget,
+                blockTarget: blockTarget,
+                showSidebar: .constant(false),
+                onInsertMention: { _ in },
+                onReply: { _ in },
+                onReact: { _ in },
+                onTapQuote: { _, _ in }
+            )
+        }
+
+        let active = makeRow(true, .publicChannel(.mesh))
+        let suppressed = makeRow(false, .publicChannel(.mesh))
+        let differentBlockTarget = makeRow(true, .privateChat(peerID: dmPeer, channel: .location(geo)))
+
+        #expect(active != suppressed)
+        #expect(active != differentBlockTarget)
     }
 }
