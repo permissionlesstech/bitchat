@@ -322,13 +322,8 @@ final class ChatPrivateConversationCoordinator {
     }
 
     private func sendGeohashEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
-        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
-            if case .location(let channel) = context.activeChannel {
-                return channel.geohash
-            }
-            return nil
-        }()
-        guard let geohash = resolvedGeohash else {
+        // Only the thread's own geohash signs, never the active channel's.
+        guard let geohash = context.geohashForGeoDM(peerID) else {
             context.addLocalPrivateSystemMessage(
                 String(localized: "system.location.not_in_channel", comment: "System message when attempting to send without being in a location channel"),
                 to: peerID
@@ -394,13 +389,9 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func sendGeohashDM(_ content: String, to peerID: PeerID) {
-        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
-            if case .location(let channel) = context.activeChannel {
-                return channel.geohash
-            }
-            return nil
-        }()
-        guard let geohash = resolvedGeohash else {
+        // Only the thread's own geohash signs. The active channel may belong
+        // to another identity: an account thread has no geohash at all.
+        guard let geohash = context.geohashForGeoDM(peerID) else {
             // The failure happened inside a geoDM thread — surface it there,
             // not on the public timeline (matches the sibling blocked/unknown
             // errors routed into the thread by #1415).

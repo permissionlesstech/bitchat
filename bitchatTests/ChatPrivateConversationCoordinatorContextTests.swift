@@ -1746,7 +1746,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         if isGeohash {
             let pubkey = String(repeating: "a", count: 64)
             peerID = PeerID(str: "nostr_" + String(pubkey.prefix(16)))
-            context.activeChannel = .location(GeohashChannel(level: .region, geohash: "0000"))
+            context.geohashesByGeoDM[peerID] = "0000"
             context.nostrKeyMapping[peerID] = pubkey
         } else {
             peerID = PeerID(str: "abcd1234abcd1234")
@@ -1973,8 +1973,15 @@ struct ChatPrivateConversationCoordinatorContextTests {
         coordinator.sendGeohashDM("orphan msg", to: peerID)
         #expect(context.privateSystemMessages.last?.peerID == peerID)
 
-        // Enter a location channel.
+        // An open location channel does not sign for a thread it does not own.
         context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        coordinator.sendGeohashDM("still orphan", to: peerID)
+        #expect(context.privateSystemMessages.map(\.peerID) == [peerID, peerID])
+        #expect(context.privateChats[peerID] == nil)
+        #expect(context.geoPrivateMessages.isEmpty)
+
+        // Bind the thread to its geohash.
+        context.geohashesByGeoDM[peerID] = "u4pru"
 
         // 2. Unknown recipient (no nostrKeyMapping) -> marks .failed.
         coordinator.sendGeohashDM("who?", to: peerID)
@@ -1996,6 +2003,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let selfHex = MockChatPrivateConversationContext.dummyIdentity.publicKeyHex
         let selfPeer = PeerID(nostr_: selfHex)
         context.nostrKeyMapping[selfPeer] = selfHex
+        context.geohashesByGeoDM[selfPeer] = "u4pru"
         coordinator.sendGeohashDM("self msg", to: selfPeer)
         if case .failed = context.privateChats[selfPeer]?.last?.deliveryStatus {} else {
             Issue.record("Expected failed status for self-DM")

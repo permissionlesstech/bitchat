@@ -498,6 +498,7 @@ final class EncryptedHistoryStore: ObservableObject {
                         var plaintext = try ChaChaPoly.open(sealedBox, using: key)
                         defer { Self.wipe(&plaintext) }
                         let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                            .movingLocationThreadsToGeohashKeys()
                         let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
                         return .loaded(pruned, orphanedMedia, key)
                     } catch {
@@ -603,6 +604,7 @@ final class EncryptedHistoryStore: ObservableObject {
             var plaintext = try ChaChaPoly.open(sealedBox, using: key)
             defer { Self.wipe(&plaintext) }
             let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                .movingLocationThreadsToGeohashKeys()
             let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
             for descriptor in orphanedMedia {
                 BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
@@ -1191,5 +1193,52 @@ final class EncryptedHistoryStore: ObservableObject {
             }
         }
         data = Data()
+    }
+}
+
+extension EncryptedHistoryStore.Snapshot {
+    /// Older builds stored a location DM thread under `PeerID(nostr_: pubkey)`,
+    /// the key that an account DM thread with the same pubkey also uses. Moves
+    /// each such thread (it has a geohash binding) to its geohash key, so the
+    /// two identities never share a thread.
+    func movingLocationThreadsToGeohashKeys() -> Self {
+        var moved = self
+        for (rawPeerID, geohash) in geoDMGeohashByPeerID {
+            guard let pubkey = nostrKeyMapping[rawPeerID],
+                  PeerID(str: rawPeerID) == PeerID(nostr_: pubkey) else { continue }
+            moved.moveThread(from: PeerID(str: rawPeerID), to: PeerID(nostr_: pubkey, geohash: geohash))
+        }
+        return moved
+    }
+
+    private mutating func moveThread(from source: PeerID, to destination: PeerID) {
+        let old = source.id
+        let new = destination.id
+        if let messages = messagesByPeerID.removeValue(forKey: old) {
+            // Incoming rows carry the thread key as their sender.
+            let rekeyed = messages.map { message in
+                message.senderPeerID == source ? message.withSenderPeerID(destination) : message
+            }
+            if let existing = messagesByPeerID[new] {
+                var seenIDs = Set<String>()
+                messagesByPeerID[new] = (existing + rekeyed)
+                    .filter { seenIDs.insert($0.id).inserted }
+                    .sorted { $0.timestamp < $1.timestamp }
+            } else {
+                messagesByPeerID[new] = rekeyed
+            }
+        }
+        if let timer = timersByPeerID.removeValue(forKey: old) {
+            timersByPeerID[new] = DisappearingTimer.stricter(timersByPeerID[new] ?? .off, timer)
+        }
+        if unreadPeerIDs.contains(old) {
+            unreadPeerIDs.removeAll { $0 == old || $0 == new }
+            unreadPeerIDs.append(new)
+        }
+        nostrKeyMapping[new] = nostrKeyMapping.removeValue(forKey: old)
+        geoDMGeohashByPeerID[new] = geoDMGeohashByPeerID.removeValue(forKey: old)
+        if let cutoff = deletedBeforeByKey.removeValue(forKey: old) {
+            deletedBeforeByKey[new] = max(deletedBeforeByKey[new] ?? cutoff, cutoff)
+        }
     }
 }

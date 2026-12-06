@@ -502,7 +502,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(viewModel.privateChats.isEmpty)
@@ -554,7 +554,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "geo-ack-delivered"
 
         viewModel.seedPrivateChat([
@@ -578,7 +578,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isDelivered(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -592,7 +592,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "geo-ack-read"
 
         viewModel.seedPrivateChat([
@@ -616,7 +616,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isRead(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -631,7 +631,7 @@ struct ChatViewModelNostrExtensionTests {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let messageID = "gift-private"
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
 
         let content = try privateMessageContent(
             text: "Hello from gift wrap",
@@ -643,7 +643,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didStore = await TestHelpers.waitUntil(
             { viewModel.privateChats[convKey]?.first?.content == "Hello from gift wrap" },
@@ -660,7 +660,7 @@ struct ChatViewModelNostrExtensionTests {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let messageID = "gift-blocked"
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
 
         viewModel.identityManager.setNostrBlocked(sender.publicKeyHex, isBlocked: true)
 
@@ -674,7 +674,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         // Gift-wrap decryption runs off the main actor. The key mapping is
         // registered in the same main-actor hop that runs the PM handler, so
@@ -694,7 +694,7 @@ struct ChatViewModelNostrExtensionTests {
         let (viewModel, _) = makeTestableViewModel()
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = "gift-delivered"
 
         viewModel.seedPrivateChat([
@@ -718,7 +718,7 @@ struct ChatViewModelNostrExtensionTests {
             senderIdentity: sender
         )
 
-        viewModel.handleGiftWrap(giftWrap, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         let didUpdate = await TestHelpers.waitUntil(
             { isDelivered(status: deliveryStatus(in: viewModel, peerID: convKey, messageID: messageID)) },
@@ -809,12 +809,13 @@ struct ChatViewModelNostrExtensionTests {
     func geohashDMHelpers_exposeMappingAndDisplayName() async {
         let (viewModel, _) = makeTestableViewModel()
         let nostrHex = String(repeating: "cd", count: 32)
-        let convKey = PeerID(nostr_: nostrHex)
+        let convKey = PeerID(nostr_: nostrHex, geohash: "u4pruydq")
 
         viewModel.geoNicknames[nostrHex] = "Alice"
-        viewModel.startGeohashDM(withPubkeyHex: nostrHex)
+        viewModel.startGeohashDM(withPubkeyHex: nostrHex, inGeohash: "u4pruydq")
 
         #expect(viewModel.selectedPrivateChatPeer == convKey)
+        #expect(viewModel.geohashForGeoDM(convKey) == "u4pruydq")
         #expect(viewModel.fullNostrHex(forSenderPeerID: convKey) == nostrHex)
         #expect(viewModel.geohashDisplayName(for: convKey).hasPrefix("Alice"))
         #expect(viewModel.nostrPubkeyForDisplayName("Alice") == nostrHex)
@@ -859,6 +860,11 @@ struct ChatViewModelGeoDMTests {
         #expect(viewModel.messages.isEmpty)
         #expect(viewModel.privateChats[convKey]?.count == 1)
         #expect(viewModel.privateChats[convKey]?.last?.sender == "system")
+
+        // An open location channel does not sign for a thread without its own geohash.
+        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruydq")))
+        viewModel.sendGeohashDM("hello again", to: convKey)
+        #expect(viewModel.privateChats[convKey]?.map(\.sender) == ["system", "system"])
     }
 
     @Test @MainActor
@@ -868,6 +874,7 @@ struct ChatViewModelGeoDMTests {
         let convKey = PeerID(nostr_: "0000000000000000000000000000000000000000000000000000000000000002")
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
+        viewModel.registerGeoDMGeohash(geohash, for: convKey)
         viewModel.sendGeohashDM("hello", to: convKey)
 
         #expect(viewModel.privateChats[convKey]?.count == 1)
@@ -884,6 +891,7 @@ struct ChatViewModelGeoDMTests {
         let convKey = PeerID(nostr_: recipientHex)
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: geohash)))
+        viewModel.registerGeoDMGeohash(geohash, for: convKey)
         viewModel.registerNostrKeyMapping(recipientHex, for: convKey)
         viewModel.identityManager.setNostrBlocked(recipientHex, isBlocked: true)
 
@@ -1656,7 +1664,7 @@ struct ChatViewModelConversationIdentityTests {
         let (viewModel, transport) = makeTestableViewModel()
         let sender = try NostrIdentity(privateKeyData: Data(repeating: 0x11, count: 32))
         let recipient = try NostrIdentity(privateKeyData: Data(repeating: 0x22, count: 32))
-        let geoID = PeerID(nostr_: sender.publicKeyHex)
+        let geoID = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let meshID = PeerID(publicKey: Data(repeating: 0x33, count: 32))
         let firstID = UUID().uuidString
         let envelope = try NostrProtocol.createPrivateMessage(
@@ -1664,7 +1672,7 @@ struct ChatViewModelConversationIdentityTests {
             recipientPubkey: recipient.publicKeyHex,
             senderIdentity: sender
         )
-        viewModel.handleGiftWrap(envelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(envelope, id: recipient, geohash: "u4pruy")
         let stored = await TestHelpers.waitUntil(
             { viewModel.privateChats[geoID]?.contains { $0.id == firstID } == true },
             timeout: TestConstants.settleTimeout
@@ -1711,7 +1719,7 @@ struct ChatViewModelConversationIdentityTests {
             recipientPubkey: recipient.publicKeyHex,
             senderIdentity: sender
         )
-        viewModel.handleGiftWrap(nextEnvelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(nextEnvelope, id: recipient, geohash: "u4pruy")
         let newStored = await TestHelpers.waitUntil(
             { viewModel.privateChats[geoID]?.contains { $0.id == secondID } == true },
             timeout: TestConstants.settleTimeout
@@ -1778,12 +1786,12 @@ struct ConversationUIBlockIdentityTests {
         let (viewModel, transport) = makeTestableViewModel()
         let sender = try NostrIdentity(privateKeyData: Data(repeating: 0x11, count: 32))
         let recipient = try NostrIdentity(privateKeyData: Data(repeating: 0x12, count: 32))
-        let geo = PeerID(nostr_: sender.publicKeyHex)
+        let geo = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let messageID = UUID().uuidString
         let envelope = try NostrProtocol.createPrivateMessage(
             content: privateMessageContent(text: "private message", messageID: messageID),
             recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
-        viewModel.handleGiftWrap(envelope, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(envelope, id: recipient, geohash: "u4pruy")
         let received = await TestHelpers.waitUntil(
             { viewModel.privateChats[geo]?.contains { $0.id == messageID } == true },
             timeout: TestConstants.settleTimeout)
@@ -1804,7 +1812,7 @@ struct ConversationUIBlockIdentityTests {
         let next = try NostrProtocol.createPrivateMessage(
             content: privateMessageContent(text: "after block", messageID: nextID),
             recipientPubkey: recipient.publicKeyHex, senderIdentity: sender)
-        viewModel.handleGiftWrap(next, id: recipient)
+        viewModel.nostrCoordinator.inbound.handleGiftWrap(next, id: recipient, geohash: "u4pruy")
         // Blocking removed the mapping. Its return marks the next envelope's handler completion.
         let processed = await TestHelpers.waitUntil(
             { viewModel.nostrKeyMapping[geo] == sender.publicKeyHex }, timeout: TestConstants.settleTimeout)

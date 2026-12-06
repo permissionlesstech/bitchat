@@ -338,7 +338,7 @@ struct ChatViewModelEncryptedHistoryTests {
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let sender = try NostrIdentity.generate()
-        let peer = PeerID(nostr_: sender.publicKeyHex)
+        let peer = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pru")
         let convID = ConversationID.directPeer(peer)
 
         let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
@@ -378,6 +378,66 @@ struct ChatViewModelEncryptedHistoryTests {
         }
         #expect(d2.object(forKey: "sentReadReceipts") == nil)
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("A stored location thread on the shared nostr_ key moves to its geohash key at load")
+    func restoreMovesALegacyLocationThreadOffTheAccountKey() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-legacy-geodm-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let locationPeer = try NostrIdentity.generate()
+        let accountPeer = try NostrIdentity.generate()
+        let legacyLocation = PeerID(nostr_: locationPeer.publicKeyHex)
+        let accountThread = PeerID(nostr_: accountPeer.publicKeyHex)
+        let movedLocation = PeerID(nostr_: locationPeer.publicKeyHex, geohash: "u4pru")
+
+        // Older builds kept the location thread on the bare `nostr_` key.
+        let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d1.removePersistentDomain(forName: s1) }
+        vm1.registerGeoDMGeohash("u4pru", for: legacyLocation)
+        vm1.registerNostrKeyMapping(locationPeer.publicKeyHex, for: legacyLocation)
+        vm1.registerNostrKeyMapping(accountPeer.publicKeyHex, for: accountThread)
+        let now = Date()
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "geo-in", sender: "alice", content: "hi", timestamp: now.addingTimeInterval(-2), isRelay: false, isPrivate: true, senderPeerID: legacyLocation),
+            to: .directPeer(legacyLocation)
+        )
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "geo-out", sender: vm1.nickname, content: "hey", timestamp: now.addingTimeInterval(-1), isRelay: false, isPrivate: true, senderPeerID: vm1.myPeerID),
+            to: .directPeer(legacyLocation)
+        )
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "account-in", sender: "bob", content: "yo", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: accountThread),
+            to: .directPeer(accountThread)
+        )
+        vm1.conversations.markUnread(.directPeer(legacyLocation))
+        #expect(await TestHelpers.waitUntil({
+            vm1.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }, timeout: TestConstants.settleTimeout))
+
+        let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        #expect(await TestHelpers.waitUntil(
+            { vm2.conversations.conversationsByID[.directPeer(movedLocation)]?.messages.count == 2 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let moved = vm2.conversations.conversationsByID[.directPeer(movedLocation)]?.messages ?? []
+        #expect(moved.map(\.id) == ["geo-in", "geo-out"])
+        // Incoming rows follow the thread key; my own rows keep my sender ID.
+        #expect(moved.map(\.senderPeerID) == [movedLocation, vm1.myPeerID])
+        #expect(vm2.conversations.unreadConversations.contains(.directPeer(movedLocation)))
+        #expect(vm2.geoDMGeohashByPeerID[movedLocation] == "u4pru")
+        #expect(vm2.nostrKeyMapping[movedLocation] == locationPeer.publicKeyHex)
+        #expect(vm2.geoDMGeohashByPeerID[legacyLocation] == nil)
+        #expect(vm2.nostrKeyMapping[legacyLocation] == nil)
+        #expect(vm2.conversations.conversationsByID[.directPeer(legacyLocation)]?.messages.isEmpty ?? true)
+        // The account thread keeps its key and gets no geohash.
+        #expect(vm2.conversations.conversationsByID[.directPeer(accountThread)]?.messages.map(\.id) == ["account-in"])
+        #expect(vm2.geoDMGeohashByPeerID[accountThread] == nil)
     }
 
     @Test("changeAffectsDirectConversation filters partial delivery and non-direct events")

@@ -241,13 +241,8 @@ final class ChatLifecycleCoordinator {
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
-            let geohash: String? = context.geohashForGeoDM(peerID) ?? {
-                if case .location(let channel) = context.activeChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
-            guard let geohash,
+            // Only the thread's own geohash signs, never the active channel's.
+            guard let geohash = context.geohashForGeoDM(peerID),
                   let identity = try? context.deriveNostrIdentity(forGeohash: geohash) else {
                 return
             }
