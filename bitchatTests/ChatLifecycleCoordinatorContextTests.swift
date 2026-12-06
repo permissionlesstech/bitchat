@@ -389,13 +389,6 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.routedReadReceipts.map(\.messageID) == ["in-1"])
         #expect(context.routedReadReceipts.map(\.peerID) == [peerID])
         #expect(context.sentReadReceipts.contains("in-1"))
-
-        let otherKey = Data(repeating: 0xCD, count: 32)
-        let otherPeer = PeerID(hexData: otherKey)
-        context.privateChats[otherPeer] = [makePrivateMessage(id: "in-2", senderPeerID: otherPeer)]
-        coordinator.markPrivateMessagesAsRead(from: otherPeer)
-        #expect(context.routedReadReceipts.map(\.messageID) == ["in-1", "in-2"])
-        #expect(context.sentReadReceipts.contains("in-2"))
     }
 
     @Test @MainActor

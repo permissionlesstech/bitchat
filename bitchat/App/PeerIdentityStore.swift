@@ -24,7 +24,12 @@ final class PeerIdentityStore: ObservableObject {
     }
 
     func setStablePeerID(_ stablePeerID: PeerID, forShortID peerID: PeerID) {
-        guard !stablePeerID.isEmpty, !peerID.isEmpty else { return }
+        guard (stablePeerID.prefix == .empty || stablePeerID.prefix == .noise),
+              stablePeerID.isNoiseKeyHex,
+              peerID.prefix == .empty,
+              peerID.isShort else {
+            return
+        }
         guard stablePeerIDsByShortID[peerID] != stablePeerID else { return }
         if let previousStable = stablePeerIDsByShortID[peerID],
            shortPeerIDsByStableID[previousStable] == peerID {
