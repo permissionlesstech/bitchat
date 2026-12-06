@@ -232,10 +232,27 @@ final class NostrRelayManager: ObservableObject {
     var connectionGeneration: Int = 0
     /// Per-pool cancellation tokens for scheduled idle teardowns of non-standing relays.
     var idleTeardownTokens: [RelayPoolKey: UUID] = [:]
-    /// Per-pool keepalive ping tasks.
-    var keepaliveTasks: [RelayPoolKey: Task<Void, Never>] = [:]
-    /// Per-pool tokens invalidating in-flight keepalive ping callbacks when cancelled.
-    var keepaliveTokens: [RelayPoolKey: UUID] = [:]
+    enum KeepalivePhase {
+        case sleeping
+        case awaitingPong
+    }
+
+    struct KeepaliveState {
+        let token: UUID
+        let connection: NostrRelayConnectionProtocol
+        let generation: Int
+        var phase: KeepalivePhase
+        var task: Task<Void, Never>?
+    }
+
+    /// Per-pool keepalive sleep/pong-timeout state and cancellation tokens.
+    var keepalives: [RelayPoolKey: KeepaliveState] = [:]
+    /// Controls background and send-timeout keepalive probing; disabled by default
+    /// under XCTest so `dependencies.scheduleAfter` assertions stay isolated unless
+    /// a test opts in.
+    var isKeepaliveEnabled: Bool = !TestEnvironment.isRunningTests
+    var keepaliveIntervalSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePingIntervalSeconds
+    var keepalivePongTimeoutSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePongTimeoutSeconds
     /// Per-pool initial connect timeout tasks.
     var connectTimeoutTasks: [RelayPoolKey: Task<Void, Never>] = [:]
     /// Initial handshake + ping deadline before treating a connect attempt as timed out.
@@ -1082,22 +1099,8 @@ final class NostrRelayManager: ObservableObject {
     func timeoutConfirmedSend(eventID: String, token: UUID) {
         guard let state = confirmedSends[eventID], state.token == token else { return }
         confirmedSends.removeValue(forKey: eventID)
-        if !TestEnvironment.isRunningTests {
-            let gen = connectionGeneration
-            for poolKey in state.awaitingPools {
-                guard let connection = connectedConnection(for: poolKey) else { continue }
-                let probeToken = UUID()
-                cancelKeepaliveTask(for: poolKey)
-                keepaliveTokens[poolKey] = probeToken
-                sendKeepalivePing(
-                    for: poolKey,
-                    connection: connection,
-                    generation: gen,
-                    token: probeToken,
-                    intervalSeconds: Self.keepalivePingIntervalSeconds,
-                    ignoreTestGuard: false
-                )
-            }
+        for poolKey in state.awaitingPools {
+            probeKeepaliveNowIfIdle(for: poolKey)
         }
         state.completion(false)
     }
