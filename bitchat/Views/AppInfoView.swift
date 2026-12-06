@@ -785,7 +785,11 @@ struct AppInfoView: View {
                                 .foregroundColor(.cyan)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: "Tri-Band Radio")
+                                Text(String(
+                                    localized: "tri_band.title",
+                                    defaultValue: "Tri-Band Radio",
+                                    comment: "Settings row and sheet title for Tri-Band Radio Fabric controls"
+                                ))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
                                 Text(verbatim: TriBandRadioSheetView.activeBandsSummary(for: triBandRadio))
