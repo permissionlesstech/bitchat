@@ -229,6 +229,8 @@ struct DebugLogSheetView: View {
 
             Button {
                 SecureLogger.clearBuffer()
+                // Also deletes exports from earlier builds; reload() then writes one with no entries.
+                DebugLogExportFile.removeAll()
                 reload()
             } label: {
                 Text(verbatim: "Clear")
