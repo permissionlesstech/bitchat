@@ -6,14 +6,9 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitLogger
 import BitFoundation
-import Foundation
 import CoreBluetooth
-import Combine
-#if os(iOS)
-import UIKit
-#endif
+import Foundation
 
 extension BLEService {
     func currentPeerSnapshots() -> [TransportPeerSnapshot] {
