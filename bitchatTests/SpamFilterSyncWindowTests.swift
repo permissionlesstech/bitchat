@@ -110,6 +110,58 @@ import Testing
         #expect(verdicts.allSatisfy { $0 == .allowed })
     }
 
+    // MARK: - Arrival-time cap on synced history
+
+    /// Unrelated made-up words, so no two lines are near-copies.
+    private static func prose(_ count: Int) -> [String] {
+        var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func letter() -> Character {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Character(Unicode.Scalar(UInt8(97 + Int((seed >> 33) % 26))))
+        }
+        return (0..<count).map { _ in
+            var text = ""
+            while text.count < 40 {
+                if !text.isEmpty { text.append(" ") }
+                for _ in 0..<(2 + Int((seed >> 40) % 6)) { text.append(letter()) }
+            }
+            return String(text.prefix(40))
+        }
+    }
+
+    @Test func syncedHistoryIsCappedPerSenderOnArrival() {
+        let h = Harness()
+        let lines = Self.prose(80)
+        // 40 lines per sender, one every 7 minutes, from 350 to 77 minutes ago, in one burst.
+        let alice = (0..<40).map { h.send(lines[$0], minutesAgo: 350 - Double($0) * 7) }
+        let bob = (0..<40).map { h.send(lines[40 + $0], sender: "noise:bob", minutesAgo: 350 - Double($0) * 7) }
+        #expect(alice.filter { $0 == .allowed }.count == 30)
+        #expect(alice.suffix(10).allSatisfy { $0 == .messageRate })
+        #expect(bob.filter { $0 == .allowed }.count == 30)
+    }
+
+    @Test func aSenderWhoBackdatesGainsLittleOverTheLiveRate() {
+        var now = Date(timeIntervalSince1970: 2_000_000)
+        let filter = SpamFilter(clock: { now })
+        let lines = Self.prose(600)
+        // One message per second for 10 minutes, each claiming to be 10 s after the last,
+        // starting 6 hours back: on message time alone, every one would pass.
+        let start = now.addingTimeInterval(-6 * 60 * 60 + 60)
+        var allowed = 0
+        for (i, line) in lines.enumerated() {
+            now = now.addingTimeInterval(1)
+            let verdict = filter.check(
+                senderKey: "noise:mallory",
+                messageID: "b\(i)",
+                content: line,
+                timestamp: start.addingTimeInterval(Double(i) * 10)
+            )
+            if verdict == .allowed { allowed += 1 }
+        }
+        // 30 at once, then 30 every 10 minutes: about 60, close to the live 6 + 60.
+        #expect((55...61).contains(allowed))
+    }
+
     // MARK: - Geohash keeps one hour
 
     @Test func geohashJudgedTime_clampsIntoTheLastHour() {
