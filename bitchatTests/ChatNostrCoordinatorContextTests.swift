@@ -754,15 +754,26 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.geoSubscriptionID == initialGeoSub)
         #expect(context.geoDmSubscriptionID == initialDmSub)
 
-        // 3. Unsubscribing DM sub makes ensureCurrentGeohashSubscribed trigger resubscribeCurrentGeohash.
+        // 3. Unsubscribing only DM sub makes ensureCurrentGeohashSubscribed re-register DM without churning the live chat sub;
+        //    unsubscribing both triggers resubscribeCurrentGeohash and rotates both IDs.
         relayManager.unsubscribe(id: initialDmSub)
         coordinator.subscriptions.ensureCurrentGeohashSubscribed()
         let refreshedGeoSub = try #require(context.geoSubscriptionID)
         let refreshedDmSub = try #require(context.geoDmSubscriptionID)
-        #expect(refreshedGeoSub != initialGeoSub)
+        #expect(refreshedGeoSub == initialGeoSub)
         #expect(refreshedDmSub != initialDmSub)
         #expect(relayManager.hasRegisteredSubscription(id: refreshedGeoSub))
         #expect(relayManager.hasRegisteredSubscription(id: refreshedDmSub))
+
+        relayManager.unsubscribe(id: refreshedGeoSub)
+        relayManager.unsubscribe(id: refreshedDmSub)
+        coordinator.subscriptions.ensureCurrentGeohashSubscribed()
+        let rotatedGeoSub = try #require(context.geoSubscriptionID)
+        let rotatedDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(rotatedGeoSub != refreshedGeoSub)
+        #expect(rotatedDmSub != refreshedDmSub)
+        #expect(relayManager.hasRegisteredSubscription(id: rotatedGeoSub))
+        #expect(relayManager.hasRegisteredSubscription(id: rotatedDmSub))
 
         // 4. sendGeohash records participant, key mapping, processed event ID, and marks self teleported when outside region.
         let identity = try NostrIdentity.generate()
@@ -835,6 +846,109 @@ struct ChatNostrCoordinatorContextTests {
         #expect(coordinator.nostrPubkeyForDisplayName("carol#aa11") == "aa11")
         #expect(coordinator.nostrPubkeyForDisplayName("dave") == "bb22")
         #expect(coordinator.nostrPubkeyForDisplayName("nobody") == nil)
+    }
+
+    @Test @MainActor
+    func subscriptionManager_rejectsInvalidGeohashAndAvoidsDmSubChurnWhenGeoRelaysEmpty() async throws {
+        let relayManager = makeIsolatedRelayManager(hasLocationPermission: true)
+        let context = MockChatNostrContext()
+        context.nostrRelayManager = relayManager
+
+        let badChannel = GeohashChannel(level: .city, geohash: "!!!")
+        let identity = try NostrIdentity.generate()
+        context.geohashIdentities["!!!"] = identity
+        context.geohashIdentities["9q8yy"] = identity
+
+        @MainActor
+        final class RelayState {
+            var uplinkCalls = 0
+            var relaysByGeohash: [String: [String]] = [:]
+        }
+        let state = RelayState()
+        let presence = GeoPresenceTracker(context: context)
+        let inbound = NostrInboundPipeline(context: context, presence: presence)
+        let subscriptions = GeohashSubscriptionManager(
+            context: context,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { relayManager },
+                closestRelays: { gh, _ in state.relaysByGeohash[gh] ?? [] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in
+                    state.uplinkCalls += 1
+                    return true
+                }
+            )
+        )
+
+        // 1. Invalid geohash (including Unicode Kelvin sign U+212A) must fail closed without mutating visible channel to .location, registering subs, or uplinking.
+        subscriptions.switchLocationChannel(to: ChannelID.location(badChannel))
+        #expect(context.activeChannel == .mesh)
+        #expect(context.refreshedChannels == [.mesh])
+        #expect(context.currentGeohash == nil)
+        #expect(context.geoSubscriptionID == nil)
+        #expect(context.geoDmSubscriptionID == nil)
+
+        subscriptions.switchLocationChannel(to: ChannelID.location(GeohashChannel(level: .city, geohash: "9q8yy\u{212A}")))
+        #expect(context.activeChannel == .mesh)
+        #expect(context.currentGeohash == nil)
+
+        let badEvent = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "hello",
+            geohash: "!!!",
+            senderIdentity: identity,
+            nickname: "alice"
+        )
+        subscriptions.sendGeohash(
+            context: ChatViewModel.GeoOutgoingContext(
+                channel: badChannel,
+                event: badEvent,
+                identity: identity,
+                teleported: false
+            )
+        )
+        #expect(state.uplinkCalls == 0)
+
+        subscriptions.beginGeohashSampling(for: ["!!!", "u4pr!!", "9q8yy\u{212A}"])
+        #expect(context.geoSamplingSubs.isEmpty)
+
+        // 2. Valid geohash (even uppercase) canonicalizes to lowercase, registers dmSub once, and keeps dmSub intact both while geo relays are empty and when chatSub later comes up.
+        subscriptions.switchLocationChannel(to: ChannelID.location(GeohashChannel(level: .city, geohash: "9Q8YY")))
+        #expect(context.currentGeohash == "9q8yy")
+        let initialDmSub = try #require(context.geoDmSubscriptionID)
+        #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        subscriptions.ensureCurrentGeohashSubscribed()
+        #expect(context.geoDmSubscriptionID == initialDmSub)
+        #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        // Once geo relays load, ensureCurrentGeohashSubscribed registers chatSub without tearing down initialDmSub.
+        state.relaysByGeohash["9q8yy"] = ["wss://relay.primal.net"]
+        subscriptions.ensureCurrentGeohashSubscribed()
+        let chatSub = try #require(context.geoSubscriptionID)
+        #expect(relayManager.hasRegisteredSubscription(id: chatSub))
+        #expect(context.geoDmSubscriptionID == initialDmSub)
+        #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        // 3. Bridge rendezvous subscription helper fails closed on empty geo-relay lookup instead of subscribing on defaultRelays.
+        ChatViewModelBootstrapper.subscribeBridgeRendezvous(
+            cells: ["9q8yyk"],
+            closestRelays: { _, _ in [] },
+            relayManager: relayManager,
+            onEvent: { _ in }
+        )
+        #expect(!relayManager.hasRegisteredSubscription(id: "bridge-rendezvous"))
+
+        ChatViewModelBootstrapper.subscribeBridgeRendezvous(
+            cells: ["9q8yyk"],
+            closestRelays: { _, _ in ["wss://relay.primal.net"] },
+            relayManager: relayManager,
+            onEvent: { _ in }
+        )
+        #expect(relayManager.hasRegisteredSubscription(id: "bridge-rendezvous"))
     }
 }
 

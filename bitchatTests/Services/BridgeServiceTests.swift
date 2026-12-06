@@ -1099,4 +1099,25 @@ struct BridgeServiceTests {
         fixture.service.handleAuthenticatedRadioMessage(messageID: radioHint)
         #expect(removedIDs.isEmpty)
     }
+
+    @Test func resolveCellLowercasesAdvertisedGeohashAndRejectsInvalidOwnCell() {
+        let fixture = Fixture(enabled: false)
+        fixture.locationCell = "!!!"
+        fixture.meshAdvertisedCell = "9"
+        fixture.service.setEnabled(true)
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9q8yy\u{212A}"
+        fixture.service.refreshRendezvous()
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9Q8YYK"
+        fixture.service.refreshRendezvous()
+
+        #expect(fixture.openedSubscriptions.count == 1)
+        let cells = fixture.openedSubscriptions[0]
+        #expect(cells.first == "9q8yyk")
+        #expect(cells.allSatisfy { $0 == $0.lowercased() })
+        #expect(fixture.published.allSatisfy { $0.cell == "9q8yyk" })
+    }
 }

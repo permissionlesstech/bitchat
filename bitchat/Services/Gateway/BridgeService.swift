@@ -435,11 +435,15 @@ final class BridgeService: ObservableObject {
     /// The rendezvous cell: our own location when we have it, else the cell
     /// a reachable bridge gateway advertises in its announce.
     private func resolveCell() -> (cell: String, fromOwnLocation: Bool)? {
-        if let own = locationCell?(), !own.isEmpty {
-            return (String(own.prefix(Limits.cellPrecision)), true)
+        if let rawOwn = locationCell?(),
+           Geohash.isValidGeohash(rawOwn),
+           rawOwn.utf8.count >= Limits.cellPrecision {
+            return (String(rawOwn.lowercased().prefix(Limits.cellPrecision)), true)
         }
-        if let advertised = meshAdvertisedCell?(), Geohash.isValidGeohash(advertised) {
-            return (String(advertised.prefix(Limits.cellPrecision)), false)
+        if let rawAdvertised = meshAdvertisedCell?(),
+           Geohash.isValidGeohash(rawAdvertised),
+           rawAdvertised.utf8.count >= Limits.cellPrecision {
+            return (String(rawAdvertised.lowercased().prefix(Limits.cellPrecision)), false)
         }
         return nil
     }
@@ -965,7 +969,7 @@ final class BridgeService: ObservableObject {
     /// verification — callers dedup/rate-limit first, Schnorr-verify last.
     private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> (event: NostrEvent, kind: RendezvousKind)? {
         guard carrier.eventJSON.count <= NostrCarrierPacket.maxEventJSONBytes,
-              Geohash.isValidGeohash(carrier.geohash),
+              GatewayService.isValidGeohash(carrier.geohash),
               let event = carrier.event(),
               let kind = classify(event, cell: carrier.geohash) else {
             return nil

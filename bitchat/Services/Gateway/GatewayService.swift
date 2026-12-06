@@ -377,6 +377,8 @@ final class GatewayService: ObservableObject {
     /// never reach this path, and the mesh-carried guard below backstops it.
     func uplinkViaMesh(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool = false) -> Bool {
         if relaysConnected?() ?? true { return false }
+        guard Geohash.isValidGeohash(geohash) else { return false }
+        let canonicalGeohash = geohash.lowercased()
         guard !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !relayEngine.publishedEventIDs.contains(event.id) else {
             return false
@@ -384,14 +386,14 @@ final class GatewayService: ObservableObject {
         // A single gateway is enough — relays fan out from there, and BLE
         // airtime is precious.
         guard let gateway = availableGatewayPeers?().first else { return false }
-        guard let carrier = NostrCarrierPacket(direction: .toGateway, geohash: geohash, event: event),
+        guard let carrier = NostrCarrierPacket(direction: .toGateway, geohash: canonicalGeohash, event: event),
               let payload = carrier.encode() else {
             return false
         }
         guard sendToGatewayPeer?(payload, gateway) ?? false else { return false }
-        SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(geohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
+        SecureLogger.info("🌐 Gateway: uplinked event \(event.id.prefix(8))… for #\(canonicalGeohash) via mesh gateway \(gateway.id.prefix(8))…", category: .courier)
         if Self.relayHeldKinds.contains(event.kind), networkActivationAllowed?() != true {
-            heldOwnUplinks.append((event, geohash, mirrorToDefaultRelays))
+            heldOwnUplinks.append((event, canonicalGeohash, mirrorToDefaultRelays))
             if heldOwnUplinks.count > Limits.maxHeldOwnUplinks {
                 heldOwnUplinks.removeFirst(heldOwnUplinks.count - Limits.maxHeldOwnUplinks)
             }
