@@ -24,6 +24,7 @@ protocol ChatPeerListContext: AnyObject {
 
     // MARK: Peers & sessions
     var unifiedPeers: [BitchatPeer] { get }
+    var unifiedFavorites: [BitchatPeer] { get }
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
     /// Number of mesh peers currently connected or reachable, from the
@@ -40,12 +41,12 @@ protocol ChatPeerListContext: AnyObject {
 extension ChatViewModel: ChatPeerListContext {
     // `isConnected`, `privateMessages(for:)`, `unreadPrivateMessages`,
     // `hasTrackedPrivateChatSelection`, `updatePrivateChatPeerIfNeeded()`,
-    // `cleanupOldReadReceipts()`, `unifiedPeers`, `isPeerConnected(_:)`,
-    // `isPeerReachable(_:)`, `registerEphemeralSession(peerID:)`, and
-    // `updateEncryptionStatusForPeers()` are shared requirements with the
-    // other contexts or satisfied by existing `ChatViewModel` members. The
-    // member below flattens the nested transport access into an intent-named
-    // call.
+    // `cleanupOldReadReceipts()`, `unifiedPeers`, `unifiedFavorites`,
+    // `isPeerConnected(_:)`, `isPeerReachable(_:)`,
+    // `registerEphemeralSession(peerID:)`, and `updateEncryptionStatusForPeers()`
+    // are shared requirements with the other contexts or satisfied by existing
+    // `ChatViewModel` members. The member below flattens the nested transport
+    // access into an intent-named call.
 
     func activeMeshPeerCount() -> Int {
         meshService
@@ -155,7 +156,23 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func cleanupStaleUnreadPeerIDs() {
-        let currentPeerIDs = Set(context.unifiedPeers.map(\.peerID))
+        var currentPeerIDs: Set<PeerID> = []
+        currentPeerIDs.reserveCapacity(context.unifiedPeers.count * 2 + context.unifiedFavorites.count)
+        func insertStableAlias(for peer: BitchatPeer) {
+            if peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                currentPeerIDs.insert(PeerID(hexData: peer.noisePublicKey))
+            }
+        }
+        for peer in context.unifiedPeers {
+            currentPeerIDs.insert(peer.peerID)
+            insertStableAlias(for: peer)
+        }
+        for peer in context.unifiedFavorites {
+            if peer.peerID.prefix == .empty && peer.peerID.isNoiseKeyHex {
+                currentPeerIDs.insert(peer.peerID)
+            }
+            insertStableAlias(for: peer)
+        }
         let staleIDs = context.unreadPrivateMessages.subtracting(currentPeerIDs)
 
         guard !staleIDs.isEmpty else {

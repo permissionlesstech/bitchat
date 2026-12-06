@@ -192,6 +192,7 @@ extension ChatViewModel {
         knownAccountPeerIDs: Set<PeerID>,
         includeSeedPeer: Bool = true,
         includeEmptyDirectAliases: Bool = true,
+        includeEmptyStableDirectAliases: Bool = false,
         includeUnresolvedShortPrefix: Bool = true
     ) -> Set<PeerID> {
         var matches: Set<PeerID> = includeSeedPeer ? [peerID] : []
@@ -204,7 +205,9 @@ extension ChatViewModel {
             guard !candidate.isGroup, candidate != peerID else { continue }
             if let targetFingerprint,
                isDirectAlias(candidate, matchingFingerprint: targetFingerprint) {
-                if includeEmptyDirectAliases || !conversation.messages.isEmpty {
+                if includeEmptyDirectAliases
+                    || !conversation.messages.isEmpty
+                    || (includeEmptyStableDirectAliases && candidate.isNoiseKeyHex) {
                     matches.insert(candidate)
                 }
             } else if includeUnresolvedShortPrefix,
@@ -224,6 +227,21 @@ extension ChatViewModel {
             }
         }
         return matches
+    }
+
+    /// Resolves the pinned 32-byte Noise public key for a favorited or
+    /// Nostr-routed contact matching `fingerprint`.
+    private func contactNoiseKey(forFingerprint fingerprint: String) -> Data? {
+        if let fav = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+           fav.relationship.isFavorite,
+           fav.noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return fav.noiseKey
+        }
+        if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
+           route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return route.peerNoisePublicKey
+        }
+        return nil
     }
 
     func canonicalMuteKey(for peerID: PeerID) -> String {
@@ -276,8 +294,10 @@ extension ChatViewModel {
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {
         if unread {
             // Only flag direct Noise aliases resolved from the peer itself (or
-            // its pinKey), keeping linked account threads and offline
-            // unauthenticated peers untouched so opening the row clears it.
+            // its pinKey), preserving any existing empty 64-hex stable Noise
+            // alias so disconnecting onto that row keeps its unread badge while
+            // linked account threads, empty 16-hex aliases, and offline
+            // unauthenticated peers stay untouched.
             let directFP: String?
             if !peerID.isGroup, peerID.prefix == .empty || peerID.prefix == .noise {
                 directFP = (resolvedNoiseFingerprint(for: peerID)
@@ -293,11 +313,19 @@ extension ChatViewModel {
                     knownAccountPeerIDs: [],
                     includeSeedPeer: false,
                     includeEmptyDirectAliases: false,
+                    includeEmptyStableDirectAliases: true,
                     includeUnresolvedShortPrefix: false
                 )
             } ?? []
+            if peerID.prefix == .empty,
+               peerID.isShort,
+               let directFP,
+               let contactKey = contactNoiseKey(forFingerprint: directFP),
+               PeerID(publicKey: contactKey) == peerID {
+                unreadTargets.insert(PeerID(hexData: contactKey))
+            }
             if !peerID.isShort
-                || conversations.conversationsByID[.directPeer(peerID)] != nil
+                || conversations.conversationsByID[.directPeer(peerID)]?.messages.isEmpty == false
                 || unreadTargets.isEmpty
                 || unifiedPeerService.getPeer(by: peerID)?.noisePublicKey.count != FavoritesPersistenceService.expectedNoiseKeyLength {
                 unreadTargets.insert(peerID)

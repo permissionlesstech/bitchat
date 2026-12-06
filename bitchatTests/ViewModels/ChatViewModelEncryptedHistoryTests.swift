@@ -763,6 +763,436 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    @Test("Marking unread while connected preserves inbox badge across disconnect onto empty 64-hex stable alias and clears on open")
+    func connectedToggleUnreadPreservesBadgeAcrossDisconnectOntoEmptyStableAlias() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let noiseKey = Data((0..<32).map { UInt8($0 &+ 0x88) })
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let remoteNostr = try NostrIdentity.generate()
+            let accountPeerID = PeerID(nostr_: remoteNostr.publicKeyHex)
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: remoteNostr.npub,
+                peerNickname: "Alice"
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: remoteNostr.publicKeyHex,
+                nickname: "Alice"
+            )
+            vm.registerNostrKeyMapping(remoteNostr.publicKeyHex, for: accountPeerID)
+            vm.unifiedPeerService.refreshPeers()
+
+            let mockTransport = try #require(vm.meshService as? MockTransport)
+            let now = Date()
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "ble-history-1",
+                    sender: "Alice",
+                    content: "connected chat history",
+                    timestamp: now.addingTimeInterval(-10),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: shortPeerID
+                ),
+                to: .directPeer(shortPeerID)
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "account-history-1",
+                    sender: "Alice",
+                    content: "account nip17 history",
+                    timestamp: now.addingTimeInterval(-5),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: accountPeerID
+                ),
+                to: .directPeer(accountPeerID)
+            )
+
+            // Prior offline unread/read toggle materializes an empty 64-hex stable conversation.
+            let model = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            let initialOfflineRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            #expect(initialOfflineRow.peerID == stablePeerID)
+            model.toggleUnread(for: initialOfflineRow)
+            let unreadOfflineRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            #expect(unreadOfflineRow.hasUnread)
+            model.toggleUnread(for: unreadOfflineRow)
+            #expect(vm.conversations.conversationsByID[.directPeer(stablePeerID)]?.messages.isEmpty == true)
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            @MainActor func deliverPeerListUpdate(_ peers: [PeerID]) async {
+                vm.didReceiveTransportEvent(.peerListUpdated(peers))
+                for _ in 0..<5 { await Task.yield() }
+            }
+
+            @MainActor func connectContact(
+                key: Data,
+                shortID: PeerID,
+                stableID: PeerID,
+                fp: String,
+                nickname: String
+            ) async throws {
+                mockTransport.peerFingerprints[shortID] = fp
+                mockTransport.peerFingerprints[stableID] = fp
+                let snapshots = [
+                    TransportPeerSnapshot(
+                        peerID: shortID,
+                        nickname: nickname,
+                        isConnected: true,
+                        noisePublicKey: key,
+                        lastSeen: Date()
+                    )
+                ]
+                mockTransport.updatePeerSnapshots(snapshots)
+                vm.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+                await deliverPeerListUpdate([shortID])
+                #expect(await TestHelpers.waitUntil(
+                    { model.inboxRows.first(where: { $0.pinKey == fp })?.peerID == shortID },
+                    timeout: TestConstants.settleTimeout
+                ))
+            }
+
+            @MainActor func disconnectContact(
+                shortID: PeerID,
+                stableID: PeerID,
+                fp: String
+            ) async throws {
+                mockTransport.peerFingerprints.removeValue(forKey: shortID)
+                mockTransport.peerFingerprints.removeValue(forKey: stableID)
+                mockTransport.updatePeerSnapshots([])
+                vm.unifiedPeerService.didUpdatePeerSnapshots([])
+                await deliverPeerListUpdate([])
+                #expect(await TestHelpers.waitUntil(
+                    { model.inboxRows.first(where: { $0.pinKey == fp })?.peerID == stableID },
+                    timeout: TestConstants.settleTimeout
+                ))
+            }
+
+            // 1. Mark unread while connected, disconnect onto the empty 64-hex alias, verify badge
+            //    stays preserved (while linked account thread stays untouched), then open disconnected row.
+            try await connectContact(
+                key: noiseKey,
+                shortID: shortPeerID,
+                stableID: stablePeerID,
+                fp: fingerprint,
+                nickname: "Alice"
+            )
+            let connectedRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            #expect(!connectedRow.hasUnread)
+            model.toggleUnread(for: connectedRow)
+            #expect(model.inboxRows.first(where: { $0.pinKey == fingerprint })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(shortPeerID)))
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(stablePeerID)))
+            #expect(!vm.conversations.unreadConversations.contains(.directPeer(accountPeerID)))
+
+            // Subsequent peerListUpdated events while connected must preserve empty 64-hex stablePeerID.
+            await deliverPeerListUpdate([shortPeerID])
+            #expect(model.inboxRows.first(where: { $0.pinKey == fingerprint })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(shortPeerID)))
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(stablePeerID)))
+
+            try await disconnectContact(shortID: shortPeerID, stableID: stablePeerID, fp: fingerprint)
+            await deliverPeerListUpdate([])
+            let disconnectedRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            let disconnectedMeshRow = try #require(model.meshRows.first(where: { $0.peerID == stablePeerID }))
+            #expect(disconnectedRow.hasUnread)
+            #expect(disconnectedMeshRow.hasUnread)
+            #expect(vm.hasUnreadMessages(for: stablePeerID))
+
+            // Opening the disconnected row consolidates history and clears every flagged alias.
+            vm.startPrivateChat(with: disconnectedRow.peerID)
+            vm.endPrivateChat()
+            #expect(await TestHelpers.waitUntil({
+                let inboxClear = model.inboxRows.first(where: { $0.pinKey == fingerprint })?.hasUnread == false
+                let meshClear = model.meshRows.first(where: { $0.peerID == stablePeerID })?.hasUnread == false
+                return inboxClear && meshClear
+            }, timeout: TestConstants.settleTimeout))
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // 2. Fresh contact with 16-hex history + empty 64-hex alias, mark unread while connected,
+            //    and open while still connected to confirm connected opening also clears every flagged alias.
+            let bobKey = Data((0..<32).map { UInt8($0 &+ 0x91) })
+            let bobFP = bobKey.sha256Fingerprint()
+            let bobStable = PeerID(hexData: bobKey)
+            let bobShort = PeerID(publicKey: bobKey)
+            let bobNostr = try NostrIdentity.generate()
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: bobKey) }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: bobKey,
+                peerNostrPublicKey: bobNostr.npub,
+                peerNickname: "Bob"
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: bobKey,
+                nostrPubkey: bobNostr.publicKeyHex,
+                nickname: "Bob"
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "ble-history-2",
+                    sender: "Bob",
+                    content: "connected chat history 2",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: bobShort
+                ),
+                to: .directPeer(bobShort)
+            )
+            vm.setInboxConversationUnread(true, for: bobStable, pinKey: bobFP)
+            vm.setInboxConversationUnread(false, for: bobStable, pinKey: bobFP)
+            #expect(vm.conversations.conversationsByID[.directPeer(bobStable)]?.messages.isEmpty == true)
+
+            try await connectContact(
+                key: bobKey,
+                shortID: bobShort,
+                stableID: bobStable,
+                fp: bobFP,
+                nickname: "Bob"
+            )
+            let connectedRow2 = try #require(model.inboxRows.first(where: { $0.pinKey == bobFP }))
+            model.toggleUnread(for: connectedRow2)
+            #expect(model.inboxRows.first(where: { $0.pinKey == bobFP })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(bobShort)))
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(bobStable)))
+
+            vm.startPrivateChat(with: connectedRow2.peerID)
+            vm.endPrivateChat()
+            #expect(await TestHelpers.waitUntil({
+                let inboxClear = model.inboxRows.first(where: { $0.pinKey == bobFP })?.hasUnread == false
+                let meshClear = model.meshRows.first(where: { $0.peerID == bobShort })?.hasUnread == false
+                return inboxClear && meshClear
+            }, timeout: TestConstants.settleTimeout))
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // 3. Empty stale 16-hex alias stays unflagged when marking offline 64-hex chat unread,
+            //    while zero-message contact with existing empty 64-hex alias keeps badge across disconnect.
+            let carolKey = Data((0..<32).map { UInt8($0 &+ 0x99) })
+            let carolFP = carolKey.sha256Fingerprint()
+            let carolStable = PeerID(hexData: carolKey)
+            let carolShort = PeerID(publicKey: carolKey)
+            let carolNostr = try NostrIdentity.generate()
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: carolKey) }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: carolKey,
+                peerNostrPublicKey: carolNostr.npub,
+                peerNickname: "Carol"
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: carolKey,
+                nostrPubkey: carolNostr.publicKeyHex,
+                nickname: "Carol"
+            )
+            // Materialize an empty stale 16-hex conversation and an empty 64-hex conversation.
+            vm.markPrivateChatUnread(carolShort)
+            vm.markPrivateChatRead(carolShort)
+            vm.markPrivateChatUnread(carolStable)
+            vm.markPrivateChatRead(carolStable)
+            #expect(vm.conversations.conversationsByID[.directPeer(carolShort)]?.messages.isEmpty == true)
+            #expect(vm.conversations.conversationsByID[.directPeer(carolStable)]?.messages.isEmpty == true)
+
+            try await connectContact(
+                key: carolKey,
+                shortID: carolShort,
+                stableID: carolStable,
+                fp: carolFP,
+                nickname: "Carol"
+            )
+            let carolOnlineRow = try #require(model.inboxRows.first(where: { $0.pinKey == carolFP }))
+            model.toggleUnread(for: carolOnlineRow)
+            #expect(model.inboxRows.first(where: { $0.pinKey == carolFP })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(carolStable)))
+
+            try await disconnectContact(shortID: carolShort, stableID: carolStable, fp: carolFP)
+            let carolOfflineRow = try #require(model.inboxRows.first(where: { $0.pinKey == carolFP }))
+            #expect(carolOfflineRow.hasUnread)
+
+            vm.startPrivateChat(with: carolOfflineRow.peerID)
+            vm.endPrivateChat()
+            #expect(await TestHelpers.waitUntil(
+                { model.inboxRows.first(where: { $0.pinKey == carolFP })?.hasUnread == false },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // Offline toggle on non-empty 64-hex chat still skips existing empty stale 16-hex alias.
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "carol-stable-1",
+                    sender: "Carol",
+                    content: "stable message",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: carolStable
+                ),
+                to: .directPeer(carolStable)
+            )
+            vm.markPrivateChatUnread(carolShort)
+            vm.markPrivateChatRead(carolShort)
+            let carolOfflineWithHistory = try #require(model.inboxRows.first(where: { $0.pinKey == carolFP }))
+            model.toggleUnread(for: carolOfflineWithHistory)
+            #expect(vm.conversations.unreadConversations == [.directPeer(carolStable)])
+            vm.startPrivateChat(with: carolOfflineWithHistory.peerID)
+            vm.endPrivateChat()
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // 4. Connected favorite/routed contact whose 64-hex conversation has NEVER been
+            //    materialized still preserves unread badge across disconnect onto 64-hex ID
+            //    (both with 16-hex BLE history and with zero messages), then clears on open.
+            let daveKey = Data((0..<32).map { UInt8($0 &+ 0xA1) })
+            let daveFP = daveKey.sha256Fingerprint()
+            let daveStable = PeerID(hexData: daveKey)
+            let daveShort = PeerID(publicKey: daveKey)
+            let daveNostr = try NostrIdentity.generate()
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: daveKey) }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: daveKey,
+                peerNostrPublicKey: daveNostr.npub,
+                peerNickname: "Dave"
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: daveKey,
+                nostrPubkey: daveNostr.publicKeyHex,
+                nickname: "Dave"
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "dave-ble-1",
+                    sender: "Dave",
+                    content: "ble only without prior stable chat",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: daveShort
+                ),
+                to: .directPeer(daveShort)
+            )
+            #expect(vm.conversations.conversationsByID[.directPeer(daveStable)] == nil)
+
+            try await connectContact(
+                key: daveKey,
+                shortID: daveShort,
+                stableID: daveStable,
+                fp: daveFP,
+                nickname: "Dave"
+            )
+            let daveOnlineRow = try #require(model.inboxRows.first(where: { $0.pinKey == daveFP }))
+            model.toggleUnread(for: daveOnlineRow)
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(daveShort)))
+            #expect(vm.conversations.unreadConversations.contains(.directPeer(daveStable)))
+
+            try await disconnectContact(shortID: daveShort, stableID: daveStable, fp: daveFP)
+            #expect(model.inboxRows.first(where: { $0.pinKey == daveFP })?.hasUnread == true)
+            vm.startPrivateChat(with: daveStable)
+            vm.endPrivateChat()
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // Zero-message new Nostr-routed contact with neither conversation materialized yet.
+            let eveKey = Data((0..<32).map { UInt8($0 &+ 0xB2) })
+            let eveFP = eveKey.sha256Fingerprint()
+            let eveStable = PeerID(hexData: eveKey)
+            let eveShort = PeerID(publicKey: eveKey)
+            let eveNostr = try NostrIdentity.generate()
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: eveKey,
+                nostrPubkey: eveNostr.publicKeyHex,
+                nickname: "Eve"
+            )
+            try await connectContact(
+                key: eveKey,
+                shortID: eveShort,
+                stableID: eveStable,
+                fp: eveFP,
+                nickname: "Eve"
+            )
+            let eveOnlineRow = try #require(model.inboxRows.first(where: { $0.pinKey == eveFP }))
+            model.toggleUnread(for: eveOnlineRow)
+            #expect(vm.conversations.conversationsByID[.directPeer(eveShort)] == nil)
+            #expect(vm.conversations.unreadConversations == [.directPeer(eveStable)])
+
+            // Opening and closing a 0-message chat materializes an empty 16-hex entry;
+            // marking unread afterwards must still avoid flagging the empty 16-hex alias.
+            vm.startPrivateChat(with: eveShort)
+            vm.endPrivateChat()
+            #expect(vm.conversations.conversationsByID[.directPeer(eveShort)]?.messages.isEmpty == true)
+            #expect(vm.conversations.unreadConversations.isEmpty)
+            #expect(await TestHelpers.waitUntil(
+                { model.inboxRows.first(where: { $0.pinKey == eveFP })?.hasUnread == false },
+                timeout: TestConstants.settleTimeout
+            ))
+            let eveReopenedRow = try #require(model.inboxRows.first(where: { $0.pinKey == eveFP }))
+            #expect(!eveReopenedRow.hasUnread)
+            model.toggleUnread(for: eveReopenedRow)
+            #expect(vm.conversations.unreadConversations == [.directPeer(eveStable)])
+
+            await deliverPeerListUpdate([eveShort])
+            #expect(model.inboxRows.first(where: { $0.pinKey == eveFP })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations == [.directPeer(eveStable)])
+
+            try await disconnectContact(shortID: eveShort, stableID: eveStable, fp: eveFP)
+            await deliverPeerListUpdate([])
+            #expect(model.inboxRows.first(where: { $0.pinKey == eveFP })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations == [.directPeer(eveStable)])
+            vm.startPrivateChat(with: eveStable)
+            vm.endPrivateChat()
+            #expect(vm.conversations.unreadConversations.isEmpty)
+
+            // Offline one-sided favorite (not in unifiedPeers when offline) also preserves empty 64-hex unread across peerListUpdated and disconnect.
+            let frankKey = Data((0..<32).map { UInt8($0 &+ 0xC3) })
+            let frankFP = frankKey.sha256Fingerprint()
+            let frankStable = PeerID(hexData: frankKey)
+            let frankShort = PeerID(publicKey: frankKey)
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: frankKey) }
+            #expect(FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: frankKey,
+                peerNickname: "Frank"
+            ))
+            vm.unifiedPeerService.refreshPeers()
+            #expect(await TestHelpers.waitUntil(
+                { model.inboxRows.contains(where: { $0.pinKey == frankFP }) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            let frankOfflineRow = try #require(model.inboxRows.first(where: { $0.pinKey == frankFP }))
+            model.toggleUnread(for: frankOfflineRow)
+            await deliverPeerListUpdate([])
+            #expect(model.inboxRows.first(where: { $0.pinKey == frankFP })?.hasUnread == true)
+            #expect(vm.conversations.unreadConversations == [.directPeer(frankStable)])
+
+            try await connectContact(
+                key: frankKey,
+                shortID: frankShort,
+                stableID: frankStable,
+                fp: frankFP,
+                nickname: "Frank"
+            )
+            await deliverPeerListUpdate([frankShort])
+            #expect(model.inboxRows.first(where: { $0.pinKey == frankFP })?.hasUnread == true)
+
+            try await disconnectContact(shortID: frankShort, stableID: frankStable, fp: frankFP)
+            await deliverPeerListUpdate([])
+            #expect(model.inboxRows.first(where: { $0.pinKey == frankFP })?.hasUnread == true)
+            vm.startPrivateChat(with: frankStable)
+            vm.endPrivateChat()
+            #expect(vm.conversations.unreadConversations.isEmpty)
+        }
+    }
+
     @Test("deleteInboxConversation removes learned Nostr route, favorite, alias conversations, and records replay tombstones")
     func deleteInboxConversationRemovesLearnedNostrRouteAndAliases() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
