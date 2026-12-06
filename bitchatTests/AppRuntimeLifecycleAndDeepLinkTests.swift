@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import Foundation
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("AppRuntime Lifecycle, Deep Links & Push Seen-ID Tests")
@@ -28,6 +29,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         torEnforced: Bool = true,
         userTorEnabled: Bool = true,
         torAutoStartAllowed: Bool = true,
+        torIsReady: Bool = false,
         nostrConnected: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         clearedThreads: Box<[Set<String>]> = Box([]),
         crewInvites: Box<[(Data, String?, String)]> = Box([]),
@@ -72,6 +74,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in true }
         )
+        deps.torIsReady = { torIsReady }
+        deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
         deps.requestNotificationAuthorization = {}
@@ -178,11 +182,11 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
         runtime.chatViewModel.setPanicRecoveryBlocked(false)
         #expect(runtime.chatViewModel.networkActivationAllowed)
-        #expect(!runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == nil)
         runtime.start()
         // Starting twice is idempotent.
         runtime.start()
-        #expect(runtime.chatViewModel.torStatusAnnounced)
+        #expect(runtime.chatViewModel.torPendingActivity == .starting)
 
         // Drive initial connect -> disconnect -> reconnect transitions.
         nostrSubject.send(true)
@@ -211,7 +215,57 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         runtimeBypass.chatViewModel.setPanicRecoveryBlocked(false)
         runtimeBypass.start()
-        #expect(runtimeBypass.chatViewModel.torStatusAnnounced)
+        #expect(runtimeBypass.chatViewModel.torPendingActivity == nil)
+        #expect(runtimeBypass.chatViewModel.torTransientStatus == nil)
+    }
+
+    @Test("Closing network activation or posting TorDidStop clears pending and visible transient Tor banners")
+    func activationGateClosingAndTorDidStopClearTransientBanner() async {
+        let loc = makeLocationManager()
+        let center = NotificationCenter()
+        let activationSubject = CurrentValueSubject<Bool, Never>(true)
+        var deps = makeDeps(
+            locationManager: loc,
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        deps.notificationCenter = center
+        deps.activationAllowed = { activationSubject.value }
+        deps.activationAllowedPublisher = { activationSubject.eraseToAnyPublisher() }
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        runtime.chatViewModel.setPanicRecoveryBlocked(false)
+        runtime.chatViewModel.torTransientBannerDebounce = 0.05
+        runtime.start()
+
+        // Wait for the initial `.starting` banner to surface.
+        let surfaced = await TestHelpers.waitUntil({ runtime.chatViewModel.torTransientStatus == .starting })
+        #expect(surfaced)
+
+        // Reachability drops -> activation gate closes -> transient banner clears immediately.
+        activationSubject.send(false)
+        let clearedOnGateClose = await TestHelpers.waitUntil({
+            runtime.chatViewModel.torTransientStatus == nil && runtime.chatViewModel.torPendingActivity == nil
+        })
+        #expect(clearedOnGateClose)
+
+        // Reopen activation and start a restart; verify `.TorDidStop` also clears an in-flight debounce.
+        activationSubject.send(true)
+        runtime.chatViewModel.handleTorWillRestart()
+        #expect(runtime.chatViewModel.torPendingActivity == .restarting)
+        center.post(name: .TorDidStop, object: nil)
+        let clearedOnStop = await TestHelpers.waitUntil({
+            runtime.chatViewModel.torPendingActivity == nil && runtime.chatViewModel.torTransientStatus == nil
+        })
+        #expect(clearedOnStop)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(runtime.chatViewModel.torTransientStatus == nil)
     }
 
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")

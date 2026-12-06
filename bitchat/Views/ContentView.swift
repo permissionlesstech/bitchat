@@ -948,7 +948,13 @@ struct ContentView: View {
             // horizontal fold; composer resting flat below the crease.
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: false)
+                    headerView(
+                        onBack: onBack,
+                        placeTitle: placeTitle,
+                        placeMode: modeBinding,
+                        isLocationRoom: placeChannel != nil,
+                        isBookSplit: false
+                    )
                     publicMessageList
                         .background(usesGlassLayout ? Color.clear : palette.background)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -980,7 +986,13 @@ struct ContentView: View {
                 }
             }
             .overlay(alignment: .top) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
+                headerView(
+                    onBack: onBack,
+                    placeTitle: placeTitle,
+                    placeMode: modeBinding,
+                    isLocationRoom: placeChannel != nil,
+                    isBookSplit: splitLayout != nil
+                )
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { height in
@@ -1003,7 +1015,13 @@ struct ContentView: View {
             }
         } else {
             VStack(spacing: 0) {
-                headerView(onBack: onBack, placeTitle: placeTitle, placeMode: modeBinding, isBookSplit: splitLayout != nil)
+                headerView(
+                    onBack: onBack,
+                    placeTitle: placeTitle,
+                    placeMode: modeBinding,
+                    isLocationRoom: placeChannel != nil,
+                    isBookSplit: splitLayout != nil
+                )
 
                 if let placeChannel, isShowingPlaceFeed {
                     PlaceFeedView(
@@ -1075,9 +1093,15 @@ struct ContentView: View {
         onBack: (() -> Void)?,
         placeTitle: String?,
         placeMode: Binding<PlaceRoomMode>?,
+        isLocationRoom: Bool,
         isBookSplit: Bool = false
     ) -> some View {
         let matches = publicSearchMatches
+        let connectivityIssue = ConnectivityIssue.resolve(
+            bluetoothState: appChromeModel.bluetoothState,
+            torBlocked: appChromeModel.torBlocked,
+            torTransientStatus: isLocationRoom ? appChromeModel.torTransientStatus : nil
+        )
         return VStack(spacing: 0) {
             ContentHeaderView(
                 showSidebar: $showSidebar,
@@ -1171,13 +1195,12 @@ struct ContentView: View {
                 ConnectivityStatusBanner(issue: .panicWipeBlocked)
             }
 
-            if let issue = ConnectivityIssue.resolve(
-                bluetoothState: appChromeModel.bluetoothState,
-                torBlocked: appChromeModel.torBlocked
-            ) {
+            if let issue = connectivityIssue {
                 ConnectivityStatusBanner(issue: issue)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: connectivityIssue)
     }
 
     private var glassTopContentInset: CGFloat {

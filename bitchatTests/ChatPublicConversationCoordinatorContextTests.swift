@@ -34,7 +34,6 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
 
     // Public conversation store (single-writer intents)
     var conversations: [ConversationID: [BitchatMessage]] = [:]
-    private(set) var queuedGeohashSystemMessages: [String] = []
 
     func publicMessages(in conversationID: ConversationID) -> [BitchatMessage] {
         conversations[conversationID] ?? []
@@ -79,10 +78,6 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
 
     func purgeArchivedPublicMessages() {
         archivePurgeCount += 1
-    }
-
-    func queueGeohashSystemMessage(_ content: String) {
-        queuedGeohashSystemMessages.append(content)
     }
 
     // Private chats
@@ -494,10 +489,6 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.publicMessages(in: .mesh).count == 1)
         #expect(context.publicMessages(in: .mesh).first?.sender == "system")
         #expect(context.recordedContentKeys.map(\.key) == ["tor ready"])
-
-        // On mesh, geohash-only system messages are queued for the next geo visit.
-        coordinator.addGeohashOnlySystemMessage("geo notice")
-        #expect(context.queuedGeohashSystemMessages == ["geo notice"])
     }
 
     @Test @MainActor
@@ -825,9 +816,6 @@ struct ChatPublicConversationCoordinatorContextTests {
         context.activeChannel = .location(channel)
         context.conversations[geoConv] = [makePublicMessage(id: "geo-1", content: "in city")]
         context.conversations[.mesh] = [makePublicMessage(id: "mesh-1", content: "on mesh")]
-
-        coordinator.addGeohashOnlySystemMessage("live geo notice")
-        #expect(context.publicMessages(in: geoConv).last?.content == "live geo notice")
 
         coordinator.clearCurrentPublicTimeline()
         #expect(context.publicMessages(in: geoConv).isEmpty)

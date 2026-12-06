@@ -1563,4 +1563,55 @@ struct TorManagerDiagnosticsTests {
         })
         #expect(!manager.bootstrapDidStall)
     }
+
+    @Test("shutdownCompletely posts TorDidStop when active and stays silent when already idle")
+    @MainActor
+    func shutdownCompletelyPostsTorDidStopOnlyWhenActive() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-did-stop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 25, summary: "Starting", socksReachable: false)
+            return 0
+        }
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000
+        )
+
+        let center = NotificationCenter()
+        var stopCount = 0
+        let token = center.addObserver(forName: .TorDidStop, object: nil, queue: nil) { _ in
+            stopCount += 1
+        }
+        defer { center.removeObserver(token) }
+
+        let manager = TorManager(runtime: runtime, notificationCenter: center)
+
+        // Idle shutdown does not emit `.TorDidStop`.
+        manager.shutdownCompletely()
+        #expect(stopCount == 0)
+
+        // Active bootstrap shut down by reachability loss emits `.TorDidStop` synchronously.
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { mock.snapshot().startCalls == 1 })
+
+        manager.shutdownCompletely()
+        #expect(stopCount == 1)
+        #expect(await waitForCondition { mock.snapshot().stopCalls == 1 })
+    }
 }

@@ -21,6 +21,10 @@ final class AppChromeModel {
     /// Tor bootstrap has stalled (network likely blocks it); drives the
     /// connectivity banner. Mirrored from `ChatViewModel.torBlocked`.
     private(set) var torBlocked = false
+    /// Debounced live Tor starting/restarting state for the subtle transient
+    /// banner on internet-dependent views. Mirrored from
+    /// `ChatViewModel.torTransientStatus`.
+    private(set) var torTransientStatus: TorTransientStatus? = nil
     var showScreenshotPrivacyWarning = false
     /// Triple-tapping the logo asks first; the dialog lives on the header.
     var showPanicConfirmation = false
@@ -77,6 +81,7 @@ final class AppChromeModel {
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
         self.bluetoothState = chatViewModel.bluetoothState
         self.torBlocked = chatViewModel.torBlocked
+        self.torTransientStatus = chatViewModel.torTransientStatus
         self.panicWipeBlocked = chatViewModel.panicRecoveryBlocked
 
         bind(privateInboxModel: privateInboxModel)
@@ -245,6 +250,7 @@ final class AppChromeModel {
         mirror(chatViewModel.$bluetoothAlertMessage, to: \.bluetoothAlertMessage)
         mirror(chatViewModel.$bluetoothState, to: \.bluetoothState)
         mirror(chatViewModel.$torBlocked, to: \.torBlocked)
+        mirror(chatViewModel.$torTransientStatus, to: \.torTransientStatus)
         mirror(chatViewModel.$panicRecoveryBlocked, to: \.panicWipeBlocked)
     }
 
