@@ -34,6 +34,18 @@ final class AppChromeModel {
     private(set) var panicWipeBlocked = false
     /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
     var requestedRootTab: AppRootTab?
+    /// One-shot friend invite link opened from a URL (consumed by
+    /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
+    /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
+    var pendingFriendInviteLink: String?
+    /// True while that confirmation sheet is open.
+    var isConfirmingFriendInvite = false
+    /// The Bluetooth alert does not open while an invite link waits or its sheet
+    /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
+    /// the sheet while the alert closes. Either way the link is lost.
+    var isFriendInviteHoldingAlerts: Bool {
+        pendingFriendInviteLink != nil || isConfirmingFriendInvite
+    }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
@@ -143,6 +155,15 @@ final class AppChromeModel {
         return requestedRootTab
     }
 
+    func requestFriendInviteConfirmation(_ link: String) {
+        pendingFriendInviteLink = link
+    }
+
+    func consumePendingFriendInviteLink() -> String? {
+        defer { pendingFriendInviteLink = nil }
+        return pendingFriendInviteLink
+    }
+
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
     }
@@ -217,6 +238,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        pendingFriendInviteLink = nil
 
         for preparation in panicPreparations.values {
             preparation()
