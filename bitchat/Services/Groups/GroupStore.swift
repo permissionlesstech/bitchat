@@ -237,6 +237,12 @@ final class GroupStore: ObservableObject {
         return group(withID: groupID)
     }
 
+    /// A group chat you left or were removed from. `false` until the roster is
+    /// complete, so callers do not treat an unloaded group as gone.
+    func isFormerGroup(_ peerID: PeerID) -> Bool {
+        peerID.isGroup && hasCompleteRosterState && group(for: peerID) == nil
+    }
+
     /// Current-epoch symmetric key for the group, cached in memory after first keychain read.
     func key(forGroupID groupID: Data) -> Data? {
         if let cached = keyCache[groupID] {

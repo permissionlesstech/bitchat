@@ -950,6 +950,8 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         }
         await fulfillment(of: [initialLockedLoad], timeout: TestConstants.settleTimeout)
         XCTAssertTrue(lockedReader.isLoadUnavailable)
+        // Timers are still unknown while the file is locked, so the cover fails closed.
+        XCTAssertTrue(lockedReader.needsAppSwitcherCover)
         XCTAssertEqual(recoveryTransitionCount, 0)
 
         let recovered = expectation(description: "protected-data unlock restores ephemeral timers")
@@ -992,68 +994,52 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         XCTAssertEqual(nonEphemeralTransitionCount, 0)
     }
 
-    func test_hasActiveEphemeralChat_coversSelectedAndInMemoryEphemeralConversations() {
+    func test_needsAppSwitcherCover_whileAnyChatIsRAMOnly() {
         let store = EncryptedHistoryStore(
             keychain: MockKeychain(),
             persistsToDisk: false,
             persistenceEnabledProvider: { true }
         )
-        let conversations = ConversationStore()
         let dmPeer = PeerID(str: "1122334455667788")
         let groupPeer = PeerID(groupID: Data(repeating: 0x33, count: 16))
-        let persistedPeer = PeerID(str: "8877665544332211")
-
-        store.setTimer(.hours24, for: persistedPeer)
-        conversations.setSelectedPrivatePeer(persistedPeer)
-        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
-
-        // Open ephemeral DM covers even before any message is sent.
-        store.setTimer(.ephemeral, for: dmPeer)
-        conversations.setSelectedPrivatePeer(dmPeer)
-        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
-
-        // Open ephemeral group covers even before any message is sent.
-        store.setTimer(.ephemeral, for: groupPeer)
-        conversations.setSelectedPrivatePeer(groupPeer)
-        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
-
-        // Open ephemeral Geo-DM covers too.
         let geoDMPeer = PeerID(nostr_: String(repeating: "ab", count: 32))
+        let persistedPeer = PeerID(str: "8877665544332211")
         XCTAssertTrue(geoDMPeer.isGeoDM)
-        store.setTimer(.ephemeral, for: geoDMPeer)
-        conversations.setSelectedPrivatePeer(geoDMPeer)
-        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
 
-        // Closing empty ephemeral chats turns the cover predicate back off.
-        conversations.setSelectedPrivatePeer(nil)
-        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+        // Timers that keep history on disk do not need the cover.
+        XCTAssertFalse(store.needsAppSwitcherCover)
+        store.setTimer(.hours24, for: persistedPeer)
+        XCTAssertFalse(store.needsAppSwitcherCover)
 
-        // An ephemeral chat holding in-memory messages (shown in the Chats inbox)
-        // still keeps the cover active even after closing the chat sheet.
-        conversations.append(
-            BitchatMessage(id: "ephem-1", sender: "alice", content: "burn after reading", timestamp: Date(), isRelay: false, isPrivate: true),
-            to: .directPeer(dmPeer)
-        )
-        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+        // Any RAM-only chat needs it, open or not, with or without messages:
+        // its messages can reach the inbox or arrive during a background wake.
+        for peer in [dmPeer, groupPeer, geoDMPeer] {
+            store.setTimer(.ephemeral, for: peer)
+            XCTAssertTrue(store.needsAppSwitcherCover, "\(peer)")
+            store.setTimer(.off, for: peer)
+            XCTAssertFalse(store.needsAppSwitcherCover, "\(peer)")
+        }
 
-        // Removing the ephemeral conversation clears the active-surface flag.
-        conversations.removeConversation(.directPeer(dmPeer))
-        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+        // Moving a RAM-only timer to another peer ID keeps the cover.
+        store.setTimer(.ephemeral, for: dmPeer)
+        store.migrateTimer(from: dmPeer, to: persistedPeer)
+        XCTAssertTrue(store.needsAppSwitcherCover)
     }
 
-    func test_hasActiveEphemeralChat_failsClosedWhileTimersLoad() async {
+    func test_needsAppSwitcherCover_failsClosedWhileTimersLoad() async {
         let keychain = MockKeychain()
         let fileURL = makeTempFileURL()
         defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
 
-        let alice = PeerID(str: "aaaaaaaaaaaaaaaa")
+        // Only a timer that keeps history on disk is saved.
+        let carol = PeerID(str: "cccccccccccccccc")
         let writer = EncryptedHistoryStore(
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
             persistenceEnabledProvider: { true }
         )
-        writer.setTimer(.ephemeral, for: alice)
+        writer.setTimer(.hours24, for: carol)
         writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
 
         // Hold the cold-launch read. Until it finishes, every timer reads `.off`.
@@ -1068,25 +1054,18 @@ final class EncryptedHistoryStoreTests: XCTestCase {
                 return try Data(contentsOf: url)
             }
         )
-        let conversations = ConversationStore()
-        conversations.setSelectedPrivatePeer(alice)
         let loaded = expectation(description: "loadAsync restores timers")
         reader.loadAsync { _ in loaded.fulfill() }
 
-        XCTAssertEqual(reader.timer(for: alice), .off)
-        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
-        // The inbox is covered too: a live message can arrive before the timers load.
-        conversations.setSelectedPrivatePeer(nil)
-        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+        XCTAssertEqual(reader.timer(for: carol), .off)
+        XCTAssertTrue(reader.needsAppSwitcherCover)
 
         readGate.signal()
         await fulfillment(of: [loaded], timeout: TestConstants.settleTimeout)
 
-        // Timers are known now, so only a RAM-only chat keeps the cover.
-        XCTAssertEqual(reader.timer(for: alice), .ephemeral)
-        XCTAssertFalse(reader.hasActiveEphemeralChat(in: conversations))
-        conversations.setSelectedPrivatePeer(alice)
-        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+        // Timers are known now, and none is RAM-only.
+        XCTAssertEqual(reader.timer(for: carol), .hours24)
+        XCTAssertFalse(reader.needsAppSwitcherCover)
     }
 }
 

@@ -160,8 +160,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
         }
         PrivacyScreen.shared.setSensitiveSurfaceProvider { [weak self] in
-            guard let runtime = self?.resolvedRuntime else { return false }
-            return runtime.chatViewModel.encryptedHistoryStore.hasActiveEphemeralChat(in: runtime.conversations)
+            self?.resolvedRuntime?.chatViewModel.encryptedHistoryStore.needsAppSwitcherCover ?? false
         }
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(

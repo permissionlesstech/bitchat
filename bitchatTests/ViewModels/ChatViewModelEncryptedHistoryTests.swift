@@ -395,4 +395,50 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
     }
+
+    @Test("A group you are no longer in does not keep the app-switcher cover on, but keeps its RAM-only timer")
+    func formerGroupDoesNotKeepAppSwitcherCover() async throws {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        // The cover fails closed until the history load ends.
+        #expect(await TestHelpers.waitUntil { !vm.encryptedHistoryStore.needsAppSwitcherCover })
+
+        let me = GroupMember(
+            fingerprint: String(repeating: "ab", count: 32),
+            signingKey: Data(repeating: 0x01, count: 32),
+            nickname: "me"
+        )
+        let left = try #require(vm.groupStore.createGroup(named: "left", creator: me))
+        let removed = try #require(vm.groupStore.createGroup(named: "removed", creator: me))
+
+        vm.setDisappearingTimer(.ephemeral, for: left.peerID)
+        #expect(vm.encryptedHistoryStore.needsAppSwitcherCover)
+        _ = vm.groupCoordinator.leaveGroup(peerID: left.peerID)
+        #expect(!vm.encryptedHistoryStore.needsAppSwitcherCover)
+        // Kept, so a new invite to this group stays RAM-only.
+        #expect(vm.disappearingTimer(for: left.peerID) == .ephemeral)
+        let invitedAgain = BitchatGroup(
+            groupID: left.groupID,
+            name: left.name,
+            epoch: left.epoch + 1,
+            members: [me],
+            creatorFingerprint: me.fingerprint
+        )
+        #expect(vm.groupStore.upsert(invitedAgain, key: Data(repeating: 0x02, count: 32)))
+        #expect(vm.encryptedHistoryStore.needsAppSwitcherCover)
+        vm.groupStore.removeGroup(withID: left.groupID)
+
+        // A creator's removal ends in this store call.
+        vm.setDisappearingTimer(.ephemeral, for: removed.peerID)
+        #expect(vm.encryptedHistoryStore.needsAppSwitcherCover)
+        vm.groupStore.removeGroup(withID: removed.groupID, throughEpoch: removed.epoch)
+        #expect(!vm.encryptedHistoryStore.needsAppSwitcherCover)
+
+        // A direct chat is not a former group.
+        vm.setDisappearingTimer(.ephemeral, for: PeerID(str: "0011223344556677"))
+        #expect(vm.encryptedHistoryStore.needsAppSwitcherCover)
+    }
 }
