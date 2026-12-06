@@ -56,6 +56,56 @@ final class MessageGroupingPolicyTests: XCTestCase {
         XCTAssertEqual(positions, [.standalone, .standalone])
     }
 
+    func test_burstEndsOnceItSpansMoreThanMaxInterval() {
+        let aliceID = PeerID(str: "1111111111111111")
+        // Every gap is under 120 s, but 338 s is 238 s after the burst's first message.
+        let messages = [
+            makeMessage(id: "1", sender: "alice", senderPeerID: aliceID, seconds: 100),
+            makeMessage(id: "2", sender: "alice", senderPeerID: aliceID, seconds: 219),
+            makeMessage(id: "3", sender: "alice", senderPeerID: aliceID, seconds: 338),
+            makeMessage(id: "4", sender: "alice", senderPeerID: aliceID, seconds: 400)
+        ]
+
+        let positions = MessageGroupingPolicy.positions(for: messages, isSelf: { _ in false })
+
+        XCTAssertEqual(positions, [
+            MessageGroupPosition(isFirstInGroup: true, isLastInGroup: false),
+            MessageGroupPosition(isFirstInGroup: false, isLastInGroup: true),
+            MessageGroupPosition(isFirstInGroup: true, isLastInGroup: false),
+            MessageGroupPosition(isFirstInGroup: false, isLastInGroup: true)
+        ])
+    }
+
+    func test_eachRowIsWithinMaxIntervalOfTheTimesItsBurstShows() {
+        let aliceID = PeerID(str: "1111111111111111")
+        // A steady chain of 100 s gaps over 900 s.
+        let messages = (0..<10).map { index in
+            makeMessage(id: "\(index)", sender: "alice", senderPeerID: aliceID, seconds: 100 + Double(index) * 100)
+        }
+
+        // Incoming rows show the first row's time; self and 1:1 DM rows show the last row's.
+        for isSelf in [false, true] {
+            let positions = MessageGroupingPolicy.positions(for: messages, isSelf: { _ in isSelf })
+            var bursts: [[Int]] = []
+            for (index, position) in positions.enumerated() {
+                if position.isFirstInGroup { bursts.append([]) }
+                bursts[bursts.count - 1].append(index)
+            }
+
+            XCTAssertEqual(bursts.count, 5, "isSelf=\(isSelf)")
+            for burst in bursts {
+                let first = messages[burst.first!].timestamp
+                let last = messages[burst.last!].timestamp
+                XCTAssertTrue(positions[burst.last!].isLastInGroup)
+                XCTAssertLessThanOrEqual(
+                    last.timeIntervalSince(first),
+                    MessageGroupingPolicy.groupIntervalSeconds,
+                    "isSelf=\(isSelf) burst=\(burst)"
+                )
+            }
+        }
+    }
+
     func test_negativeTimestampDeltaBreaksGroup() {
         let aliceID = PeerID(str: "1111111111111111")
         let messages = [
