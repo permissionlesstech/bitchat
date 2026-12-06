@@ -1123,6 +1123,7 @@ struct AppInfoView: View {
 
                             Button {
                                 SecureLogger.clearBuffer()
+                                DebugLogExportFile.removeAll()
                                 debugLogCount = SecureLogger.bufferedEntryCount
                             } label: {
                                 Text(verbatim: "Clear")
