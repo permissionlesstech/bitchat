@@ -347,6 +347,7 @@ final class PrivateConversationModel {
     }
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+        chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
         if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
            previousPubkey != currentNostrPubkey {
