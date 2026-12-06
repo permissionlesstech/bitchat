@@ -232,9 +232,11 @@ final class GeohashPresenceServiceTests: XCTestCase {
         let scheduler = MockGeohashPresenceScheduler()
         var sleeperContinuation: CheckedContinuation<Void, Never>?
         var sendCount = 0
+        var clearCacheCount = 0
         let service = makeService(
             scheduler: scheduler,
             deriveIdentity: { _ in identity },
+            clearIdentityCache: { clearCacheCount += 1 },
             relaySender: { _, _ in sendCount += 1 },
             sleeper: { _ in
                 await withCheckedContinuation { continuation in
@@ -258,6 +260,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
 
         XCTAssertEqual(sendCount, 0)
         XCTAssertEqual(scheduler.timers.first?.invalidateCallCount, 1)
+        XCTAssertEqual(clearCacheCount, 1)
     }
 
     func test_broadcastPresence_skipsSendWhenNoRelaysAreAvailable() async throws {
@@ -322,6 +325,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
         torIsReady: @escaping () -> Bool = { true },
         torIsForeground: @escaping () -> Bool = { true },
         deriveIdentity: @escaping (String) throws -> NostrIdentity = { _ in try NostrIdentity.generate() },
+        clearIdentityCache: @escaping () -> Void = {},
         relayLookup: @escaping (String, Int) -> [String] = { geohash, _ in ["wss://\(geohash).example"] },
         relaySender: @escaping (NostrEvent, [String]) -> Void = { _, _ in },
         sleeper: @escaping (UInt64) async -> Void = { _ in },
@@ -340,6 +344,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
             torIsReady: torIsReady,
             torIsForeground: torIsForeground,
             deriveIdentity: deriveIdentity,
+            clearIdentityCache: clearIdentityCache,
             relayLookup: relayLookup,
             relaySender: relaySender,
             sleeper: sleeper,

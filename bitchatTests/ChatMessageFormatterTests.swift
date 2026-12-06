@@ -171,7 +171,7 @@ struct ChatMessageFormatterTests {
         let pubkeys = seedParticipants(3, in: viewModel)
         viewModel.locationPresenceStore.setNickname("GeoAlice", for: pubkeys[0])
         viewModel.participantTracker.noteDisplayNameChanged(pubkeyHex: pubkeys[0])
-        _ = formatter.colorForSenderName("GeoAlice", isDark: true)
+        #expect(formatter.colorForSenderName("GeoAlice", isDark: true) == formatter.colorForNostrPubkey(pubkeys[0], isDark: true))
         let unknownColor = formatter.colorForSenderName("TotallyUnknownPeer", isDark: false)
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
