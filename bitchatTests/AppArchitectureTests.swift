@@ -344,7 +344,7 @@ struct AppArchitectureTests {
     @MainActor
     func privateInboxModelRepublishesReadReceiptsForSelectedConversation() {
         // A DM's messages can live under BOTH .directPeer(ephemeral) and
-        // .directPeer(stableKey) (mirroring shares one BitchatMessage
+        // .directPeer(stableKey) (a copy shares one BitchatMessage
         // instance); the view's read-receipt update must fire no matter
         // which of the two keys the selection holds.
         let ephemeralPeerID = PeerID(str: "abcdef1234567890")
@@ -355,8 +355,7 @@ struct AppArchitectureTests {
             let inboxModel = PrivateInboxModel(conversations: store)
             store.setSelectedPrivatePeer(selectedPeerID)
 
-            // One shared instance mirrored into both direct conversations,
-            // exactly like `mirrorToEphemeralIfNeeded`.
+            // One shared instance in both direct conversations.
             let message = makeArchitectureMessage(
                 id: "dm-read-1",
                 isPrivate: true,

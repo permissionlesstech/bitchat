@@ -492,9 +492,8 @@ final class ConversationStore: ObservableObject {
     /// exact, never scanned or rebuilt.
     ///
     /// The value is a `Set` because a private message can legitimately live
-    /// in TWO direct conversations: step 2's raw per-peer keying mirrors a
-    /// message into both the stable-key and ephemeral-peer chats
-    /// (`mirrorToEphemeralIfNeeded`). A delivery update must reach both
+    /// in TWO direct conversations: a partial peer-ID migration copies it
+    /// and keeps the original chat. A delivery update must reach both
     /// copies.
     private var conversationIDsByMessageID: [String: Set<ConversationID>] = [:]
 
@@ -992,11 +991,10 @@ extension ConversationID {
     /// Direct-conversation ID keyed by the *raw* routing peer ID.
     ///
     /// Direct conversations are deliberately keyed per `PeerID`, not per
-    /// resolved identity: the private-chat coordinators mirror messages into
-    /// both the ephemeral and stable peer's conversations
-    /// (`mirrorToEphemeralIfNeeded`) and consolidate/migrate between them
-    /// explicitly, so a raw lookup by whichever peer ID is selected always
-    /// finds the right timeline without an identity-resolution layer.
+    /// resolved identity: the private-chat coordinators consolidate/migrate
+    /// between a peer's ephemeral and stable IDs explicitly, so a raw lookup
+    /// by whichever peer ID is selected finds the right timeline without an
+    /// identity-resolution layer.
     static func directPeer(_ peerID: PeerID) -> ConversationID {
         .direct(PeerHandle(id: "peer:\(peerID.id)", routingPeerID: peerID))
     }

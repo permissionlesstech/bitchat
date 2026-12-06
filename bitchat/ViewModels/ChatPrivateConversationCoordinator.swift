@@ -918,8 +918,6 @@ final class ChatPrivateConversationCoordinator {
 
         addMessageToPrivateChatsIfNeeded(processedMessage, targetPeerID: peerID)
         PushNotificationExtensionBridge.recordSeenEventIDs([processedMessage.id])
-        let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
-        mirrorToEphemeralIfNeeded(processedMessage, targetPeerID: peerID, key: noiseKey)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == peerID
         if isViewing {
@@ -1105,17 +1103,6 @@ final class ChatPrivateConversationCoordinator {
         // Store upsert replaces in place by message ID or inserts in
         // timestamp order; the old per-append sanitize re-sort is obsolete.
         context.upsertPrivateMessage(message, in: targetPeerID)
-    }
-
-    func mirrorToEphemeralIfNeeded(_ message: BitchatMessage, targetPeerID: PeerID, key: Data?) {
-        guard let key,
-              let ephemeralPeerID = context.ephemeralPeerID(forNoiseKey: key),
-              ephemeralPeerID != targetPeerID, ephemeralPeerID != targetPeerID.toShort()
-        else {
-            return
-        }
-
-        context.upsertPrivateMessage(message, in: ephemeralPeerID)
     }
 
     /// Applies an inbound `[FAVORITED]`/`[UNFAVORITED]` marker from either
