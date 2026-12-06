@@ -23,6 +23,7 @@ struct AppInfoView: View {
     @ObservedObject private var pushWakeupService = PushWakeupService.shared
     #endif
     @ObservedObject private var cashuWallet = CashuWalletStore.shared
+    @ObservedObject private var triBandRadio = TriBandRadioCoordinator.shared
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -53,6 +54,7 @@ struct AppInfoView: View {
     @State private var debugLogCount: Int = SecureLogger.bufferedEntryCount
     #endif
     @State private var showCashuWalletSheet = false
+    @State private var showTriBandRadioSheet = false
     @State private var showIdentitySyncSheet = false
     #if os(iOS)
     @State private var pushWakeupEnabled = PushWakeupSettings.isEnabled()
@@ -725,6 +727,34 @@ struct AppInfoView: View {
 
                     Divider().opacity(0.35)
 
+                    Button {
+                        showTriBandRadioSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: "Tri-Band Radio")
+                                    .bitchatFont(size: 13, weight: .semibold)
+                                    .foregroundColor(textColor)
+                                Text(verbatim: TriBandRadioSheetView.activeBandsSummary(for: triBandRadio))
+                                    .bitchatFont(size: 11)
+                                    .foregroundColor(secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .flipsForRightToLeftLayoutDirection(true)
+                                .foregroundColor(secondaryTextColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().opacity(0.35)
+
                     HStack(spacing: 10) {
                         Image(systemName: "paintbrush.fill")
                             .font(.system(size: 15, weight: .semibold))
@@ -806,6 +836,9 @@ struct AppInfoView: View {
             }
             .sheet(isPresented: $showCashuWalletSheet) {
                 CashuWalletSheetView()
+            }
+            .sheet(isPresented: $showTriBandRadioSheet) {
+                TriBandRadioSheetView()
             }
             .sheet(isPresented: $showIdentitySyncSheet) {
                 IdentitySyncSheetView(
