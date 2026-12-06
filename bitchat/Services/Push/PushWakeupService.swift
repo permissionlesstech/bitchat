@@ -455,6 +455,23 @@ final class PushWakeupService: ObservableObject {
         }
 
         guard wipeGeneration == gen else { return }
+
+        // An unregister still pending from turning push off offline belongs to the
+        // previous identity, and only its key can sign it. Send it once now: a later
+        // retry would sign with the new identity, and the gateway answers 200 for
+        // that without removing the old registration.
+        let pending = PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults)
+        if !pending.isEmpty,
+           let previousIdentity,
+           previousIdentity.publicKeyHex != currentIdentity?.publicKeyHex {
+            let alreadySent = hadPushRegistration && pending == unregisterTarget
+            if !alreadySent {
+                await unregisterFromGateway(gatewayURL: pending, identity: previousIdentity)
+            }
+            guard wipeGeneration == gen else { return }
+            clearPendingUnregister()
+        }
+
         syncExtensionBridgeIfAvailable()
         if PushWakeupSettings.isEnabled(in: defaults) {
             await syncRegistrationWithGateway()
@@ -465,14 +482,19 @@ final class PushWakeupService: ObservableObject {
     /// the Nostr identity and APNs token from Keychain, holding no private key material.
     func preparePanicRevocation() -> PanicRevocationPlan? {
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
-        guard !registered.isEmpty || PushWakeupSettings.isEnabled(in: defaults) else {
+        // After push was turned off offline, the gateway keeps this device until
+        // the pending unregister goes through, so revoke at that gateway.
+        let pending = PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults)
+        guard !registered.isEmpty || !pending.isEmpty || PushWakeupSettings.isEnabled(in: defaults) else {
             return nil
         }
         guard let tokenHex = loadStoredDeviceTokenHex(),
               let identity = dependencies.currentNostrIdentity() else {
             return nil
         }
-        let candidate = !registered.isEmpty ? registered : PushWakeupSettings.effectiveGatewayURL(in: defaults)
+        let candidate = !registered.isEmpty ? registered
+            : !pending.isEmpty ? pending
+            : PushWakeupSettings.effectiveGatewayURL(in: defaults)
         let rawGateway = Self.normalizedGatewayURL(candidate)
         let torEnabled = dependencies.isTorEnabled()
         // Never prepare or transmit a post-panic revocation over clearnet: if Tor
@@ -843,7 +865,21 @@ final class PushWakeupService: ObservableObject {
         let confirmed = loadStoredDeviceTokenHex() == nil
             ? true // nothing left to revoke
             : await unregisterFromGateway(gatewayURL: pending)
-        guard confirmed, !PushWakeupSettings.isEnabled(in: defaults) else { return }
+        if PushWakeupSettings.isEnabled(in: defaults) {
+            // Push was turned on again while this unregister was in flight. The
+            // gateway may have handled the new register first, so register again
+            // now that the unregister is done.
+            PushWakeupSettings.setPendingUnregisterGatewayURL("", in: defaults)
+            await syncRegistrationWithGateway()
+            return
+        }
+        guard confirmed else { return }
+        clearPendingUnregister()
+    }
+
+    /// Clears the pending unregister. In Stealth Mode the APNs token was kept
+    /// only for that unregister, so it is deleted now.
+    private func clearPendingUnregister() {
         PushWakeupSettings.setPendingUnregisterGatewayURL("", in: defaults)
         if dependencies.isStealthMode() {
             _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
