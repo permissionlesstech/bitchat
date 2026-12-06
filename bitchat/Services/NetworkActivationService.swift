@@ -8,11 +8,9 @@ protocol NetworkActivationTorControlling: AnyObject {
     func setAutoStartAllowed(_ allowed: Bool)
     func startIfNeeded()
     func shutdownCompletely()
+    /// No default: a conformer that skipped it would silently miss the Tor
+    /// restart after a Wi-Fi ↔ cellular switch.
     func handleNetworkPathChange(interfaceChanged: Bool)
-}
-
-extension NetworkActivationTorControlling {
-    func handleNetworkPathChange(interfaceChanged _: Bool) {}
 }
 
 @MainActor

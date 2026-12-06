@@ -517,6 +517,9 @@ private final class MockNetworkActivationReachability:
     var pathDidChangePublisher: AnyPublisher<Void, Never> {
         Empty().eraseToAnyPublisher()
     }
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
+        Empty().eraseToAnyPublisher()
+    }
 
     func start() {
         startCallCount += 1
@@ -548,6 +551,8 @@ private final class MockNetworkActivationTorController: NetworkActivationTorCont
     func shutdownCompletely() {
         shutdownCompletelyCallCount += 1
     }
+
+    func handleNetworkPathChange(interfaceChanged: Bool) {}
 }
 
 @MainActor

@@ -39,18 +39,14 @@ protocol NetworkReachabilityMonitoring: AnyObject {
     /// `true`. Lets relay managers clear transient DNS/backoff failures
     /// without disrupting already-healthy sockets.
     var pathDidChangePublisher: AnyPublisher<Void, Never> { get }
-    /// Typed variant distinguishing interface switches from short blips.
+    /// Typed variant distinguishing interface switches from short blips. No
+    /// default: mapping every event to a short blip would hide interface
+    /// switches, after which Tor must restart.
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { get }
     /// Begin monitoring. Idempotent.
     func start()
     /// Stop monitoring and discard pending debounce work. Idempotent.
     func stop()
-}
-
-extension NetworkReachabilityMonitoring {
-    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
-        pathDidChangePublisher.map { _ in NetworkPathChangeEvent.shortBlipRecovery }.eraseToAnyPublisher()
-    }
 }
 
 /// Coarse fingerprint of active satisfied network interfaces so Wi-Fi ↔
