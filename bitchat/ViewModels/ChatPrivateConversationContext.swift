@@ -75,8 +75,6 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func noisePublicKey(for peerID: PeerID) -> Data?
     /// Resolves a short conversation ID when its live mesh identity is gone.
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID?
-    /// Resolves the ephemeral (short) peer ID for a known Noise public key, if connected.
-    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID?
     func getFingerprint(for peerID: PeerID) -> String?
     func storedFingerprint(for peerID: PeerID) -> String?
     func clearStoredFingerprint(for peerID: PeerID)
@@ -223,12 +221,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
             return unifiedKey
         }
         return peerID.noiseKey
-    }
-
-    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? {
-        unifiedPeerService.peers.first(where: {
-            $0.noisePublicKey == noiseKey && $0.peerID.isShort && ($0.isConnected || $0.isReachable)
-        })?.peerID
     }
 
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? {

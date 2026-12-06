@@ -105,12 +105,19 @@ protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity?
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID)
+    /// Whether decrypted remote media for `peerID` may be written to disk
+    /// (false in Stealth Mode, when local history is disabled, or in
+    /// `.ephemeral` `duration == 0` conversations).
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool
 }
 
 extension ChatMediaTransferContext {
     func isPeerBLEMediaReachable(_ peerID: PeerID) -> Bool { !peerID.isGroup }
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? { nil }
     func sendRemoteEncryptedMediaMarker(_ marker: String, to peerID: PeerID) {}
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        PrivacyModeSettings.shouldPersistPrivateHistory()
+    }
 }
 
 extension ChatViewModel: ChatMediaTransferContext {
@@ -228,6 +235,11 @@ extension ChatViewModel: ChatMediaTransferContext {
         } else {
             privateConversationCoordinator.sendPrivateMessage(marker, to: peerID)
         }
+    }
+
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            && !encryptedHistoryStore.requiresMemoryOnlyMedia(for: peerID)
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {

@@ -109,6 +109,10 @@ If you enable Background Notifications:
   - **Panic wipe:** Pre-signs a `POST /v1/unregister` request before erasing keychain keys, synchronously wipes local push state and unregisters from APNs at the OS level, and dispatches the revocation asynchronously after services reset (waiting up to 15 seconds for a freshly wiped Tor runtime when Tor is enabled, strictly fail-closed without clearnet fallback, so local wipe never blocks on the network).
   - **App uninstall or missed offline revocation:** iOS provides no uninstall callback, so a mapping that could not be unregistered immediately remains on the gateway until either Apple APNs rejects a subsequent delivery (`410` / `Unregistered` / `BadDeviceToken`, which triggers immediate server-side deletion) or the **30-day inactivity TTL** expires.
 
+### Universal Invite Links (`bitchat.free`)
+
+Shareable friend and Crew invite links use `https://bitchat.free/invite` and `https://bitchat.free/crew` so messaging apps linkify them and iOS/macOS can open bitchat via Universal Links (`apple-app-site-association`) or fall back to a static landing page (`invite.html`). To preserve compatibility with released app versions during rollout, newly generated Universal Links currently place signed invite parameters (nickname, public keys, binding signature, and Crew metadata) in the URL query string (`?`), while the app and fallback page also parse client-only URL fragments (`#`) so future releases can move emitted parameters out of HTTP requests; in-person friend QR codes use the offline `bitchat://` custom scheme directly and never contact `bitchat.free`. Opening a Universal Link fallback page in a browser or link previewer can expose standard HTTP request metadata (such as your IP address and path) and, for query-string links, the invite parameters to the static `bitchat.free` host.
+
 ### With Nostr Relays, Internet Gateways, Blossom Servers, and Cashu Mints
 
 Internet-backed features are optional. When enabled or used:
@@ -191,7 +195,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 bitchat and Permissionless Tech do not:
 
-- Operate an account database or plaintext messaging backend (the only project-operated server is the optional, opt-in zero-knowledge push gateway described above).
+- Operate an account database or plaintext messaging backend (the only project-operated endpoints are the optional, opt-in zero-knowledge push gateway and the static Universal Link host `bitchat.free` described above).
 - Include advertising, analytics, or tracking SDKs.
 - Sell user data or create advertising profiles.
 - Include exact GPS coordinates in public mesh, geohash, Place Feed, or unencrypted Nostr payloads.

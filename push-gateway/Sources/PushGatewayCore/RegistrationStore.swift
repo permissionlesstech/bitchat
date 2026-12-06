@@ -15,6 +15,11 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 import Dispatch
 import Foundation
 
@@ -44,10 +49,11 @@ public struct DeviceRegistration: Codable, Equatable, Sendable {
 }
 
 /// Replicated state exchanged between peer machines and persisted to disk.
-/// Tombstones are keyed by `"\(pubkey.lowercased()):\(token.lowercased())"` and
+/// Tombstones are keyed by a digest of the pubkey and token (`tombstoneKey`) and
 /// expire after `registrationTTL` so deleted tokens cannot resurrect during sync.
 /// `seenEventIDs` records recently seen kind-1059 event IDs with their arrival
 /// timestamp so restarts and cluster failovers never re-push already delivered DMs.
+/// Neither of the two holds a removed pubkey or a device token in plain text.
 public struct RegistrationSnapshot: Codable, Equatable, Sendable {
     public let devicesByPubkey: [String: [DeviceRegistration]]
     public let tombstones: [String: Date]
@@ -388,7 +394,12 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             let beforePubkeys = Set(devicesByPubkey.keys)
             var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
-            if mergeTombstoneLocked(pubkeyHex: key, token: token, deletedAt: deletedAt, at: current) {
+            if mergeTombstoneLocked(
+                key: Self.tombstoneKey(pubkeyHex: key, token: token),
+                owner: (pubkey: key, token: token),
+                deletedAt: deletedAt,
+                at: current
+            ) {
                 mutated = true
             }
             if mutated {
@@ -426,9 +437,16 @@ public final class RegistrationStore: @unchecked Sendable {
             var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
 
             // Apply tombstones first so deletions win deterministically over older devices.
-            for (pairKey, deletedAt) in remote.tombstones {
-                guard let (pubkey, token) = Self.parseTombstoneKey(pairKey) else { continue }
-                if mergeTombstoneLocked(pubkeyHex: pubkey, token: token, deletedAt: deletedAt, at: current) {
+            // A digest does not name its device, so index the current devices once.
+            var owners: [String: (pubkey: String, token: String)]?
+            for (storedKey, deletedAt) in remote.tombstones {
+                guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
+                // Already applied at this time or later: no device is left to remove.
+                if let known = tombstones[pairKey], known >= deletedAt { continue }
+                if owners == nil {
+                    owners = deviceOwnersByTombstoneKeyLocked()
+                }
+                if mergeTombstoneLocked(key: pairKey, owner: owners?[pairKey], deletedAt: deletedAt, at: current) {
                     mutated = true
                 }
             }
@@ -442,8 +460,9 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             }
 
-            for (eventID, seenAt) in remote.seenEventIDs {
-                guard !eventID.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
+            for (storedKey, seenAt) in remote.seenEventIDs {
+                guard !storedKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
+                let eventID = Self.hashedSeenKey(storedKey)
                 if let existing = seenEventTimestamps[eventID] {
                     if seenAt > existing {
                         insertSeenKeyLocked(eventID, at: seenAt)
@@ -708,9 +727,30 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    /// Canonical per-device delivery dedup key (`"<eventID>:<deviceToken>"`).
+    /// Marks a hashed device part in a delivery key. APNs tokens are hex, so a
+    /// stored key without this mark still holds a plain-text token.
+    private static let hashedDeviceMark = "sha256-"
+
+    /// SHA-256 over a fixed label and the parts. Every input holds an APNs device
+    /// token, which nobody can guess, so no secret key is needed.
+    private static func digest(_ label: String, _ parts: String...) -> String {
+        let input = (["bitchat-push-gateway", label] + parts).joined(separator: "\n")
+        return NIP98Verifier.lowercaseHex(SHA256.hash(data: Data(input.utf8)))
+    }
+
+    /// Canonical per-device delivery dedup key. The event ID stays readable for
+    /// the event index; the device token is only stored as a digest.
     public static func deliveryKey(eventID: String, deviceToken: String) -> String {
-        "\(eventID.lowercased()):\(deviceToken.lowercased())"
+        let event = eventID.lowercased()
+        return "\(event):\(hashedDeviceMark)\(digest("delivery", event, deviceToken.lowercased()))"
+    }
+
+    /// Converts an old `eventID:token` marker. Other markers pass through.
+    private static func hashedSeenKey(_ storedKey: String) -> String {
+        guard let colon = storedKey.lastIndex(of: ":") else { return storedKey }
+        let device = storedKey[storedKey.index(after: colon)...]
+        guard !device.hasPrefix(hashedDeviceMark) else { return storedKey }
+        return deliveryKey(eventID: String(storedKey[..<colon]), deviceToken: String(device))
     }
 
     private static func baseEventID(fromSeenKey key: String) -> String {
@@ -928,16 +968,31 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// Storage key of a removed registration. It holds no pubkey and no token.
     public static func tombstoneKey(pubkeyHex: String, token: String) -> String {
-        "\(pubkeyHex.lowercased()):\(token.lowercased())"
+        digest("tombstone", pubkeyHex.lowercased(), token.lowercased())
     }
 
-    private static func parseTombstoneKey(_ key: String) -> (String, String)? {
-        guard let colon = key.firstIndex(of: ":") else { return nil }
-        let pubkey = String(key[..<colon]).lowercased()
-        let token = String(key[key.index(after: colon)...]).lowercased()
+    /// The key to use for a stored or replicated tombstone. Converts the old
+    /// plain-text `pubkey:token` form; returns `nil` for any other shape.
+    private static func tombstoneDigest(fromStoredKey key: String) -> String? {
+        guard let colon = key.firstIndex(of: ":") else {
+            return key.utf8.count == 64 && key.allSatisfy(\.isHexDigit) ? key.lowercased() : nil
+        }
+        let pubkey = String(key[..<colon])
+        let token = String(key[key.index(after: colon)...])
         guard !pubkey.isEmpty, !token.isEmpty else { return nil }
-        return (pubkey, token)
+        return tombstoneKey(pubkeyHex: pubkey, token: token)
+    }
+
+    private func deviceOwnersByTombstoneKeyLocked() -> [String: (pubkey: String, token: String)] {
+        var owners: [String: (pubkey: String, token: String)] = [:]
+        for (pubkey, devices) in devicesByPubkey {
+            for device in devices {
+                owners[Self.tombstoneKey(pubkeyHex: pubkey, token: device.token)] = (pubkey, device.token)
+            }
+        }
+        return owners
     }
 
     private func isExpired(_ timestamp: Date, at date: Date) -> Bool {
@@ -1003,13 +1058,15 @@ public final class RegistrationStore: @unchecked Sendable {
         guard devicesByPubkey[pubkeyHex] != nil || devicesByPubkey.count < maxPubkeys else {
             return false
         }
-        let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
-        if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
-            return false
-        }
+        // Check the stored device first: it is the common case in a sync, and
+        // it needs no digest.
         if let existing = devicesByPubkey[pubkeyHex]?.first(where: {
             $0.token.caseInsensitiveCompare(device.token) == .orderedSame
         }), existing.updatedAt >= device.updatedAt {
+            return false
+        }
+        let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
+        if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
             return false
         }
         tombstones.removeValue(forKey: pairKey)
@@ -1017,14 +1074,14 @@ public final class RegistrationStore: @unchecked Sendable {
         return true
     }
 
+    /// `owner` is the registration that `key` stands for, when this node knows it.
     private func mergeTombstoneLocked(
-        pubkeyHex: String,
-        token: String,
+        key pairKey: String,
+        owner: (pubkey: String, token: String)?,
         deletedAt: Date,
         at current: Date
     ) -> Bool {
         guard !isExpired(deletedAt, at: current) else { return false }
-        let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: token)
 
         var mutated = false
         if let existingTombstone = tombstones[pairKey] {
@@ -1034,9 +1091,11 @@ public final class RegistrationStore: @unchecked Sendable {
             }
         } else {
             // Only record tombstone if no strictly newer device registration exists.
-            let newerDeviceExists = devicesByPubkey[pubkeyHex]?.contains(where: {
-                $0.token.caseInsensitiveCompare(token) == .orderedSame && $0.updatedAt > deletedAt
-            }) ?? false
+            let newerDeviceExists = owner.map { owner in
+                devicesByPubkey[owner.pubkey]?.contains(where: {
+                    $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt > deletedAt
+                }) ?? false
+            } ?? false
             if !newerDeviceExists {
                 tombstones[pairKey] = deletedAt
                 _ = trimTombstonesLocked()
@@ -1044,17 +1103,17 @@ public final class RegistrationStore: @unchecked Sendable {
             }
         }
 
-        if var list = devicesByPubkey[pubkeyHex] {
+        if let owner, var list = devicesByPubkey[owner.pubkey] {
             let before = list.count
             list.removeAll {
-                $0.token.caseInsensitiveCompare(token) == .orderedSame && $0.updatedAt <= deletedAt
+                $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt <= deletedAt
             }
             if list.count != before {
                 mutated = true
                 if list.isEmpty {
-                    devicesByPubkey.removeValue(forKey: pubkeyHex)
+                    devicesByPubkey.removeValue(forKey: owner.pubkey)
                 } else {
-                    devicesByPubkey[pubkeyHex] = list
+                    devicesByPubkey[owner.pubkey] = list
                 }
             }
         }
@@ -1113,8 +1172,19 @@ public final class RegistrationStore: @unchecked Sendable {
         if let decodedSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) {
             lock.withLock {
                 devicesByPubkey = decodedSnapshot.devicesByPubkey
-                tombstones = decodedSnapshot.tombstones
-                seenEventTimestamps = decodedSnapshot.seenEventIDs
+                for (storedKey, deletedAt) in decodedSnapshot.tombstones {
+                    guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
+                    tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
+                }
+                for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
+                    let seenKey = Self.hashedSeenKey(storedKey)
+                    seenEventTimestamps[seenKey] = max(seenAt, seenEventTimestamps[seenKey] ?? seenAt)
+                }
+                // Rewrite a file from an older version, which holds plain-text keys.
+                if Set(tombstones.keys) != Set(decodedSnapshot.tombstones.keys)
+                    || Set(seenEventTimestamps.keys) != Set(decodedSnapshot.seenEventIDs.keys) {
+                    persistLocked()
+                }
                 rebuildSeenIndexLocked()
                 pubkeySetGeneration &+= 1
                 _ = trimSeenEventsLocked()
@@ -1158,9 +1228,14 @@ public final class RegistrationStore: @unchecked Sendable {
             )
         }
         guard let snapshot = snapshotToWrite else { return }
-        if Self.writeSnapshot(snapshot, to: url) {
-            lock.withLock {
+        let written = Self.writeSnapshot(snapshot, to: url)
+        lock.withLock {
+            if written {
                 completedDiskWrites += 1
+            } else {
+                // Keep the change pending for the next write or flush. The file
+                // on disk can still hold plain-text keys.
+                isDirty = true
             }
         }
     }

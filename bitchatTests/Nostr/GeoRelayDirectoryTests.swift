@@ -1257,6 +1257,42 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
+    func test_validatedRemoteHTTPSURL_allowsNumericPrefixPublicDomainsWhileRejectingPrivateIPs() {
+        let allowedDomains = [
+            "https://0.pool.ntp.org/file",
+            "https://10.example.com/file",
+            "https://127.example.com/file",
+            "https://169.254.example.com/file",
+            "https://192.168.example.com/file"
+        ]
+        for raw in allowedDomains {
+            XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected acceptance for \(raw)")
+        }
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("0.pool.ntp.org"))
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("10.example.com"))
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("127.example.com"))
+
+        let rejectedIPs = [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:0001::1"
+        ]
+        for host in rejectedIPs {
+            XCTAssertTrue(NostrProtocol.isDisallowedRemoteHost(host), "Expected rejection for \(host)")
+        }
+    }
+
     func test_boundedHTTPDataReader_propagatesTaskCancellation() async {
         let url = makeStubURL()
         let session = makeStubSession()

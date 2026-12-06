@@ -16,7 +16,7 @@ protocol ChatDeliveryContext: AnyObject {
     /// Applies a delivery status to every copy of the message across
     /// conversations (`ConversationStore` intent, ID-only: the store's
     /// message-ID → conversation map resolves which conversations hold the
-    /// message, including mirrored ephemeral/stable private copies). The
+    /// message, including private copies under a second peer ID). The
     /// no-downgrade rule is enforced in the store. Returns `false` when the
     /// message is unknown or no copy changed.
     @discardableResult

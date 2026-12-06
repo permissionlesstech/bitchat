@@ -289,6 +289,12 @@ final class EncryptedHistoryStore: ObservableObject {
         timers[peerID] ?? .off
     }
 
+    /// `true` when media of this chat must not go to disk: the chat is RAM-only,
+    /// or the timers are not loaded yet and every timer still reads `.off`.
+    func requiresMemoryOnlyMedia(for peerID: PeerID) -> Bool {
+        isLoadInFlight || loadUnavailable || timer(for: peerID).duration == 0
+    }
+
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
         let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {
@@ -881,20 +887,21 @@ final class EncryptedHistoryStore: ObservableObject {
 
         var orphanedDescriptors: [EncryptedRemoteMediaDescriptor] = []
         if !droppedMessages.isEmpty {
-            var survivingPlainHashes = Set<String>()
+            var survivingCacheKeys = Set<String>()
             for messages in prunedMessages.values {
                 for message in messages {
-                    if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                        survivingPlainHashes.insert(descriptor.p.lowercased())
+                    if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
+                       let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                        survivingCacheKeys.insert(cacheKey)
                     }
                 }
             }
-            var seenRemovedHashes = Set<String>()
+            var seenRemovedKeys = Set<String>()
             for message in droppedMessages {
-                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                    let hashKey = descriptor.p.lowercased()
-                    if !survivingPlainHashes.contains(hashKey),
-                       seenRemovedHashes.insert(hashKey).inserted {
+                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                    if !survivingCacheKeys.contains(cacheKey),
+                       seenRemovedKeys.insert(cacheKey).inserted {
                         orphanedDescriptors.append(descriptor)
                     }
                 }
