@@ -330,7 +330,7 @@ struct ContentPrivateChatSheetView: View {
         }()
         return VStack(spacing: 0) {
             if let torIssue {
-                ConnectivityStatusBanner(issue: torIssue)
+                ConnectivityStatusBanner(issue: torIssue, onRetryTor: appChromeModel.retryTor)
                     .transition(.opacity)
             }
         }

@@ -232,21 +232,25 @@ struct ChatViewModelTorTests {
     }
 
     @Test @MainActor
-    func handleTorDidStop_cancelsPendingAndClearsVisibleTransientBanner() async {
+    func handleTorDidStop_cancelsPendingAndClearsVisibleTransientAndBlockedBanners() async {
         let (viewModel, _) = makeTestableViewModel()
         viewModel.torTransientBannerDebounce = 0.05
 
         viewModel.handleTorWillRestart()
         let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .restarting })
         #expect(surfaced)
+        viewModel.torBlocked = true
 
         viewModel.handleTorDidStop()
+        #expect(!viewModel.torBlocked)
         #expect(viewModel.torPendingActivity == nil)
         #expect(viewModel.torTransientStatus == nil)
 
         // Also cancels an in-flight debounce timer before it can fire.
         viewModel.handleTorWillRestart()
+        viewModel.torBlocked = true
         viewModel.handleTorDidStop()
+        #expect(!viewModel.torBlocked)
         try? await Task.sleep(nanoseconds: 80_000_000)
         #expect(viewModel.torTransientStatus == nil)
     }
