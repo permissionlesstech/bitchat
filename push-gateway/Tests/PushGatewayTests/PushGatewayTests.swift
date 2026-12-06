@@ -1835,6 +1835,119 @@ struct PushGatewayTests {
         #expect(refilled.statusCode == 401)
     }
 
+    @Test func ephemeralKeyFloodDoesNotEvictActivelyRateLimitedPubkeys() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apnsSentCount = LockedValue(0)
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                apnsSentCount.value += 1
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(now: { baseNow })
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"],
+            maxRequestsPerMinutePerPubkey: 30,
+            maxTestPushesPerMinutePerPubkey: 2,
+            preAuthPerIPRatePerMinute: 10_000,
+            preAuthGlobalRatePerMinute: 10_000,
+            maxRateBuckets: 8
+        )
+
+        let targetKey = try BitSecp256k1.SchnorrPrivateKey()
+        let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let regBody = try JSONSerialization.data(withJSONObject: [
+            "token": "deadbeef01020304",
+            "pubkey": targetPub,
+            "bundle_id": "chat.bitchat"
+        ])
+        let regAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/register",
+            method: "POST",
+            body: regBody,
+            createdAt: Int(baseNow.timeIntervalSince1970)
+        )
+        #expect((await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": regAuth], body: regBody),
+            now: baseNow
+        )).statusCode == 200)
+
+        // Exhaust targetKey's /v1/test-push limit (2/min) and trigger a 429 at t+1..t+3.
+        for step in 1...3 {
+            let t = baseNow.addingTimeInterval(Double(step))
+            let auth = try makeSignedNIP98Header(
+                key: targetKey,
+                url: "https://push.bitchat.free/v1/test-push",
+                method: "POST",
+                createdAt: Int(t.timeIntervalSince1970)
+            )
+            let resp = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": auth], body: Data()),
+                now: t
+            )
+            #expect(resp.statusCode == (step <= 2 ? 200 : 429))
+        }
+        #expect(apnsSentCount.value == 2)
+
+        // Flood 32 fresh one-shot ephemeral NIP-98 pubkeys (4x maxRateBuckets) at later timestamps.
+        for idx in 0..<32 {
+            let floodKey = try BitSecp256k1.SchnorrPrivateKey()
+            let t = baseNow.addingTimeInterval(10.0 + Double(idx) * 0.1)
+            let auth = try makeSignedNIP98Header(
+                key: floodKey,
+                url: "https://push.bitchat.free/v1/unregister",
+                method: "POST",
+                body: Data("{}".utf8),
+                createdAt: Int(t.timeIntervalSince1970)
+            )
+            _ = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/unregister", headers: ["authorization": auth], body: Data("{}".utf8)),
+                now: t
+            )
+        }
+
+        // Target pubkey MUST remain rate-limited within the 60s window despite the ephemeral-key flood.
+        let retryAt20s = baseNow.addingTimeInterval(20)
+        let retryAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(retryAt20s.timeIntervalSince1970)
+        )
+        let retryResp = await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": retryAuth], body: Data()),
+            now: retryAt20s
+        )
+        #expect(retryResp.statusCode == 429)
+        #expect(apnsSentCount.value == 2)
+
+        // Once the 60s window expires, targetKey can send a test-push again.
+        let afterWindow = baseNow.addingTimeInterval(65)
+        let afterAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(afterWindow.timeIntervalSince1970)
+        )
+        let afterResp = await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": afterAuth], body: Data()),
+            now: afterWindow
+        )
+        #expect(afterResp.statusCode == 200)
+        #expect(apnsSentCount.value == 3)
+    }
+
     @Test func httpParserAndServerRejectTransferEncodingDuplicateHeadersAndCapPerIPConnections() async throws {
         // 1. Parser rejects Transfer-Encoding, duplicate Host, duplicate Authorization, duplicate X-Cluster-Auth.
         let teRaw = Data("POST /v1/register HTTP/1.1\r\nHost: push.bitchat.free\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
@@ -1954,6 +2067,62 @@ struct PushGatewayTests {
 
         let dupAuthReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
         #expect(dupAuthReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let conflictingCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}")
+        #expect(conflictingCLReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let signedCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}")
+        #expect(signedCLReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let oversizedCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n{}")
+        #expect(oversizedCLReply.hasPrefix("HTTP/1.1 413 Payload Too Large\r\n"))
+
+        let truncatedBodyReply = try await {
+            #if os(Linux)
+            let streamType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let streamType = SOCK_STREAM
+            #endif
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, streamType, 0, &fds) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let clientFD = fds[0]
+            let serverFD = fds[1]
+            #expect(connLimiter.tryAcquire(ip: "127.0.0.1"))
+            ioQueue.async {
+                POSIXHTTPServer.processConnectionOnIOQueue(
+                    fd: serverFD,
+                    peerIP: "127.0.0.1",
+                    router: router,
+                    ioQueue: ioQueue,
+                    limiter: connLimiter
+                )
+            }
+            let partial = Array("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n{\"a\":".utf8)
+            _ = partial.withUnsafeBytes { ptr in
+                send(clientFD, ptr.baseAddress, partial.count, 0)
+            }
+            _ = shutdown(clientFD, SHUT_WR)
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(clientFD) }
+                    var responseData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(clientFD, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        responseData.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+                }
+            }
+        }()
+        #expect(truncatedBodyReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
         try await waitUntil { connLimiter.activeTotalCount == 0 }
         #expect(connLimiter.activeTotalCount == 0)
