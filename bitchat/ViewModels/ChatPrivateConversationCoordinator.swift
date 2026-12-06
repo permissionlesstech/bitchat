@@ -654,7 +654,7 @@ final class ChatPrivateConversationCoordinator {
         let wasReadBefore = context.sentReadReceipts.contains(messageID)
         let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
-            context.markPrivateChatUnread(conversationPeerID)
+            context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
         }
         if !isViewing && shouldMarkUnread {
             let alreadyNotifiedByExtension = PushNotificationExtensionBridge.consumeDeliveredEventIDs(pushCandidateIDs)
@@ -759,7 +759,7 @@ final class ChatPrivateConversationCoordinator {
         let wasReadBefore = context.sentReadReceipts.contains(messageId)
         let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
-            context.markPrivateChatUnread(conversationPeerID)
+            context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
         }
 
         if isViewing {
@@ -936,7 +936,7 @@ final class ChatPrivateConversationCoordinator {
                 }
             }
         } else {
-            context.markPrivateChatUnread(peerID)
+            context.markPrivateChatUnread(peerID, firstUnreadMessageID: processedMessage.id)
             let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
                 content: message.content,
                 matchingActor: { $0.senderPeerID != context.myPeerID && $0.sender != context.nickname },

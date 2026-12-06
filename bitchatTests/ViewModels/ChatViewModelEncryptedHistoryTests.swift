@@ -346,10 +346,14 @@ struct ChatViewModelEncryptedHistoryTests {
         vm1.registerGeoDMGeohash("u4pru", for: peer)
         vm1.registerNostrKeyMapping(sender.publicKeyHex, for: peer)
         _ = vm1.conversations.append(
+            BitchatMessage(id: "persist-0", sender: "Alice", content: "earlier read", timestamp: Date().addingTimeInterval(-10), isRelay: false, isPrivate: true, senderPeerID: peer),
+            to: convID
+        )
+        _ = vm1.conversations.append(
             BitchatMessage(id: "persist-1", sender: "Alice", content: "remember me", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
             to: convID
         )
-        vm1.conversations.markUnread(convID)
+        vm1.conversations.markUnread(convID, firstUnreadMessageID: "persist-1")
         // Cold-launch `loadAsync` defers saves until it settles, so flush until sealed on disk.
         #expect(await TestHelpers.waitUntil({
             vm1.flushPersistedPrivateHistorySynchronously()
@@ -359,10 +363,11 @@ struct ChatViewModelEncryptedHistoryTests {
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d2.removePersistentDomain(forName: s2) }
         #expect(await TestHelpers.waitUntil(
-            { vm2.conversations.conversationsByID[convID]?.messages.map(\.id) == ["persist-1"] },
+            { vm2.conversations.conversationsByID[convID]?.messages.map(\.id) == ["persist-0", "persist-1"] },
             timeout: TestConstants.settleTimeout
         ))
         #expect(vm2.conversations.unreadConversations.contains(convID))
+        #expect(vm2.conversations.conversationsByID[convID]?.firstUnreadMessageID == "persist-1")
         #expect(vm2.geoDMGeohashByPeerID[peer] == "u4pru")
         #expect(vm2.nostrKeyMapping[peer] == sender.publicKeyHex)
 

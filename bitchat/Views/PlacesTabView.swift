@@ -253,6 +253,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     }
                     .padding(16)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
         }
 

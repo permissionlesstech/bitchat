@@ -38,6 +38,9 @@ final class Conversation: ObservableObject, Identifiable {
 
     @Published private(set) var messages: [BitchatMessage] = []
     @Published private(set) var isUnread: Bool = false
+    /// Earliest unread message in this conversation (nil when read or when
+    /// marked unread manually without a specific unread boundary).
+    @Published private(set) var firstUnreadMessageID: String? = nil
 
     /// Incrementally-maintained message-ID → logical-index map for O(1)
     /// dedup and delivery-status lookup. Logical indexes are physical array
@@ -197,6 +200,9 @@ final class Conversation: ObservableObject, Identifiable {
         }
 
         messages = updated
+        if let anchorID = firstUnreadMessageID, !containsMessage(withID: anchorID) {
+            firstUnreadMessageID = isUnread ? updated.first?.id : nil
+        }
         return BatchInsertResult(inserted: inserted, trimmedMessageIDs: trimmedIDs)
     }
 
@@ -237,6 +243,9 @@ final class Conversation: ObservableObject, Identifiable {
                 }
             }
             messages = updated
+            if let anchorID = firstUnreadMessageID, !containsMessage(withID: anchorID) {
+                firstUnreadMessageID = isUnread ? updated.first?.id : nil
+            }
             return InsertResult(inserted: true, trimmedMessageIDs: trimmedIDs)
         }
 
@@ -292,11 +301,38 @@ final class Conversation: ObservableObject, Identifiable {
         return true
     }
 
+    /// Returns whichever of `lhs` / `rhs` appears earlier in `messages`,
+    /// ignoring any ID not present in this conversation.
+    fileprivate func earlierMessageID(_ lhs: String?, _ rhs: String?) -> String? {
+        let lhsIdx = lhs.flatMap { physicalIndex(forMessageID: $0) }
+        let rhsIdx = rhs.flatMap { physicalIndex(forMessageID: $0) }
+        switch (lhsIdx, rhsIdx) {
+        case let (l?, r?):
+            return l <= r ? lhs : rhs
+        case (_?, nil):
+            return lhs
+        case (nil, _?):
+            return rhs
+        case (nil, nil):
+            return nil
+        }
+    }
+
     @discardableResult
-    fileprivate func setUnread(_ unread: Bool) -> Bool {
-        guard isUnread != unread else { return false }
-        isUnread = unread
-        return true
+    fileprivate func setUnread(_ unread: Bool, firstUnreadMessageID candidateID: String? = nil) -> Bool {
+        if !unread {
+            let changed = isUnread || firstUnreadMessageID != nil
+            isUnread = false
+            firstUnreadMessageID = nil
+            return changed
+        }
+        let wasUnread = isUnread
+        isUnread = true
+        let resolvedAnchor = earlierMessageID(firstUnreadMessageID, candidateID)
+        if firstUnreadMessageID != resolvedAnchor {
+            firstUnreadMessageID = resolvedAnchor
+        }
+        return !wasUnread
     }
 
     /// Removes a single message by ID. Returns the removed message, or
@@ -310,19 +346,27 @@ final class Conversation: ObservableObject, Identifiable {
         } else {
             reindex(from: index)
         }
+        if firstUnreadMessageID == messageID {
+            firstUnreadMessageID = (isUnread && index < messages.count) ? messages[index].id : nil
+        }
         return removed
     }
 
     /// Removes every message matching `predicate`. Returns the removed
     /// message IDs (empty when nothing matched).
     fileprivate func removeAll(where predicate: (BitchatMessage) -> Bool) -> [String] {
+        let previousAnchorIndex = firstUnreadMessageID.flatMap { physicalIndex(forMessageID: $0) }
+        var nextSurvivingAnchorID: String?
         var removedIDs: [String] = []
         var kept: [BitchatMessage] = []
         kept.reserveCapacity(messages.count)
-        for message in messages {
+        for (idx, message) in messages.enumerated() {
             if predicate(message) {
                 removedIDs.append(message.id)
             } else {
+                if let previousAnchorIndex, nextSurvivingAnchorID == nil, idx >= previousAnchorIndex {
+                    nextSurvivingAnchorID = message.id
+                }
                 kept.append(message)
             }
         }
@@ -333,6 +377,9 @@ final class Conversation: ObservableObject, Identifiable {
         }
         indexOffset = 0
         reindex(from: 0)
+        if let anchor = firstUnreadMessageID, !containsMessage(withID: anchor) {
+            firstUnreadMessageID = isUnread ? nextSurvivingAnchorID : nil
+        }
         return removedIDs
     }
 
@@ -340,6 +387,7 @@ final class Conversation: ObservableObject, Identifiable {
         messages.removeAll()
         indexByMessageID.removeAll()
         indexOffset = 0
+        firstUnreadMessageID = nil
     }
 
     // MARK: Diagnostics
@@ -373,6 +421,14 @@ final class Conversation: ObservableObject, Identifiable {
                 violations.append("\(label): timestamp order violated at \(position)")
             }
             previousTimestamp = message.timestamp
+        }
+        if let anchorID = firstUnreadMessageID {
+            if !isUnread {
+                violations.append("\(label): firstUnreadMessageID set while conversation is read")
+            }
+            if !containsMessage(withID: anchorID) {
+                violations.append("\(label): firstUnreadMessageID \(anchorID.prefix(8))… missing from messages")
+            }
         }
     }
 
@@ -466,12 +522,26 @@ enum ConversationChange {
 /// after an intent returns every observer sees the result.
 @MainActor
 final class ConversationStore: ObservableObject {
+    /// Transient unread boundary snapshotted when opening an unread direct
+    /// conversation (before `markRead` clears the inbox badge), so the message
+    /// list can render an "Unread" divider and scroll straight to the first
+    /// unread message. Cleared when leaving the chat or sending a reply.
+    struct SessionUnreadAnchor: Equatable {
+        let conversationID: ConversationID
+        let firstUnreadMessageID: String
+    }
+
     /// Conversation creation order; published so list-style consumers can
     /// observe conversations appearing/disappearing without rebuilding from
     /// the dictionary.
     @Published private(set) var conversationIDs: [ConversationID] = []
     @Published private(set) var selectedConversationID: ConversationID?
     @Published private(set) var unreadConversations: Set<ConversationID> = []
+    @Published private(set) var activeSessionUnreadAnchor: SessionUnreadAnchor?
+    /// Monotonic token bumped when an open private timeline needs to re-land
+    /// (notification tap targeting an already-open DM, or async encrypted
+    /// history finishing restoration behind an already-mounted chat sheet).
+    @Published private(set) var privateLandingRequestToken: UInt64 = 0
 
     // MARK: Selection state
     // The two UI selection axes: which public channel is active, and which
@@ -533,6 +603,9 @@ final class ConversationStore: ObservableObject {
         guard result.inserted else { return false }
         registerMessageID(message.id, in: id)
         unregisterMessageIDs(result.trimmedMessageIDs, from: id)
+        if !result.trimmedMessageIDs.isEmpty {
+            reconcileSessionUnreadAnchor(in: id)
+        }
         changes.send(.appended(id, message))
         return true
     }
@@ -553,6 +626,9 @@ final class ConversationStore: ObservableObject {
             registerMessageID(message.id, in: id)
         }
         unregisterMessageIDs(result.trimmedMessageIDs, from: id)
+        if !result.trimmedMessageIDs.isEmpty {
+            reconcileSessionUnreadAnchor(in: id)
+        }
         for message in result.inserted {
             changes.send(.appended(id, message))
         }
@@ -566,6 +642,9 @@ final class ConversationStore: ObservableObject {
         case .appended(let trimmedMessageIDs):
             registerMessageID(message.id, in: id)
             unregisterMessageIDs(trimmedMessageIDs, from: id)
+            if !trimmedMessageIDs.isEmpty {
+                reconcileSessionUnreadAnchor(in: id)
+            }
             changes.send(.appended(id, message))
         case .updated:
             changes.send(.updated(id, messageID: message.id))
@@ -683,18 +762,49 @@ final class ConversationStore: ObservableObject {
     }
 
     func markRead(_ id: ConversationID) {
-        guard unreadConversations.contains(id) else { return }
+        if let anchorID = conversationsByID[id]?.firstUnreadMessageID,
+           let selectedPeerID = selectedPrivatePeerID,
+           id == .directPeer(selectedPeerID) {
+            mergeSessionUnreadAnchor(anchorID, for: id)
+        }
+        let wasUnread = unreadConversations.contains(id)
         unreadConversations.remove(id)
         conversationsByID[id]?.setUnread(false)
+        guard wasUnread else { return }
         changes.send(.unreadChanged(id, isUnread: false))
     }
 
-    func markUnread(_ id: ConversationID) {
-        guard !unreadConversations.contains(id) else { return }
+    func markUnread(_ id: ConversationID, firstUnreadMessageID: String? = nil) {
         let conversation = conversation(for: id)
+        let becameUnread = !unreadConversations.contains(id)
         unreadConversations.insert(id)
-        conversation.setUnread(true)
+        conversation.setUnread(true, firstUnreadMessageID: firstUnreadMessageID)
+        guard becameUnread else { return }
         changes.send(.unreadChanged(id, isUnread: true))
+    }
+
+    /// Records or refines the active session's unread anchor for the currently
+    /// selected direct conversation, preserving whichever message appears
+    /// earlier in the timeline (e.g., when async history restore reveals older
+    /// unread messages before a push-handoff message).
+    func recordSessionUnreadAnchor(_ messageID: String, for id: ConversationID) {
+        mergeSessionUnreadAnchor(messageID, for: id)
+    }
+
+    /// Clears the active session's unread anchor (when leaving the chat,
+    /// sending a reply, or clearing the conversation).
+    func clearSessionUnreadAnchor(for id: ConversationID? = nil) {
+        guard let current = activeSessionUnreadAnchor else { return }
+        if id == nil || current.conversationID == id {
+            activeSessionUnreadAnchor = nil
+        }
+    }
+
+    /// Signals the mounted private message list to re-land on its unread
+    /// boundary (or bottom if all read), even if `selectedPrivatePeerID` did
+    /// not change.
+    func requestPrivateLanding() {
+        privateLandingRequestToken &+= 1
     }
 
     /// Selects a conversation (creating it if needed) or clears the
@@ -719,10 +829,50 @@ final class ConversationStore: ObservableObject {
     /// Opens a private chat (`nil` closes it, returning the selection to the
     /// active public channel's conversation).
     func setSelectedPrivatePeer(_ peerID: PeerID?) {
-        if selectedPrivatePeerID != peerID {
+        let previousPeer = selectedPrivatePeerID
+        if previousPeer != peerID {
+            activeSessionUnreadAnchor = nil
             selectedPrivatePeerID = peerID
         }
+        if let peerID {
+            let convID = ConversationID.directPeer(peerID)
+            if let anchorID = conversationsByID[convID]?.firstUnreadMessageID {
+                mergeSessionUnreadAnchor(anchorID, for: convID)
+            }
+        } else {
+            activeSessionUnreadAnchor = nil
+        }
         refreshDerivedSelection()
+    }
+
+    private func mergeSessionUnreadAnchor(_ candidateID: String, for id: ConversationID) {
+        guard let selectedPeerID = selectedPrivatePeerID,
+              id == .directPeer(selectedPeerID),
+              let conversation = conversationsByID[id],
+              conversation.containsMessage(withID: candidateID) else {
+            return
+        }
+        let mergedID: String?
+        if let existing = activeSessionUnreadAnchor, existing.conversationID == id {
+            mergedID = conversation.earlierMessageID(existing.firstUnreadMessageID, candidateID)
+        } else {
+            mergedID = candidateID
+        }
+        let next = mergedID.map { SessionUnreadAnchor(conversationID: id, firstUnreadMessageID: $0) }
+        if activeSessionUnreadAnchor != next {
+            activeSessionUnreadAnchor = next
+        }
+    }
+
+    private func reconcileSessionUnreadAnchor(in id: ConversationID) {
+        guard let current = activeSessionUnreadAnchor, current.conversationID == id else { return }
+        guard let conversation = conversationsByID[id] else {
+            activeSessionUnreadAnchor = nil
+            return
+        }
+        if !conversation.containsMessage(withID: current.firstUnreadMessageID) {
+            activeSessionUnreadAnchor = nil
+        }
     }
 
     private func refreshDerivedSelection() {
@@ -752,16 +902,27 @@ final class ConversationStore: ObservableObject {
             unregisterMessageID(messageID, from: source)
         }
 
+        let sourceFirstUnreadID = sourceConversation.firstUnreadMessageID
+        let destFirstUnreadID = destinationConversation.firstUnreadMessageID
+        let sourceSessionAnchorID = (activeSessionUnreadAnchor?.conversationID == source)
+            ? activeSessionUnreadAnchor?.firstUnreadMessageID
+            : nil
+        let destSessionAnchorID = (activeSessionUnreadAnchor?.conversationID == destination)
+            ? activeSessionUnreadAnchor?.firstUnreadMessageID
+            : nil
+
         let wasUnread = unreadConversations.contains(source)
+        let destWasUnread = unreadConversations.contains(destination)
         let wasSelected = selectedConversationID == source
 
         conversationsByID.removeValue(forKey: source)
         conversationIDs.removeAll { $0 == source }
         unreadConversations.remove(source)
 
-        if wasUnread, !unreadConversations.contains(destination) {
+        if wasUnread || destWasUnread {
             unreadConversations.insert(destination)
-            destinationConversation.setUnread(true)
+            let mergedUnreadID = destinationConversation.earlierMessageID(sourceFirstUnreadID, destFirstUnreadID)
+            destinationConversation.setUnread(true, firstUnreadMessageID: mergedUnreadID)
         }
         if wasSelected {
             selectedConversationID = destination
@@ -771,6 +932,16 @@ final class ConversationStore: ObservableObject {
                source == .directPeer(peerID),
                case .direct(let destinationHandle) = destination {
                 selectedPrivatePeerID = destinationHandle.routingPeerID
+            }
+        }
+        if sourceSessionAnchorID != nil || destSessionAnchorID != nil {
+            if let mergedSessionID = destinationConversation.earlierMessageID(sourceSessionAnchorID, destSessionAnchorID) {
+                activeSessionUnreadAnchor = SessionUnreadAnchor(
+                    conversationID: destination,
+                    firstUnreadMessageID: mergedSessionID
+                )
+            } else if activeSessionUnreadAnchor?.conversationID == source {
+                activeSessionUnreadAnchor = nil
             }
         }
 
@@ -787,6 +958,7 @@ final class ConversationStore: ObservableObject {
             return nil
         }
         unregisterMessageID(messageID, from: id)
+        reconcileSessionUnreadAnchor(in: id)
         changes.send(.messageRemoved(id, messageID: messageID))
         return removed
     }
@@ -798,6 +970,7 @@ final class ConversationStore: ObservableObject {
         guard let conversation = conversationsByID[id] else { return }
         let removedIDs = conversation.removeAll(where: predicate)
         unregisterMessageIDs(removedIDs, from: id)
+        reconcileSessionUnreadAnchor(in: id)
         for messageID in removedIDs {
             changes.send(.messageRemoved(id, messageID: messageID))
         }
@@ -811,6 +984,7 @@ final class ConversationStore: ObservableObject {
             unregisterMessageID(messageID, from: id)
         }
         conversation.clearMessages()
+        clearSessionUnreadAnchor(for: id)
         changes.send(.cleared(id))
     }
 
@@ -823,6 +997,7 @@ final class ConversationStore: ObservableObject {
         }
         conversationIDs.removeAll { $0 == id }
         unreadConversations.remove(id)
+        clearSessionUnreadAnchor(for: id)
         if selectedConversationID == id {
             selectedConversationID = nil
         }
@@ -837,6 +1012,7 @@ final class ConversationStore: ObservableObject {
         conversationIDs.removeAll()
         unreadConversations.removeAll()
         conversationIDsByMessageID.removeAll()
+        activeSessionUnreadAnchor = nil
         if selectedConversationID != nil {
             selectedConversationID = nil
         }

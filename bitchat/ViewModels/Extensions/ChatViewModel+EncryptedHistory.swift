@@ -367,6 +367,7 @@ extension ChatViewModel {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
         registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        let wasAlreadyPresent = conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) ?? false
         privateConversationCoordinator.handleStandardNIP17Message(
             messageID: messageID,
             content: content,
@@ -375,6 +376,9 @@ extension ChatViewModel {
             messageTimestamp: timestamp,
             isSelfCopy: false
         )
+        if !wasAlreadyPresent && !sentReadReceipts.contains(messageID) {
+            conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+        }
         markPrivateChatRead(peerID)
     }
 
@@ -532,6 +536,7 @@ extension ChatViewModel {
         }
         restoreWithheldReadReceipts(snapshot.withheldReadReceipts)
         var restoredUnreadPeers = Set<PeerID>()
+        var restoredFirstUnreadByPeer: [PeerID: String] = [:]
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
@@ -552,14 +557,24 @@ extension ChatViewModel {
             conversations.mergeRestoredPrivateMessages(retained, into: convID)
             if unreadSet.contains(rawPeerID) {
                 restoredUnreadPeers.insert(peerID)
+                if let firstUnreadID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID] {
+                    restoredFirstUnreadByPeer[peerID] = firstUnreadID
+                }
             }
         }
         let activeViewedPeer = isAppActive ? selectedPrivateChatPeer : nil
-        conversations.mergeRestoredUnreadPeers(restoredUnreadPeers, activeViewedPeerID: activeViewedPeer)
+        conversations.mergeRestoredUnreadPeers(
+            restoredUnreadPeers,
+            firstUnreadByPeerID: restoredFirstUnreadByPeer,
+            activeViewedPeerID: activeViewedPeer
+        )
 
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
         if let selectedPeer = selectedPrivateChatPeer {
+            if let restoredAnchorID = restoredFirstUnreadByPeer[selectedPeer] {
+                conversations.recordSessionUnreadAnchor(restoredAnchorID, for: .directPeer(selectedPeer))
+            }
             if !selectedPeer.isGroup, !selectedPeer.isGeoDM {
                 let countBefore = conversations.conversationsByID.count
                 _ = consolidatePrivateMessages(for: selectedPeer)
@@ -570,6 +585,9 @@ extension ChatViewModel {
                 // contained a recent (< 60s) incoming message without a persisted receipt.
                 conversations.markRead(.directPeer(selectedPeer))
             }
+            // Re-land the open private timeline now that disk history (and any
+            // restored unread boundary) has merged behind it.
+            conversations.requestPrivateLanding()
         }
     }
 
@@ -642,11 +660,15 @@ extension ConversationStore {
 
     /// Applies restored unread flags without erasing live unread threads or
     /// re-marking the conversation currently open in the foreground as unread.
-    func mergeRestoredUnreadPeers(_ restoredUnreadPeerIDs: Set<PeerID>, activeViewedPeerID: PeerID?) {
+    func mergeRestoredUnreadPeers(
+        _ restoredUnreadPeerIDs: Set<PeerID>,
+        firstUnreadByPeerID: [PeerID: String] = [:],
+        activeViewedPeerID: PeerID?
+    ) {
         for peerID in restoredUnreadPeerIDs where peerID != activeViewedPeerID {
             let convID = ConversationID.directPeer(peerID)
             guard conversationsByID[convID]?.messages.isEmpty == false else { continue }
-            markUnread(convID)
+            markUnread(convID, firstUnreadMessageID: firstUnreadByPeerID[peerID])
         }
     }
 }

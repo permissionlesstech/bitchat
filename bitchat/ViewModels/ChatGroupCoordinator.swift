@@ -1167,7 +1167,7 @@ final class ChatGroupCoordinator {
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == groupPeerID
         if !isViewing {
-            context.markPrivateChatUnread(groupPeerID)
+            context.markPrivateChatUnread(groupPeerID, firstUnreadMessageID: message.id)
             let age = Date().timeIntervalSince(messageDate)
             let isWithinNotifyWindow = age <= TransportConfig.nostrDMSubscribeLookbackSeconds
             let isReactionOff = MessageInteractionCodec.isReactionToggleOff(
