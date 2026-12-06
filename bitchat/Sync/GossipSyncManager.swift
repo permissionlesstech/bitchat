@@ -34,8 +34,10 @@ final class GossipSyncManager: @unchecked Sendable {
             guard capacity > 0, packetBytes <= byteBudget else { return }
             let entry = StoredEntry(packet: packet, hash64: hash64)
             if let existing = packets[idHex] {
-                payloadBytes += packetBytes - existing.packet.retainedPayloadBytes
+                guard packetBytes < existing.packet.retainedPayloadBytes else { return }
+                payloadBytes -= existing.packet.retainedPayloadBytes - packetBytes
                 packets[idHex] = entry
+                return
             } else {
                 packets[idHex] = entry
                 order.append(idHex)
@@ -759,9 +761,10 @@ final class GossipSyncManager: @unchecked Sendable {
     /// reply. Any drop rewrites the file so it is purged from disk too.
     ///
     /// Bounded like live intake: entries are stored oldest-first, so walk
-    /// them newest-first and stop once the count or byte budget is spent. An
-    /// oversized archive then costs at most one budget of decode work at
-    /// launch instead of re-inflating everything it holds.
+    /// them newest-first and skip any entry that exceeds the remaining count
+    /// or byte budget. Skipping rather than stopping keeps older messages that
+    /// still fit when a single newer entry is oversized, and rewrites the
+    /// trimmed archive immediately when anything was dropped.
     ///
     /// Group packets that an older build archived are dropped and purged:
     /// they can hold Crew Radar coordinates, which must not outlive RAM.
