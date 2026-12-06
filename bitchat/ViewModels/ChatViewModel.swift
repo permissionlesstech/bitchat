@@ -833,6 +833,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -861,7 +862,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests
         )
-        self.nostrPeerRouteStore = NostrPeerRouteStore(
+        self.nostrPeerRouteStore = nostrPeerRouteStore ?? NostrPeerRouteStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests
         )

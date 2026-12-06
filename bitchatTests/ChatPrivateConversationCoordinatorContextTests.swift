@@ -182,9 +182,12 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
     }
-    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {
         storedNostrPeerRoutes.append((noiseKey, nostrPubkey, nickname))
     }
+    func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }
+    var nostrBindingStoresLoaded: Bool { true }
+    func waitForNostrBindingStores() async -> Bool { true }
 
     var verifiedFingerprints: Set<String> = []
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
