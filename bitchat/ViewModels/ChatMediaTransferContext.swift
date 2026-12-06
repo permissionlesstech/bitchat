@@ -238,8 +238,129 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
-        PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
-            && !encryptedHistoryStore.requiresMemoryOnlyMedia(for: peerID)
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) else {
+            return false
+        }
+        return !privatePrivacyAliases(for: peerID).contains {
+            encryptedHistoryStore.requiresMemoryOnlyMedia(for: $0)
+        }
+    }
+
+    /// Resolves every conversation peer ID alias that shares this peer's
+    /// identity (16-hex short ID, 64-hex Noise key, and linked account Nostr DM
+    /// ID) while keeping location-bound GeoDMs isolated.
+    private func privatePrivacyAliases(for peerID: PeerID) -> [PeerID] {
+        guard !encryptedHistoryStore.timers.isEmpty,
+              !peerID.isGroup,
+              !peerID.isGeoChat,
+              !peerID.isBridge else {
+            return [peerID]
+        }
+        if peerID.isGeoDM, geoDMGeohashByPeerID[peerID] != nil {
+            return [peerID]
+        }
+
+        var aliases: Set<PeerID> = [peerID]
+        var resolvedNoiseKey = resolveNoiseKeyForPrivacyAliases(peerID)
+        var targetFingerprint = getFingerprint(for: peerID)
+            ?? storedFingerprint(for: peerID)
+            ?? resolvedNoiseKey?.sha256Fingerprint()
+
+        if resolvedNoiseKey == nil, let fingerprint = targetFingerprint {
+            resolvedNoiseKey = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.noiseKey
+                ?? nostrPeerRouteStore.route(forFingerprint: fingerprint)?.peerNoisePublicKey
+        }
+        if targetFingerprint == nil, let noiseKey = resolvedNoiseKey {
+            targetFingerprint = noiseKey.sha256Fingerprint()
+        }
+
+        if let noiseKey = resolvedNoiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let stablePeerID = PeerID(hexData: noiseKey)
+            aliases.insert(stablePeerID)
+            aliases.insert(PeerID(publicKey: noiseKey))
+            if let mappedShort = peerIdentityStore.shortPeerID(forStablePeerID: stablePeerID) {
+                aliases.insert(mappedShort)
+            }
+        }
+
+        addLinkedNostrAliases(
+            for: peerID,
+            fingerprint: targetFingerprint,
+            into: &aliases
+        )
+
+        for candidate in encryptedHistoryStore.timers.keys where !aliases.contains(candidate) {
+            guard !candidate.isGroup, !candidate.isGeoChat, !candidate.isBridge else { continue }
+            if candidate.isGeoDM, geoDMGeohashByPeerID[candidate] != nil { continue }
+            let candidateFP = getFingerprint(for: candidate)
+                ?? candidate.noiseKey?.sha256Fingerprint()
+                ?? storedFingerprint(for: candidate)
+            if let targetFingerprint, let candidateFP {
+                if candidateFP == targetFingerprint {
+                    aliases.insert(candidate)
+                }
+            } else if (peerID.isShort && candidate.isNoiseKeyHex && candidate.toShort() == peerID)
+                || (candidate.isShort && peerID.isNoiseKeyHex && peerID.toShort() == candidate) {
+                aliases.insert(candidate)
+            }
+        }
+
+        return Array(aliases)
+    }
+
+    private func resolveNoiseKeyForPrivacyAliases(_ peerID: PeerID) -> Data? {
+        if peerID.isGeoDM {
+            guard let mapped = nostrKeyMapping[peerID],
+                  let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) else {
+                return nil
+            }
+            if let favKey = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrHex) {
+                return favKey
+            }
+            return nostrPeerRouteStore.routes.first {
+                $0.value.nostrPubkeyHex.lowercased() == nostrHex
+            }?.key
+        }
+        if let direct = peerID.noiseKey
+            ?? noisePublicKey(for: peerID)
+            ?? cachedStablePeerID(for: peerID)?.noiseKey
+            ?? offlineStablePeerID(for: peerID)?.noiseKey {
+            return direct
+        }
+        if peerID.isShort {
+            return FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey
+                ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey
+        }
+        return nil
+    }
+
+    private func addLinkedNostrAliases(
+        for peerID: PeerID,
+        fingerprint: String?,
+        into aliases: inout Set<PeerID>
+    ) {
+        var nostrHexes: Set<String> = []
+        if let mapped = nostrKeyMapping[peerID],
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
+            nostrHexes.insert(hex)
+        }
+        if let fingerprint {
+            if let favNostr = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.relationship.peerNostrPublicKey,
+               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favNostr) {
+                nostrHexes.insert(hex)
+            }
+            if let routeNostr = nostrPeerRouteStore.route(forFingerprint: fingerprint)?.nostrPubkeyHex,
+               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: routeNostr) {
+                nostrHexes.insert(hex)
+            }
+        }
+        for hex in nostrHexes {
+            let accountPeerID = PeerID(nostr_: hex)
+            if geoDMGeohashByPeerID[accountPeerID] == nil {
+                aliases.insert(accountPeerID)
+            }
+        }
     }
 
     func removeUntombstonedMediaMessage(withID messageID: String) {
