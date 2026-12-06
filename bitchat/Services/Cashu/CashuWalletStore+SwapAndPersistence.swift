@@ -1093,13 +1093,15 @@ extension CashuWalletStore {
     }
 
     /// Drops the oldest entries over `maxTransactions`, but never a send that can
-    /// still be reclaimed: its record is the only way back to those proofs.
+    /// still be reclaimed (its record is the only way back to those proofs) and
+    /// never one of the newest `recentHistoryCount` entries. So the history can
+    /// go over the cap while many sends are unclaimed.
     static func trimmedHistory(_ history: [CashuWalletTransaction]) -> [CashuWalletTransaction] {
         var excess = history.count - maxTransactions
         guard excess > 0 else { return history }
         var keptNewestLast: [CashuWalletTransaction] = []
-        for tx in history.reversed() {
-            if excess > 0 && !tx.isReclaimablePendingSend {
+        for (index, tx) in history.enumerated().reversed() {
+            if excess > 0 && index >= recentHistoryCount && !tx.isReclaimablePendingSend {
                 excess -= 1
                 continue
             }

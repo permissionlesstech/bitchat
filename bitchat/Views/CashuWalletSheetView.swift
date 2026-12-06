@@ -342,7 +342,10 @@ struct CashuWalletSheetView: View {
     }
 
     /// The newest entries, plus every older send that can still be reclaimed.
-    static func historyRows(_ transactions: [CashuWalletTransaction], recentLimit: Int = 20) -> [CashuWalletTransaction] {
+    static func historyRows(
+        _ transactions: [CashuWalletTransaction],
+        recentLimit: Int = CashuWalletStore.recentHistoryCount
+    ) -> [CashuWalletTransaction] {
         transactions.enumerated()
             .filter { index, tx in index < recentLimit || tx.isReclaimablePendingSend }
             .map(\.element)

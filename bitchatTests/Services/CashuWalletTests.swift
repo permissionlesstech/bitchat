@@ -2367,6 +2367,23 @@ struct CashuWalletTests {
         #expect(!store.transactions.contains { $0.id == "received-0" })
     }
 
+    @Test @MainActor func historyCapKeepsNewActivityWhenUnclaimedSendsFillIt() {
+        var history = (0..<CashuWalletStore.maxTransactions).map {
+            Self.historyEntry(id: "unclaimed-send-\($0)", direction: .sent, state: .pendingRecipient)
+        }
+        history.insert(Self.historyEntry(id: "old-received", direction: .received, state: .confirmed), at: 0)
+        for index in 0..<CashuWalletStore.recentHistoryCount {
+            history.insert(Self.historyEntry(id: "received-\(index)", direction: .received, state: .confirmed), at: 0)
+            history = CashuWalletStore.trimmedHistory(history)
+        }
+
+        #expect(history.filter(\.isReclaimablePendingSend).count == CashuWalletStore.maxTransactions)
+        #expect(history.first?.id == "received-\(CashuWalletStore.recentHistoryCount - 1)")
+        #expect(history.contains { $0.id == "received-0" })
+        // The 21st newest entry is outside the kept recent window, so the cap drops it.
+        #expect(!history.contains { $0.id == "old-received" })
+    }
+
     @Test @MainActor func walletHistoryListsOlderUnclaimedSends() {
         var history = (0..<25).map { Self.historyEntry(id: "received-\($0)", direction: .received, state: .confirmed) }
         history.append(Self.historyEntry(id: "unclaimed-send", direction: .sent, state: .pendingRecipient))
