@@ -784,21 +784,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     /// Forgets that read receipts were sent for `ids` so READ acks can be
     /// re-sent after the peer reconnects. Withheld IDs stay recorded: no
-    /// READ was sent for them, so there is nothing to re-send. The router
-    /// that reports these drops also carries the READs of account `nostr_`
-    /// threads, so their sent records are forgotten too.
+    /// READ was sent for them, so there is nothing to re-send. Both callers
+    /// are mesh events, so `nostr_` thread records are never touched here.
     @MainActor
     func unmarkReadReceiptsSent(_ ids: [String]) {
         sentReadReceipts.subtract(ids.filter { !withheldReadReceipts.contains($0) })
-        let unmarked = Set(ids)
-        scopedReadReceipts = scopedReadReceipts.filter { record in
-            guard unmarked.contains(record.messageID),
-                  !scopedWithheldReadReceipts.contains(record) else { return true }
-            let thread = PeerID(str: record.threadID)
-            return NostrPeerInteropStore.shared.accountDMMode(
-                for: thread, mappedPubkey: nostrKeyMapping[thread], geohash: geoDMGeohashByPeerID[thread]
-            ) == nil
-        }
     }
 
     /// Drops every recorded read receipt whose message ID is no longer valid,

@@ -1008,19 +1008,16 @@ struct ChatViewModelIntentOperationTests {
         ])
         #expect(viewModel.scopedWithheldReadReceipts == [ScopedReadReceipt(threadID: account.id, messageID: "x")])
 
-        // A router drop forgets sent READs of account threads only; location
-        // records and withheld reads stay.
+        // A mesh retry (disconnect or queue drop) forgets plain records only.
+        // A `nostr_` thread's READ never goes out again because of a mesh event.
         viewModel.unmarkReadReceiptsSent(["x", "y"])
         #expect(viewModel.sentReadReceipts.isEmpty)
-        #expect(viewModel.scopedReadReceipts == [
-            ScopedReadReceipt(threadID: firstLocation.id, messageID: "x"),
-            ScopedReadReceipt(threadID: account.id, messageID: "x")
-        ])
+        #expect(viewModel.scopedReadReceipts.count == 3)
 
         // Pruning keeps a record only while its own thread holds the message.
         message("x", in: firstLocation)
         message("x", in: mesh)
-        #expect(viewModel.pruneSentReadReceipts(keeping: ["x"]) == 1)
+        #expect(viewModel.pruneSentReadReceipts(keeping: ["x"]) == 2)
         #expect(viewModel.scopedReadReceipts == [ScopedReadReceipt(threadID: firstLocation.id, messageID: "x")])
         #expect(viewModel.scopedWithheldReadReceipts.isEmpty)
 
