@@ -1202,15 +1202,6 @@ extension ConversationStore {
         return peerIDs
     }
 
-    /// `true` when any direct conversation contains a message with `messageID`
-    /// (O(1) via the store-level message-ID → conversation map).
-    func directConversationsContainMessage(withID messageID: String) -> Bool {
-        conversationIDs(forMessageID: messageID).contains { id in
-            if case .direct = id { return true }
-            return false
-        }
-    }
-
     /// Message IDs across all direct conversations (read-receipt pruning
     /// keeps only receipts whose messages still exist).
     func directMessageIDs() -> Set<String> {

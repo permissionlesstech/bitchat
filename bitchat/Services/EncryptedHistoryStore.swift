@@ -102,6 +102,10 @@ final class EncryptedHistoryStore: ObservableObject {
         var sentReadReceipts: [String]
         /// The subset of `sentReadReceipts` whose READ was withheld, never sent.
         var withheldReadReceipts: [String]
+        /// Handled reads in `nostr_` threads, per thread.
+        var scopedReadReceipts: [ScopedReadReceipt]
+        /// The subset of `scopedReadReceipts` whose READ was withheld.
+        var scopedWithheldReadReceipts: [ScopedReadReceipt]
         var deletedMessageIDs: [String]
         var deletedBeforeByKey: [String: Date]
 
@@ -116,6 +120,8 @@ final class EncryptedHistoryStore: ObservableObject {
             nostrWireModesByPubkey: [String: String] = [:],
             sentReadReceipts: [String] = [],
             withheldReadReceipts: [String] = [],
+            scopedReadReceipts: [ScopedReadReceipt] = [],
+            scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
             deletedMessageIDs: [String] = [],
             deletedBeforeByKey: [String: Date] = [:]
         ) {
@@ -129,6 +135,8 @@ final class EncryptedHistoryStore: ObservableObject {
             self.nostrWireModesByPubkey = nostrWireModesByPubkey
             self.sentReadReceipts = sentReadReceipts
             self.withheldReadReceipts = withheldReadReceipts
+            self.scopedReadReceipts = scopedReadReceipts
+            self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedBeforeByKey = deletedBeforeByKey
         }
@@ -144,6 +152,8 @@ final class EncryptedHistoryStore: ObservableObject {
             case nostrWireModesByPubkey
             case sentReadReceipts
             case withheldReadReceipts
+            case scopedReadReceipts
+            case scopedWithheldReadReceipts
             case deletedMessageIDs
             case deletedBeforeByKey
         }
@@ -160,8 +170,52 @@ final class EncryptedHistoryStore: ObservableObject {
             self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
             self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []
             self.withheldReadReceipts = try container.decodeIfPresent([String].self, forKey: .withheldReadReceipts) ?? []
+            self.scopedReadReceipts = try container.decodeIfPresent(
+                [ScopedReadReceipt].self, forKey: .scopedReadReceipts
+            ) ?? []
+            self.scopedWithheldReadReceipts = try container.decodeIfPresent(
+                [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
+            ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
+            if !container.contains(.scopedReadReceipts) {
+                movePlainReadRecordsIntoNostrThreads()
+            }
+        }
+
+        /// One-time step for a snapshot written before `nostr_` threads had
+        /// their own READ records. A plain record whose message sits only in
+        /// `nostr_` threads moves into those threads. A plain record whose
+        /// message also sits in a mesh or Noise-key thread stays plain,
+        /// because that thread may be the one that was read.
+        private mutating func movePlainReadRecordsIntoNostrThreads() {
+            var threadIDsByMessageID: [String: [String]] = [:]
+            var plainThreadMessageIDs = Set<String>()
+            for (rawPeerID, messages) in messagesByPeerID {
+                let threadID = ScopedReadReceipt.threadID(for: PeerID(str: rawPeerID))
+                for message in messages {
+                    if let threadID {
+                        threadIDsByMessageID[message.id, default: []].append(threadID)
+                    } else {
+                        plainThreadMessageIDs.insert(message.id)
+                    }
+                }
+            }
+            let withheld = Set(withheldReadReceipts)
+            var moved = Set<String>()
+            for messageID in sentReadReceipts where !plainThreadMessageIDs.contains(messageID) {
+                guard let threadIDs = threadIDsByMessageID[messageID] else { continue }
+                moved.insert(messageID)
+                for threadID in threadIDs {
+                    let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    scopedReadReceipts.append(record)
+                    if withheld.contains(messageID) {
+                        scopedWithheldReadReceipts.append(record)
+                    }
+                }
+            }
+            sentReadReceipts.removeAll { moved.contains($0) }
+            withheldReadReceipts.removeAll { moved.contains($0) }
         }
 
         var isEmpty: Bool {
@@ -628,6 +682,8 @@ final class EncryptedHistoryStore: ObservableObject {
         nostrWireModesByPubkey: [String: String] = [:],
         sentReadReceipts: Set<String> = [],
         withheldReadReceipts: Set<String> = [],
+        scopedReadReceipts: Set<ScopedReadReceipt> = [],
+        scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -645,6 +701,8 @@ final class EncryptedHistoryStore: ObservableObject {
                     nostrWireModesByPubkey: nostrWireModesByPubkey,
                     sentReadReceipts: sentReadReceipts,
                     withheldReadReceipts: withheldReadReceipts,
+                    scopedReadReceipts: scopedReadReceipts,
+                    scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                     now: now
                 )
             }
@@ -665,6 +723,8 @@ final class EncryptedHistoryStore: ObservableObject {
             nostrWireModesByPubkey: nostrWireModesByPubkey,
             sentReadReceipts: sentReadReceipts,
             withheldReadReceipts: withheldReadReceipts,
+            scopedReadReceipts: scopedReadReceipts,
+            scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -677,6 +737,8 @@ final class EncryptedHistoryStore: ObservableObject {
         nostrWireModesByPubkey: [String: String],
         sentReadReceipts: Set<String>,
         withheldReadReceipts: Set<String>,
+        scopedReadReceipts: Set<ScopedReadReceipt>,
+        scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -749,6 +811,15 @@ final class EncryptedHistoryStore: ObservableObject {
         // RAM-only or disappeared chats never leak message IDs onto disk.
         let retainedReadReceipts = sentReadReceipts.intersection(persistedMessageIDs).sorted()
         let retainedWithheldReceipts = withheldReadReceipts.intersection(persistedMessageIDs).sorted()
+        // Thread records are kept only while their own thread is saved
+        // with the message.
+        let persistedIDsByThreadID = messagesByPeerID.mapValues { Set($0.map(\.id)) }
+        let retainedScopedReceipts = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+            Array(scopedReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
+        ))
+        let retainedScopedWithheld = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+            Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
+        ))
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
@@ -765,6 +836,8 @@ final class EncryptedHistoryStore: ObservableObject {
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
             withheldReadReceipts: retainedWithheldReceipts,
+            scopedReadReceipts: retainedScopedReceipts,
+            scopedWithheldReadReceipts: retainedScopedWithheld,
             deletedMessageIDs: deletedMessageIDs,
             deletedBeforeByKey: activeDeletedBefore
         )
@@ -932,6 +1005,13 @@ final class EncryptedHistoryStore: ObservableObject {
         let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
         let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
         let keptWithheldReceipts = snapshot.withheldReadReceipts.filter { retainedIDs.contains($0) }
+        let retainedIDsByThreadID = prunedMessages.mapValues { Set($0.map(\.id)) }
+        let keptScopedReceipts = ScopedReadReceipt.retained(
+            snapshot.scopedReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
+        )
+        let keptScopedWithheld = ScopedReadReceipt.retained(
+            snapshot.scopedWithheldReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
+        )
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
         let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
@@ -949,6 +1029,8 @@ final class EncryptedHistoryStore: ObservableObject {
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: keptReadReceipts,
             withheldReadReceipts: keptWithheldReceipts,
+            scopedReadReceipts: keptScopedReceipts,
+            scopedWithheldReadReceipts: keptScopedWithheld,
             deletedMessageIDs: keptDeletedIDs,
             deletedBeforeByKey: keptDeletedBefore
         )
@@ -1020,6 +1102,10 @@ final class EncryptedHistoryStore: ObservableObject {
         }
         let mergedReceipts = Array(Set(disk.sentReadReceipts).union(live.sentReadReceipts)).sorted()
         let mergedWithheld = Array(Set(disk.withheldReadReceipts).union(live.withheldReadReceipts)).sorted()
+        let mergedScoped = ScopedReadReceipt.sorted(Set(disk.scopedReadReceipts).union(live.scopedReadReceipts))
+        let mergedScopedWithheld = ScopedReadReceipt.sorted(
+            Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
+        )
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
         var mergedDeletedBefore = disk.deletedBeforeByKey
         for (k, v) in live.deletedBeforeByKey {
@@ -1037,6 +1123,8 @@ final class EncryptedHistoryStore: ObservableObject {
                 nostrWireModesByPubkey: mergedModes,
                 sentReadReceipts: mergedReceipts,
                 withheldReadReceipts: mergedWithheld,
+                scopedReadReceipts: mergedScoped,
+                scopedWithheldReadReceipts: mergedScopedWithheld,
                 deletedMessageIDs: mergedDeletedIDs,
                 deletedBeforeByKey: mergedDeletedBefore
             ),

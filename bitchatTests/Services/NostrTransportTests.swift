@@ -776,6 +776,31 @@ struct NostrTransportTests {
         #expect(order == Array(0...2048))
     }
 
+    /// A burst of acks to one identity must not delay or drop another
+    /// identity's acks: that timing would show both are on one device.
+    @Test("Ack pacer paces each identity lane on its own")
+    func ackPacerKeepsIdentityLanesApart() {
+        let probe = NostrTransportProbe()
+        let recorder = AckOrderRecorder()
+        let pacer = NostrTransport.AckPacer { delay, action in
+            probe.enqueueScheduledAction(delay: delay, action: action)
+        }
+
+        for index in 0..<300 {
+            pacer.enqueue(lane: "location", evictable: true) { recorder.record(index) }
+        }
+        pacer.enqueue(lane: "account", evictable: true) { recorder.record(1000) }
+        _ = pacer.currentGeneration()
+        // The account ack goes out at once, not behind the location burst.
+        #expect(recorder.order == [0, 1000])
+
+        while probe.runNextScheduledAction() {
+            _ = pacer.currentGeneration()
+        }
+        // The full location lane evicted only its own oldest DELIVERED acks.
+        #expect(recorder.order == [0, 1000] + Array(44..<300))
+    }
+
     /// Enqueues `(index, evictable)` acks while the first one is in flight,
     /// then steps the pacer until it is idle and returns the send order.
     private func ackSendOrder(_ fill: ((Int, Bool) -> Void) -> Void) -> [Int] {

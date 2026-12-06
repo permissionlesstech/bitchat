@@ -111,7 +111,8 @@ extension ChatViewModel: ChatDeliveryContext {
     }
 
     func pruneStaleSentReadReceipts() -> Int {
-        guard !sentReadReceipts.isEmpty else { return 0 }
+        let threadRecordsRemoved = pruneStaleThreadReadRecords()
+        guard !sentReadReceipts.isEmpty else { return threadRecordsRemoved }
         var stale: [String] = []
         for id in sentReadReceipts {
             let convIDs = conversations.conversationIDs(forMessageID: id)
@@ -123,9 +124,9 @@ extension ChatViewModel: ChatDeliveryContext {
                 stale.append(id)
             }
         }
-        guard !stale.isEmpty else { return 0 }
+        guard !stale.isEmpty else { return threadRecordsRemoved }
         removeReadReceipts(stale)
-        return stale.count
+        return stale.count + threadRecordsRemoved
     }
 }
 

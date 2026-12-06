@@ -209,6 +209,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
             case .deliveredDirect, .deliveredGeohash: return true
             }
         }
+
+        /// The pacing lane: one per sending identity. Direct acks go out from
+        /// the account identity on the `.nostrDM` stream; geohash acks from
+        /// the identity they carry, on that identity's `.nostrGeo` stream. So
+        /// each relay stream still sees at most one paced lane.
+        var paceLane: String {
+            switch self {
+            case .readDirect, .deliveredDirect:
+                return AckPacer.directLane
+            case .deliveredGeohash(_, _, let identity), .readGeohash(_, _, let identity):
+                return identity.publicKeyHex.lowercased()
+            }
+        }
     }
 
     /// Ack pacing shared across transport instances. Geohash acks are sent
@@ -217,24 +230,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// ever hold one item and never pace a burst (flagged by Codex on
     /// #1398). Production wires `sharedAckPacer` via `Dependencies.live`;
     /// tests get an isolated instance per `Dependencies` by default.
-    /// @unchecked Sendable: all mutable state (`pending`, `isSending`) is
+    /// Each sending identity has its own lane with its own pacing and caps:
+    /// a burst of acks for one identity never delays or drops the acks of
+    /// another, so ack timing cannot show that two identities share a device.
+    /// @unchecked Sendable: all mutable state (`lanes`, `generation`) is
     /// confined to the serial `queue`; the class is only touched via
     /// `enqueue` and the scheduler callback, both of which hop onto it.
     final class AckPacer: @unchecked Sendable {
         typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
+
+        /// Lane of acks sent from the account identity over direct routes.
+        static let directLane = "direct"
 
         private struct PendingAck {
             let send: () -> Void
             let evictable: Bool
         }
 
+        private struct Lane {
+            var pending: [PendingAck] = []
+            var pendingHead = 0
+            var isSending = false
+        }
+
         private static let maxPendingAcks = 256
         /// Above `TransportConfig.privateChatCap`, so one full chat of READs fits.
         private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
-        private var pending: [PendingAck] = []
-        private var pendingHead: Int = 0
-        private var isSending = false
+        private var lanes: [String: Lane] = [:]
         private var generation: UInt64 = 0
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
@@ -245,22 +268,25 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        /// At the cap, the oldest evictable ack is dropped. With none queued, a
-        /// new evictable ack is dropped, and READs wait up to a higher limit.
-        func enqueue(evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
+        /// At the cap, the oldest evictable ack in the lane is dropped. With
+        /// none queued, a new evictable ack is dropped, and READs wait up to a
+        /// higher limit.
+        func enqueue(lane laneKey: String = directLane, evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
             queue.async {
-                let waiting = self.pending.count - self.pendingHead
+                var lane = self.lanes[laneKey] ?? Lane()
+                let waiting = lane.pending.count - lane.pendingHead
                 if waiting >= Self.maxPendingAcks {
-                    if let index = self.pending[self.pendingHead...].firstIndex(where: \.evictable) {
-                        self.pending.remove(at: index)
+                    if let index = lane.pending[lane.pendingHead...].firstIndex(where: \.evictable) {
+                        lane.pending.remove(at: index)
                         SecureLogger.warning("NostrTransport: ack queue full; dropped the oldest DELIVERED ack", category: .nostr)
                     } else if evictable || waiting >= Self.maxPendingReadAcks {
                         SecureLogger.warning("NostrTransport: ack queue full; dropped a new ack", category: .nostr)
                         return
                     }
                 }
-                self.pending.append(PendingAck(send: send, evictable: evictable))
-                self.processNext()
+                lane.pending.append(PendingAck(send: send, evictable: evictable))
+                self.lanes[laneKey] = lane
+                self.processNext(laneKey)
             }
         }
 
@@ -276,37 +302,40 @@ final class NostrTransport: Transport, @unchecked Sendable {
         func resetForPanic() {
             queue.sync {
                 self.generation &+= 1
-                self.pending.removeAll(keepingCapacity: false)
-                self.pendingHead = 0
-                self.isSending = false
+                self.lanes.removeAll(keepingCapacity: false)
             }
         }
 
-        private func compactIfNeeded() {
-            if pendingHead == pending.count {
-                pending.removeAll(keepingCapacity: true)
-                pendingHead = 0
-            } else if pendingHead >= 32 && pendingHead * 2 >= pending.count {
-                pending.removeFirst(pendingHead)
-                pendingHead = 0
+        private static func compactIfNeeded(_ lane: inout Lane) {
+            if lane.pendingHead == lane.pending.count {
+                lane.pending.removeAll(keepingCapacity: true)
+                lane.pendingHead = 0
+            } else if lane.pendingHead >= 32 && lane.pendingHead * 2 >= lane.pending.count {
+                lane.pending.removeFirst(lane.pendingHead)
+                lane.pendingHead = 0
             }
         }
 
-        /// Must be called on `queue`.
-        private func processNext() {
-            guard !isSending, pendingHead < pending.count else { return }
-            isSending = true
+        /// Must be called on `queue`. An idle, empty lane is dropped.
+        private func processNext(_ laneKey: String) {
+            guard var lane = lanes[laneKey], !lane.isSending else { return }
+            guard lane.pendingHead < lane.pending.count else {
+                lanes.removeValue(forKey: laneKey)
+                return
+            }
+            lane.isSending = true
             let currentGeneration = generation
-            let send = pending[pendingHead].send
-            pendingHead += 1
-            compactIfNeeded()
+            let send = lane.pending[lane.pendingHead].send
+            lane.pendingHead += 1
+            Self.compactIfNeeded(&lane)
+            lanes[laneKey] = lane
             send()
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
                     guard self.generation == currentGeneration else { return }
-                    self.isSending = false
-                    self.processNext()
+                    self.lanes[laneKey]?.isSending = false
+                    self.processNext(laneKey)
                 }
             }
         }
@@ -622,7 +651,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue(evictable: ack.isEvictable) { self.sendAckItem(ack, generation: generation) }
+        dependencies.ackPacer.enqueue(lane: ack.paceLane, evictable: ack.isEvictable) {
+            self.sendAckItem(ack, generation: generation)
+        }
     }
 
     /// Returns the active Nostr sender public key (lowercased hex), used to bind

@@ -85,6 +85,8 @@ extension ChatViewModel {
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: sentReadReceipts,
             withheldReadReceipts: withheldReadReceipts,
+            scopedReadReceipts: scopedReadReceipts,
+            scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             synchronous: true
         )
     }
@@ -356,12 +358,15 @@ extension ChatViewModel {
     /// Immediately inserts a standard NIP-17 DM already decrypted by
     /// `bitchatNotificationServiceExtension` when the user taps the notification,
     /// so the opened chat displays the sender name and message without waiting for
-    /// Nostr relays to reconnect and replay the gift wrap.
+    /// Nostr relays to reconnect and replay the gift wrap. `recipientPubkeyHex`
+    /// is the account identity the extension decrypted it for, so the relay
+    /// replay of the same wrap is deduplicated under the same identity.
     func ingestPushDecryptedStandardNIP17Message(
         messageID: String,
         content: String,
         senderPubkeyHex: String,
         peerID: PeerID,
+        recipientPubkeyHex: String,
         timestamp: Date
     ) {
         let normalizedPubkey = senderPubkeyHex.lowercased()
@@ -373,10 +378,11 @@ extension ChatViewModel {
             content: content,
             senderPubkey: normalizedPubkey,
             convKey: peerID,
+            recipientPubkeyHex: recipientPubkeyHex,
             messageTimestamp: timestamp,
             isSelfCopy: false
         )
-        if !wasAlreadyPresent && !sentReadReceipts.contains(messageID) {
+        if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
             conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
         }
         markPrivateChatRead(peerID)
@@ -535,6 +541,7 @@ extension ChatViewModel {
             sentReadReceipts.formUnion(snapshot.sentReadReceipts)
         }
         restoreWithheldReadReceipts(snapshot.withheldReadReceipts)
+        restoreScopedReadReceipts(snapshot.scopedReadReceipts, withheld: snapshot.scopedWithheldReadReceipts)
         var restoredUnreadPeers = Set<PeerID>()
         var restoredFirstUnreadByPeer: [PeerID: String] = [:]
         let unreadSet = Set(snapshot.unreadPeerIDs)
@@ -601,7 +608,9 @@ extension ChatViewModel {
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
             sentReadReceipts: sentReadReceipts,
-            withheldReadReceipts: withheldReadReceipts
+            withheldReadReceipts: withheldReadReceipts,
+            scopedReadReceipts: scopedReadReceipts,
+            scopedWithheldReadReceipts: scopedWithheldReadReceipts
         )
     }
 
@@ -617,7 +626,9 @@ extension ChatViewModel {
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
                 nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
                 sentReadReceipts: self.sentReadReceipts,
-                withheldReadReceipts: self.withheldReadReceipts
+                withheldReadReceipts: self.withheldReadReceipts,
+                scopedReadReceipts: self.scopedReadReceipts,
+                scopedWithheldReadReceipts: self.scopedWithheldReadReceipts
             )
             self.historyPersistTask = nil
         }
