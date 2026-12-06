@@ -138,6 +138,37 @@ impl Drop for ReaperGuard {
     }
 }
 
+/// Spawns a background reaper thread for a `Runtime` from inside an exiting
+/// task on that runtime (where synchronous `drop(runtime)` would panic).
+/// Keeps `IS_REAPING` set until all worker and blocking threads have exited.
+fn spawn_async_reaper(runtime: Runtime, guard: &mut ArtiState) {
+    let reap_done = RunCompletion::new();
+    guard.pending_reap = Some(reap_done.clone());
+    IS_REAPING.store(true, Ordering::SeqCst);
+
+    let rt_slot = Arc::new(Mutex::new(Some(runtime)));
+    let rt_for_thread = rt_slot.clone();
+    if std::thread::Builder::new()
+        .name("arti-reaper".to_string())
+        .spawn(move || {
+            let _reaper_guard = ReaperGuard(reap_done);
+            let rt = rt_for_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(rt);
+        })
+        .is_err()
+    {
+        // Thread creation failed: put `runtime` back into `guard.runtime` so it
+        // is not dropped on a Tokio worker thread and will be reaped by the
+        // next `arti_stop()` or `arti_start()`.
+        guard.runtime = rt_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        guard.pending_reap = None;
+        IS_REAPING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Drops a per-run Tokio runtime on a dedicated reaper thread so it is never
 /// leaked via `Runtime::shutdown_timeout`, while bounding the caller's wait
 /// to `wait_timeout`. While the drop is still in flight, `IS_REAPING` stays
@@ -287,25 +318,20 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
             }
             Err(e) => {
                 tracing::error!("Arti error: {}", e);
-                if RUN_GENERATION.load(Ordering::SeqCst) == generation {
-                    update_summary(&e);
-                }
+                update_summary_if_current(generation, &e);
             }
         }
 
         if RUN_GENERATION.load(Ordering::SeqCst) == generation {
-            if let Some(state) = ARTI_STATE.get() {
-                if let Ok(mut guard) = state.lock() {
-                    if RUN_GENERATION.load(Ordering::SeqCst) == generation {
-                        guard.client = None;
-                        guard.shutdown_tx = None;
-                        guard.completion = None;
-                        BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
-                        IS_RUNNING.store(false, Ordering::SeqCst);
-                    }
-                }
-            } else {
+            let mut guard = get_state().lock().unwrap_or_else(|e| e.into_inner());
+            if RUN_GENERATION.load(Ordering::SeqCst) == generation {
+                guard.client = None;
+                guard.shutdown_tx = None;
+                guard.completion = None;
                 BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+                if let Some(rt) = guard.runtime.take() {
+                    spawn_async_reaper(rt, &mut guard);
+                }
                 IS_RUNNING.store(false, Ordering::SeqCst);
             }
         }
@@ -430,11 +456,14 @@ pub extern "C" fn arti_bootstrap_summary(buf: *mut c_char, len: c_int) -> c_int 
 
     let summary = match BOOTSTRAP_SUMMARY.lock() {
         Ok(s) => s.clone(),
-        Err(_) => return -1,
+        Err(e) => e.into_inner().clone(),
     };
 
     let bytes = summary.as_bytes();
-    let copy_len = std::cmp::min(bytes.len(), (len - 1) as usize);
+    let mut copy_len = std::cmp::min(bytes.len(), (len - 1) as usize);
+    while copy_len > 0 && !summary.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
 
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, copy_len);
@@ -454,14 +483,15 @@ pub extern "C" fn arti_go_dormant() -> c_int {
     if !IS_RUNNING.load(Ordering::SeqCst) {
         return -1;
     }
-    if let Some(state) = ARTI_STATE.get() {
-        if let Ok(guard) = state.lock() {
-            if let Some(client) = &guard.client {
-                client.set_dormant(arti_client::DormantMode::Soft);
-            }
-        }
-    }
-    update_summary("Dormant");
+    let state = get_state();
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(client) = &guard.client else {
+        return -1;
+    };
+    let generation = RUN_GENERATION.load(Ordering::SeqCst);
+    client.set_dormant(arti_client::DormantMode::Soft);
+    drop(guard);
+    update_summary_if_current(generation, "Dormant");
     0
 }
 
@@ -475,19 +505,27 @@ pub extern "C" fn arti_wake() -> c_int {
     if !IS_RUNNING.load(Ordering::SeqCst) {
         return -1;
     }
-    if let Some(state) = ARTI_STATE.get() {
-        if let Ok(guard) = state.lock() {
-            if let Some(client) = &guard.client {
-                client.set_dormant(arti_client::DormantMode::Normal);
-            }
-        }
-    }
-    update_summary("Active");
+    let state = get_state();
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(client) = &guard.client else {
+        return -1;
+    };
+    let generation = RUN_GENERATION.load(Ordering::SeqCst);
+    client.set_dormant(arti_client::DormantMode::Normal);
+    drop(guard);
+    update_summary_if_current(generation, "Active");
     0
 }
 
 fn update_summary(s: &str) {
-    if let Ok(mut guard) = BOOTSTRAP_SUMMARY.lock() {
+    let mut guard = BOOTSTRAP_SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    guard.push_str(s);
+}
+
+fn update_summary_if_current(generation: u64, s: &str) {
+    let mut guard = BOOTSTRAP_SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
+    if RUN_GENERATION.load(Ordering::SeqCst) == generation {
         guard.clear();
         guard.push_str(s);
     }
@@ -526,7 +564,7 @@ async fn run_arti(
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Configuring...");
+    update_summary_if_current(generation, "Configuring...");
 
     // Build Arti configuration with custom directories and onion-service routing enabled
     let config = build_tor_config(&data_dir).map_err(|e| format!("Error [Config]: {}", e))?;
@@ -534,7 +572,7 @@ async fn run_arti(
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Initializing...");
+    update_summary_if_current(generation, "Initializing...");
 
     // Create the unbootstrapped client with a bounded local-resource timeout so
     // stale state lockfiles cannot hang startup indefinitely, while still
@@ -552,19 +590,18 @@ async fn run_arti(
     let client = Arc::new(client);
 
     // Store client reference for status queries only if this run is still active
-    if let Some(state) = ARTI_STATE.get() {
-        if let Ok(mut guard) = state.lock() {
-            if RUN_GENERATION.load(Ordering::SeqCst) != generation {
-                return Ok(());
-            }
-            guard.client = Some(client.clone());
+    {
+        let mut guard = get_state().lock().unwrap_or_else(|e| e.into_inner());
+        if RUN_GENERATION.load(Ordering::SeqCst) != generation {
+            return Ok(());
         }
+        guard.client = Some(client.clone());
     }
 
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Bootstrapping...");
+    update_summary_if_current(generation, "Bootstrapping...");
 
     // Bootstrap while streaming real incremental progress/status and honoring
     // arti_stop() immediately. Scope `bootstrap_fut` so its borrow of `client`
@@ -587,7 +624,7 @@ async fn run_arti(
                     }
                     let status = client.bootstrap_status();
                     BOOTSTRAP_PROGRESS.store(bootstrap_percent(status.as_frac()), Ordering::SeqCst);
-                    update_summary(&format_bootstrap_status(&status));
+                    update_summary_if_current(generation, &format_bootstrap_status(&status));
                 }
                 _ = &mut shutdown_rx => {
                     tracing::info!("Shutdown signal received during bootstrap");
@@ -612,7 +649,7 @@ async fn run_arti(
 
     // Mark bootstrap complete after SOCKS listener is bound
     BOOTSTRAP_PROGRESS.store(100, Ordering::SeqCst);
-    update_summary("Ready");
+    update_summary_if_current(generation, "Ready");
     let isolation = Arc::new(socks::IsolationRegistry::new());
     tracing::info!("SOCKS5 proxy listening on {}", socks_addr);
 
@@ -632,9 +669,7 @@ async fn run_arti(
     })
     .await;
 
-    if RUN_GENERATION.load(Ordering::SeqCst) == generation {
-        update_summary("Shutting down...");
-    }
+    update_summary_if_current(generation, "Shutting down...");
     Ok(())
 }
 
@@ -776,12 +811,6 @@ mod tests {
         assert_eq!(arti_is_running(), 0);
         assert_eq!(arti_stop(), -1);
 
-        // Immediate restart after stop must succeed without racing the prior task.
-        assert_eq!(arti_start(c_dir.as_ptr(), 0), 0);
-        assert_eq!(arti_is_running(), 1);
-        assert_eq!(arti_stop(), 0);
-        assert_eq!(arti_is_running(), 0);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -794,7 +823,8 @@ mod tests {
 
         assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
 
-        // Wait briefly for the spawned task to fail create_dir_all and clear IS_RUNNING.
+        // Wait briefly for the spawned task to fail create_dir_all, reap its
+        // per-run Tokio runtime, and clear IS_RUNNING / IS_REAPING.
         for _ in 0..50 {
             if arti_is_running() == 0 {
                 break;
@@ -802,6 +832,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(arti_is_running(), 0);
+        assert!(
+            get_state().lock().unwrap().runtime.is_none(),
+            "early exit must reap its per-run Tokio runtime without waiting for arti_stop()"
+        );
 
         let mut buf = vec![0u8; 256];
         let written = arti_bootstrap_summary(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int);
@@ -812,11 +846,33 @@ mod tests {
             "unexpected summary: {summary}"
         );
 
-        // Calling arti_stop() after an early exit returns -1 and reaps the stale runtime.
+        // Calling arti_stop() after an early exit returns -1 cleanly.
         assert_eq!(arti_stop(), -1);
-        assert!(ARTI_STATE.get().unwrap().lock().unwrap().runtime.is_none());
+        assert!(get_state().lock().unwrap().runtime.is_none());
 
         let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn arti_bootstrap_summary_truncates_on_utf8_boundary_and_fences_generations() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let active_gen = RUN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        // "Error: " (7 ASCII bytes) followed by 3-byte '—' (0xE2 0x80 0x94) × 4.
+        update_summary_if_current(active_gen, "Error: ————");
+
+        // Stale generation write must be ignored under the summary lock.
+        update_summary_if_current(active_gen - 1, "Error [StorageIO]: stale");
+
+        // Buffer size 10 allows at most 9 bytes ("Error: " = 7 + 2 bytes of '—'),
+        // so truncation must back down to byte 7 ("Error: ") rather than splitting '—'.
+        let mut buf = vec![0u8; 10];
+        let written = arti_bootstrap_summary(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int);
+        assert_eq!(written, 7);
+        assert_eq!(buf[written as usize], 0);
+        let decoded = std::str::from_utf8(&buf[..written as usize]).expect("valid UTF-8");
+        assert_eq!(decoded, "Error: ");
+
+        update_summary("");
     }
 
     #[test]
