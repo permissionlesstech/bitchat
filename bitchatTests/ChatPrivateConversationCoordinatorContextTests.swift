@@ -143,7 +143,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var blockedPeers: Set<PeerID> = []
     var noiseKeysByPeerID: [PeerID: Data] = [:]
     var offlineStablePeerIDs: [PeerID: PeerID] = [:]
-    var ephemeralPeerIDsByNoiseKey: [Data: PeerID] = [:]
     var fingerprintsByPeerID: [PeerID: String] = [:]
     private(set) var clearedFingerprints: [PeerID] = []
 
@@ -153,7 +152,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func noisePublicKey(for peerID: PeerID) -> Data? { noiseKeysByPeerID[peerID] }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { offlineStablePeerIDs[shortPeerID] }
-    func ephemeralPeerID(forNoiseKey noiseKey: Data) -> PeerID? { ephemeralPeerIDsByNoiseKey[noiseKey] }
     func getFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func storedFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
 
@@ -765,7 +763,6 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let stableID = PeerID(hexData: key)
         let shortID = stableID.toShort()
         context.noiseKeysByPeerID[shortID] = key
-        context.ephemeralPeerIDsByNoiseKey[key] = shortID
         context.reachablePeers = [shortID]
         context.deletedMessageIDs = ["deleted"]
         coordinator.handlePrivateMessage(makeIncomingMessage(id: "deleted", senderPeerID: shortID))

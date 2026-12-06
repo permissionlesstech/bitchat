@@ -118,29 +118,33 @@ struct CompressionUtil {
         let count = data.count
         guard count >= compressionThreshold else { return false }
 
-        // O(1) entropy probe over at most 256 bytes using a stack 256-bit
-        // presence bitset. For uniform random / ChaCha20 ciphertext, the
-        // birthday expectation of distinct byte values in `n` samples is
-        // E[U(n)] = 256 * (1 - (255/256)^n): ~82.9 at n=100, ~139.0 at n=200,
-        // ~162.2 at n=256. The threshold `(n * (420 - (n >> 1))) >> 9` sits
-        // ~3σ below random expectation (72 at n=100, 125 at n=200, 146 at
-        // n=256), rejecting >99.5% of random/encrypted/compressed payloads in
-        // ~25ns while allowing compressible UTF-8/JSON/TLV payloads through.
-        // For payloads >= 512B, sample starting at byte 64 so a small TLV
-        // header before JPEG/M4A ciphertext doesn't mask high-entropy body.
-        let sampleStart = count >= 512 ? 64 : 0
-        let sampleSize = min(count - sampleStart, 256)
-        let maxUnique = (sampleSize &* (420 &- (sampleSize &>> 1))) &>> 9
-
         return data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-            let src = base.advanced(by: sampleStart)
-            var b0: UInt64 = 0
-            var b1: UInt64 = 0
-            var b2: UInt64 = 0
-            var b3: UInt64 = 0
-            var i = 0
-            while i < sampleSize {
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            if count >= 512 {
+                // Media and files: count the whole payload, as iOS before 2.1 and Android do. The flag
+                // is signed, and those peers re-encode with this rule to verify (< 90% of 256 = 231).
+                return uniqueByteCount(src, count: count, stopAt: 231) < 231
+            }
+            // Small payloads: probe up to 256 bytes. The limit sits ~3σ under the random-byte
+            // expectation (72 at n=100, 146 at n=256), so small ciphertext skips zlib.
+            let sampleSize = min(count, 256)
+            let maxUnique = (sampleSize &* (420 &- (sampleSize &>> 1))) &>> 9
+            return uniqueByteCount(src, count: sampleSize, stopAt: maxUnique) < maxUnique
+        }
+    }
+
+    /// Distinct byte values in `src[0..<count]`, counted with a stack 256-bit bitset.
+    /// Stops at a 256-byte boundary once `stopAt` is reached (the count only grows).
+    private static func uniqueByteCount(_ src: UnsafePointer<UInt8>, count: Int, stopAt: Int) -> Int {
+        var b0: UInt64 = 0
+        var b1: UInt64 = 0
+        var b2: UInt64 = 0
+        var b3: UInt64 = 0
+        var unique = 0
+        var i = 0
+        while i < count {
+            let chunkEnd = min(i &+ 256, count)
+            while i < chunkEnd {
                 let v = src[i]
                 let bit = UInt64(1) &<< UInt64(v & 63)
                 switch v &>> 6 {
@@ -151,11 +155,12 @@ struct CompressionUtil {
                 }
                 i &+= 1
             }
-            let unique = b0.nonzeroBitCount
+            unique = b0.nonzeroBitCount
                 &+ b1.nonzeroBitCount
                 &+ b2.nonzeroBitCount
                 &+ b3.nonzeroBitCount
-            return unique < maxUnique
+            if unique >= stopAt { break }
         }
+        return unique
     }
 }

@@ -987,7 +987,7 @@ extension BLEService {
         if context.logsHandlingDetails {
             // Log packet details for debugging
             SecureLogger.debug(
-                "📦 Rx pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) via=\(peerID.id.prefix(8))…",
+                "📦 Rx pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) via=\(peerID.id.prefix(8))…",
                 category: .ble
             )
         }
@@ -1118,7 +1118,7 @@ extension BLEService {
         }
 
         if context.logsHandlingDetails {
-            SecureLogger.debug("⚠️ Duplicate packet ignored: \(messageID.prefix(24))…", category: .ble)
+            SecureLogger.debug("⚠️ Duplicate packet ignored pkt=\(Self.packetLogKey(messageID))", category: .ble)
         }
 
         let connectedCount = peerRegistry.connectedCount
@@ -1126,7 +1126,7 @@ extension BLEService {
            BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
             if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
                 SecureLogger.debug(
-                    "🔁 Relay cancelled (dup suppress) pkt=\(messageID.prefix(16))… deg=\(connectedCount)",
+                    "🔁 Relay cancelled (dup suppress) pkt=\(Self.packetLogKey(messageID)) deg=\(connectedCount)",
                     category: .ble
                 )
             }
@@ -1151,7 +1151,7 @@ extension BLEService {
                !( !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
                     && PeerID(hexData: packet.recipientID) == myPeerID ) {
                 SecureLogger.debug(
-                    "🔁 Relay drop pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) deg=\(degree)",
+                    "🔁 Relay drop pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) deg=\(degree)",
                     category: .ble
                 )
             }
@@ -1160,7 +1160,7 @@ extension BLEService {
 
         if !isAnnounce {
             SecureLogger.debug(
-                "🔁 Relay scheduled pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
                 category: .ble
             )
         }
@@ -1177,6 +1177,13 @@ extension BLEService {
 
         scheduledRelays.schedule(work, messageID: messageID)
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
+    }
+
+    /// The message ID without its leading sender ID ("<timestamp>-<type>-<digest>"),
+    /// so `pkt=` tells packets apart while `src=` names the sender.
+    static func packetLogKey(_ messageID: String) -> Substring {
+        guard let dash = messageID.firstIndex(of: "-") else { return Substring(messageID) }
+        return messageID[messageID.index(after: dash)...]
     }
 
     static func packetTypeLabel(_ rawType: UInt8) -> String {

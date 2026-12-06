@@ -9,9 +9,11 @@ enum NostrRelayURL {
             value = "\(defaultScheme)://\(value)"
         }
 
+        // `encodedHost` keeps percent escapes, so the filter rejects them, and
+        // keeps international names in punycode.
         guard var components = URLComponents(string: value),
               let rawScheme = components.scheme?.lowercased(),
-              let rawHost = components.host?.lowercased(),
+              let rawHost = components.encodedHost?.lowercased(),
               !rawHost.isEmpty,
               components.user == nil,
               components.password == nil,
@@ -40,7 +42,7 @@ enum NostrRelayURL {
             return nil
         }
 
-        components.host = rawHost
+        components.encodedHost = rawHost
         if components.path == "/" {
             components.path = ""
         }

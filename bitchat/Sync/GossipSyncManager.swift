@@ -416,11 +416,11 @@ final class GossipSyncManager: @unchecked Sendable {
             let (idHex, entry) = Self.makeEntry(packet)
             fileTransfers.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.fileTransferCapacity), byteBudget: config.fileTransferByteBudget)
         case .groupMessage:
-            // Opaque ciphertext to non-members; carried, persisted, and served
-            // like public chat so offline members get BLE backfill on reconnect.
+            // Carried and served like public chat so offline members get BLE
+            // backfill on reconnect, but kept in memory only: Crew Radar pins and
+            // located check-ins carry exact coordinates, which the privacy policy keeps in RAM.
             let (idHex, entry) = Self.makeEntry(packet)
             groupMessages.insert(idHex: idHex, hash64: entry.hash64, packet: packet, capacity: max(1, config.groupMessageCapacity), byteBudget: config.groupMessageByteBudget)
-            archiveDirty = true
         case .prekeyBundle:
             // Callers only feed verified bundles here (own bundles at send
             // time, peers' after signature verification), so gossip never
@@ -742,11 +742,7 @@ final class GossipSyncManager: @unchecked Sendable {
             fileTransfers.removeExpired(isFresh: isFresh)
         }
         if !groupMessages.packets.isEmpty {
-            let groupCountBefore = groupMessages.packets.count
             groupMessages.removeExpired(isFresh: isFresh)
-            if groupMessages.packets.count != groupCountBefore {
-                archiveDirty = true
-            }
         }
         if !latestPrekeyBundleByPeer.isEmpty {
             latestPrekeyBundleByPeer = latestPrekeyBundleByPeer.filter { _, entry in
@@ -766,57 +762,44 @@ final class GossipSyncManager: @unchecked Sendable {
     /// them newest-first and stop once the count or byte budget is spent. An
     /// oversized archive then costs at most one budget of decode work at
     /// launch instead of re-inflating everything it holds.
+    ///
+    /// Group packets that an older build archived are dropped and purged:
+    /// they can hold Crew Radar coordinates, which must not outlive RAM.
     private func restoreArchivedMessages() {
         guard let archive else { return }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let publicCapacity = max(1, config.seenCapacity)
-        let groupCapacity = max(1, config.groupMessageCapacity)
         var keptPublic: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
         var keptPublicBytes = 0
-        var keptGroup: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
-        var keptGroupBytes = 0
         var droppedAny = false
         for data in archive.load().reversed() {
             guard let packet = BitchatPacket.from(data),
+                  packet.type == MessageType.message.rawValue,
                   isPacketFresh(packet, nowMs: nowMs) else {
                 droppedAny = true
                 continue
             }
             let packetBytes = packet.retainedPayloadBytes
-            if packet.type == MessageType.message.rawValue {
-                guard keptPublic.count < publicCapacity,
-                      keptPublicBytes + packetBytes <= config.messageByteBudget else {
-                    droppedAny = true
-                    continue
-                }
-                keptPublicBytes += packetBytes
-                let (idHex, entry) = Self.makeEntry(packet)
-                keptPublic.append((idHex, entry.hash64, packet))
-            } else if packet.type == MessageType.groupMessage.rawValue {
-                guard config.groupMessageCapacity > 0,
-                      keptGroup.count < groupCapacity,
-                      keptGroupBytes + packetBytes <= config.groupMessageByteBudget else {
-                    droppedAny = true
-                    continue
-                }
-                keptGroupBytes += packetBytes
-                let (idHex, entry) = Self.makeEntry(packet)
-                keptGroup.append((idHex, entry.hash64, packet))
-            } else {
+            guard keptPublic.count < publicCapacity,
+                  keptPublicBytes + packetBytes <= config.messageByteBudget else {
                 droppedAny = true
+                continue
             }
+            keptPublicBytes += packetBytes
+            let (idHex, entry) = Self.makeEntry(packet)
+            keptPublic.append((idHex, entry.hash64, packet))
         }
         for entry in keptPublic.reversed() {
             messages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: publicCapacity, byteBudget: config.messageByteBudget)
         }
-        for entry in keptGroup.reversed() {
-            groupMessages.insert(idHex: entry.idHex, hash64: entry.hash64, packet: entry.packet, capacity: groupCapacity, byteBudget: config.groupMessageByteBudget)
-        }
-        if !keptPublic.isEmpty || !keptGroup.isEmpty {
-            SecureLogger.debug("Restored \(keptPublic.count) public and \(keptGroup.count) group message(s) for gossip sync", category: .sync)
+        if !keptPublic.isEmpty {
+            SecureLogger.debug("Restored \(keptPublic.count) public message(s) for gossip sync", category: .sync)
         }
         if droppedAny {
+            // Rewrite now rather than at the first maintenance pass, so dropped
+            // group packets leave the disk even if the app ends before it.
             archiveDirty = true
+            persistArchiveIfDirty()
         }
     }
 
@@ -824,9 +807,7 @@ final class GossipSyncManager: @unchecked Sendable {
         guard archiveDirty, let archive else { return }
         archiveDirty = false
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let publicPackets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
-        let groupPackets = groupMessages.allPackets { isPacketFresh($0, nowMs: nowMs) }
-        let packets = (publicPackets + groupPackets)
+        let packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
             .compactMap { $0.toBinaryData(padding: false) }
         archive.save(packets)
     }
@@ -909,8 +890,8 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     /// Passive reachability timeout: expire live presence and transient
-    /// fragments without wiping 6-hour public messages or 15-minute
-    /// group/file history, which age out on their own TTLs.
+    /// fragments without wiping 6-hour public and group messages or
+    /// 15-minute file history, which age out on their own TTLs.
     func expireStaleAnnouncementForPeer(_ peerID: PeerID) {
         queue.async { [weak self] in
             self?.expireStalePresence(for: peerID)
@@ -946,15 +927,10 @@ final class GossipSyncManager: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.messages.remove { _ in true }
-            if self.groupMessages.packets.isEmpty {
-                // Wipe the file now rather than waiting for maintenance: a
-                // relaunch in the gap would restore the purged messages from disk.
-                self.archiveDirty = false
-                self.archive?.wipe()
-            } else {
-                self.archiveDirty = true
-                self.persistArchiveIfDirty()
-            }
+            // Wipe the file now rather than waiting for maintenance: a
+            // relaunch in the gap would restore the purged messages from disk.
+            self.archiveDirty = false
+            self.archive?.wipe()
         }
     }
 
@@ -974,11 +950,7 @@ final class GossipSyncManager: @unchecked Sendable {
         }
         fragments.remove { PeerID(hexData: $0.senderID) == peerID }
         fileTransfers.remove { PeerID(hexData: $0.senderID) == peerID }
-        let groupCountBefore = groupMessages.packets.count
         groupMessages.remove { PeerID(hexData: $0.senderID) == peerID }
-        if groupMessages.packets.count != groupCountBefore {
-            archiveDirty = true
-        }
     }
 }
 

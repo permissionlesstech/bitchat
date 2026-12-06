@@ -452,6 +452,72 @@ struct PushGatewayTests {
         #expect(sentFrames.snapshot.count == 2)
     }
 
+    @Test func relayConnectDoesNotHideExpiredKeyFromConnectedRelays() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedValue(baseDate)
+        let store = RegistrationStore(now: { clock.value })
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let keptKey = String(repeating: "a", count: 64)
+        let expiringKey = String(repeating: "b", count: 64)
+        let keptUpdatedAt = baseDate.addingTimeInterval(2 * 24 * 60 * 60)
+        store.register(
+            pubkeyHex: keptKey,
+            device: DeviceRegistration(
+                token: "aaaa1111",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: keptUpdatedAt
+            ),
+            now: keptUpdatedAt
+        )
+        store.register(
+            pubkeyHex: expiringKey,
+            device: DeviceRegistration(
+                token: "bbbb2222",
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, now: { clock.value })
+        watcher.start()
+        defer { watcher.stop() }
+        let relay1 = "wss://relay1.example"
+        let relay1Frames = LockedList<String>()
+        let relay1Sub = try #require(watcher.attachSimulatedRelay(key: relay1) { relay1Frames.append($0) })
+        watcher.handleRelayMessage(#"["EOSE","\#(relay1Sub)"]"#, fromRelay: relay1)
+        #expect(relay1Frames.snapshot.count == 1)
+
+        // `expiringKey` passes the 30-day TTL, and a `/health` read prunes it before the hourly sweep.
+        clock.value = baseDate.addingTimeInterval(30 * 24 * 60 * 60 + 3600)
+        #expect(store.pubkeyCount == 1)
+
+        // Another relay connects before the sweep. The sweep must still update relay 1.
+        watcher.attachSimulatedRelay(key: "wss://relay2.example") { _ in }
+        watcher.sweepExpiredAndRefreshIfNeeded()
+        let refreshReq = try #require(relay1Frames.snapshot.dropFirst().first { $0.hasPrefix(#"["REQ""#) })
+        #expect(refreshReq.contains(keptKey))
+        #expect(!refreshReq.contains(expiringKey))
+    }
+
     @Test func relayWatcherDropsPreEOSEBacklogAndStaleGiftWrapsWithMakeBeforeBreakRefresh() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
@@ -563,6 +629,90 @@ struct PushGatewayTests {
         #expect(deliveredEventIDs.snapshot.contains(sub2LiveID))
     }
 
+    @Test func relayWatcherAcceptsLegacyV2FutureJitterWithClockSkewAndRejectsExcessiveFutureSkew() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let baseEpoch = Int(baseDate.timeIntervalSince1970)
+        let store = RegistrationStore(now: { baseDate })
+        let p256 = P256.Signing.PrivateKey()
+        let deliveredEventIDs = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eventID = json["event_id"] as? String {
+                    deliveredEventIDs.append(eventID)
+                }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let pubkey = String(repeating: "c", count: 64)
+        let token = "cccc3333"
+        store.register(
+            pubkeyHex: pubkey,
+            device: DeviceRegistration(
+                token: token,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, now: { baseDate })
+        let relayKey = "wss://relay.example"
+        let subID = try #require(watcher.attachSimulatedRelay(key: relayKey) { _ in })
+        watcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: relayKey)
+
+        // Legacy `v2:` gift wraps randomize `created_at` up to +15m; +16m and +30m stay within
+        // the 30m future bound (15m jitter + 15m clock skew), while +31m must be rejected.
+        let (withinMarginFrame, withinMarginID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (16 * 60),
+            content: "legacy-v2-16m-ahead"
+        )
+        let (atCapFrame, atCapID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (30 * 60),
+            content: "legacy-v2-30m-ahead"
+        )
+        let (beyondCapFrame, beyondCapID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (31 * 60),
+            content: "excessive-31m-ahead"
+        )
+        let (controlFrame, controlID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch,
+            content: "control-now"
+        )
+
+        watcher.handleRelayMessage(beyondCapFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(withinMarginFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(atCapFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(controlFrame, fromRelay: relayKey)
+
+        try await waitUntil {
+            Set(deliveredEventIDs.snapshot).isSuperset(of: [withinMarginID, atCapID, controlID])
+        }
+        #expect(Set(deliveredEventIDs.snapshot) == Set([withinMarginID, atCapID, controlID]))
+        #expect(!deliveredEventIDs.snapshot.contains(beyondCapID))
+        #expect(!store.hasDelivered(eventID: beyondCapID, deviceToken: token, now: baseDate))
+    }
+
     @Test func seenEventIDsPersistAcrossRestartAndReplicateAcrossClusterSnapshots() throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
@@ -589,6 +739,143 @@ struct PushGatewayTests {
         let afterTTL = baseDate.addingTimeInterval(RegistrationStore.defaultSeenEventTTL + 60)
         clock.value = afterTTL
         #expect(reloaded.markEventSeenIfNew("evt-persisted-1", now: afterTTL))
+    }
+
+    private static let hashPubkey = String(repeating: "a1", count: 32)
+    private static let hashToken = String(repeating: "b2", count: 32)
+    private static let hashEvent = String(repeating: "c3", count: 32)
+
+    private static func hashDevice(_ token: String, updatedAt: Date) -> DeviceRegistration {
+        DeviceRegistration(
+            token: token,
+            platform: "ios",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            updatedAt: updatedAt
+        )
+    }
+
+    @Test func removedRegistrationsAndDeliveryMarkersReachDiskOnlyAsDigests() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-digest-\(UUID().uuidString)", isDirectory: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pubkey = Self.hashPubkey
+        let token = Self.hashToken
+
+        let store = RegistrationStore(persistenceURL: url, now: { base })
+        _ = store.register(pubkeyHex: pubkey, device: Self.hashDevice(token, updatedAt: base), now: base)
+        store.markDelivered(eventID: Self.hashEvent, deviceToken: token, now: base)
+        _ = store.unregister(pubkeyHex: pubkey, token: token, now: base.addingTimeInterval(1))
+        store.flush()
+
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(!text.contains(pubkey))
+        #expect(!text.contains(token))
+
+        // The digests still do their work after a restart.
+        let reloaded = RegistrationStore(persistenceURL: url, now: { base })
+        #expect(reloaded.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
+        _ = reloaded.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pubkey: [Self.hashDevice(token, updatedAt: base)]]),
+            now: base
+        )
+        #expect(reloaded.devices(forPubkeyHex: pubkey, now: base).isEmpty)
+    }
+
+    @Test func plainTextKeysFromAnOlderVolumeAreConvertedAndRewritten() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-scrub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pubkey = Self.hashPubkey
+        let token = Self.hashToken
+        let old = RegistrationSnapshot(
+            tombstones: ["\(pubkey):\(token)": base],
+            seenEventIDs: ["\(Self.hashEvent):\(token)": base]
+        )
+        try JSONEncoder().encode(old).write(to: url)
+
+        let store = RegistrationStore(persistenceURL: url, now: { base })
+        store.flush()
+
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(!text.contains(pubkey))
+        #expect(!text.contains(token))
+        #expect(store.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
+        #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
+    }
+
+    @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let pubkey = Self.hashPubkey
+        let older = Self.hashToken
+        let newer = String(repeating: "d4", count: 32)
+        let legacy = String(repeating: "e5", count: 32)
+        let store = RegistrationStore(now: { base })
+        _ = store.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pubkey: [
+                Self.hashDevice(older, updatedAt: base),
+                Self.hashDevice(newer, updatedAt: base.addingTimeInterval(100)),
+                Self.hashDevice(legacy, updatedAt: base)
+            ]]),
+            now: base
+        )
+
+        _ = store.merge(
+            snapshot: RegistrationSnapshot(tombstones: [
+                RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: older): base.addingTimeInterval(50),
+                RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: newer): base.addingTimeInterval(50),
+                "\(pubkey):\(legacy)": base.addingTimeInterval(50),
+                "not-a-key": base.addingTimeInterval(50)
+            ]),
+            now: base.addingTimeInterval(60)
+        )
+
+        #expect(store.devices(forPubkeyHex: pubkey, now: base.addingTimeInterval(60)).map(\.token) == [newer])
+        // The newer registration beats its tombstone, and unknown shapes are dropped.
+        let kept = store.snapshot(now: base.addingTimeInterval(60)).tombstones
+        #expect(Set(kept.keys) == [
+            RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: older),
+            RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: legacy)
+        ])
+    }
+
+    @Test func aFailedSnapshotWriteStaysPending() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        // A file where the parent folder should be makes every write fail.
+        let blocker = tempDir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let url = blocker.appendingPathComponent("registrations.json")
+
+        let store = RegistrationStore(persistenceURL: url)
+        _ = store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
+        store.flush()
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        try FileManager.default.removeItem(at: blocker)
+        store.flush()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
+        let flyToml = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("fly.toml"),
+            encoding: .utf8
+        )
+        let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(lines.contains(#"INTERNAL_PORT = "8788""#))
     }
 
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
@@ -1296,6 +1583,57 @@ struct PushGatewayTests {
         _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020305", now: baseNow.addingTimeInterval(1))
         _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020306", now: baseNow.addingTimeInterval(2))
         #expect(store.snapshot(now: baseNow.addingTimeInterval(3)).tombstones.count == 2)
+    }
+
+    @Test func registerStoresOnlyAKnownPlatformName() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(now: { baseNow })
+        let router = PushGatewayRouter(store: store, apns: apns, allowedOrigins: ["https://push.bitchat.free"])
+
+        func register(_ key: BitSecp256k1.SchnorrPrivateKey, token: String, platform: String, at offset: Int) async throws -> String {
+            let pubkey = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: [
+                "token": token, "pubkey": pubkey, "bundle_id": "chat.bitchat", "platform": platform
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: "https://push.bitchat.free/v1/register",
+                method: "POST",
+                body: body,
+                createdAt: Int(baseNow.timeIntervalSince1970) + offset
+            )
+            let response = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": auth], body: body),
+                now: baseNow
+            )
+            #expect(response.statusCode == 200)
+            return pubkey
+        }
+
+        // An oversized free-form value is stored as the default name, not kept.
+        let bulky = try await register(
+            try BitSecp256k1.SchnorrPrivateKey(),
+            token: "deadbeef01020304",
+            platform: String(repeating: "x", count: 60_000),
+            at: 0
+        )
+        #expect(store.devices(forPubkeyHex: bulky, now: baseNow).map(\.platform) == ["ios"])
+
+        let mac = try await register(try BitSecp256k1.SchnorrPrivateKey(), token: "deadbeef05060708", platform: " macOS ", at: 1)
+        #expect(store.devices(forPubkeyHex: mac, now: baseNow).map(\.platform) == ["macos"])
     }
 
     @Test func posixServerRestrictsInternalSyncBodyLimitToAuthorized6PNRequests() throws {

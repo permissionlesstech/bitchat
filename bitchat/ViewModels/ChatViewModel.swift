@@ -479,6 +479,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
     var isRestoringPersistedHistory = false
+    var isInitialPrivateHistoryRestorePending = false
 
     // Holds every message ID whose read is handled: the READ was sent, or it
     // was withheld because receipts were off (see `withheldReadReceipts`).
