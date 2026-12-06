@@ -273,7 +273,7 @@ struct SimulatedMeshTests {
     /// evict the victim either (the rotation release only runs after a
     /// rebind the containment actually permitted).
     @Test
-    func replayedVerifiedAnnounceCannotStealALinkOrEvictTheVictim() {
+    func replayedVerifiedAnnounceCannotStealALinkOrEvictTheVictim() async throws {
         let mesh = SimulatedMesh()
         let alice = mesh.addNode(nickname: "alice")
         let bob = mesh.addNode(nickname: "bob")
@@ -320,11 +320,12 @@ struct SimulatedMeshTests {
         alice.service.emitLinkEvent(.centralLinkEnded(centralUUID: mesh.linkUUID(from: 1, at: 0)))
         alice.service._test_fenceEngine()
         bob.service._test_resetAnnounceThrottle()
-        // Packet timestamps have 1 ms resolution; ensure the wall clock has
-        // ticked past `replay.timestamp` so parallel CPU runs never emit a
-        // duplicate-timestamp announce.
-        while UInt64(Date().timeIntervalSince1970 * 1000) <= replay.timestamp {
-            Thread.sleep(forTimeInterval: 0.001)
+        // Packet timestamps have 1 ms resolution; suspend cooperatively with a
+        // bounded iteration cap so parallel runs never block a worker thread or
+        // spin unboundedly on a backward wall-clock step.
+        for _ in 0..<50 {
+            guard UInt64(Date().timeIntervalSince1970 * 1000) <= replay.timestamp else { break }
+            try await Task.sleep(for: .milliseconds(1))
         }
         mesh.forceAnnounce(from: 1)
         let secondReplay = mesh.emittedPackets(from: 1).last {

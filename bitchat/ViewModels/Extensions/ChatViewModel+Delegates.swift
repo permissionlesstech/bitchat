@@ -6,18 +6,10 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitLogger
 import BitFoundation
+import BitLogger
 import Foundation
 import SwiftUI
-import Combine
-import CommonCrypto
-import CoreBluetooth
-#if os(iOS)
-import UIKit
-#endif
-import UniformTypeIdentifiers
-
 
 @MainActor
 extension ChatViewModel {
@@ -544,12 +536,10 @@ extension ChatViewModel {
     /// Send haptic feedback for special messages (iOS only)
     func sendHapticFeedback(for message: BitchatMessage) {
         publicConversationCoordinator.sendHapticFeedback(for: message)
-}
+    }
 
-}
+    // MARK: - Legacy Private Media Consent
 
-@MainActor
-extension ChatViewModel {
     func enqueueLegacyPrivateMediaConsent(
         for peerID: PeerID,
         transferId: String,
@@ -634,4 +624,3 @@ extension ChatViewModel {
         }
     }
 }
-// End of ChatViewModel class
