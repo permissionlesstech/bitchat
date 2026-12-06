@@ -40,7 +40,7 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 ## Band 3: BLE-Attached LoRa Bridge (`LoRaBridgeService`)
 
 - **Dual Hardware Support (`LoRaFrameCodec`)**:
-  - **Meshtastic BLE GATT** (`6BA1B218-15A8-461F-9FA8-5DCAE273EAFD`): Zero-dependency protobuf encoder/decoder tunneling compact bitchat frames inside Meshtastic `PRIVATE_APP` (portnum `256`) packets.
+  - **Meshtastic BLE GATT** (`6BA1B218-15A8-461F-9FA8-5DCAE273EAFD`): Zero-dependency protobuf encoder/decoder that runs the `ToRadio.want_config_id` → `FromRadio.config_complete_id` PhoneAPI handshake on connect (transitioning the radio from `STATE_SEND_NOTHING` into `STATE_SEND_PACKETS`) and tunnels compact bitchat chunks inside Meshtastic `PRIVATE_APP` (portnum `256`) packets with a distinct outer `MeshPacket.id` per chunk (preventing Meshtastic `PacketHistory` duplicate filtering while preserving the stable inner reassembly ID).
   - **RNode / Reticulum KISS TNC** (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E` Nordic UART): Standard KISS (`0xC0`/`0xDB`) stream framing.
 - **Compact Airtime Envelope & Reassembly**:
   - 11-byte header (`"BC"`, version/compressed flags, 4-byte packet ID, chunk index/total, CRC-16/CCITT-FALSE), opportunistic zlib compression, and bounded 24-slot / 240-second `LoRaReassemblyBuffer` (surviving multi-window `LongFast` airtime schedules up to 12 chunks).

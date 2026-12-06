@@ -79,8 +79,12 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     private let lock = NSLock()
     private var streamsByToken: [String: Data] = [:]
     private var senderCompletionByToken: [String: @Sendable (Result<Void, Error>) -> Void] = [:]
+    private(set) var startedListenerTransferIDs: [String] = []
     private(set) var cancelledTransferIDs: [String] = []
     var failListener = false
+    /// Optional artificial delay inside `startSenderListener` to exercise
+    /// cancellation/teardown while listener startup is suspended in flight.
+    var delayListenerStartNanoseconds: UInt64 = 0
     /// When true, `receiveFromPeer` suspends until cancelled to simulate a
     /// peer that opens TCP and stops sending without closing the socket.
     var stallReceiveForever = false
@@ -92,6 +96,17 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
     ) async throws -> UInt16 {
+        lock.withLock {
+            startedListenerTransferIDs.append(transferID)
+        }
+        if delayListenerStartNanoseconds > 0 {
+            // Deliberately ignore Task cancellation here to simulate a backend
+            // whose listener finishes registering right as teardown runs.
+            let end = Date().addingTimeInterval(Double(delayListenerStartNanoseconds) / 1_000_000_000.0)
+            while Date() < end {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
         if failListener {
             throw WiFiBulkLinkError.listenerFailed
         }
@@ -158,6 +173,9 @@ private final class MockLoRaBackend: LoRaRadioBackend {
 
     private(set) var transmittedFrames: [(chunk: Data, packetID: UInt32, proto: LoRaRadioProtocol)] = []
     private(set) var didDisconnect = false
+    /// Simulates Meshtastic `PacketHistory` duplicate filtering by outer `MeshPacket.id`.
+    var enforceMeshtasticPacketDedup = false
+    private var seenMeshtasticOuterIDs: Set<UInt32> = []
     /// Optional remote peer backend to simulate 20 km over-the-air LoRa propagation.
     weak var airPeer: MockLoRaBackend?
 
@@ -195,6 +213,10 @@ private final class MockLoRaBackend: LoRaRadioBackend {
             // Round-trip through the real protocol framing (Meshtastic protobuf or KISS)!
             switch protocolUsed {
             case .meshtastic:
+                if enforceMeshtasticPacketDedup && !seenMeshtasticOuterIDs.insert(packetID).inserted {
+                    // Meshtastic firmware discards duplicate outer MeshPacket.id values.
+                    return true
+                }
                 if let fromRadio = Self.encodeTestFromRadio(payload: chunkBytes, packetID: packetID),
                    let decoded = MeshtasticBLEFrameCodec.decodeFromRadio(fromRadio) {
                     airPeer.onReceivedAirPayload?(decoded, .meshtastic)
@@ -860,6 +882,72 @@ struct WiFiBulkTransferServiceTests {
         #expect(longReceiver.activeTransferCount == 0)
         #expect(backend.cancelledTransferIDs.contains("disconnect-inbound"))
     }
+
+    @Test func fencesQueuedListenerStartupAgainstImmediatePanicAndInFlightStealthTeardown() async throws {
+        // Case A: Panic teardown runs synchronously after `startBulkSend` queues its task
+        // but before the task starts -> backend listener MUST never be created.
+        let defaultsA = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        let backendA = LoopbackWiFiBulkBackend()
+        let senderA = WiFiBulkTransferService(backend: backendA, userDefaults: defaultsA)
+        senderA.setEnabled(true)
+
+        var sentOffersA: [Data] = []
+        senderA.sendOfferPayload = { data, _ in sentOffersA.append(data) }
+
+        let bob = PeerID(str: "2222222222222222")
+        let packet = BitchatFilePacket(
+            fileName: "photo.jpg",
+            fileSize: 32_768,
+            mimeType: "image/jpeg",
+            content: Data(repeating: 0x3C, count: 32_768)
+        )
+
+        #expect(senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {}))
+        senderA.resetForPanic()
+
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(!backendA.startedListenerTransferIDs.contains("pre-exec-panic"))
+        #expect(sentOffersA.isEmpty)
+        #expect(senderA.activeTransferCount == 0)
+
+        // Case B: Stealth Mode teardown runs while `startSenderListener` is suspended in flight
+        // -> once the listener returns, the service MUST explicitly cancel it and send no offer.
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+        let backendB = LoopbackWiFiBulkBackend()
+        backendB.delayListenerStartNanoseconds = 60_000_000
+        let senderB = WiFiBulkTransferService(backend: backendB, userDefaults: defaultsB)
+        senderB.setEnabled(true)
+
+        var sentOffersB: [Data] = []
+        senderB.sendOfferPayload = { data, _ in sentOffersB.append(data) }
+
+        var fallbackCalledB = false
+        #expect(senderB.startBulkSend(
+            packet,
+            to: bob,
+            transferID: "in-flight-stealth",
+            onFallbackToBLE: { fallbackCalledB = true }
+        ))
+
+        // Wait until `startSenderListener` has entered and is suspended.
+        for _ in 0..<20 where !backendB.startedListenerTransferIDs.contains("in-flight-stealth") {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(backendB.startedListenerTransferIDs.contains("in-flight-stealth"))
+
+        // Switch to Stealth Mode mid-startup.
+        PrivacyModeSettings.setMode(.stealth, in: defaultsB)
+        senderB.refreshForPrivacyMode()
+        #expect(fallbackCalledB)
+
+        // Let the delayed listener return -> Gate 2 MUST cancel it and emit no offer.
+        try await Task.sleep(nanoseconds: 90_000_000)
+        #expect(backendB.cancelledTransferIDs.contains("in-flight-stealth"))
+        #expect(sentOffersB.isEmpty)
+        #expect(senderB.activeTransferCount == 0)
+    }
 }
 
 // MARK: - Band 3: LoRa Bridge Tests
@@ -1024,6 +1112,122 @@ struct LoRaBridgeServiceTests {
         let reassembledRaw = try #require(completed)
         let decodedPacket = try #require(BitchatPacket.from(reassembledRaw))
         #expect(decodedPacket.payload == payload)
+    }
+
+    @Test func multiChunkPacketUsesUniqueOuterMeshtasticIDsWhilePreservingInnerReassemblyID() throws {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        let backendA = MockLoRaBackend()
+        let backendB = MockLoRaBackend()
+        backendA.enforceMeshtasticPacketDedup = true
+        backendA.airPeer = backendB
+        backendB.airPeer = backendA
+
+        let bridgeA = LoRaBridgeService(backend: backendA, userDefaults: defaultsA)
+        let bridgeB = LoRaBridgeService(backend: backendB, userDefaults: defaultsB)
+        bridgeA.setEnabled(true)
+        bridgeB.setEnabled(true)
+        bridgeA.setRegionPreset(.shortFast)
+        bridgeB.setRegionPreset(.shortFast)
+        bridgeA.connectToRadio(deviceID: "radio-A")
+        bridgeB.connectToRadio(deviceID: "radio-B")
+
+        var receivedByB: [BitchatPacket] = []
+        bridgeB.onInboundMeshPacket = { receivedByB.append($0) }
+
+        // High-entropy 700-byte encrypted group message spans >= 4 LoRa chunks.
+        let payload = Data((0..<700).map { i in UInt8((i * 197 ^ (i >> 2) ^ 0x3D) & 0xFF) })
+        let packet = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_765_000_000_555,
+            payload: payload,
+            signature: nil,
+            ttl: 5
+        )
+        #expect(bridgeA.enqueueForLoRaBridge(packet))
+        #expect(backendA.transmittedFrames.count >= 4)
+
+        // Every chunk MUST have a distinct, non-zero outer Meshtastic MeshPacket.id
+        // so Meshtastic PacketHistory never drops chunks 2..N as duplicates.
+        let outerIDs = backendA.transmittedFrames.map(\.packetID)
+        #expect(!outerIDs.contains(0))
+        #expect(Set(outerIDs).count == outerIDs.count)
+
+        // Meanwhile, every inner LoRaChunkFrame MUST preserve the same stable reassembly ID.
+        let innerIDs = try backendA.transmittedFrames.map { frame in
+            try #require(LoRaChunkFrame.decode(frame.chunk)).packetID
+        }
+        #expect(Set(innerIDs).count == 1)
+
+        // With Meshtastic dedup enforced, Bridge B must reassemble the full packet cleanly.
+        #expect(receivedByB.count == 1)
+        #expect(receivedByB.first?.payload == payload)
+    }
+
+    @Test func meshtasticHandshakeSendsWantConfigAndDrainsUntilConfigComplete() {
+        var handshake = MeshtasticSessionHandshake()
+        let device = LoRaHardwareDevice(
+            id: "mesh-1",
+            name: "Heltec-V3",
+            radioProtocol: .meshtastic,
+            rssi: -58
+        )
+        let nonce: UInt32 = 0x1234_5678
+        let wantConfigBytes = handshake.begin(for: device, nonce: nonce)
+        #expect(handshake.isAwaitingConfig)
+        // Protobuf ToRadio field 3 (want_config_id), wire type 0 (varint) => tag byte 0x18.
+        #expect(wantConfigBytes.first == 0x18)
+
+        // Helper to encode a FromRadio varint field (e.g. field 7 = config_complete_id).
+        func encodeVarint(_ value: UInt64) -> Data {
+            var out = Data()
+            var v = value
+            while v >= 0x80 {
+                out.append(UInt8((v & 0x7F) | 0x80))
+                v >>= 7
+            }
+            out.append(UInt8(v))
+            return out
+        }
+
+        // 1. Non-completion FromRadio frame (e.g. field 3 MyInfo length-delimited) keeps draining.
+        let myInfoFrame = Data([0x1A, 0x02, 0x08, 0x01])
+        let infoAction = handshake.processFromRadio(myInfoFrame)
+        #expect(infoAction.shouldContinueDraining)
+        #expect(infoAction.completedDevice == nil)
+        #expect(infoAction.privateAppPayload == nil)
+        #expect(handshake.isAwaitingConfig)
+
+        // 2. Mismatched config_complete_id (field 7, tag 0x38) must NOT declare connected.
+        var wrongComplete = Data([0x38])
+        wrongComplete.append(encodeVarint(0x0000_9999))
+        let wrongAction = handshake.processFromRadio(wrongComplete)
+        #expect(wrongAction.shouldContinueDraining)
+        #expect(wrongAction.completedDevice == nil)
+        #expect(handshake.isAwaitingConfig)
+
+        // 3. Matching config_complete_id completes handshake and promotes device to connected.
+        var matchingComplete = Data([0x38])
+        matchingComplete.append(encodeVarint(UInt64(nonce)))
+        let doneAction = handshake.processFromRadio(matchingComplete)
+        #expect(doneAction.shouldContinueDraining)
+        #expect(doneAction.completedDevice == device)
+        #expect(!handshake.isAwaitingConfig)
+
+        // 4. Live PRIVATE_APP FromRadio packet after config_complete delivers payload.
+        let airChunk = Data("BC-live-lora-chunk".utf8)
+        let liveFromRadio = MockLoRaBackend.encodeTestFromRadio(payload: airChunk, packetID: 77)!
+        let liveAction = handshake.processFromRadio(liveFromRadio)
+        #expect(liveAction.shouldContinueDraining)
+        #expect(liveAction.privateAppPayload == airChunk)
+
+        // 5. Empty FromRadio read terminates drain loop cleanly.
+        let emptyAction = handshake.processFromRadio(Data())
+        #expect(!emptyAction.shouldContinueDraining)
+        #expect(emptyAction.completedDevice == nil)
+        #expect(emptyAction.privateAppPayload == nil)
     }
 }
 

@@ -115,6 +115,62 @@ protocol LoRaRadioBackend: AnyObject {
     func transmitAirPayload(_ chunkBytes: Data, packetID: UInt32, protocolUsed: LoRaRadioProtocol) -> Bool
 }
 
+// MARK: - Meshtastic BLE Configuration Handshake
+
+/// Pure state machine driving the Meshtastic PhoneAPI connection handshake:
+/// 1. Send `ToRadio.want_config_id(nonce)` so the radio exits `STATE_SEND_NOTHING`.
+/// 2. Drain `FromRadio` config/NodeDB frames until `FromRadio.config_complete_id == nonce`.
+/// 3. Declare the bridge connected (`STATE_SEND_PACKETS`) and deliver `PRIVATE_APP` chunks.
+struct MeshtasticSessionHandshake: Sendable {
+    struct Action: Equatable, Sendable {
+        let shouldContinueDraining: Bool
+        let completedDevice: LoRaHardwareDevice?
+        let privateAppPayload: Data?
+    }
+
+    private var pendingConfig: (device: LoRaHardwareDevice, configID: UInt32)?
+
+    var isAwaitingConfig: Bool {
+        pendingConfig != nil
+    }
+
+    mutating func begin(for device: LoRaHardwareDevice, nonce: UInt32) -> Data {
+        let nonZeroNonce = nonce == 0 ? 1 : nonce
+        pendingConfig = (device: device, configID: nonZeroNonce)
+        return MeshtasticBLEFrameCodec.encodeWantConfig(nonce: nonZeroNonce)
+    }
+
+    mutating func processFromRadio(_ bytes: Data) -> Action {
+        guard !bytes.isEmpty else {
+            return Action(shouldContinueDraining: false, completedDevice: nil, privateAppPayload: nil)
+        }
+
+        guard let message = MeshtasticBLEFrameCodec.decodeFromRadioMessage(bytes) else {
+            // Malformed frame; continue draining queued responses.
+            return Action(shouldContinueDraining: true, completedDevice: nil, privateAppPayload: nil)
+        }
+
+        switch message {
+        case .configComplete(let receivedID):
+            if let pending = pendingConfig, receivedID == pending.configID {
+                pendingConfig = nil
+                return Action(shouldContinueDraining: true, completedDevice: pending.device, privateAppPayload: nil)
+            }
+            return Action(shouldContinueDraining: true, completedDevice: nil, privateAppPayload: nil)
+
+        case .privateAppPayload(let payload):
+            return Action(shouldContinueDraining: true, completedDevice: nil, privateAppPayload: payload)
+
+        case .other:
+            return Action(shouldContinueDraining: true, completedDevice: nil, privateAppPayload: nil)
+        }
+    }
+
+    mutating func reset() {
+        pendingConfig = nil
+    }
+}
+
 // MARK: - Live CoreBluetooth LoRa Backend (Meshtastic GATT + RNode KISS UART)
 
 @MainActor
@@ -138,8 +194,11 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
     private var protocolByID: [String: LoRaRadioProtocol] = [:]
     private var connectedPeripheral: CBPeripheral?
     private var connectedDevice: LoRaHardwareDevice?
+    private var pendingMeshtasticDevice: LoRaHardwareDevice?
     private var writeCharacteristic: CBCharacteristic?
     private var meshtasticFromRadioCharacteristic: CBCharacteristic?
+    private var meshtasticHandshake = MeshtasticSessionHandshake()
+    private var meshtasticHandshakeTask: Task<Void, Never>?
     private var kissDecoder = KISSFrameCodec.StreamDecoder()
     private var pendingScanAfterPowerOn = false
 
@@ -195,9 +254,13 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
 
     func disconnect() {
         pendingScanAfterPowerOn = false
+        meshtasticHandshakeTask?.cancel()
+        meshtasticHandshakeTask = nil
+        meshtasticHandshake.reset()
         let peripheralToCancel = connectedPeripheral
         connectedPeripheral = nil
         connectedDevice = nil
+        pendingMeshtasticDevice = nil
         writeCharacteristic = nil
         meshtasticFromRadioCharacteristic = nil
         kissDecoder.reset()
@@ -218,7 +281,8 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
         packetID: UInt32,
         protocolUsed: LoRaRadioProtocol
     ) -> Bool {
-        guard let peripheral = connectedPeripheral,
+        guard connectedDevice != nil,
+              let peripheral = connectedPeripheral,
               let characteristic = writeCharacteristic else {
             return false
         }
@@ -246,9 +310,50 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
         return true
     }
 
+    fileprivate func startMeshtasticConfigHandshake(
+        peripheral: CBPeripheral,
+        device: LoRaHardwareDevice,
+        toRadio: CBCharacteristic,
+        fromRadio: CBCharacteristic
+    ) {
+        let nonce = UInt32.random(in: 1...UInt32.max)
+        let wantConfigBytes = meshtasticHandshake.begin(for: device, nonce: nonce)
+        pendingMeshtasticDevice = device
+
+        let writeType: CBCharacteristicWriteType = toRadio.properties.contains(.write)
+            ? .withResponse
+            : .withoutResponse
+        bleQueue.async {
+            peripheral.writeValue(wantConfigBytes, for: toRadio, type: writeType)
+            peripheral.readValue(for: fromRadio)
+        }
+
+        // Retry one FromRadio read shortly after the write in case the initial
+        // read raced ahead of firmware processing, and fail closed if the radio
+        // never finishes config sync.
+        meshtasticHandshakeTask?.cancel()
+        meshtasticHandshakeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self, self.meshtasticHandshake.isAwaitingConfig else { return }
+            if let currentPeripheral = self.connectedPeripheral,
+               let currentFromRadio = self.meshtasticFromRadioCharacteristic {
+                self.bleQueue.async {
+                    currentPeripheral.readValue(for: currentFromRadio)
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: 14_500_000_000)
+            guard !Task.isCancelled, self.meshtasticHandshake.isAwaitingConfig else { return }
+            SecureLogger.warning("LoRa: Meshtastic config handshake timed out for \(device.name)", category: .ble)
+            self.disconnect()
+        }
+    }
+
     fileprivate func handlePeripheralBytes(_ bytes: Data, from characteristicUUID: CBUUID) {
-        guard let device = connectedDevice else { return }
-        switch device.radioProtocol {
+        guard let activeProtocol = connectedDevice?.radioProtocol ?? pendingMeshtasticDevice?.radioProtocol else {
+            return
+        }
+        switch activeProtocol {
         case .meshtastic:
             if characteristicUUID == Self.meshtasticFromNumUUID {
                 // `FromNum` notifies that a new FromRadio packet is ready to read.
@@ -259,12 +364,20 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
                     }
                 }
             } else if characteristicUUID == Self.meshtasticFromRadioUUID {
-                guard !bytes.isEmpty else { return }
-                if let payload = MeshtasticBLEFrameCodec.decodeFromRadio(bytes) {
+                let action = meshtasticHandshake.processFromRadio(bytes)
+                if let completed = action.completedDevice {
+                    meshtasticHandshakeTask?.cancel()
+                    meshtasticHandshakeTask = nil
+                    pendingMeshtasticDevice = nil
+                    connectedDevice = completed
+                    onConnectionStateChanged?(.connected(device: completed))
+                }
+                if let payload = action.privateAppPayload {
                     onReceivedAirPayload?(payload, .meshtastic)
                 }
-                // Meshtastic queues multiple packets; drain until an empty read returns.
-                if let peripheral = connectedPeripheral,
+                // Meshtastic queues multiple config/data packets; drain until an empty read returns.
+                if action.shouldContinueDraining,
+                   let peripheral = connectedPeripheral,
                    let fromRadio = meshtasticFromRadioCharacteristic {
                     bleQueue.async {
                         peripheral.readValue(for: fromRadio)
@@ -396,7 +509,7 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         let name = peripheral.name ?? "LoRa Radio"
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.connectedPeripheral?.identifier == peripheral.identifier else { return }
             let proto = self.protocolByID[id] ?? .meshtastic
             for char in characteristics {
                 switch char.uuid {
@@ -412,20 +525,50 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
                     break
                 }
             }
-            if self.writeCharacteristic != nil {
+            if let writeChar = self.writeCharacteristic {
                 let device = LoRaHardwareDevice(
                     id: id,
                     name: name,
                     radioProtocol: proto,
                     rssi: 0
                 )
-                self.connectedDevice = device
-                self.onConnectionStateChanged?(.connected(device: device))
-                if proto == .meshtastic, let fromRadio = self.meshtasticFromRadioCharacteristic {
-                    self.bleQueue.async {
-                        peripheral.readValue(for: fromRadio)
+                switch proto {
+                case .rnodeKISS:
+                    self.connectedDevice = device
+                    self.onConnectionStateChanged?(.connected(device: device))
+                case .meshtastic:
+                    // Meshtastic stays in STATE_SEND_NOTHING until we send
+                    // `ToRadio.want_config_id` and drain through `config_complete_id`.
+                    if let fromRadio = self.meshtasticFromRadioCharacteristic,
+                       !self.meshtasticHandshake.isAwaitingConfig,
+                       self.connectedDevice == nil {
+                        self.startMeshtasticConfigHandshake(
+                            peripheral: peripheral,
+                            device: device,
+                            toRadio: writeChar,
+                            fromRadio: fromRadio
+                        )
                     }
                 }
+            }
+        }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard error == nil, characteristic.uuid == Self.meshtasticToRadioUUID else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.connectedPeripheral?.identifier == peripheral.identifier,
+                  self.meshtasticHandshake.isAwaitingConfig,
+                  let fromRadio = self.meshtasticFromRadioCharacteristic else {
+                return
+            }
+            self.bleQueue.async {
+                peripheral.readValue(for: fromRadio)
             }
         }
     }
@@ -438,7 +581,8 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         guard error == nil, let value = characteristic.value else { return }
         let uuid = characteristic.uuid
         Task { @MainActor [weak self] in
-            self?.handlePeripheralBytes(value, from: uuid)
+            guard let self, self.connectedPeripheral?.identifier == peripheral.identifier else { return }
+            self.handlePeripheralBytes(value, from: uuid)
         }
     }
 }
@@ -457,7 +601,6 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     private struct OutboundQueueEntry {
-        let packetID: UInt32
         let priority: LoRaTrafficPriority
         let enqueuedAt: Date
         var remainingChunks: [LoRaChunkFrame]
@@ -481,6 +624,7 @@ final class LoRaBridgeService: ObservableObject {
     private var outboundQueue: [OutboundQueueEntry] = []
     private var sentFrameTimestamps: [Date] = []
     private var drainTask: Task<Void, Never>?
+    private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
 
     // MARK: - Wiring (closure-injected)
 
@@ -592,7 +736,6 @@ final class LoRaBridgeService: ObservableObject {
         recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
-            packetID: packetID,
             priority: priority,
             enqueuedAt: now(),
             remainingChunks: frames
@@ -641,9 +784,13 @@ final class LoRaBridgeService: ObservableObject {
                 continue
             }
 
+            // Allocate a distinct outer transport ID per chunk so Meshtastic's
+            // PacketHistory duplicate filter never discards chunks 2..N while
+            // the inner LoRaChunkFrame preserves the stable reassembly packetID.
+            let outerFrameID = allocateOuterFrameID()
             let sent = backend.transmitAirPayload(
                 encodedChunk,
-                packetID: head.packetID,
+                packetID: outerFrameID,
                 protocolUsed: device.radioProtocol
             )
             guard sent else { break }
@@ -746,6 +893,14 @@ final class LoRaBridgeService: ObservableObject {
         if wasAdvertised != shouldAdvertiseCapability {
             onAvailabilityChanged?(shouldAdvertiseCapability)
         }
+    }
+
+    private func allocateOuterFrameID() -> UInt32 {
+        nextOuterFrameID &+= 1
+        if nextOuterFrameID == 0 {
+            nextOuterFrameID = 1
+        }
+        return nextOuterFrameID
     }
 
     private func recordSeenPacketID(_ id: UInt32) {

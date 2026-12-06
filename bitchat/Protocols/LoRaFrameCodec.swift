@@ -531,18 +531,45 @@ enum KISSFrameCodec {
 
 // MARK: - Meshtastic BLE Protobuf Framing (PRIVATE_APP portnum = 256)
 
+/// Decoded inbound Meshtastic `FromRadio` message relevant to the BLE bridge.
+enum MeshtasticFromRadioMessage: Equatable, Sendable {
+    /// A `PRIVATE_APP` (portnum 256) mesh packet carrying a bitchat LoRa chunk.
+    case privateAppPayload(Data)
+    /// `FromRadio.config_complete_id` (field 7) confirming the radio exited
+    /// `STATE_SEND_NOTHING` and transitioned to `STATE_SEND_PACKETS`.
+    case configComplete(id: UInt32)
+    /// Any other valid `FromRadio` frame (my_info, node_info, config, channels,
+    /// telemetry, non-bitchat packets) drained during config sync or steady state.
+    case other
+}
+
 /// Minimal, zero-dependency protobuf encoder/decoder for Meshtastic BLE GATT:
+/// - Outbound `ToRadio` (field 3: `want_config_id`) to start the Meshtastic
+///   PhoneAPI configuration handshake so the firmware transitions from
+///   `STATE_SEND_NOTHING` into `STATE_SEND_PACKETS`.
 /// - Outbound `ToRadio` (field 1: `MeshPacket`) -> `Data` (field 4: decoded)
 ///   with `portnum = 256` (`PRIVATE_APP`), `payload = bytes`, `to = 0xFFFFFFFF` (broadcast),
-///   `want_ack = false`.
-/// - Inbound `FromRadio` (field 2: `MeshPacket`) -> extracts `decoded.payload`
-///   whenever `decoded.portnum == 256` (`PRIVATE_APP`).
+///   and a unique per-chunk `MeshPacket.id` so Meshtastic duplicate filtering
+///   never drops chunks 2..N of a multi-chunk packet.
+/// - Inbound `FromRadio` (field 2: `MeshPacket`, field 7: `config_complete_id`).
 enum MeshtasticBLEFrameCodec {
     static let privateAppPortnum: UInt64 = 256
     static let broadcastNodeAddress: UInt32 = 0xFFFF_FFFF
     static let maxPayloadBytes = 237 // Meshtastic DATA_PAYLOAD_LEN
 
+    /// Encodes a `ToRadio.want_config_id` (field 3, varint) handshake request
+    /// so a freshly connected Meshtastic BLE radio dumps config and enters
+    /// `STATE_SEND_PACKETS` for live inbound packet delivery.
+    static func encodeWantConfig(nonce: UInt32) -> Data {
+        let nonZeroNonce = nonce == 0 ? 1 : nonce
+        var toRadio = Data(capacity: 8)
+        appendVarintField(fieldNumber: 3, value: UInt64(nonZeroNonce), to: &toRadio)
+        return toRadio
+    }
+
     /// Wraps a bitchat LoRa chunk inside a Meshtastic `ToRadio` protobuf message.
+    /// `packetID` is the outer Meshtastic `MeshPacket.id` and MUST be distinct
+    /// for every transmitted chunk to avoid Meshtastic `PacketHistory` dedup.
     static func encodeToRadio(
         payload: Data,
         packetID: UInt32,
@@ -550,6 +577,7 @@ enum MeshtasticBLEFrameCodec {
         hopLimit: UInt32 = 3
     ) -> Data? {
         guard !payload.isEmpty, payload.count <= maxPayloadBytes else { return nil }
+        let nonZeroID = packetID == 0 ? 1 : packetID
 
         // Meshtastic `Data` submessage:
         //   field 1 (varint): portnum = 256 (PRIVATE_APP)
@@ -570,7 +598,7 @@ enum MeshtasticBLEFrameCodec {
             appendVarintField(fieldNumber: 3, value: UInt64(channel), to: &meshPacket)
         }
         appendBytesField(fieldNumber: 4, value: dataMsg, to: &meshPacket)
-        appendFixed32Field(fieldNumber: 6, value: packetID, to: &meshPacket)
+        appendFixed32Field(fieldNumber: 6, value: nonZeroID, to: &meshPacket)
         appendVarintField(fieldNumber: 9, value: UInt64(min(hopLimit, 7)), to: &meshPacket)
 
         // Meshtastic `ToRadio`:
@@ -580,12 +608,52 @@ enum MeshtasticBLEFrameCodec {
         return toRadio
     }
 
-    /// Extracts a `PRIVATE_APP` (256) payload from an inbound Meshtastic `FromRadio` message.
-    /// Returns `nil` for non-bitchat Meshtastic frames (nodeinfo, telemetry, text, etc.).
-    static func decodeFromRadio(_ bytes: Data) -> Data? {
+    /// Classifies an inbound Meshtastic `FromRadio` message into either a
+    /// bitchat `PRIVATE_APP` chunk, a `config_complete_id` handshake marker,
+    /// or `.other` (my_info/node_info/config/non-bitchat packets). Returns
+    /// `nil` only for empty, oversized, or wire-malformed frames.
+    static func decodeFromRadioMessage(_ bytes: Data) -> MeshtasticFromRadioMessage? {
         guard !bytes.isEmpty, bytes.count <= 1024 else { return nil }
-        guard let meshPacket = findLengthDelimitedField(fieldNumber: 2, in: bytes),
-              let dataMsg = findLengthDelimitedField(fieldNumber: 4, in: meshPacket) else {
+
+        var meshPacket: Data?
+        var configCompleteID: UInt32?
+        var cursor = bytes.startIndex
+        while cursor < bytes.endIndex {
+            guard let tag = readVarint(from: bytes, cursor: &cursor) else { return nil }
+            let fieldNumber = tag >> 3
+            let wireType = tag & 0x07
+            switch (fieldNumber, wireType) {
+            case (2, 2):
+                guard let slice = readLengthDelimited(from: bytes, cursor: &cursor) else { return nil }
+                meshPacket = slice
+            case (7, 0):
+                guard let value = readVarint(from: bytes, cursor: &cursor) else { return nil }
+                configCompleteID = UInt32(truncatingIfNeeded: value)
+            default:
+                guard skipField(wireType: wireType, in: bytes, cursor: &cursor) else { return nil }
+            }
+        }
+
+        if let configCompleteID {
+            return .configComplete(id: configCompleteID)
+        }
+        if let meshPacket, let payload = decodePrivateAppPayload(fromMeshPacket: meshPacket) {
+            return .privateAppPayload(payload)
+        }
+        return .other
+    }
+
+    /// Extracts a `PRIVATE_APP` (256) payload from an inbound Meshtastic `FromRadio` message.
+    /// Returns `nil` for non-bitchat Meshtastic frames (nodeinfo, telemetry, config, text, etc.).
+    static func decodeFromRadio(_ bytes: Data) -> Data? {
+        if case .privateAppPayload(let payload) = decodeFromRadioMessage(bytes) {
+            return payload
+        }
+        return nil
+    }
+
+    private static func decodePrivateAppPayload(fromMeshPacket meshPacket: Data) -> Data? {
+        guard let dataMsg = findLengthDelimitedField(fieldNumber: 4, in: meshPacket) else {
             return nil
         }
 
