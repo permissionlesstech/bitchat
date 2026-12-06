@@ -3049,6 +3049,40 @@ struct ChatViewModelPanicTests {
             }
         }
     }
+
+    @Test @MainActor
+    func panicClearAllData_resetsLifecycleScreenshotCooldown() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let fixedTime = Date(timeIntervalSince1970: 1_700_000_000)
+            viewModel.lifecycleCoordinator = ChatLifecycleCoordinator(
+                context: viewModel,
+                now: { fixedTime }
+            )
+            let peerID = PeerID(str: "1122334455667788")
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            // Sanity-check that the frozen clock still blocks a second notice pre-wipe.
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            viewModel.panicClearAllData()
+
+            // Reconnect at the exact same frozen timestamp: without
+            // `lifecycleCoordinator.resetForPanic()`, the pre-wipe PeerID entry
+            // would still suppress the post-wipe screenshot notice.
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 2)
+        }
+    }
 }
 
 // MARK: - Service Lifecycle Tests
