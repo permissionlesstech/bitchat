@@ -124,6 +124,12 @@ final class ConversationUIModel {
         chatViewModel.getFingerprint(for: peerID)
     }
 
+    /// The composer draft follows a selection change only when the
+    /// conversation layer moved the same authenticated account thread.
+    func isAccountConversationHandoff(from previous: PeerID, to peerID: PeerID) -> Bool {
+        chatViewModel.isAccountConversationHandoff(from: previous, to: peerID)
+    }
+
     func formatMessage(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme? = nil) -> AttributedString {
         readFormattedRowInputs()
         return chatViewModel.formatMessageAsText(message, colorScheme: colorScheme, theme: theme)

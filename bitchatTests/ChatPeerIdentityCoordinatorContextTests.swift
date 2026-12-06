@@ -703,6 +703,19 @@ struct ChatPeerIdentityCoordinatorContextTests {
         // Opening a bound account-DM `nostr_<16hex>` redirects to the canonical Noise-key conversation,
         // while a location GeoDM (`accountDMNoiseKey == nil`) stays on its GeoDM peer ID.
         context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
+        for target in [shortPeerID, stablePeerID] {
+            let draft = ComposerDraftModel()
+            let reply = MessageReplyTarget(messageID: "parent", sender: "Alice", content: "Hi")
+            draft.switchPrivateDraft(from: nil, to: nostrDMKey, fingerprint: nil, channel: .mesh)
+            draft.replaceText("See you there")
+            draft.setReplyTarget(reply)
+            draft.switchPrivateDraft(from: nostrDMKey, to: target, fingerprint: nil, channel: .mesh,
+                                     isAuthenticatedAccountHandoff: coordinator.isAccountConversationHandoff)
+            #expect(draft.messageText == "See you there")
+            #expect(draft.replyTarget == reply)
+            #expect(ComposerDraftStore.load(.privateChat(stableID: nostrDMKey.id), scope: draft.id).isEmpty)
+        }
+        #expect(!coordinator.isAccountConversationHandoff(from: nostrDMKey, to: PeerID(str: "8877665544332211")))
         coordinator.startPrivateChat(with: nostrDMKey)
         #expect(context.begunChatSessions.last == stablePeerID)
         #expect(context.consolidatedPeers.last == stablePeerID)
@@ -726,6 +739,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.geoDMGeohashes[nostrDMKey] = "u4pruy"
         context.unreadPrivateMessages = [nostrDMKey]
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(!coordinator.isAccountConversationHandoff(from: nostrDMKey, to: shortPeerID))
         #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
 
         // Clearing the geohash but mapping nostr_<16hex> to a different full 64-hex pubkey (16-hex collision) fails closed.
@@ -733,6 +747,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         let collidingHex = String(nostrIdentity.publicKeyHex.prefix(16)) + String(repeating: "f", count: 48)
         context.nostrKeyMapping[nostrDMKey] = collidingHex
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(!coordinator.isAccountConversationHandoff(from: nostrDMKey, to: shortPeerID))
         #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
 
         // Verified group member binding (without favorite or route) resolves symmetrically in both directions.

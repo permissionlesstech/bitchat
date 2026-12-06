@@ -94,6 +94,22 @@ struct ComposerDraftStoreTests {
         #expect(model.replyTarget == nil)
     }
 
+    @Test func accountHandoffWithEmptyComposerKeepsSavedDraftOfNewThread() {
+        let account = PeerID(nostr_: String(repeating: "ab", count: 32))
+        let stable = PeerID(hexData: Data(repeating: 0x41, count: 32))
+        let model = ComposerDraftModel()
+        model.switchPrivateDraft(from: nil, to: stable, fingerprint: nil, channel: .mesh)
+        model.replaceText("saved on stable")
+        model.switchPrivateDraft(from: stable, to: account, fingerprint: nil, channel: .mesh)
+        #expect(model.messageText.isEmpty)
+
+        model.switchPrivateDraft(
+            from: account, to: stable, fingerprint: nil, channel: .mesh,
+            isAuthenticatedAccountHandoff: { _, _ in true }
+        )
+        #expect(model.messageText == "saved on stable")
+    }
+
     @Test func resetClearsAllDrafts() async {
         await withCleanStore {
             ComposerDraftStore.save("keep quiet", for: .mesh)

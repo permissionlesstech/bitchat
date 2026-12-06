@@ -318,6 +318,31 @@ final class ChatPeerIdentityCoordinator {
         return resolvePeerAliases(for: peerID).nostrPeerID
     }
 
+    /// Returns the stable Noise-key peer ID that an account-DM `nostr_<16hex>`
+    /// conversation folds into, or `nil` for location GeoDMs, unbound keys, and
+    /// colliding `nostr_` prefixes. Both directions must agree: the full mapped
+    /// account key resolves to the Noise key, and that Noise key resolves back
+    /// to the same account alias. Opening a chat and its draft handoff share
+    /// this decision.
+    @MainActor
+    func accountConversationNoisePeerID(for nostrPeerID: PeerID) -> PeerID? {
+        guard nostrPeerID.isGeoDM,
+              let boundNoiseKey = validNoiseKey(context.accountDMNoiseKey(for: nostrPeerID)) else {
+            return nil
+        }
+        let candidate = PeerID(hexData: boundNoiseKey)
+        return accountNostrPeerID(for: candidate) == nostrPeerID ? candidate : nil
+    }
+
+    /// True when a selected account DM moved to the short or stable Noise
+    /// thread of the same authenticated binding. The composer draft and reply
+    /// follow the selection only then.
+    @MainActor
+    func isAccountConversationHandoff(from previous: PeerID, to peerID: PeerID) -> Bool {
+        guard let stablePeerID = accountConversationNoisePeerID(for: previous) else { return false }
+        return peerID == stablePeerID || peerID == stablePeerID.toShort()
+    }
+
     @MainActor
     func updatePrivateChatPeerIfNeeded() {
         guard let chatFingerprint = context.selectedPrivateChatFingerprint,
@@ -355,14 +380,7 @@ final class ChatPeerIdentityCoordinator {
         // contact, open the canonical Noise-key conversation so history and
         // unread state consolidate across both aliases. Location GeoDMs return
         // `nil` from `accountDMNoiseKey(for:)` and stay isolated.
-        let targetPeerID: PeerID
-        if peerID.isGeoDM,
-           let boundNoiseKey = validNoiseKey(context.accountDMNoiseKey(for: peerID)) {
-            let candidateTarget = PeerID(hexData: boundNoiseKey)
-            targetPeerID = accountNostrPeerID(for: candidateTarget) == peerID ? candidateTarget : peerID
-        } else {
-            targetPeerID = peerID
-        }
+        let targetPeerID = accountConversationNoisePeerID(for: peerID) ?? peerID
         guard targetPeerID != context.myPeerID else { return }
 
         let peerNickname = context.peerNickname(for: targetPeerID) ?? "unknown"

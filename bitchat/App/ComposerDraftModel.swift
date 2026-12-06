@@ -72,20 +72,43 @@ final class ComposerDraftModel {
         replaceText(ComposerDraftStore.load(newKey, scope: id))
     }
 
-    func switchPrivateDraft(from previous: PeerID?, to peer: PeerID?, fingerprint: String?, channel: ChannelID) {
+    /// Switches the draft with the selected DM. The draft and reply follow when
+    /// the selection stays in one conversation: a short ID and its Noise-key ID,
+    /// or a virtual Nostr account DM that the conversation layer folded into
+    /// its Noise thread. `isAuthenticatedAccountHandoff` is that layer's
+    /// answer. This model never matches truncated `nostr_` IDs or nicknames.
+    func switchPrivateDraft(
+        from previous: PeerID?,
+        to peer: PeerID?,
+        fingerprint: String?,
+        channel: ChannelID,
+        isAuthenticatedAccountHandoff: (PeerID, PeerID) -> Bool = { _, _ in false }
+    ) {
         let key = ComposerDraftStore.Key.from(peerID: peer, fingerprint: fingerprint, channel: channel)
         guard key != activeDraftKey else { return }
         if case .privateChat = activeDraftKey,
-           let previous, let peer, previous.prefix == .empty, peer.prefix == .empty,
-           previous.toShort() == peer.toShort(), previous.isNoiseKeyHex != peer.isNoiseKeyHex {
+           let previous, let peer,
+           Self.isShortStableAlias(previous, peer) || isAuthenticatedAccountHandoff(previous, peer) {
             // A chat opened before its first handshake may still have a draft
-            // under the short ID. Carry the live text, caret and reply across.
+            // under the short ID or a virtual account ID. Carry the live text,
+            // caret and reply across.
             ComposerDraftStore.save("", for: activeDraftKey, scope: id)
             activeDraftKey = key
-            saveCurrentDraft()
+            if messageText.isEmpty {
+                // Nothing to carry: show the draft saved for the new thread
+                // instead of erasing it.
+                replaceText(ComposerDraftStore.load(key, scope: id))
+            } else {
+                saveCurrentDraft()
+            }
         } else {
             switchDraft(to: key)
         }
+    }
+
+    private static func isShortStableAlias(_ previous: PeerID, _ peer: PeerID) -> Bool {
+        previous.prefix == .empty && peer.prefix == .empty
+            && previous.toShort() == peer.toShort() && previous.isNoiseKeyHex != peer.isNoiseKeyHex
     }
 
     func saveCurrentDraft() {
