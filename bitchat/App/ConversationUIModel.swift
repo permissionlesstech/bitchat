@@ -50,9 +50,13 @@ final class ConversationUIModel {
         self.conversations = conversations
         self.activeChannel = conversations.activeChannel
         self.currentNickname = chatViewModel.nickname
-        self.canSendMediaInCurrentContext = chatViewModel.canSendMediaInCurrentContext
-        self.canSendVoiceInCurrentContext = chatViewModel.canSendMediaInCurrentContext
-            || (privateConversationModel.selectedPeerID?.isGroup == true)
+        let capabilities = Self.sendCapabilities(
+            selectedPeerID: privateConversationModel.selectedPeerID,
+            activeChannel: conversations.activeChannel,
+            isActiveGroup: { chatViewModel.isActiveGroup($0) }
+        )
+        self.canSendMediaInCurrentContext = capabilities.canSendMedia
+        self.canSendVoiceInCurrentContext = capabilities.canSendVoice
         self.activeLiveVoiceTalker = chatViewModel.activePublicVoiceTalker
         self.activeDirectLiveVoiceTalker = chatViewModel.activeDirectVoiceTalker
         self.legacyPrivateMediaConsentRequest = chatViewModel.legacyPrivateMediaConsentRequest
@@ -402,6 +406,14 @@ final class ConversationUIModel {
             }
             .store(in: &cancellables)
 
+        chatViewModel.groupStore.$groups
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshComputedState()
+            }
+            .store(in: &cancellables)
+
         // Verify/unverify while a public timeline is open must repaint
         // existing rows so the inline verified checkmark updates immediately.
         chatViewModel.peerIdentityStore.$verifiedFingerprints
@@ -414,31 +426,42 @@ final class ConversationUIModel {
             .store(in: &cancellables)
     }
 
-    private func refreshComputedState() {
-        let canSendMedia: Bool
-        let canSendVoice: Bool
-        if let selectedPeerID = privateConversationModel.selectedPeerID {
-            // Image transfer is not wired for groups in v1; live voice PTT is.
-            canSendMedia = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
-            canSendVoice = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat)
-        } else {
-            switch activeChannel {
-            case .mesh:
-                canSendMedia = true
-                canSendVoice = true
-            case .location:
-                canSendMedia = false
-                canSendVoice = false
-            }
+    private static func sendCapabilities(
+        selectedPeerID: PeerID?,
+        activeChannel: ChannelID,
+        isActiveGroup: (PeerID) -> Bool
+    ) -> (canSendMedia: Bool, canSendVoice: Bool) {
+        if let selectedPeerID {
+            // Image transfer is not wired for groups in v1; live voice PTT is
+            // available only while this device is an active group member.
+            let canSendMedia = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
+            let canSendVoice = selectedPeerID.isGroup
+                ? isActiveGroup(selectedPeerID)
+                : !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat)
+            return (canSendMedia, canSendVoice)
         }
+        switch activeChannel {
+        case .mesh:
+            return (true, true)
+        case .location:
+            return (false, false)
+        }
+    }
+
+    private func refreshComputedState() {
+        let capabilities = Self.sendCapabilities(
+            selectedPeerID: privateConversationModel.selectedPeerID,
+            activeChannel: activeChannel,
+            isActiveGroup: { chatViewModel.isActiveGroup($0) }
+        )
         // Every write republishes to every message row, and most triggers
         // (each peer, favorite or status refresh of the selection) leave the
         // value as it was.
-        if canSendMediaInCurrentContext != canSendMedia {
-            canSendMediaInCurrentContext = canSendMedia
+        if canSendMediaInCurrentContext != capabilities.canSendMedia {
+            canSendMediaInCurrentContext = capabilities.canSendMedia
         }
-        if canSendVoiceInCurrentContext != canSendVoice {
-            canSendVoiceInCurrentContext = canSendVoice
+        if canSendVoiceInCurrentContext != capabilities.canSendVoice {
+            canSendVoiceInCurrentContext = capabilities.canSendVoice
         }
     }
 }
