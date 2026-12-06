@@ -366,26 +366,117 @@ struct WalkieTalkieTests {
 
     @Test("SystemPTTChannelManager degrades cleanly when PushToTalk runtime is unavailable")
     func test_systemPTTDegradesCleanlyWhenRuntimeUnavailable() {
+        let suiteName = "bitchat.tests.walkie.unavailable.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(SystemPTTChannelManager.defaultRuntimeAvailability())
+
         let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
         let manager = SystemPTTChannelManager(isRuntimeAvailable: { false })
+        #expect(!manager.isRuntimeSupported)
+        #expect(!WalkieTalkieSheetView.shouldShowSystemPTTControl(for: manager))
+        #expect(WalkieTalkieSheetView.shouldShowSystemPTTControl(for: .shared))
 
-        manager.warmUpIfNeeded()
-        #expect(manager.status == .idle)
-        #expect(manager.activeChannel == nil)
-
-        manager.joinChannel(info)
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: manager,
+            enableLiveVoiceIfNeeded: {
+                PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+            }
+        )
         #expect(!manager.isActive)
         #expect(manager.activeChannel == nil)
-        if case .unavailable(let reason) = manager.status {
-            #expect(!reason.isEmpty)
-        } else {
-            Issue.record("Expected unavailable status when PushToTalk runtime is absent, got \(manager.status)")
+        #expect(manager.status == .unavailable(reason: SystemPTTChannelManager.iosOnlyUnavailableReason))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+    }
+
+    @Test("Walkie-Talkie Lock-Screen PTT enables Live Voice only after join activates")
+    func test_walkieTalkieSystemPTTEnablesLiveVoiceOnlyAfterJoinActivates() {
+        let suiteName = "bitchat.tests.walkie.pin-live.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        struct FakePTTError: LocalizedError {
+            var errorDescription: String? { "Invalid platform" }
         }
 
-        manager.reportRemoteSpeaker("alice")
-        manager.leaveCurrentChannel()
-        #expect(manager.status == .idle)
-        #expect(manager.activeChannel == nil)
+        let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+
+        // 1. Synchronous/capability failure (e.g. Simulator or missing entitlement) must not enable Live Voice.
+        let throwingManager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            joinSystemChannelHandler: { _, _ in throw FakePTTError() }
+        )
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: throwingManager,
+            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+        )
+        #expect(throwingManager.status == .unavailable(reason: SystemPTTChannelManager.capabilityRequiredReason))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // 2. Delegate join failure, duplicate taps while `.connecting`, and mid-connect leave must not enable Live Voice.
+        var joinRequests: [(UUID, String)] = []
+        var leftUUIDs: [UUID] = []
+        let asyncManager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) },
+            joinSystemChannelHandler: { uuid, name in joinRequests.append((uuid, name)) }
+        )
+
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+        )
+        #expect(asyncManager.status == .connecting)
+        #expect(joinRequests.count == 1)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // Duplicate tap while `.connecting` is ignored.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+        )
+        #expect(joinRequests.count == 1)
+
+        asyncManager.handleFailedToJoin(channelUUID: info.channelUUID, error: FakePTTError())
+        #expect(asyncManager.status == .unavailable(reason: "Invalid platform"))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // Cancelling mid-connect clears the pending activation even if a late didJoin arrives.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+        )
+        asyncManager.leaveCurrentChannel()
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(!asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 3. Confirmed `didJoin` activates the channel and enables Live Voice; tapping again unpins.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+        )
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(asyncManager.status == .active(channelName: info.displayName))
+        #expect(PTTSettings.liveVoiceEnabled(in: defaults))
+
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            enableLiveVoiceIfNeeded: {}
+        )
+        #expect(!asyncManager.isActive)
     }
 
     @Test("SystemPTTChannelManager redacts Lock-Screen channel and speaker labels in Stealth Mode")
