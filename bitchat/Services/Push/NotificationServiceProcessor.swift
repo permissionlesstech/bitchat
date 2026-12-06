@@ -542,13 +542,15 @@ enum NotificationServiceProcessor {
                 }
 
                 let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
+                let resolvedRumorID = decrypted.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? incomingEventID.flatMap { $0.isEmpty ? nil : $0 }
                 let handoffID = UUID().uuidString
                 let handoff = PendingAuthenticatedHandoff(
                     id: handoffID,
                     recipientPubkeyHex: decrypted.recipientPubkeyHex,
                     senderPubkeyHex: senderHex,
                     peerID: mappedPeerID,
-                    rumorID: decrypted.rumorID ?? incomingEventID,
+                    rumorID: resolvedRumorID,
                     rumorTimestamp: decrypted.createdAt,
                     decryptedContent: livePersistHistory ? decrypted.fullContent : nil,
                     storedAt: Int(now.timeIntervalSince1970)
@@ -817,7 +819,21 @@ enum NotificationServiceProcessor {
             return nil
         }
 
-        let rumorID = rumorDict["id"] as? String
+        let claimedRumorID: String? = {
+            guard let raw = rumorDict["id"] as? String,
+                  let data = hexData(raw),
+                  data.count == 32 else {
+                return nil
+            }
+            return raw.lowercased()
+        }()
+        let rumorID = computeNostrEventID(
+            pubkeyHex: senderHex,
+            createdAt: createdAt,
+            kind: 14,
+            tags: rumorTags,
+            content: rawContent
+        )?.idHex ?? claimedRumorID
 
         if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
             return DecryptedPushDM(
@@ -902,6 +918,24 @@ enum NotificationServiceProcessor {
         )
     }
 
+    private static func computeNostrEventID(
+        pubkeyHex: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String
+    ) -> (idHex: String, digest: Data)? {
+        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
+        guard let jsonData = try? JSONSerialization.data(
+            withJSONObject: serialized,
+            options: [.withoutEscapingSlashes]
+        ) else {
+            return nil
+        }
+        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
+        return (Self.lowercaseHex(digest), digest)
+    }
+
     private static func verifyNostrEventSignature(
         idHex: String,
         pubkeyHex: String,
@@ -912,21 +946,19 @@ enum NotificationServiceProcessor {
         content: String,
         signatureData: Data
     ) -> Bool {
-        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
-        guard let jsonData = try? JSONSerialization.data(
-            withJSONObject: serialized,
-            options: [.withoutEscapingSlashes]
-        ) else {
-            return false
-        }
-        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
-        let computedID = Self.lowercaseHex(digest)
-        guard computedID == idHex.lowercased() else {
+        guard let computed = computeNostrEventID(
+            pubkeyHex: pubkeyHex,
+            createdAt: createdAt,
+            kind: kind,
+            tags: tags,
+            content: content
+        ),
+              computed.idHex == idHex.lowercased() else {
             return false
         }
         return BitSecp256k1.verifySchnorr(
             signature: signatureData,
-            message: [UInt8](digest),
+            message: [UInt8](computed.digest),
             xonlyPublicKey: pubkeyData
         )
     }

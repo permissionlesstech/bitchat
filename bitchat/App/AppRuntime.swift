@@ -826,7 +826,7 @@ final class AppRuntime {
                 chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
                 chatViewModel.startPrivateChat(with: targetPeerID)
                 if let content = handoff.decryptedContent, !content.isEmpty {
-                    let rumorID = handoff.rumorID ?? UUID().uuidString
+                    let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
                     let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
                     chatViewModel.ingestPushDecryptedStandardNIP17Message(
                         messageID: rumorID,
