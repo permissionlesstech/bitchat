@@ -14,7 +14,7 @@ struct BLEIngressPacketContext: Equatable {
 struct BLEIngressLinkRecord: Equatable {
     let link: BLEIngressLinkID
     let peerID: PeerID
-    let timestamp: Date
+    let timestamp: ContinuousClock.Instant
 }
 
 enum BLEIngressRejection: Error, Equatable {
@@ -31,6 +31,7 @@ struct BLEIngressLinkRegistry {
 
     private var ingressByMessageID: [String: BLEIngressLinkRecord] = [:]
     private var additionalByMessageID: [String: AdditionalIngress] = [:]
+    private var lastNow: ContinuousClock.Instant?
 
     var isEmpty: Bool {
         ingressByMessageID.isEmpty
@@ -39,6 +40,7 @@ struct BLEIngressLinkRegistry {
     mutating func removeAll() {
         ingressByMessageID.removeAll()
         additionalByMessageID.removeAll()
+        lastNow = nil
     }
 
     func record(for packet: BitchatPacket) -> BLEIngressLinkRecord? {
@@ -88,7 +90,7 @@ struct BLEIngressLinkRegistry {
         _ packet: BitchatPacket,
         link: BLEIngressLinkID,
         peerID: PeerID,
-        now: Date = Date(),
+        now: ContinuousClock.Instant = ContinuousClock.now,
         lifetime: TimeInterval
     ) -> Bool {
         recordIfNew(
@@ -105,11 +107,13 @@ struct BLEIngressLinkRegistry {
         messageID: String,
         link: BLEIngressLinkID,
         peerID: PeerID,
-        now: Date = Date(),
+        now: ContinuousClock.Instant = ContinuousClock.now,
         lifetime: TimeInterval
     ) -> Bool {
+        let clampedNow = advanceClock(to: now)
+        let windowSeconds = Self.sanitizedLifetime(lifetime)
         if let existing = ingressByMessageID[messageID],
-           now.timeIntervalSince(existing.timestamp) <= lifetime {
+           Self.elapsedSeconds(from: existing.timestamp, to: clampedNow) <= windowSeconds {
             var additional = additionalByMessageID[messageID] ?? AdditionalIngress()
             additional.links.insert(link)
             additional.peerIDs.insert(peerID)
@@ -117,16 +121,44 @@ struct BLEIngressLinkRegistry {
             return false
         }
 
-        ingressByMessageID[messageID] = BLEIngressLinkRecord(link: link, peerID: peerID, timestamp: now)
+        ingressByMessageID[messageID] = BLEIngressLinkRecord(link: link, peerID: peerID, timestamp: clampedNow)
         additionalByMessageID.removeValue(forKey: messageID)
         return true
     }
 
-    mutating func prune(before cutoff: Date) {
-        ingressByMessageID = ingressByMessageID.filter { $0.value.timestamp >= cutoff }
+    mutating func prune(
+        now: ContinuousClock.Instant = ContinuousClock.now,
+        lifetime: TimeInterval = TransportConfig.bleIngressRecordLifetimeSeconds
+    ) {
+        let clampedNow = advanceClock(to: now)
+        let windowSeconds = Self.sanitizedLifetime(lifetime)
+        ingressByMessageID = ingressByMessageID.filter {
+            Self.elapsedSeconds(from: $0.value.timestamp, to: clampedNow) <= windowSeconds
+        }
         if !additionalByMessageID.isEmpty {
             additionalByMessageID = additionalByMessageID.filter { ingressByMessageID[$0.key] != nil }
         }
+        if ingressByMessageID.isEmpty {
+            lastNow = nil
+        }
+    }
+
+    private mutating func advanceClock(to now: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        let clamped = max(lastNow ?? now, now)
+        lastNow = clamped
+        return clamped
+    }
+
+    private static func sanitizedLifetime(_ lifetime: TimeInterval) -> TimeInterval {
+        lifetime.isNaN ? 0 : max(0, lifetime)
+    }
+
+    private static func elapsedSeconds(
+        from start: ContinuousClock.Instant,
+        to end: ContinuousClock.Instant
+    ) -> TimeInterval {
+        let parts = start.duration(to: end).components
+        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
     }
 
     static func packetContext(
@@ -205,6 +237,76 @@ struct BLEIngressLinkRegistry {
 
     private static func isSelfAuthoredSyncResponse(_ packet: BitchatPacket) -> Bool {
         packet.isRSR && packet.ttl == 0
+    }
+}
+
+/// Monotonic-TTL cache of recently signature-verified direct announces (`messageID -> owner`).
+///
+/// Using `ContinuousClock` ensures wall-clock NTP steps can neither stretch the
+/// secondary-link binding window nor drop legitimate dual-link deliveries early.
+struct BLEVerifiedDirectAnnounceCache {
+    private var cache: BoundedCache<String, PeerID>
+    private let origin: ContinuousClock.Instant
+    private var lastNowSeconds: TimeInterval = -.infinity
+
+    init(
+        capacity: Int = 256,
+        ttl: TimeInterval = 60,
+        origin: ContinuousClock.Instant = ContinuousClock.now
+    ) {
+        let sanitizedTTL = ttl.isNaN ? 0 : max(0, ttl)
+        self.cache = BoundedCache(capacity: max(1, capacity), ttl: sanitizedTTL)
+        self.origin = origin
+    }
+
+    mutating func record(
+        messageID: String,
+        owner: PeerID,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) {
+        let nowSeconds = advanceSeconds(to: now)
+        cache.set(
+            messageID,
+            value: owner,
+            now: Date(timeIntervalSinceReferenceDate: nowSeconds),
+            refreshOrder: true
+        )
+    }
+
+    mutating func owner(
+        for messageID: String,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) -> PeerID? {
+        let nowSeconds = advanceSeconds(to: now)
+        return cache.value(for: messageID, nowSeconds: nowSeconds)
+    }
+
+    mutating func pruneExpired(now: ContinuousClock.Instant = ContinuousClock.now) {
+        let nowSeconds = advanceSeconds(to: now)
+        cache.pruneExpiredFast(nowSeconds: nowSeconds)
+        if cache.count == 0 {
+            lastNowSeconds = -.infinity
+        }
+    }
+
+    mutating func removeAll() {
+        cache.removeAll()
+        lastNowSeconds = -.infinity
+    }
+
+    var countForTesting: Int {
+        cache.count
+    }
+
+    private func rawSeconds(at now: ContinuousClock.Instant) -> TimeInterval {
+        let parts = origin.duration(to: now).components
+        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+    }
+
+    private mutating func advanceSeconds(to now: ContinuousClock.Instant) -> TimeInterval {
+        let clamped = max(lastNowSeconds, rawSeconds(at: now))
+        lastNowSeconds = clamped
+        return clamped
     }
 }
 

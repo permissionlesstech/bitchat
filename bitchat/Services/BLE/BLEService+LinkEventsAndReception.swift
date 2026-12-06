@@ -874,7 +874,7 @@ extension BLEService {
             if packet.type == MessageType.announce.rawValue,
                packet.ttl == messageTTL,
                linkBindings.boundPeer(for: link) == nil,
-               verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
+               verifiedDirectAnnounceOwners.owner(for: messageID) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
