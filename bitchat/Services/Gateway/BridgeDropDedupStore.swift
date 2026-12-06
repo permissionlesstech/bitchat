@@ -14,23 +14,48 @@ import Foundation
 /// instead of `BoundedIDSet` because their contents persist across relaunches
 /// and must age out with the 24h drop window they guard.
 struct ExpiringIDSet {
+    private let capacity: Int
+    private let lifetime: TimeInterval
     private var cache: BoundedCache<String, Date>
-
-    var entries: [String: Date] { cache.allValues }
+    private var latestTimestamp: Date?
 
     init(capacity: Int, lifetime: TimeInterval, entries: [String: Date] = [:], now: Date = Date()) {
-        var cache = BoundedCache<String, Date>(capacity: capacity, ttl: lifetime)
-        // Insert persisted entries in chronological order so oldest age out first.
-        for (id, recorded) in entries.sorted(by: { $0.value < $1.value })
-        where now.timeIntervalSince(recorded) <= lifetime {
-            cache.set(id, value: recorded, now: recorded, refreshOrder: true)
+        let sanitizedCapacity = max(1, capacity)
+        let sanitizedLifetime = lifetime.isNaN ? 0 : max(0, lifetime)
+        self.capacity = sanitizedCapacity
+        self.lifetime = sanitizedLifetime
+
+        // Sort persisted entries by their recorded order before clamping future
+        // stamps (from backward NTP/manual clock steps across relaunch) to `now`,
+        // preserving FIFO eviction order without pinning keys past `lifetime` or
+        // stalling `BoundedCache` head pruning.
+        let clampedEntries = Self.clampedChronologicalEntries(
+            from: entries,
+            now: now,
+            lifetime: sanitizedLifetime
+        )
+
+        var cache = BoundedCache<String, Date>(capacity: sanitizedCapacity, ttl: sanitizedLifetime)
+        var latest: Date?
+        for (id, clamped) in clampedEntries {
+            cache.set(id, value: clamped, now: clamped, refreshOrder: true)
+            latest = clamped
         }
         cache.pruneExpired(now: now)
         self.cache = cache
+        self.latestTimestamp = cache.count > 0 ? latest : nil
     }
 
-    func contains(_ id: String, now: Date) -> Bool {
-        cache.contains(id, now: now)
+    /// Reconciles the set to `now` (clamping future stamps on a backward step
+    /// and pruning expired keys) and returns the surviving snapshot for disk.
+    mutating func liveEntries(now: Date) -> [String: Date] {
+        reconcile(now: now)
+        return cache.allValues
+    }
+
+    mutating func contains(_ id: String, now: Date) -> Bool {
+        reconcile(now: now)
+        return cache.contains(id, now: now)
     }
 
     /// Returns false when the ID was already present (and unexpired).
@@ -38,6 +63,7 @@ struct ExpiringIDSet {
     mutating func insert(_ id: String, now: Date) -> Bool {
         guard !contains(id, now: now) else { return false }
         cache.set(id, value: now, now: now, refreshOrder: true)
+        latestTimestamp = now
         return true
     }
 
@@ -45,6 +71,53 @@ struct ExpiringIDSet {
     /// queued drop evicted before it ever published must become retryable).
     mutating func remove(_ id: String) {
         cache.remove(id)
+        if cache.count == 0 {
+            latestTimestamp = nil
+        }
+    }
+
+    private mutating func reconcile(now: Date) {
+        if let latest = latestTimestamp, now < latest {
+            clampFutureEntries(to: now)
+            return
+        }
+        cache.pruneExpired(now: now)
+        if cache.count == 0 {
+            latestTimestamp = nil
+        }
+    }
+
+    private mutating func clampFutureEntries(to now: Date) {
+        let surviving = Self.clampedChronologicalEntries(
+            from: cache.allValues,
+            now: now,
+            lifetime: lifetime
+        )
+        var rebuilt = BoundedCache<String, Date>(capacity: capacity, ttl: lifetime)
+        var latest: Date?
+        for (id, clamped) in surviving {
+            rebuilt.set(id, value: clamped, now: clamped, refreshOrder: true)
+            latest = clamped
+        }
+        cache = rebuilt
+        latestTimestamp = rebuilt.count > 0 ? latest : nil
+    }
+
+    private static func clampedChronologicalEntries(
+        from source: [String: Date],
+        now: Date,
+        lifetime: TimeInterval
+    ) -> [(String, Date)] {
+        source
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return lhs.key < rhs.key
+            }
+            .compactMap { id, recorded in
+                let clamped = min(recorded, now)
+                guard now.timeIntervalSince(clamped) <= lifetime else { return nil }
+                return (id, clamped)
+            }
     }
 }
 

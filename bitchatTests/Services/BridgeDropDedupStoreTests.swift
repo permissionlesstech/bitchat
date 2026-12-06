@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import Foundation
 import Testing
 @testable import bitchat
@@ -20,14 +21,18 @@ struct BridgeDropDedupStoreTests {
         var set = ExpiringIDSet(capacity: 8, lifetime: 60)
 
         let inserted = set.insert("a", now: start)
+        let presentAtStart = set.contains("a", now: start)
         #expect(inserted)
-        #expect(set.contains("a", now: start))
+        #expect(presentAtStart)
         let duplicate = set.insert("a", now: start.addingTimeInterval(30))
         #expect(!duplicate)
 
-        // Past the lifetime the slot is free again.
+        // Past the lifetime the slot is free again, and a later backward step cannot resurrect it.
         let later = start.addingTimeInterval(61)
-        #expect(!set.contains("a", now: later))
+        let presentAfterExpiry = set.contains("a", now: later)
+        #expect(!presentAfterExpiry)
+        let presentAfterRollback = set.contains("a", now: start.addingTimeInterval(10))
+        #expect(!presentAfterRollback)
         let reinserted = set.insert("a", now: later)
         #expect(reinserted)
     }
@@ -41,9 +46,12 @@ struct BridgeDropDedupStoreTests {
         set.insert("newest", now: start.addingTimeInterval(2))
 
         let check = start.addingTimeInterval(3)
-        #expect(!set.contains("oldest", now: check))
-        #expect(set.contains("middle", now: check))
-        #expect(set.contains("newest", now: check))
+        let hasOldest = set.contains("oldest", now: check)
+        let hasMiddle = set.contains("middle", now: check)
+        let hasNewest = set.contains("newest", now: check)
+        #expect(!hasOldest)
+        #expect(hasMiddle)
+        #expect(hasNewest)
     }
 
     @Test func removeReleasesSlot() {
@@ -51,14 +59,15 @@ struct BridgeDropDedupStoreTests {
         var set = ExpiringIDSet(capacity: 8, lifetime: 3600)
         set.insert("a", now: now)
         set.remove("a")
-        #expect(!set.contains("a", now: now))
+        let hasRemoved = set.contains("a", now: now)
+        #expect(!hasRemoved)
         let reinserted = set.insert("a", now: now)
         #expect(reinserted)
     }
 
     @Test func initPrunesExpiredPersistedEntries() {
         let now = Date()
-        let set = ExpiringIDSet(
+        var set = ExpiringIDSet(
             capacity: 8,
             lifetime: 3600,
             entries: [
@@ -67,11 +76,106 @@ struct BridgeDropDedupStoreTests {
             ],
             now: now
         )
-        #expect(!set.contains("stale", now: now))
-        #expect(set.contains("fresh", now: now))
+        let hasStale = set.contains("stale", now: now)
+        let hasFresh = set.contains("fresh", now: now)
+        #expect(!hasStale)
+        #expect(hasFresh)
     }
 
-    // MARK: - Store round trip
+    @Test func initClampsFuturePersistedEntriesPreservingChronologicalFIFOOrder() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var set = ExpiringIDSet(
+            capacity: 2,
+            lifetime: 60,
+            entries: [
+                "z-older": now.addingTimeInterval(100),
+                "a-newer": now.addingTimeInterval(300)
+            ],
+            now: now
+        )
+
+        let snapshotAtInit = set.liveEntries(now: now)
+        #expect(snapshotAtInit["z-older"] == now)
+        #expect(snapshotAtInit["a-newer"] == now)
+
+        // Inserting one more key must evict `z-older` (recorded earlier), not `a-newer` (alphabetically first).
+        let insertedThird = set.insert("c-post", now: now.addingTimeInterval(10))
+        #expect(insertedThird)
+        let hasOlder = set.contains("z-older", now: now.addingTimeInterval(10))
+        let hasNewer = set.contains("a-newer", now: now.addingTimeInterval(10))
+        let hasPost = set.contains("c-post", now: now.addingTimeInterval(10))
+        #expect(!hasOlder)
+        #expect(hasNewer)
+        #expect(hasPost)
+
+        // Clamped future entry expires 60s after `now`, not 300s + 60s.
+        let hasNewerAfterLifetime = set.contains("a-newer", now: now.addingTimeInterval(61))
+        #expect(!hasNewerAfterLifetime)
+    }
+
+    @Test func backwardInProcessClockStepClampsOnContainsAndLiveEntriesWithoutSliding() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        var set = ExpiringIDSet(capacity: 2, lifetime: 60)
+
+        let insertedOlder = set.insert("older", now: t0.addingTimeInterval(20))
+        let insertedAhead = set.insert("ahead", now: t0.addingTimeInterval(3_600))
+        #expect(insertedOlder)
+        #expect(insertedAhead)
+
+        // Read-only `contains` after a backward clock step (with zero new `insert`s)
+        // clamps `"ahead"` to `steppedBack` immediately rather than pinning for 1h.
+        let steppedBack = t0.addingTimeInterval(40)
+        let presentAtStep = set.contains("ahead", now: steppedBack)
+        #expect(presentAtStep)
+
+        // At `t0 + 85`, `"older"` aged 65s (> 60s) while `"ahead"` aged 45s from `steppedBack`.
+        let afterOlderExpires = t0.addingTimeInterval(85)
+        let snapshotMidWindow = set.liveEntries(now: afterOlderExpires)
+        #expect(snapshotMidWindow == ["ahead": steppedBack])
+
+        // At `t0 + 101` (61s after `steppedBack`), `"ahead"` expires on both `liveEntries` and `contains`
+        // rather than sliding forward to `t0 + 101`.
+        let afterAllExpire = t0.addingTimeInterval(101)
+        let expiredSnapshot = set.liveEntries(now: afterAllExpire)
+        let presentAfterAllExpire = set.contains("ahead", now: afterAllExpire)
+        #expect(expiredSnapshot.isEmpty)
+        #expect(!presentAfterAllExpire)
+    }
+
+    // MARK: - Store & Service flush round trip
+
+    @MainActor
+    @Test func courierServiceFlushUsesInjectedClockToClampAndPruneIdleSnapshot() {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-flush-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = BridgeDropDedupStore(fileURL: fileURL)
+        store.save(BridgeDropDedupStore.Snapshot(
+            publishedDropKeys: ["future-pub": t0.addingTimeInterval(86_400 * 5)],
+            seenDropEventIDs: ["recent-seen": t0.addingTimeInterval(-10)]
+        ))
+
+        var currentNow = t0
+        let service = BridgeCourierService(
+            now: { currentNow },
+            dedupStore: store
+        )
+
+        // First flush clamps `"future-pub"` to `t0`.
+        service.flushDedupSnapshot()
+        let clampedSnapshot = BridgeDropDedupStore(fileURL: fileURL).load()
+        #expect(clampedSnapshot.publishedDropKeys == ["future-pub": t0])
+        #expect(clampedSnapshot.seenDropEventIDs == ["recent-seen": t0.addingTimeInterval(-10)])
+
+        // Advance injected clock past the 24h lifetime with zero new inserts; idle flush drops both keys.
+        currentNow = t0.addingTimeInterval(CourierEnvelope.maxLifetimeSeconds + 1)
+        service.flushDedupSnapshot()
+        let expiredSnapshot = BridgeDropDedupStore(fileURL: fileURL).load()
+        #expect(expiredSnapshot.publishedDropKeys.isEmpty)
+        #expect(expiredSnapshot.seenDropEventIDs.isEmpty)
+    }
 
     @Test func snapshotRoundTripsThroughDisk() {
         let fileURL = FileManager.default.temporaryDirectory

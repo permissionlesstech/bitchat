@@ -241,9 +241,10 @@ final class BridgeCourierService: ObservableObject {
     /// a relay explicitly accepted; queued and in-flight keys
     /// live in `activeDropOperations` and are intentionally process-local.
     func flushDedupSnapshot() {
+        let currentDate = now()
         dedupStore.save(BridgeDropDedupStore.Snapshot(
-            publishedDropKeys: publishedDropKeys.entries,
-            seenDropEventIDs: seenDropEventIDs.entries
+            publishedDropKeys: publishedDropKeys.liveEntries(now: currentDate),
+            seenDropEventIDs: seenDropEventIDs.liveEntries(now: currentDate)
         ))
     }
 
