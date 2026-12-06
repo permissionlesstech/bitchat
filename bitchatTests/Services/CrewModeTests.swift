@@ -295,6 +295,86 @@ struct CrewModeTests {
         #expect(store.nextExpiryDate(for: groupID) == nil)
     }
 
+    @Test @MainActor func crewRadarPinBroadcastOutcomeHandlesAllPermissionStatesAndStealth() {
+        // Denied and restricted never stall waiting for a GPS fix.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .denied,
+                hasFreshBeacon: false
+            ) == .permissionDenied
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .denied,
+                hasFreshBeacon: true
+            ) == .permissionDenied
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .restricted,
+                hasFreshBeacon: false
+            ) == .permissionDenied
+        )
+
+        // Undetermined waits for the system prompt and first fix.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .notDetermined,
+                hasFreshBeacon: false
+            ) == .waitForFix
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .notDetermined,
+                hasFreshBeacon: true
+            ) == .waitForFix
+        )
+
+        // Authorized sends immediately only when a fresh beacon exists; otherwise waits.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .authorized,
+                hasFreshBeacon: true
+            ) == .sendImmediately
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .authorized,
+                hasFreshBeacon: false
+            ) == .waitForFix
+        )
+
+        // Stealth Mode always disables pin broadcasts regardless of permission state.
+        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
+            #expect(
+                CrewRadarSheetView.resolvePinBroadcast(
+                    isStealthMode: true,
+                    permissionState: state,
+                    hasFreshBeacon: true
+                ) == .disabledInStealth
+            )
+        }
+    }
+
+    @Test @MainActor func crewRadarDeniedLocationNoticeMatchesPermissionAndStealth() {
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .denied))
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .restricted))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .notDetermined))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .authorized))
+
+        // Stealth Mode suppresses the location-settings prompt because sharing is hard-disabled.
+        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
+            #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: true, permissionState: state))
+        }
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()
