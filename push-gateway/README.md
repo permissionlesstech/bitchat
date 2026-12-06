@@ -6,7 +6,7 @@ Zero-knowledge, open-source Nostr → APNs push bridge for BitChat.
 - **30-day inactivity TTL:** Device token registrations automatically expire after 30 days without refresh (`PUSH_TTL_DAYS`, default `30`), in addition to immediate `/v1/unregister` removal and automatic APNs `410`/`Unregistered` cleanup.
 - **Cross-platform Swift:** Zero third-party dependencies on macOS (`CryptoKit` + `URLSession`), and native SwiftNIO HTTP/2 + WebSockets on Linux (`swift-crypto` + `async-http-client` + `websocket-kit`) for Fly.io deployment.
 - **Auto sandbox/production routing:** Routes Xcode Debug builds (`sandbox: true`) to `api.sandbox.push.apple.com` and TestFlight / App Store builds (`sandbox: false`) to `api.push.apple.com` automatically.
-- **Zero-DB global clustering on Fly.io:** Automatically discovers sibling Fly Machines over Fly's private 6PN IPv6 mesh (`<FLY_APP_NAME>.internal`), replicates registrations and LWW unregistration tombstones across regions, partitions Nostr relay subscriptions with Rendezvous hashing (so each pubkey has a single active pusher with automatic failover), and sets `apns-collapse-id` to deduplicate any brief handoff overlap.
+- **Zero-DB global clustering on Fly.io:** Automatically discovers sibling Fly Machines over Fly's private 6PN IPv6 mesh (`<FLY_APP_NAME>.internal`), replicates registrations and LWW unregistration tombstones (SHA-256 digests, no pubkey or token) across regions, partitions Nostr relay subscriptions with Rendezvous hashing (so each pubkey has a single active pusher with automatic failover), and sets `apns-collapse-id` to deduplicate any brief handoff overlap.
 - **Note on APNs signing:** Apple only accepts pushes signed with the `.p8` key belonging to the app's Apple Developer Team. App Store builds are pinned to Permissionless Tech's gateway (`https://bitchat-push.fly.dev`); self-hosting applies to forks or custom Debug builds signed with your own Team ID and `.p8` key.
 
 ## 1. Deploy 24/7 on Fly.io (Recommended)
@@ -66,7 +66,8 @@ Optional cluster environment variables (all automatic on Fly.io by default):
 - `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`).
 - `CLUSTER_SECRET` — explicit shared secret for `/internal/*` peer auth (defaults to a SHA-256 key derived from `APNS_KEY_BASE64`, and `/internal/*` always rejects public proxy requests carrying `Fly-Client-IP`).
 - `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (recommended for production instead of falling back to key derivation from `APNS_KEY_BASE64`).
-- `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener.
+- `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener. The shipped `fly.toml` sets `8788`.
+- **Upgrading from a version without hashed tombstones or `INTERNAL_PORT`:** old and new machines cannot sync with each other. Deploy all machines at once with `fly deploy --strategy immediate`. Expect a short outage.
 - `CLUSTER_ENABLED=false` — disable peer discovery and run standalone.
 - `CLUSTER_SELF_URL` & `CLUSTER_PEERS` — comma-separated static peer URLs for local or non-Fly multi-node testing.
 
