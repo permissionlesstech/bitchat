@@ -1353,4 +1353,299 @@ struct ViewSmokeTests {
         #expect(models.privateInboxModel.messages(for: peerID).count == 1)
         _ = mount(Host(peerID: peerID, models: models))
     }
+
+    #if os(iOS)
+    @Test("PrivateMessageListView lands at bottom for read history and stays at bottom after async history restore")
+    func privateMessageListView_landsAtBottomAndSurvivesAsyncHistoryMerge() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "0123456789abcdef")
+        let convID = ConversationID.directPeer(peerID)
+
+        // Start with 1 message (simulating cold-launch push handoff arriving before disk restore).
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "handoff-newest",
+                sender: "Alice",
+                content: "Just arrived via push handoff",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_500),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: convID
+        )
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let host = UIHostingController(rootView: Host(peerID: peerID, models: models).environment(\.appTheme, .liquidGlass))
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        // Now merge 80 older messages (simulating async encrypted history restore finishing).
+        let older: [BitchatMessage] = (0..<80).map { idx in
+            BitchatMessage(
+                id: "hist-\(idx)",
+                sender: idx.isMultiple(of: 2) ? "Alice" : viewModel.nickname,
+                content: "Historical message number \(idx) with enough words to give realistic bubble height.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: idx.isMultiple(of: 2) ? peerID : viewModel.meshService.myPeerID
+            )
+        }
+        viewModel.conversations.mergeRestoredPrivateMessages(older, into: convID)
+        viewModel.conversations.requestPrivateLanding()
+
+        // Let multi-stage landing settle across layout passes.
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        let minY = -sv.adjustedContentInset.top
+        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(maxY > minY + 100, "Expected 81 messages to overflow viewport (contentSize=\(sv.contentSize), bounds=\(sv.bounds))")
+        #expect(
+            maxY - sv.contentOffset.y <= 32,
+            "Expected DM to land at bottom after async history restore (offsetY=\(sv.contentOffset.y), maxY=\(maxY), contentSize=\(sv.contentSize))"
+        )
+        window.isHidden = true
+    }
+
+    @Test("PrivateMessageListView lands on the unread section instead of top or bottom when a large unread backlog opens")
+    func privateMessageListView_landsOnUnreadBacklog() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "fedcba9876543210")
+        let convID = ConversationID.directPeer(peerID)
+
+        // 40 read messages + 45 unread messages -> unread boundary sits in the middle.
+        let batch: [BitchatMessage] = (0..<85).map { idx in
+            BitchatMessage(
+                id: "u-\(idx)",
+                sender: "Bob",
+                content: "Message \(idx) in unread backlog scroll verification test.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            )
+        }
+        viewModel.conversations.appendBatch(batch, to: convID)
+        viewModel.conversations.markUnread(convID, firstUnreadMessageID: "u-40")
+        // Open conversation: snapshots "u-40" into activeSessionUnreadAnchor and clears unread badge.
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        viewModel.conversations.markRead(convID)
+        #expect(models.privateInboxModel.unreadAnchorMessageID(for: peerID) == "u-40")
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let host = UIHostingController(rootView: Host(peerID: peerID, models: models).environment(\.appTheme, .liquidGlass))
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        let minY = -sv.adjustedContentInset.top
+        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(maxY > minY + 400, "Expected 85 messages to overflow viewport significantly")
+        #expect(
+            sv.contentOffset.y > minY + 100 && sv.contentOffset.y < maxY - 100,
+            "Expected DM with 45 unread messages to land mid-timeline at first unread rather than top or bottom (offsetY=\(sv.contentOffset.y), minY=\(minY), maxY=\(maxY))"
+        )
+        window.isHidden = true
+    }
+
+    @Test("PrivateMessageListView still expands older history after user interrupts initial unread landing")
+    func privateMessageListView_interruptedLandingStillAllowsHistoryExpansion() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "0011223344556677")
+        let convID = ConversationID.directPeer(peerID)
+
+        // 80 read messages + 20 unread messages; start with a 40-message window
+        // so `u-60` is the first rendered row and 60 earlier messages remain.
+        let batch: [BitchatMessage] = (0..<100).map { idx in
+            BitchatMessage(
+                id: "u-\(idx)",
+                sender: "Carol",
+                content: "Message \(idx) in interrupted-landing history expansion test.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            )
+        }
+        viewModel.conversations.appendBatch(batch, to: convID)
+        viewModel.conversations.markUnread(convID, firstUnreadMessageID: "u-80")
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        viewModel.conversations.markRead(convID)
+
+        @MainActor
+        final class HostState: ObservableObject {
+            @Published var isAtBottom = true
+            @Published var windowCount: [PeerID: Int]
+            @Published var showSidebar = false
+            @Published var highlightedMessageID: String?
+            @Published var jumpRequestID: Int = 0
+
+            init(peerID: PeerID) {
+                windowCount = [peerID: 40]
+            }
+        }
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @ObservedObject var state: HostState
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $state.isAtBottom,
+                    windowCountPrivate: $state.windowCount,
+                    showSidebar: $state.showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused,
+                    highlightedMessageID: state.highlightedMessageID,
+                    jumpRequestID: state.jumpRequestID
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let state = HostState(peerID: peerID)
+        let host = UIHostingController(rootView: Host(peerID: peerID, models: models, state: state).environment(\.appTheme, .liquidGlass))
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        // Interrupt landing inside the initial 380 ms landing pass before it can
+        // naturally settle `bottomSettledContextKey`.
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        state.highlightedMessageID = "u-75"
+        state.jumpRequestID += 1
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        // Scroll to the top of the current 40-message window (`u-60`) without
+        // ever visiting the bottom; expansion must still trigger.
+        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let expanded = await TestHelpers.waitUntil(
+            { (state.windowCount[peerID] ?? 40) > 40 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(
+            expanded,
+            "Expected windowCount to expand past 40 after interrupting landing and scrolling to top (windowCount=\(state.windowCount[peerID] ?? 40))"
+        )
+        window.isHidden = true
+    }
+    #endif
 }

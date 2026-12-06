@@ -40,8 +40,6 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     /// Erases the on-disk archive of carried public mesh messages, so clearing
     /// the mesh timeline deletes that history instead of only hiding it.
     func purgeArchivedPublicMessages()
-    /// Queues a system message for the next geohash channel visit.
-    func queueGeohashSystemMessage(_ content: String)
 
     // MARK: Private chats (block cleanup & message removal)
     /// Removes the peer's chat entirely, including unread state
@@ -116,8 +114,8 @@ extension ChatViewModel: ChatPublicConversationContext {
     // intents (`appendPublicMessage(_:to:)`,
     // `publicConversationContainsMessage(withID:in:)`,
     // `removePublicMessage(withID:)`,
-    // `removePublicMessages(fromGeohash:where:)`,
-    // `clearPublicConversation(_:)`, and `queueGeohashSystemMessage(_:)`)
+    // `removePublicMessages(fromGeohash:where:)`, and
+    // `clearPublicConversation(_:)`)
     // are shared requirements with `ChatDeliveryContext` /
     // `ChatPrivateConversationContext` / `ChatNostrContext` or satisfied by
     // existing `ChatViewModel` members. The members below flatten nested
@@ -398,14 +396,6 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         context.recordContentKey(contentKey, timestamp: systemMessage.timestamp)
     }
 
-    func addGeohashOnlySystemMessage(_ content: String) {
-        if case .location = context.activeChannel {
-            addPublicSystemMessage(content)
-        } else {
-            context.queueGeohashSystemMessage(content)
-        }
-    }
-
     func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) {
         let resolvedChannel = targetChannel ?? context.activeChannel
         if case .location(let channel) = resolvedChannel {
@@ -597,8 +587,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         return .location(channel)
                     }
                     if let geohash = context.currentGeohash {
-                        let level = GeohashChannelLevel.allCases.first { $0.precision == geohash.count } ?? .city
-                        return .location(GeohashChannel(level: level, geohash: geohash))
+                        return .location(GeohashChannel(level: GeohashCoverage.level(forLength: geohash.count), geohash: geohash))
                     }
                 }
                 return .mesh

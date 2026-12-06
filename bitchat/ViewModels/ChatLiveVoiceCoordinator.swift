@@ -133,7 +133,7 @@ extension ChatViewModel: ChatLiveVoiceContext {
         _ = appendPrivateMessage(message, to: groupPeerID)
         let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
         if !isViewing {
-            markPrivateChatUnread(groupPeerID)
+            markPrivateChatUnread(groupPeerID, firstUnreadMessageID: message.id)
             let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
             notifyGroupMessage(
                 from: message.sender,
@@ -215,6 +215,9 @@ final class ChatLiveVoiceCoordinator {
     /// Injectable so tests exercise Stealth Mode fetch gating without mutating
     /// shared `UserDefaults.standard`.
     var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
+    /// Builds the speaker player for an auto-played burst. Tests return nil so
+    /// no real AVAudioEngine starts in the test host.
+    var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
@@ -915,7 +918,7 @@ final class ChatLiveVoiceCoordinator {
             )
         }
         if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
-            assembly.player = PTTBurstPlayer()
+            assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()
             }

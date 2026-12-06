@@ -911,6 +911,48 @@ struct AppArchitectureTests {
         #expect(invalidations.value == 1)
     }
 
+    @Test("LocationChannelsModel teleports to and opens 1-character geohashes without staying on prior channel")
+    @MainActor
+    func locationChannelsModelSupportsSingleCharacterGeohashes() async {
+        let manager = makeArchitectureLocationManager()
+        let model = LocationChannelsModel(manager: manager)
+
+        let priorChannel = model.teleport(to: "dr")
+        #expect(priorChannel == GeohashChannel(level: .region, geohash: "dr"))
+        let selectedPrior = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(GeohashChannel(level: .region, geohash: "dr")) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedPrior)
+
+        // Picking a precision-1 cell on the globe (e.g. #u) must switch selectedChannel away from #dr.
+        let singleCharChannel = model.teleport(to: " U ")
+        let expectedSingle = GeohashChannel(level: .region, geohash: "u")
+        #expect(singleCharChannel == expectedSingle)
+        let selectedSingle = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(expectedSingle) && model.teleported },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedSingle)
+
+        // Opening another 1-character geohash via link/channel helper also updates selectedChannel.
+        let openedChannel = model.openLocationChannel(for: "s")
+        let expectedOpened = GeohashChannel(level: .region, geohash: "s")
+        #expect(openedChannel == expectedOpened)
+        let selectedOpened = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(expectedOpened) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedOpened)
+
+        // Invalid inputs (empty, excluded base32 char 'a', >12 chars) return nil and leave selection intact.
+        #expect(model.teleport(to: "") == nil)
+        #expect(model.teleport(to: "a") == nil)
+        #expect(model.teleport(to: "u4pruydqqvj99") == nil)
+        #expect(model.openLocationChannel(for: "a") == nil)
+        #expect(model.selectedChannel == .location(expectedOpened))
+    }
+
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
     @MainActor
     func privateConversationModelSkipsUnchangedRefreshes() async {
