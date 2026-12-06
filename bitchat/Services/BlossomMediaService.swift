@@ -132,7 +132,9 @@ final class BlossomMediaService {
     private static let authExpirySeconds: TimeInterval = 5 * 60
 
     private struct HostCooldownKey: Hashable {
+        // periphery:ignore - read only via the synthesized Hashable
         let host: String
+        // periphery:ignore - read only via the synthesized Hashable
         let contentType: String
     }
 
