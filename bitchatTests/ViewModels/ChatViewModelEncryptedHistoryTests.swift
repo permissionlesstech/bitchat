@@ -400,4 +400,90 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
     }
+
+    @Test("Restoring disk history while viewing an open 1:1 chat withholds receipts when disabled and preserves multi-hop short ID")
+    func restoreIntoOpenDirectChatWithholdsReceiptsAndKeepsMultiHopShortID() async {
+        let keychain = MockKeychain()
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 29) })
+        let stablePeer = PeerID(hexData: noiseKey)
+        let shortPeer = PeerID(publicKey: noiseKey)
+
+        // 1. Persist an unread incoming message under the stable 64-hex peer ID.
+        let (vm1, _, url, d1, s1) = makeViewModel(keychain: keychain)
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            d1.removePersistentDomain(forName: s1)
+        }
+        _ = vm1.conversations.append(
+            BitchatMessage(
+                id: "restored-in-1",
+                sender: "Bob",
+                content: "offline dm",
+                timestamp: Date().addingTimeInterval(-5),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: stablePeer
+            ),
+            to: .directPeer(stablePeer)
+        )
+        vm1.conversations.markUnread(.directPeer(stablePeer), firstUnreadMessageID: "restored-in-1")
+        #expect(await TestHelpers.waitUntil({
+            vm1.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }, timeout: TestConstants.settleTimeout))
+
+        // 2. Cold-launch vm2 with Read Receipts OFF, open shortPeer before restore settles,
+        // and verify restore folds stablePeer -> shortPeer, records session unread anchor,
+        // and marks the message withheld so re-enabling receipts later never leaks a READ.
+        let suite2 = "cvm-hist-open-\(UUID().uuidString)"
+        let d2 = UserDefaults(suiteName: suite2)!
+        defer { d2.removePersistentDomain(forName: suite2) }
+        PrivacyModeSettings.setSendReadReceipts(false, in: d2)
+
+        let (vm2, _, _, _, _) = makeViewModel(keychain: keychain, historyURL: url, readReceiptsDefaults: d2)
+        let transport2 = vm2.meshService as! MockTransport
+        transport2.reachablePeers.insert(shortPeer)
+        transport2.updatePeerSnapshots([
+            TransportPeerSnapshot(
+                peerID: shortPeer,
+                nickname: "Bob",
+                isConnected: false,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )
+        ])
+        vm2.cacheStablePeerID(stablePeer, for: shortPeer)
+        vm2.selectedPrivateChatPeer = shortPeer
+        vm2.isAppActive = true
+
+        #expect(await TestHelpers.waitUntil(
+            { vm2.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.map(\.id) == ["restored-in-1"] },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(!vm2.conversations.unreadConversations.contains(.directPeer(shortPeer)))
+        #expect(vm2.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == "restored-in-1")
+        #expect(vm2.withheldReadReceipts.contains("restored-in-1"))
+        #expect(transport2.sentReadReceipts.isEmpty)
+
+        // Re-enabling Read Receipts and re-marking read must NOT retroactively send READ.
+        PrivacyModeSettings.setSendReadReceipts(true, in: d2)
+        vm2.markPrivateMessagesAsRead(from: shortPeer)
+        #expect(transport2.sentReadReceipts.isEmpty)
+
+        // Multi-hop inbound reply (isReachable && !isConnected) stays on shortPeer without ping-ponging to stablePeer.
+        vm2.privateConversationCoordinator.handlePrivateMessage(
+            BitchatMessage(
+                id: "multihop-reply-1",
+                sender: "Bob",
+                content: "multi-hop reply",
+                timestamp: Date(),
+                isRelay: true,
+                isPrivate: true,
+                senderPeerID: shortPeer
+            )
+        )
+        #expect(vm2.selectedPrivateChatPeer == shortPeer)
+        #expect(vm2.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.map(\.id) == ["restored-in-1", "multihop-reply-1"])
+        #expect(vm2.conversations.conversationsByID[.directPeer(stablePeer)] == nil)
+    }
 }

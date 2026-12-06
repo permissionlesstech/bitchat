@@ -1319,7 +1319,7 @@ struct NostrTransportTests {
         #expect(transport.updateAdditionalNostrRoutes(routes) == [fullPeerID.toShort()])
         #expect(transport.updateAdditionalNostrRoutes(routes).isEmpty)
 
-        transport.sendPrivateMessage("like bad man", to: fullPeerID, recipientNickname: "Lulu", messageID: "pm-fallback-1")
+        transport.sendPrivateMessage("hello over nostr", to: fullPeerID, recipientNickname: "Lulu", messageID: "pm-fallback-1")
 
         let sent = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.settleTimeout)
         try #require(sent)
@@ -1327,7 +1327,7 @@ struct NostrTransportTests {
         let result = try decodeEmbeddedPayload(from: sentEvent, recipient: recipient)
         let pm = try decodePrivateMessage(from: result.payload)
         #expect(pm.messageID == "pm-fallback-1")
-        #expect(pm.content == "like bad man")
+        #expect(pm.content == "hello over nostr")
         withExtendedLifetime(transport) {}
     }
 

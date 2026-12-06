@@ -109,7 +109,8 @@ final class ChatPrivateConversationCoordinator {
 
         let stablePeerID = aliases.first(where: { $0.noiseKey != nil }) ?? peerID
         let shortPeerID = stablePeerID.toShort()
-        let targetPeerID = context.isPeerConnected(shortPeerID) ? shortPeerID : stablePeerID
+        let isMeshActive = context.isPeerConnected(shortPeerID) || context.isPeerReachable(shortPeerID)
+        let targetPeerID = isMeshActive ? shortPeerID : stablePeerID
         let sourcePeerIDs = aliases.filter { $0 != targetPeerID }
 
         for sourcePeerID in sourcePeerIDs {
