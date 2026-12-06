@@ -359,6 +359,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Encrypted local persistence for private DMs and group chats, plus
     /// per-chat disappearing message timers.
     let encryptedHistoryStore: EncryptedHistoryStore
+    let notificationService: NotificationService
     var historyPersistTask: Task<Void, Never>?
     var expirationSweepTask: Task<Void, Never>?
     let nicknameKey = "bitchat.nickname"
@@ -941,6 +942,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -988,6 +990,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             },
             persistenceEnabledProvider: { PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) }
         )
+        self.notificationService = notificationService
         self.idBridge = idBridge
         self.identityManager = identityManager
         self.conversations = conversations

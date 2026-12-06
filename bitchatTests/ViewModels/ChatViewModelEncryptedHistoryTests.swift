@@ -8,8 +8,10 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
+import UserNotifications
 @testable import bitchat
 
 @Suite("ChatViewModel Encrypted History & Inbox Management Tests")
@@ -20,14 +22,16 @@ struct ChatViewModelEncryptedHistoryTests {
         keychain: MockKeychain = MockKeychain(),
         historyURL: URL? = nil,
         readReceiptsDefaults: UserDefaults? = nil,
-        encryptedHistoryStore: EncryptedHistoryStore? = nil
+        encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        identityManager: (any SecureIdentityStateManagerProtocol)? = nil,
+        notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
         let suiteName = "cvm-hist-\(UUID().uuidString)"
         let defaults = readReceiptsDefaults ?? UserDefaults(suiteName: suiteName)!
         let url = historyURL ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("cvm-hist-\(UUID().uuidString)", isDirectory: true)
             .appendingPathComponent("history.enc")
-        let identityManager = MockIdentityManager(keychain)
+        let resolvedIdentityManager = identityManager ?? MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let transport = MockTransport()
         let historyStore = encryptedHistoryStore ?? EncryptedHistoryStore(
@@ -38,12 +42,13 @@ struct ChatViewModelEncryptedHistoryTests {
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
-            identityManager: identityManager,
+            identityManager: resolvedIdentityManager,
             transport: transport,
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
-            encryptedHistoryStore: historyStore
+            encryptedHistoryStore: historyStore,
+            notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
     }
@@ -1154,6 +1159,313 @@ struct ChatViewModelEncryptedHistoryTests {
                 #expect(!vmMissing.encryptedHistoryStore.isLoadUnavailable)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) == nil)
             }
+        }
+    }
+
+    @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
+    func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            var delivered: [UNNotificationRequest] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { delivered.append($0) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false }
+            )
+
+            let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // Wait for cold-launch async history load to settle before testing unredacted baseline.
+            let regularPeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm.allowsEncryptedMediaDiskCache(for: regularPeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            let groupPeer = PeerID(str: "group_11223344556677889900aabbccddeeff")
+            vm.notifyPrivateMessage(from: "Alice", message: "hello clear", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "group clear", groupPeerID: groupPeer, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(delivered[0].content.title.contains("Alice"))
+            #expect(delivered[0].content.body == "hello clear")
+            #expect(delivered[1].content.title.contains("Bob"))
+            #expect(delivered[1].content.title.contains("Crew"))
+            #expect(delivered[1].content.body == "group clear")
+
+            // Muting reads the ViewModel's isolated UserDefaults store rather than `.standard`.
+            delivered.removeAll()
+            #expect(vm.toggleConversationMute(for: regularPeer, in: defaults))
+            #expect(vm.toggleConversationMute(for: groupPeer, in: defaults))
+            vm.notifyPrivateMessage(from: "Alice", message: "muted dm", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "muted group", groupPeerID: groupPeer, isCatchUp: false)
+            vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
+            #expect(delivered.isEmpty)
+            #expect(!vm.toggleConversationMute(for: regularPeer, in: defaults))
+            #expect(!vm.toggleConversationMute(for: groupPeer, in: defaults))
+
+            // Disabling private history persistence force-redacts DM, group, and group invite notifications.
+            delivered.removeAll()
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+            vm.notifyPrivateMessage(from: "Alice", message: "no history dm", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "no history group", groupPeerID: groupPeer, isCatchUp: false)
+            vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
+            #expect(delivered.count == 3)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("no history dm"))
+            #expect(!delivered[1].content.title.contains("Bob"))
+            #expect(!delivered[1].content.title.contains("Crew"))
+            #expect(!delivered[1].content.body.contains("no history group"))
+            #expect(!delivered[2].content.title.contains("Crew"))
+            #expect(!delivered[2].content.body.contains("Crew"))
+
+            // Re-enabling history restores cleartext for non-ephemeral chats, while `.ephemeral` still redacts.
+            delivered.removeAll()
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
+            vm.setDisappearingTimer(.ephemeral, for: groupPeer)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "ram only group", groupPeerID: groupPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.title.contains("Crew"))
+            #expect(!delivered[0].content.body.contains("ram only group"))
+
+            // Peer alias resolution: `.ephemeral` on 64-hex stable key redacts notifications for 16-hex short ID.
+            delivered.removeAll()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let stablePeer = PeerID(hexData: noiseKey)
+            let shortPeer = PeerID(publicKey: noiseKey)
+            vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+            vm.notifyPrivateMessage(from: "Carol", message: "alias secret", peerID: shortPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Carol"))
+            #expect(!delivered[0].content.body.contains("alias secret"))
+
+            // Fail closed when history timers could not be loaded (e.g. locked device / EPERM).
+            delivered.removeAll()
+            let lockedURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-locked-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            try FileManager.default.createDirectory(at: lockedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("sealed".utf8).write(to: lockedURL)
+            defer { try? FileManager.default.removeItem(at: lockedURL.deletingLastPathComponent()) }
+            let lockedStore = EncryptedHistoryStore(
+                keychain: MockKeychain(),
+                fileURL: lockedURL,
+                persistenceEnabledProvider: { true },
+                readData: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+            )
+            #expect(lockedStore.load() == nil)
+            let (lockedVM, _, _, lockedDefaults, lockedSuite) = makeViewModel(
+                historyURL: lockedURL,
+                encryptedHistoryStore: lockedStore,
+                notificationService: notifService
+            )
+            defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
+            lockedVM.notifyPrivateMessage(from: "Dave", message: "locked secret", peerID: regularPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Dave"))
+            #expect(!delivered[0].content.body.contains("locked secret"))
+        }
+    }
+
+    @Test("Verified group SignedNostrBinding and 64-hex nostrKeyMapping aliases redact local notifications")
+    func linkedGroupBindingAndNostrMappingAliasesRedactLocalNotifications() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            var delivered: [UNNotificationRequest] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { delivered.append($0) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false }
+            )
+
+            let keychain = MockKeychain()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                keychain: keychain,
+                identityManager: identityManager,
+                notificationService: notifService
+            )
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // Wait for cold-launch async history load to settle before assertions.
+            let settlePeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm.allowsEncryptedMediaDiskCache(for: settlePeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            // 1. Group member linked ONLY via verified SignedNostrBinding (no favorite, no 1:1 route).
+            let creatorNoise = Curve25519.KeyAgreement.PrivateKey()
+            let creatorSigning = Curve25519.Signing.PrivateKey()
+            let creatorFP = creatorNoise.publicKey.rawRepresentation.sha256Fingerprint()
+            let creatorFull = PeerID(hexData: creatorNoise.publicKey.rawRepresentation)
+
+            let aliceNoise = Curve25519.KeyAgreement.PrivateKey()
+            let aliceSigning = Curve25519.Signing.PrivateKey()
+            let aliceNoiseKey = aliceNoise.publicKey.rawRepresentation
+            let aliceFP = aliceNoiseKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceNoiseKey)
+            let aliceShort = PeerID(publicKey: aliceNoiseKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
+
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: creatorFP,
+                noisePublicKey: creatorNoise.publicKey.rawRepresentation,
+                signingPublicKey: creatorSigning.publicKey.rawRepresentation,
+                claimedNickname: "Creator"
+            )
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: aliceFP,
+                noisePublicKey: aliceNoiseKey,
+                signingPublicKey: aliceSigning.publicKey.rawRepresentation,
+                claimedNickname: "Alice"
+            )
+
+            let groupID = TestHelpers.generateRandomData(length: 16)
+            let groupKey = TestHelpers.generateRandomData(length: 32)
+            let myFP = vm.myNoiseFingerprint()
+            let mySigning = vm.mySigningPublicKey()
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "Ops",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: creatorFP, signingKey: creatorSigning.publicKey.rawRepresentation, nickname: "Creator"),
+                    GroupMember(fingerprint: aliceFP, signingKey: aliceSigning.publicKey.rawRepresentation, nickname: "Alice"),
+                    GroupMember(fingerprint: myFP, signingKey: mySigning, nickname: "Me")
+                ],
+                creatorFingerprint: creatorFP
+            )
+            let inviteBytes = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: groupKey,
+                sign: { try? creatorSigning.signature(for: $0) }
+            )?.encode())
+            vm.groupCoordinator.handleGroupInvitePayload(from: creatorFull, payload: inviteBytes)
+            #expect(vm.groupStore.group(withID: groupID) != nil)
+
+            let aliceBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+                senderSigningKey: aliceSigning.publicKey.rawRepresentation,
+                nostrIdentity: aliceNostr,
+                signWithEd25519: { try? aliceSigning.signature(for: $0) }
+            ))
+            let aliceGroupMsg = try GroupCrypto.sealMessage(
+                content: "hello group",
+                messageID: "alice-bind-msg-1",
+                senderNickname: "Alice",
+                senderSigningKey: aliceSigning.publicKey.rawRepresentation,
+                senderNostrBinding: aliceBinding,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: 1,
+                key: groupKey,
+                sign: { try? aliceSigning.signature(for: $0) }
+            )
+            vm.groupCoordinator.handleGroupMessagePayload(aliceGroupMsg, timestamp: Date())
+            #expect(vm.verifiedGroupMemberNostrPubkeyHex(forNoiseKey: aliceNoiseKey) == aliceNostr.publicKeyHex.lowercased())
+            #expect(vm.hybridAccountDMConversationKey(forNostrPubkey: aliceNostr.publicKeyHex) == aliceStable)
+            #expect(FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: aliceNostr.publicKeyHex) == nil)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: aliceFP) == nil)
+
+            // `.ephemeral` on account DM redacts both 16-hex short ID and 64-hex stable key.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.ephemeral, for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice", message: "group bind short secret", peerID: aliceShort, isCatchUp: false)
+            vm.notifyPrivateMessage(from: "Alice", message: "group bind stable secret", peerID: aliceStable, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("group bind short secret"))
+            #expect(!delivered[1].content.title.contains("Alice"))
+            #expect(!delivered[1].content.body.contains("group bind stable secret"))
+
+            // `.ephemeral` on 64-hex stable key redacts account DM (with and without `nostrKeyMapping[account]`).
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: aliceAccount)
+            vm.setDisappearingTimer(.ephemeral, for: aliceStable)
+            vm.notifyPrivateMessage(from: "Alice", message: "unmapped account secret", peerID: aliceAccount, isCatchUp: false)
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice", message: "mapped account secret", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("unmapped account secret"))
+            #expect(!delivered[1].content.title.contains("Alice"))
+            #expect(!delivered[1].content.body.contains("mapped account secret"))
+
+            // `.ephemeral` on 16-hex short ID also redacts account DM via SignedNostrBinding.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: aliceStable)
+            vm.setDisappearingTimer(.ephemeral, for: aliceShort)
+            vm.notifyPrivateMessage(from: "Alice", message: "short-to-account secret", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("short-to-account secret"))
+
+            // Location-bound GeoDM sharing the same Nostr pubkey stays isolated.
+            delivered.removeAll()
+            vm.registerGeoDMGeohash("u4pru", for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice#geo", message: "geo clear", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(delivered[0].content.title.contains("Alice#geo"))
+            #expect(delivered[0].content.body == "geo clear")
+
+            // 2. Peer linked ONLY via `nostrKeyMapping` on resolved 64-hex Noise key (no favorite, route, or group).
+            let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let bobStable = PeerID(hexData: bobNoiseKey)
+            let bobShort = PeerID(publicKey: bobNoiseKey)
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobNoiseKey.sha256Fingerprint(),
+                noisePublicKey: bobNoiseKey,
+                signingPublicKey: nil,
+                claimedNickname: "Bob"
+            )
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobStable)
+
+            // Non-ephemeral timers on unrelated chats keep Bob unredacted before `.ephemeral` is set.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.hours24, for: settlePeer)
+            vm.notifyPrivateMessage(from: "Bob", message: "bob baseline", peerID: bobShort, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(delivered[0].content.title.contains("Bob"))
+            #expect(delivered[0].content.body == "bob baseline")
+
+            // `.ephemeral` on account DM redacts 16-hex short ID via resolved 64-hex `nostrKeyMapping`.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.ephemeral, for: bobAccount)
+            vm.notifyPrivateMessage(from: "Bob", message: "mapped short secret", peerID: bobShort, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("mapped short secret"))
+
+            // `.ephemeral` on 64-hex stable key redacts account DM via `nostrKeyMapping` without favorite/route/group.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: bobAccount)
+            vm.setDisappearingTimer(.ephemeral, for: bobStable)
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm.notifyPrivateMessage(from: "Bob", message: "mapped account secret", peerID: bobAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("mapped account secret"))
+
+            // `.ephemeral` on 16-hex short ID also redacts account DM via resolved 64-hex `nostrKeyMapping`.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: bobStable)
+            vm.setDisappearingTimer(.ephemeral, for: bobShort)
+            vm.notifyPrivateMessage(from: "Bob", message: "short-to-mapped-account secret", peerID: bobAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("short-to-mapped-account secret"))
         }
     }
 }
