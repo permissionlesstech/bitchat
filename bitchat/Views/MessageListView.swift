@@ -160,8 +160,6 @@ struct PrivateMessageListView: View {
 }
 
 private struct MessageListContentView: View {
-    private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
-
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
@@ -774,7 +772,7 @@ private extension MessageListContentView {
 
         case "geohash":
             let gh = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            guard (2...12).contains(gh.count), gh.allSatisfy({ Self.allowedGeohashChars.contains($0) }) else { return }
+            guard Geohash.isValidGeohash(gh) else { return }
             models.locationChannelsModel.openLocationChannel(for: gh)
 
         default:

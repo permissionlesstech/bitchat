@@ -106,6 +106,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(teleported)
         #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u4pru")]))
 
+        // 1-character geohash deep links (precision-1 globe cells) also teleport cleanly.
+        runtime.handleOpenURL(URL(string: "bitchat://geohash/U")!)
+        let expectedSingleCharChannel = ChannelID.location(GeohashChannel(level: .region, geohash: "u"))
+        let teleportedSingleChar = await TestHelpers.waitUntil(
+            { locationManager.selectedChannel == expectedSingleCharChannel },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(teleportedSingleChar)
+        #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u")]))
+
         // Invalid geohash link is ignored.
         let countBefore = clearedThreads.withLock { $0.count }
         runtime.handleOpenURL(URL(string: "bitchat://geohash/not-valid-!!!")!)
