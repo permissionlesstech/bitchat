@@ -21,6 +21,7 @@ struct CrewRadarSheetView: View {
     @ThemedPalette private var palette
     @ObservedObject private var radarStore = CrewRadarStore.shared
     @ObservedObject private var locationManager = LocationStateManager.shared
+    @ObservedObject private var uwbService = UWBRangingService.shared
 
     let group: BitchatGroup
     let crewInviteURL: URL?
@@ -110,9 +111,12 @@ struct CrewRadarSheetView: View {
         .privacySensitiveSurface()
         .onAppear {
             radarStore.pruneExpired()
-            if !isStealthMode && radarStore.isSharingLocation(for: group.groupID) {
-                locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh(owner: "crewRadar")
+            if !isStealthMode {
+                _ = TriBandRadioCoordinator.shared.startCrewUWBRanging(for: group)
+                if radarStore.isSharingLocation(for: group.groupID) {
+                    locationManager.setCrewCoordinateCaptureEnabled(true)
+                    locationManager.beginLiveRefresh(owner: "crewRadar")
+                }
             }
         }
         .onDisappear {
@@ -204,7 +208,35 @@ struct CrewRadarSheetView: View {
                         let selfRect = CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)
                         ctx.fill(Path(ellipseIn: selfRect), with: .color(.blue))
 
-                        // Plot crew pins using log-scaled distance (10m..10km)
+                        // Band 1: Plot indoor zero-GPS Ultra Wideband centimeter fixes first
+                        // using a tight 0..30 m precision scale (cyan ring + pointing line).
+                        for member in group.members {
+                            guard let sample = radarStore.activeUWBSample(forFingerprint: member.fingerprint) else {
+                                continue
+                            }
+                            let dist = Double(max(0.1, sample.distanceMeters))
+                            let norm = min(0.92, max(0.14, dist / 30.0))
+                            let angleRad: Double
+                            if let dir = sample.direction {
+                                angleRad = Double(dir.azimuthRadians) - (.pi / 2.0)
+                            } else {
+                                angleRad = -(.pi / 2.0)
+                            }
+                            let px = center.x + CGFloat(cos(angleRad)) * maxRadius * CGFloat(norm)
+                            let py = center.y + CGFloat(sin(angleRad)) * maxRadius * CGFloat(norm)
+
+                            var ray = Path()
+                            ray.move(to: center)
+                            ray.addLine(to: CGPoint(x: px, y: py))
+                            ctx.stroke(ray, with: .color(.cyan.opacity(0.55)), lineWidth: 1.5)
+
+                            let haloRect = CGRect(x: px - 9, y: py - 9, width: 18, height: 18)
+                            ctx.stroke(Path(ellipseIn: haloRect), with: .color(.cyan), lineWidth: 1.5)
+                            let uwbDot = CGRect(x: px - 5, y: py - 5, width: 10, height: 10)
+                            ctx.fill(Path(ellipseIn: uwbDot), with: .color(.cyan))
+                        }
+
+                        // Plot crew GPS pins using log-scaled distance (10m..10km)
                         guard let me = ownCoordinate else { return }
                         for pin in activePins {
                             guard let loc = pin.location else { continue }
@@ -420,6 +452,14 @@ struct CrewRadarSheetView: View {
 
     private func detailLine(for pin: CrewMemberPin) -> String {
         var parts: [String] = []
+        if let uwbSample = radarStore.activeUWBSample(forFingerprint: pin.memberFingerprint) {
+            if let dir = uwbSample.direction {
+                let deg = Int(dir.azimuthDegrees.rounded())
+                parts.append("UWB \(uwbSample.formattedDistance) (\(deg)°)")
+            } else {
+                parts.append("UWB \(uwbSample.formattedDistance)")
+            }
+        }
         if let loc = pin.location, let me = ownCoordinate {
             let vec = CrewRadarStore.relativeVector(
                 fromLat: me.latitude,

@@ -175,6 +175,7 @@ extension ChatViewModel {
         CashuWalletStore.shared.wipe()
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
+        TriBandRadioCoordinator.shared.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
         // Wipe all local push state & OS APNs registration synchronously now;

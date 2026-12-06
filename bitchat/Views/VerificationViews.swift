@@ -1,3 +1,4 @@
+import BitFoundation
 import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
@@ -531,6 +532,7 @@ struct VerificationSheetView: View {
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
+    @ObservedObject private var uwbService = UWBRangingService.shared
     @ThemedPalette private var palette
 
     private var accentColor: Color { palette.accent }
@@ -583,7 +585,10 @@ struct VerificationSheetView: View {
         .frame(minWidth: 400, minHeight: 500)
         #endif
         .themedSheetBackground()
-        .onDisappear { showingScanner = false }
+        .onDisappear {
+            showingScanner = false
+            uwbService.cancelProximityVerification()
+        }
     }
 
     private var sheetHeader: some View {
@@ -652,6 +657,14 @@ struct VerificationSheetView: View {
                 .tint(.gray)
             }
 
+            // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
+            // selected, unverified, and UWB hardware is active.
+            if let peerID = verificationModel.selectedPeerID,
+               !verificationModel.isVerified(peerID: peerID),
+               uwbService.shouldAdvertiseCapability {
+                uwbProximityVerificationCard(for: peerID)
+            }
+
             // Optional: Remove verification for selected peer (if verified)
             if let peerID = verificationModel.selectedPeerID,
                verificationModel.isVerified(peerID: peerID) {
@@ -672,5 +685,94 @@ struct VerificationSheetView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func uwbProximityVerificationCard(for peerID: PeerID) -> some View {
+        VStack(spacing: 8) {
+            switch uwbService.verificationState {
+            case .idle, .failed:
+                Button {
+                    _ = uwbService.startProximityVerification(with: peerID)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.right")
+                        Text(verbatim: "Point to Verify (UWB)")
+                    }
+                    .bitchatFont(size: 13, weight: .semibold)
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+
+                if case .failed(let reason) = uwbService.verificationState {
+                    Text(verbatim: reason)
+                        .bitchatFont(size: 11)
+                        .foregroundColor(.orange)
+                        .multilineTextAlignment(.center)
+                }
+
+            case .awaitingToken:
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(verbatim: "Exchanging encrypted UWB token…")
+                        .bitchatFont(size: 12)
+                        .foregroundColor(palette.secondary)
+                }
+                Button {
+                    uwbService.cancelProximityVerification()
+                } label: {
+                    Text(verbatim: "Cancel UWB")
+                        .bitchatFont(size: 11)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(palette.secondary)
+
+            case let .ranging(_, distanceMeters, closeCount, required):
+                VStack(spacing: 4) {
+                    let distLabel: String = distanceMeters.map { d in
+                        d < 1.0 ? "\(max(1, Int((d * 100.0).rounded()))) cm" : String(format: "%.2f m", d)
+                    } ?? "Locating…"
+                    Text(verbatim: "Hold phones within 35 cm · \(distLabel)")
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .foregroundColor(.cyan)
+                    Text(verbatim: "Time-of-flight lock: \(closeCount)/\(required)")
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                }
+                Button {
+                    uwbService.cancelProximityVerification()
+                } label: {
+                    Text(verbatim: "Cancel UWB")
+                        .bitchatFont(size: 11)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(palette.secondary)
+
+            case let .readyToConfirm(_, fingerprint, distanceMeters, _):
+                let cm = max(1, Int((distanceMeters * 100.0).rounded()))
+                VStack(spacing: 6) {
+                    Text(verbatim: "Physical Proximity Proven (\(cm) cm)")
+                        .bitchatFont(size: 12, weight: .bold)
+                        .foregroundColor(.green)
+                    Text(verbatim: "Key: \(fingerprint.prefix(16))…")
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                    Button {
+                        if TriBandRadioCoordinator.shared.confirmUWBProximityVerification() {
+                            isPresented = false
+                        }
+                    } label: {
+                        Text(verbatim: "Confirm Verified")
+                            .bitchatFont(size: 13, weight: .semibold)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(boxColor)
+        .cornerRadius(8)
     }
 }

@@ -62,6 +62,14 @@
 	<string>bitchat uses the microphone while you record voice notes or hold live push-to-talk, then sends that audio to your selected mesh conversation.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>bitchat lets you pick images from your photo library to share with nearby peers.</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>bitchat uses Ultra Wideband to show centimeter-accurate direction on Crew Radar and physically verify nearby peers.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>bitchat uses direct peer-to-peer Wi-Fi to transfer encrypted photos and files faster with nearby peers without internet.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_bitchat-bulk._tcp</string>
+	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>chat.bitchat.refresh</string>

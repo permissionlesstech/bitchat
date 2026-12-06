@@ -1,0 +1,837 @@
+//
+// TriBandRadioTests.swift
+// bitchatTests
+//
+// End-to-end and unit coverage for the Tri-Band Radio Fabric:
+// - Wire codecs & AEAD streaming crypto (`TriBandRadioPayloads`, `LoRaFrameCodec`)
+// - Band 1: Ultra Wideband ranging, Crew Radar precision, and Point-to-Verify
+// - Band 2: P2P Wi-Fi bulk burst upgrade, AEAD verification, and BLE fallback
+// - Band 3: LoRa Meshtastic / KISS bridging, priority admission, duty-cycle
+//           limits, and BLE <-> LoRa loop prevention
+// - Coordinator capability sync, Stealth Mode gating, and Panic Wipe
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import CryptoKit
+import Foundation
+import Testing
+@testable import bitchat
+
+// MARK: - Test Doubles
+
+@MainActor
+private final class MockUWBBackend: UWBSessionBackend {
+    var isHardwareSupported: Bool = true
+    var supportsDirectionMeasurement: Bool = true
+    var tokenToReturn = Data("mock-uwb-token-bytes-0123456789".utf8)
+    var runSessionSucceeds: Bool = true
+
+    private(set) var createdPeers: [PeerID] = []
+    private(set) var ranPeers: [(PeerID, Data)] = []
+    private(set) var invalidatedPeers: [PeerID] = []
+    private(set) var invalidateAllCount = 0
+
+    private var updateHandlers: [PeerID: @MainActor @Sendable (Float?, UWBDirectionVector?) -> Void] = [:]
+    private var invalidationHandlers: [PeerID: @MainActor @Sendable (String) -> Void] = [:]
+
+    func createSession(
+        for peerID: PeerID,
+        onUpdate: @escaping @MainActor @Sendable (Float?, UWBDirectionVector?) -> Void,
+        onInvalidated: @escaping @MainActor @Sendable (String) -> Void
+    ) -> Data? {
+        guard isHardwareSupported else { return nil }
+        createdPeers.append(peerID)
+        updateHandlers[peerID] = onUpdate
+        invalidationHandlers[peerID] = onInvalidated
+        return tokenToReturn
+    }
+
+    @discardableResult
+    func runSession(for peerID: PeerID, remoteTokenData: Data) -> Bool {
+        ranPeers.append((peerID, remoteTokenData))
+        return runSessionSucceeds
+    }
+
+    func invalidateSession(for peerID: PeerID) {
+        invalidatedPeers.append(peerID)
+        updateHandlers.removeValue(forKey: peerID)
+        invalidationHandlers.removeValue(forKey: peerID)
+    }
+
+    func invalidateAll() {
+        invalidateAllCount += 1
+        updateHandlers.removeAll()
+        invalidationHandlers.removeAll()
+    }
+
+    func emitSample(for peerID: PeerID, distance: Float?, direction: UWBDirectionVector? = nil) {
+        updateHandlers[peerID]?(distance, direction)
+    }
+}
+
+private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
+    var isWiFiAwareSupported: Bool = true
+    var preferredTransportKind: WiFiBulkTransportKind { isWiFiAwareSupported ? .wifiAware : .awdlBonjour }
+
+    private let lock = NSLock()
+    private var streamsByToken: [String: Data] = [:]
+    private var senderCompletionByToken: [String: @Sendable (Result<Void, Error>) -> Void] = [:]
+    private(set) var cancelledTransferIDs: [String] = []
+    var failListener = false
+
+    func startSenderListener(
+        transferID: String,
+        serviceToken: String,
+        sealedStream: Data,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) async throws -> UInt16 {
+        if failListener {
+            throw WiFiBulkLinkError.listenerFailed
+        }
+        lock.withLock {
+            streamsByToken[serviceToken] = sealedStream
+            senderCompletionByToken[serviceToken] = { result in
+                onProgress(1.0)
+                onTransferCompleted(result)
+            }
+        }
+        return 42420
+    }
+
+    func receiveFromPeer(
+        transferID: String,
+        serviceToken: String,
+        port: UInt16,
+        maxEncryptedBytes: Int,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Data {
+        let (stream, completion) = lock.withLock {
+            (
+                streamsByToken.removeValue(forKey: serviceToken),
+                senderCompletionByToken.removeValue(forKey: serviceToken)
+            )
+        }
+
+        guard let stream else {
+            throw WiFiBulkLinkError.connectionFailed
+        }
+        guard stream.count <= maxEncryptedBytes else {
+            completion?(.failure(WiFiBulkLinkError.payloadTooLarge))
+            throw WiFiBulkLinkError.payloadTooLarge
+        }
+        onProgress(1.0)
+        completion?(.success(()))
+        return stream
+    }
+
+    func cancel(transferID: String) {
+        lock.lock()
+        cancelledTransferIDs.append(transferID)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        streamsByToken.removeAll()
+        senderCompletionByToken.removeAll()
+        lock.unlock()
+    }
+}
+
+@MainActor
+private final class MockLoRaBackend: LoRaRadioBackend {
+    var onDiscoveredDevice: (@MainActor (LoRaHardwareDevice) -> Void)?
+    var onConnectionStateChanged: (@MainActor (LoRaConnectionState) -> Void)?
+    var onReceivedAirPayload: (@MainActor (Data, LoRaRadioProtocol) -> Void)?
+
+    private(set) var transmittedFrames: [(chunk: Data, packetID: UInt32, proto: LoRaRadioProtocol)] = []
+    private(set) var didDisconnect = false
+    /// Optional remote peer backend to simulate 20 km over-the-air LoRa propagation.
+    weak var airPeer: MockLoRaBackend?
+
+    func startScanning() {
+        onConnectionStateChanged?(.scanning)
+    }
+
+    func stopScanning() {
+        onConnectionStateChanged?(.disconnected)
+    }
+
+    func connect(deviceID: String) {
+        let device = LoRaHardwareDevice(
+            id: deviceID,
+            name: "Heltec-V3-\(deviceID)",
+            radioProtocol: .meshtastic,
+            rssi: -62
+        )
+        onConnectionStateChanged?(.connected(device: device))
+    }
+
+    func disconnect() {
+        didDisconnect = true
+        onConnectionStateChanged?(.disconnected)
+    }
+
+    @discardableResult
+    func transmitAirPayload(
+        _ chunkBytes: Data,
+        packetID: UInt32,
+        protocolUsed: LoRaRadioProtocol
+    ) -> Bool {
+        transmittedFrames.append((chunkBytes, packetID, protocolUsed))
+        if let airPeer {
+            // Round-trip through the real protocol framing (Meshtastic protobuf or KISS)!
+            switch protocolUsed {
+            case .meshtastic:
+                if let fromRadio = Self.encodeTestFromRadio(payload: chunkBytes, packetID: packetID),
+                   let decoded = MeshtasticBLEFrameCodec.decodeFromRadio(fromRadio) {
+                    airPeer.onReceivedAirPayload?(decoded, .meshtastic)
+                }
+            case .rnodeKISS:
+                let kiss = KISSFrameCodec.encode(chunkBytes)
+                var decoder = KISSFrameCodec.StreamDecoder()
+                for frame in decoder.append(kiss) {
+                    airPeer.onReceivedAirPayload?(frame, .rnodeKISS)
+                }
+            }
+        }
+        return true
+    }
+
+    /// Encodes a Meshtastic `FromRadio` protobuf wrapping a `PRIVATE_APP` (256) payload for tests.
+    nonisolated static func encodeTestFromRadio(payload: Data, packetID: UInt32) -> Data? {
+        guard !payload.isEmpty, payload.count <= MeshtasticBLEFrameCodec.maxPayloadBytes else { return nil }
+        func appendVarint(_ value: UInt64, to out: inout Data) {
+            var v = value
+            while v >= 0x80 {
+                out.append(UInt8((v & 0x7F) | 0x80))
+                v >>= 7
+            }
+            out.append(UInt8(v))
+        }
+        func appendBytes(field: UInt64, _ bytes: Data, to out: inout Data) {
+            appendVarint((field << 3) | 2, to: &out)
+            appendVarint(UInt64(bytes.count), to: &out)
+            out.append(bytes)
+        }
+        var dataMsg = Data()
+        appendVarint((1 << 3) | 0, to: &dataMsg)
+        appendVarint(MeshtasticBLEFrameCodec.privateAppPortnum, to: &dataMsg)
+        appendBytes(field: 2, payload, to: &dataMsg)
+
+        var meshPacket = Data()
+        appendVarint((2 << 3) | 5, to: &meshPacket)
+        var bcast = MeshtasticBLEFrameCodec.broadcastNodeAddress.littleEndian
+        withUnsafeBytes(of: &bcast) { meshPacket.append(contentsOf: $0) }
+        appendBytes(field: 4, dataMsg, to: &meshPacket)
+        appendVarint((6 << 3) | 5, to: &meshPacket)
+        var idLE = packetID.littleEndian
+        withUnsafeBytes(of: &idLE) { meshPacket.append(contentsOf: $0) }
+
+        var fromRadio = Data()
+        appendBytes(field: 2, meshPacket, to: &fromRadio)
+        return fromRadio
+    }
+}
+
+private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Sendable {
+    var advertised: PeerCapabilities = []
+    var peerCapabilities: [PeerID: PeerCapabilities] = [:]
+    var sentUWB: [(Data, PeerID)] = []
+    var sentWiFiOffers: [(Data, PeerID)] = []
+    var sentWiFiAccepts: [(Data, PeerID)] = []
+    var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
+    var injectedPackets: [BitchatPacket] = []
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket) -> Void)?
+
+    func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {
+        if enabled {
+            advertised.insert(capability)
+        } else {
+            advertised.remove(capability)
+        }
+    }
+
+    func peerAdvertisesCapability(_ capability: PeerCapabilities, peerID: PeerID) -> Bool {
+        peerCapabilities[peerID.toShort()]?.contains(capability) ?? false
+    }
+
+    func reachablePeers(advertising capability: PeerCapabilities) -> [PeerID] {
+        peerCapabilities.compactMap { $0.value.contains(capability) ? $0.key : nil }
+    }
+
+    func sendUWBHandshake(_ payload: Data, to peerID: PeerID) {
+        sentUWB.append((payload, peerID))
+    }
+
+    func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID) {
+        sentWiFiOffers.append((payload, peerID))
+    }
+
+    func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID) {
+        sentWiFiAccepts.append((payload, peerID))
+    }
+
+    func deliverExternalPrivateFile(_ filePacket: BitchatFilePacket, from peerID: PeerID, transferID: String) {
+        deliveredFiles.append((filePacket, peerID, transferID))
+    }
+
+    func injectExternalMeshPacket(_ packet: BitchatPacket) {
+        injectedPackets.append(packet)
+    }
+}
+
+private func makeIsolatedDefaults() -> UserDefaults {
+    let suite = "chat.bitchat.triband.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    return defaults
+}
+
+// MARK: - Protocol & Crypto Tests
+
+@Suite("TriBandRadioPayloads & LoRaFrameCodec")
+struct TriBandWireProtocolTests {
+    @Test func uwbHandshakeRoundTripsAndRejectsInvalidTokens() throws {
+        let nonce = Data(repeating: 0xAB, count: 16)
+        let groupID = Data(repeating: 0xCD, count: 16)
+        let token = Data("opaque-ni-discovery-token".utf8)
+
+        let payload = try #require(UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: token,
+            challengeNonce: nonce,
+            groupID: groupID,
+            timestampMs: 1_765_000_000_000
+        ))
+        var encoded = payload.encode()
+        // Append an unknown TLV tag (0x7F) to confirm forward-compatible skipping.
+        encoded.append(0x7F)
+        encoded.appendBigEndian(UInt16(3))
+        encoded.append(contentsOf: [0x01, 0x02, 0x03])
+
+        let decoded = try #require(UWBHandshakePayload.decode(encoded))
+        #expect(decoded == payload)
+
+        // Non-stop handshake without a discovery token must be rejected.
+        #expect(UWBHandshakePayload(purpose: .crewRadar, discoveryTokenData: Data()) == nil)
+        // Stop handshake allows empty discovery token.
+        let stop = try #require(UWBHandshakePayload(purpose: .stop, discoveryTokenData: Data(), timestampMs: 42))
+        #expect(UWBHandshakePayload.decode(stop.encode()) == stop)
+    }
+
+    @Test func wifiBulkOfferAcceptAndAEADStreamRoundTripAndDetectTampering() throws {
+        let key = Data((0..<32).map { UInt8($0) })
+        let plaintext = Data((0..<70_000).map { UInt8($0 % 251) }) // > 2 chunks (32 KiB each)
+        let digest = Data(SHA256.hash(data: plaintext))
+
+        let offer = try #require(WiFiBulkOfferPayload(
+            transferID: "tx-bulk-01",
+            serviceToken: "bc-deadbeef01020304",
+            port: 55123,
+            transportKind: .wifiAware,
+            payloadSize: UInt32(plaintext.count),
+            payloadSHA256: digest,
+            transferKey: key,
+            filenameHint: "photo.jpg"
+        ))
+        #expect(WiFiBulkOfferPayload.decode(offer.encode()) == offer)
+
+        let accept = try #require(WiFiBulkAcceptPayload(
+            transferID: "tx-bulk-01",
+            accepted: true,
+            selectedTransportKind: .wifiAware
+        ))
+        #expect(WiFiBulkAcceptPayload.decode(accept.encode()) == accept)
+
+        // Seal & open multi-chunk AEAD stream
+        let sealed = try WiFiBulkFrameCrypto.sealStream(
+            payload: plaintext,
+            transferKey: key,
+            transferID: "tx-bulk-01",
+            payloadSHA256: digest
+        )
+        let opened = try WiFiBulkFrameCrypto.openStream(
+            sealed,
+            transferKey: key,
+            transferID: "tx-bulk-01",
+            expectedSHA256: digest,
+            expectedSize: plaintext.count
+        )
+        #expect(opened == plaintext)
+
+        // Flip a ciphertext byte -> must fail AEAD authentication
+        var tampered = sealed
+        tampered[25] ^= 0xFF
+        #expect(throws: WiFiBulkCryptoError.authenticationFailed) {
+            _ = try WiFiBulkFrameCrypto.openStream(
+                tampered,
+                transferKey: key,
+                transferID: "tx-bulk-01",
+                expectedSHA256: digest,
+                expectedSize: plaintext.count
+            )
+        }
+
+        // Wrong transferID AAD -> must fail AEAD authentication
+        #expect(throws: WiFiBulkCryptoError.authenticationFailed) {
+            _ = try WiFiBulkFrameCrypto.openStream(
+                sealed,
+                transferKey: key,
+                transferID: "tx-other-id",
+                expectedSHA256: digest,
+                expectedSize: plaintext.count
+            )
+        }
+    }
+
+    @Test func loraChunkingCompressionCRCAndOutOfOrderReassembly() throws {
+        // 1. Repetitive payload compresses cleanly into a compressed envelope
+        let compressible = Data(String(repeating: "SOS meetup at north ridge 37.77,-122.41; ", count: 16).utf8)
+        let compressedFrames = try #require(LoRaFrameCodec.encodeRawPayload(compressible, maxAirFrameBytes: 120))
+        #expect(compressedFrames[0].isCompressed)
+        let decodedCompressed = try #require(
+            LoRaFrameCodec.decodeReassembledBody(compressedFrames[0].payload, isCompressed: true)
+        )
+        #expect(decodedCompressed == compressible)
+
+        // 2. High-entropy 360-byte payload spans >= 3 chunks at 120-byte air MTU
+        let body = Data((0..<360).map { i in UInt8((i * 73 ^ (i >> 2) ^ 0xA5) & 0xFF) })
+        let frames = try #require(LoRaFrameCodec.encodeRawPayload(body, maxAirFrameBytes: 120))
+        #expect(frames.count >= 3)
+
+        // Corrupt a byte in encoded frame -> CRC16 must reject
+        var corrupted = try #require(frames[0].encode())
+        corrupted[corrupted.count - 1] ^= 0x01
+        #expect(LoRaChunkFrame.decode(corrupted) == nil)
+
+        // Deliver chunks out of order -> reassembles identically
+        var reassembler = LoRaReassemblyBuffer()
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+        var reassembled: Data?
+        for frame in frames.reversed() {
+            let wire = try #require(frame.encode())
+            let decoded = try #require(LoRaChunkFrame.decode(wire))
+            reassembled = reassembler.insert(decoded, now: t0)
+        }
+        #expect(reassembled == body)
+        #expect(reassembler.activeCount == 0)
+    }
+
+    @Test func kissAndMeshtasticFramingRoundTrip() throws {
+        let rawWithSpecials = Data([0x42, 0x43, KISSFrameCodec.fend, 0x01, KISSFrameCodec.fesc, 0xFF])
+        let kissWire = KISSFrameCodec.encode(rawWithSpecials)
+        var decoder = KISSFrameCodec.StreamDecoder()
+        // Feed 2 bytes at a time like chunked BLE UART notifications
+        var extracted: [Data] = []
+        var offset = 0
+        while offset < kissWire.count {
+            let end = min(offset + 2, kissWire.count)
+            extracted.append(contentsOf: decoder.append(kissWire.subdata(in: offset..<end)))
+            offset = end
+        }
+        #expect(extracted == [rawWithSpecials])
+
+        // Meshtastic FromRadio PRIVATE_APP (256) round-trip
+        let meshFromRadio = try #require(MockLoRaBackend.encodeTestFromRadio(payload: rawWithSpecials, packetID: 0x12345678))
+        #expect(MeshtasticBLEFrameCodec.decodeFromRadio(meshFromRadio) == rawWithSpecials)
+
+        // Non-PRIVATE_APP Meshtastic packet (e.g. text portnum 1) must be ignored
+        let nonPrivate = Data([0x12, 0x08, 0x22, 0x06, 0x08, 0x01, 0x12, 0x02, 0x68, 0x69])
+        #expect(MeshtasticBLEFrameCodec.decodeFromRadio(nonPrivate) == nil)
+    }
+}
+
+// MARK: - Band 1: UWB Tests
+
+@Suite("Band 1 - UWBRangingService")
+@MainActor
+struct UWBRangingServiceTests {
+    @Test func proximityVerificationRequiresThreeConsecutiveSub35cmSamplesAndResetsOnStepBack() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, now: { currentTime }, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let peer = PeerID(str: "0102030405060708")
+        let peerFP = String(repeating: "a", count: 64)
+        var sentHandshakes: [Data] = []
+        service.sendHandshakePayload = { payload, _ in sentHandshakes.append(payload) }
+        service.peerFingerprintProvider = { _ in peerFP }
+        service.hasEstablishedNoiseSession = { _ in true }
+
+        #expect(service.startProximityVerification(with: peer))
+        #expect(sentHandshakes.count == 1)
+        #expect(service.verificationState == .awaitingToken(peerID: peer))
+
+        // Peer replies with its UWB discovery token over Noise
+        let reply = UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("remote-peer-token".utf8),
+            timestampMs: 1_765_000_000_000
+        )!
+        service.handleInboundHandshakePayload(reply.encode(), from: peer)
+        #expect(backend.ranPeers.count == 1)
+
+        // Two close samples, then peer moves away (0.80 m) -> resets consecutive count
+        backend.emitSample(for: peer, distance: 0.25)
+        currentTime = currentTime.addingTimeInterval(0.5)
+        backend.emitSample(for: peer, distance: 0.22)
+        currentTime = currentTime.addingTimeInterval(0.5)
+        backend.emitSample(for: peer, distance: 0.80)
+        if case let .ranging(_, _, count, _) = service.verificationState {
+            #expect(count == 0)
+        } else {
+            Issue.record("Expected ranging state with reset count, got \(service.verificationState)")
+        }
+
+        // Three consecutive close samples within 4s window -> readyToConfirm!
+        currentTime = currentTime.addingTimeInterval(0.5)
+        backend.emitSample(for: peer, distance: 0.30)
+        currentTime = currentTime.addingTimeInterval(0.5)
+        backend.emitSample(for: peer, distance: 0.24)
+        currentTime = currentTime.addingTimeInterval(0.5)
+        backend.emitSample(for: peer, distance: 0.19)
+
+        if case let .readyToConfirm(confirmedPeer, fp, dist, _) = service.verificationState {
+            #expect(confirmedPeer == peer)
+            #expect(fp == peerFP)
+            #expect(dist <= 0.35)
+        } else {
+            Issue.record("Expected readyToConfirm, got \(service.verificationState)")
+        }
+
+        let consumed = service.consumeConfirmedProximityVerification()
+        #expect(consumed?.peerID == peer)
+        #expect(consumed?.fingerprint == peerFP)
+        #expect(service.verificationState == .idle)
+    }
+
+    @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+        #expect(service.shouldAdvertiseCapability)
+
+        let peer = PeerID(str: "aabbccddeeff0011")
+        #expect(service.startCrewRanging(with: peer, groupID: Data(repeating: 1, count: 16)))
+        backend.emitSample(for: peer, distance: 2.5, direction: UWBDirectionVector(x: 0.5, z: -0.86))
+        #expect(service.activeSamples[peer]?.formattedDistance == "2.5 m")
+
+        // Flip to Stealth Mode -> immediately disables UWB & tears down sessions
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        service.refreshForPrivacyMode()
+        #expect(!service.shouldAdvertiseCapability)
+        #expect(service.activeSamples.isEmpty)
+        #expect(service.activeSessionPeers.isEmpty)
+
+        // Panic wipe resets preference and invalidates backend
+        service.resetForPanic()
+        #expect(!TriBandRadioSettings.storedUWBEnabled(in: defaults))
+        #expect(backend.invalidateAllCount >= 1)
+    }
+}
+
+// MARK: - Band 2: P2P Wi-Fi Bulk Tests
+
+@Suite("Band 2 - WiFiBulkTransferService")
+@MainActor
+struct WiFiBulkTransferServiceTests {
+    @Test func endToEndBulkBurstDeliversVerifiedPrivateMedia() async throws {
+        let senderDefaults = makeIsolatedDefaults()
+        let receiverDefaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: senderDefaults)
+        PrivacyModeSettings.setMode(.everyday, in: receiverDefaults)
+
+        let sharedBackend = LoopbackWiFiBulkBackend()
+        let sender = WiFiBulkTransferService(backend: sharedBackend, userDefaults: senderDefaults)
+        let receiver = WiFiBulkTransferService(backend: sharedBackend, userDefaults: receiverDefaults)
+
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+
+        // Wire simulated Noise XX signaling between Alice and Bob
+        sender.peerSupportsWiFiBulk = { _ in true }
+        sender.hasEstablishedNoiseSession = { _ in true }
+        sender.sendOfferPayload = { offerBytes, _ in
+            receiver.handleInboundOfferPayload(offerBytes, from: alice)
+        }
+        receiver.sendAcceptPayload = { acceptBytes, _ in
+            sender.handleInboundAcceptPayload(acceptBytes, from: bob)
+        }
+
+        var receivedFile: BitchatFilePacket?
+        var receivedTransferID: String?
+        receiver.onReceivedPrivateFile = { packet, _, transferID in
+            receivedFile = packet
+            receivedTransferID = transferID
+        }
+
+        let payloadBytes = Data((0..<48_000).map { UInt8($0 & 0xFF) })
+        let filePacket = BitchatFilePacket(
+            fileName: "festival.jpg",
+            fileSize: UInt64(payloadBytes.count),
+            mimeType: "image/jpeg",
+            content: payloadBytes
+        )
+
+        #expect(sender.shouldAttemptBulkUpgrade(for: filePacket, to: bob))
+
+        var fellBackToBLE = false
+        var succeeded = false
+        let started = sender.startBulkSend(
+            filePacket,
+            to: bob,
+            transferID: "img-burst-42",
+            onSucceeded: { succeeded = true },
+            onFallbackToBLE: { fellBackToBLE = true }
+        )
+        #expect(started)
+
+        // Allow async listener + loopback stream tasks to complete
+        for _ in 0..<50 where receivedFile == nil || !succeeded {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(!fellBackToBLE)
+        #expect(succeeded)
+        #expect(receivedTransferID == "img-burst-42")
+        #expect(receivedFile?.fileName == "festival.jpg")
+        #expect(receivedFile?.content == payloadBytes)
+        #expect(sender.completedBurstCount == 1)
+        #expect(receiver.completedBurstCount == 1)
+        #expect(sender.lastTransferStats?.direction == .sent)
+        #expect(receiver.lastTransferStats?.direction == .received)
+    }
+
+    @Test func declineAndOfferTimeoutFallBackCleanlyToBLE() async throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = LoopbackWiFiBulkBackend()
+        let sender = WiFiBulkTransferService(
+            backend: backend,
+            userDefaults: defaults,
+            offerTimeoutSeconds: 0.08
+        )
+        let bob = PeerID(str: "2222222222222222")
+        let file = BitchatFilePacket(
+            fileName: "clip.m4a",
+            fileSize: 24_000,
+            mimeType: "audio/mp4",
+            content: Data(repeating: 0x42, count: 24_000)
+        )
+
+        // Case 1: Peer declines immediately
+        sender.sendOfferPayload = { offerBytes, _ in
+            if let offer = WiFiBulkOfferPayload.decode(offerBytes),
+               let decline = WiFiBulkAcceptPayload(transferID: offer.transferID, accepted: false, declineReason: .busy) {
+                sender.handleInboundAcceptPayload(decline.encode(), from: bob)
+            }
+        }
+        var declinedFallback = false
+        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-decline", onFallbackToBLE: { declinedFallback = true }))
+        for _ in 0..<30 where !declinedFallback {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(declinedFallback)
+
+        // Case 2: Peer never responds -> timeout triggers BLE fallback
+        sender.sendOfferPayload = { _, _ in }
+        var timeoutFallback = false
+        #expect(sender.startBulkSend(file, to: bob, transferID: "tx-timeout", onFallbackToBLE: { timeoutFallback = true }))
+        for _ in 0..<40 where !timeoutFallback {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(timeoutFallback)
+    }
+}
+
+// MARK: - Band 3: LoRa Bridge Tests
+
+@Suite("Band 3 - LoRaBridgeService")
+@MainActor
+struct LoRaBridgeServiceTests {
+    @Test func bridgesEligiblePacketsAcrossTwoIsolatedMeshesWithoutLooping() {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        let backendA = MockLoRaBackend()
+        let backendB = MockLoRaBackend()
+        backendA.airPeer = backendB
+        backendB.airPeer = backendA
+
+        let bridgeA = LoRaBridgeService(backend: backendA, userDefaults: defaultsA)
+        let bridgeB = LoRaBridgeService(backend: backendB, userDefaults: defaultsB)
+
+        bridgeA.setEnabled(true)
+        bridgeB.setEnabled(true)
+        bridgeA.connectToRadio(deviceID: "radio-A")
+        bridgeB.connectToRadio(deviceID: "radio-B")
+
+        #expect(bridgeA.shouldAdvertiseCapability)
+        #expect(bridgeB.shouldAdvertiseCapability)
+
+        var meshBReceived: [BitchatPacket] = []
+        bridgeB.onInboundMeshPacket = { packet in
+            meshBReceived.append(packet)
+            // Simulate Mesh B re-flooding locally and notifying its own LoRa bridge:
+            // loop prevention MUST stop Bridge B from re-transmitting it back to A!
+            _ = bridgeB.enqueueForLoRaBridge(packet)
+        }
+
+        // Send a critical encrypted group SOS packet (TTL 7) from Mesh A
+        let groupSOS = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_765_000_000_000,
+            payload: Data("encrypted-crew-sos-payload".utf8),
+            signature: nil,
+            ttl: 7
+        )
+        #expect(bridgeA.enqueueForLoRaBridge(groupSOS))
+        #expect(bridgeA.packetsBridgedOutbound == 1)
+        #expect(bridgeB.packetsBridgedInbound == 1)
+        #expect(meshBReceived.count == 1)
+        #expect(meshBReceived[0].payload == groupSOS.payload)
+        // Inbound LoRa packet TTL must be clamped to <= 3
+        #expect(meshBReceived[0].ttl == LoRaRelayPolicy.maxBridgedInboundTTL)
+        // Loop prevention: Bridge B must NOT echo the packet back over LoRa!
+        #expect(backendB.transmittedFrames.isEmpty)
+
+        // Ineligible high-bandwidth / local-only packet types must be rejected
+        for blockedType in [MessageType.voiceFrame, .fileTransfer, .announce, .requestSync, .fragment] {
+            let blocked = BitchatPacket(
+                type: blockedType.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: 1_765_000_000_001,
+                payload: Data("high-bandwidth-payload".utf8),
+                signature: nil,
+                ttl: 5
+            )
+            #expect(!bridgeA.enqueueForLoRaBridge(blocked))
+        }
+    }
+
+    @Test func enforcesRollingAirtimeCapAndPrioritizesGroupSOSOverNormalChat() {
+        let defaults = makeIsolatedDefaults()
+        var now = Date(timeIntervalSince1970: 1_765_000_000)
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { now }, userDefaults: defaults)
+        bridge.scheduleDrain = { _, _ in } // manual drain in deterministic test
+        bridge.setEnabled(true)
+        bridge.setRegionPreset(.longFast) // 6 frames / 60s budget
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        // Saturate the 6-frame/min LongFast budget with 6 normal messages
+        for i in 0..<6 {
+            let msg = BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: UInt64(1_765_000_000_000 + i),
+                payload: Data("chat-\(i)".utf8),
+                signature: nil,
+                ttl: 5
+            )
+            #expect(bridge.enqueueForLoRaBridge(msg))
+        }
+        #expect(backend.transmittedFrames.count == 6)
+        #expect(bridge.pendingOutboundCount == 0)
+
+        // Enqueue a normal message and then a CRITICAL group SOS while saturated
+        let queuedChat = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_765_000_000_100,
+            payload: Data("normal-queued-chat".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        let urgentSOS = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_765_000_000_101,
+            payload: Data("CRITICAL-SOS".utf8),
+            signature: nil,
+            ttl: 7
+        )
+        #expect(bridge.enqueueForLoRaBridge(queuedChat))
+        #expect(bridge.enqueueForLoRaBridge(urgentSOS))
+        // Still capped at 6 frames within the same 60s window
+        #expect(backend.transmittedFrames.count == 6)
+        #expect(bridge.pendingOutboundCount == 2)
+
+        // Advance clock past 60s window and drain -> CRITICAL SOS must transmit BEFORE queuedChat!
+        now = now.addingTimeInterval(61.0)
+        bridge.drainOutboundQueue()
+        #expect(backend.transmittedFrames.count == 8)
+
+        let seventhChunk = LoRaChunkFrame.decode(backend.transmittedFrames[6].chunk)!
+        let seventhRaw = LoRaFrameCodec.decodeReassembledBody(seventhChunk.payload, isCompressed: seventhChunk.isCompressed)!
+        let seventhPacket = BitchatPacket.from(seventhRaw)!
+        #expect(seventhPacket.type == MessageType.groupMessage.rawValue)
+        #expect(seventhPacket.payload == Data("CRITICAL-SOS".utf8))
+    }
+}
+
+// MARK: - Coordinator & Panic Wipe Tests
+
+@Suite("TriBandRadioCoordinator")
+@MainActor
+struct TriBandRadioCoordinatorTests {
+    @Test func synchronizesCapabilitiesAndWipesAllBandsOnPanic() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        let uwbBackend = MockUWBBackend()
+        let wifiBackend = LoopbackWiFiBulkBackend()
+        let loraBackend = MockLoRaBackend()
+
+        let uwb = UWBRangingService(backend: uwbBackend, userDefaults: defaults)
+        let wifi = WiFiBulkTransferService(backend: wifiBackend, userDefaults: defaults)
+        let lora = LoRaBridgeService(backend: loraBackend, userDefaults: defaults)
+        let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
+
+        let transport = MockTriBandTransport()
+        var verifiedPeers: [PeerID] = []
+        coordinator.configure(
+            transport: transport,
+            isPeerBlocked: { _ in false },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { _ in String(repeating: "f", count: 64) },
+            onPeerVerifiedByUWB: { verifiedPeers.append($0) }
+        )
+
+        // Enable all three bands
+        uwb.setEnabled(true)
+        wifi.setEnabled(true)
+        lora.setEnabled(true)
+        lora.connectToRadio(deviceID: "lora-42")
+
+        #expect(transport.advertised.contains(.uwbRanging))
+        #expect(transport.advertised.contains(.wifiBulk))
+        #expect(transport.advertised.contains(.loraBridge))
+
+        // Panic wipe tears down all three bands and withdraws every capability bit
+        coordinator.resetForPanic()
+        #expect(transport.advertised.isEmpty)
+        #expect(loraBackend.didDisconnect)
+        #expect(uwbBackend.invalidateAllCount >= 1)
+        #expect(!uwb.isEnabled)
+        #expect(!wifi.isEnabled)
+        #expect(!lora.isEnabled)
+        #expect(verifiedPeers.isEmpty)
+    }
+}

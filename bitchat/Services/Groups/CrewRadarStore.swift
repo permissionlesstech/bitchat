@@ -87,6 +87,10 @@ final class CrewRadarStore: ObservableObject {
     @Published private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
     /// Groups for which THIS device is actively sharing opt-in encrypted location pins.
     @Published private(set) var sharingGroupIDs: Set<Data> = []
+    /// Live RAM-only Ultra Wideband centimeter fixes keyed by member Noise fingerprint.
+    /// Auto-expires after `UWBProximityVerificationPolicy.sampleTTLSeconds` and clears
+    /// on Stealth Mode or panic wipe.
+    @Published private(set) var uwbSamplesByFingerprint: [String: UWBRangingSample] = [:]
 
     private let now: () -> Date
     private let sleepForInterval: @Sendable (TimeInterval) async -> Void
@@ -110,6 +114,31 @@ final class CrewRadarStore: ObservableObject {
     }
 
     private static let defaultCheckInTTLSeconds: TimeInterval = 1800
+
+    func recordUWBSample(_ sample: UWBRangingSample, forFingerprint fingerprint: String) {
+        guard !fingerprint.isEmpty else { return }
+        uwbSamplesByFingerprint[fingerprint] = sample
+        pruneExpiredUWBSamples()
+    }
+
+    func activeUWBSample(forFingerprint fingerprint: String) -> UWBRangingSample? {
+        guard let sample = uwbSamplesByFingerprint[fingerprint] else { return nil }
+        guard now().timeIntervalSince(sample.timestamp) <= UWBProximityVerificationPolicy.sampleTTLSeconds else {
+            return nil
+        }
+        return sample
+    }
+
+    func pruneExpiredUWBSamples() {
+        let current = now()
+        uwbSamplesByFingerprint = uwbSamplesByFingerprint.filter {
+            current.timeIntervalSince($0.value.timestamp) <= UWBProximityVerificationPolicy.sampleTTLSeconds
+        }
+    }
+
+    func clearUWBSamples() {
+        uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
+    }
 
     func recordTelemetry(
         groupID: Data,
@@ -228,6 +257,7 @@ final class CrewRadarStore: ObservableObject {
 
     func pruneExpired() {
         performPruneExpired()
+        pruneExpiredUWBSamples()
         rescheduleExpiryTimerIfNeeded()
     }
 
@@ -318,6 +348,7 @@ final class CrewRadarStore: ObservableObject {
         cancelExpiryTimer()
         pinsByGroupID.removeAll(keepingCapacity: false)
         sharingGroupIDs.removeAll(keepingCapacity: false)
+        uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
     }
 
     func resetForPanic() {

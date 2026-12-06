@@ -28,6 +28,9 @@ extension BLEService {
         // Noise cleanup remains asynchronous, but deferred private-media work
         // cannot pass another admission boundary after this returns.
         privateMediaTransferAdmissions.cancel(transferId)
+        Task { @MainActor in
+            WiFiBulkTransferService.shared.cancelTransfer(transferId)
+        }
         messageQueue.async { [weak self] in
             guard let self = self else { return }
 

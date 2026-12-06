@@ -1,0 +1,825 @@
+//
+// WiFiBulkTransferService.swift
+// bitchat
+//
+// Band 2 (High-Speed Local Burst): Opportunistic direct peer-to-peer Wi-Fi
+// media and file transfer orchestrated over an established BLE Noise XX session.
+//
+// Architecture:
+// - BLE remains the low-power discovery, control plane, and Android interop layer.
+// - When sending private media >= 16 KiB to a Noise-authenticated peer advertising
+//   `PeerCapabilities.wifiBulk` (bit 1), sender and receiver negotiate a single-use
+//   random service token + ephemeral 256-bit ChaCha20-Poly1305 transfer key inside
+//   Noise (`wifiBulkOffer` 0x24 / `wifiBulkAccept` 0x25).
+// - Data streams directly over Apple Peer-to-Peer Wi-Fi (`Network.framework` with
+//   `includePeerToPeer = true`, preferring Wi-Fi Aware when supported on OS 26+),
+//   encrypted per-chunk with `WiFiBulkFrameCrypto` and verified against SHA-256.
+// - Any decline, timeout (2.5s), or socket error transparently falls back to BLE
+//   encrypted fragmentation so transfers never stall.
+//
+// Privacy & security invariants:
+// - Zero persistent identity on Bonjour: only a random 128-bit single-use token
+//   is advertised for the seconds a burst is active.
+// - Hard-disabled in Stealth Mode and torn down synchronously on panic wipe.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitLogger
+import Combine
+import CryptoKit
+import Foundation
+import Network
+import Security
+#if canImport(WiFiAware) && os(iOS)
+import WiFiAware
+#endif
+
+// MARK: - Telemetry & Errors
+
+struct WiFiBulkTransferStats: Equatable, Sendable {
+    let byteCount: Int
+    let durationSeconds: TimeInterval
+    let transportKind: WiFiBulkTransportKind
+    let direction: Direction
+
+    enum Direction: String, Equatable, Sendable {
+        case sent
+        case received
+    }
+
+    var megabitsPerSecond: Double {
+        guard durationSeconds > 0.0001 else { return 0 }
+        return (Double(byteCount) * 8.0) / (durationSeconds * 1_000_000.0)
+    }
+}
+
+enum WiFiBulkLinkError: Error, Equatable, Sendable {
+    case cancelled
+    // periphery:ignore - thrown by test doubles and backend failures
+    case listenerFailed
+    // periphery:ignore - thrown by test doubles and backend failures
+    case connectionFailed
+    case payloadTooLarge
+}
+
+// MARK: - Link Backend Protocol
+
+protocol WiFiBulkLinkBackend: AnyObject, Sendable {
+    var isWiFiAwareSupported: Bool { get }
+    var preferredTransportKind: WiFiBulkTransportKind { get }
+
+    func startSenderListener(
+        transferID: String,
+        serviceToken: String,
+        sealedStream: Data,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) async throws -> UInt16
+
+    func receiveFromPeer(
+        transferID: String,
+        serviceToken: String,
+        port: UInt16,
+        maxEncryptedBytes: Int,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Data
+
+    func cancel(transferID: String)
+    func cancelAll()
+}
+
+// MARK: - Live Network.framework P2P Wi-Fi (AWDL / Wi-Fi Aware) Backend
+
+final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
+    static let bonjourServiceType = "_bitchat-bulk._tcp"
+
+    private let queue = DispatchQueue(label: "chat.bitchat.wifibulk", qos: .userInitiated)
+    private let lock = NSLock()
+    private var activeListeners: [String: NWListener] = [:]
+    private var activeConnections: [String: NWConnection] = [:]
+
+    var isWiFiAwareSupported: Bool {
+        #if canImport(WiFiAware) && os(iOS)
+        if #available(iOS 26.0, *) {
+            return !WACapabilities.supportedFeatures.isEmpty
+        }
+        #endif
+        return false
+    }
+
+    var preferredTransportKind: WiFiBulkTransportKind {
+        isWiFiAwareSupported ? .wifiAware : .awdlBonjour
+    }
+
+    private func makePeerToPeerParameters() -> NWParameters {
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.connectionTimeout = 10
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.includePeerToPeer = true
+        params.allowLocalEndpointReuse = true
+        return params
+    }
+
+    func startSenderListener(
+        transferID: String,
+        serviceToken: String,
+        sealedStream: Data,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) async throws -> UInt16 {
+        let params = makePeerToPeerParameters()
+        let listener = try NWListener(using: params)
+        listener.service = NWListener.Service(name: serviceToken, type: Self.bonjourServiceType)
+
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func tryFire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if fired { return false }
+                fired = true
+                return true
+            }
+        }
+        let completionGate = OnceFlag()
+        let acceptedGate = OnceFlag()
+
+        storeListener(listener, for: transferID)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let readyGate = OnceFlag()
+
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if readyGate.tryFire() {
+                        let port = listener.port?.rawValue ?? 0
+                        continuation.resume(returning: port)
+                    }
+                case .failed(let error):
+                    self?.removeListener(for: transferID)
+                    if readyGate.tryFire() {
+                        continuation.resume(throwing: error)
+                    } else if completionGate.tryFire() {
+                        onTransferCompleted(.failure(error))
+                    }
+                case .cancelled:
+                    self?.removeListener(for: transferID)
+                    if readyGate.tryFire() {
+                        continuation.resume(throwing: WiFiBulkLinkError.cancelled)
+                    }
+                default:
+                    break
+                }
+            }
+
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self, acceptedGate.tryFire() else {
+                    connection.cancel()
+                    return
+                }
+                // Single-use listener: stop advertising as soon as the expected peer connects.
+                listener.service = nil
+                self.storeConnection(connection, for: transferID)
+
+                connection.stateUpdateHandler = { [weak self] connState in
+                    switch connState {
+                    case .ready:
+                        self?.streamBytes(
+                            sealedStream,
+                            over: connection,
+                            onProgress: onProgress
+                        ) { [weak self] result in
+                            self?.cancel(transferID: transferID)
+                            if completionGate.tryFire() {
+                                onTransferCompleted(result)
+                            }
+                        }
+                    case .failed(let error):
+                        self?.cancel(transferID: transferID)
+                        if completionGate.tryFire() {
+                            onTransferCompleted(.failure(error))
+                        }
+                    case .cancelled:
+                        if completionGate.tryFire() {
+                            onTransferCompleted(.failure(WiFiBulkLinkError.cancelled))
+                        }
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: self.queue)
+            }
+
+            listener.start(queue: queue)
+        }
+    }
+
+    func receiveFromPeer(
+        transferID: String,
+        serviceToken: String,
+        port: UInt16,
+        maxEncryptedBytes: Int,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Data {
+        let params = makePeerToPeerParameters()
+        let endpoint = NWEndpoint.service(
+            name: serviceToken,
+            type: Self.bonjourServiceType,
+            domain: "local.",
+            interface: nil
+        )
+        let connection = NWConnection(to: endpoint, using: params)
+        storeConnection(connection, for: transferID)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            final class ReceiveBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                var buffer = Data()
+
+                func finish(_ result: Result<Data, Error>, continuation: CheckedContinuation<Data, Error>) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    switch result {
+                    case .success(let data): continuation.resume(returning: data)
+                    case .failure(let error): continuation.resume(throwing: error)
+                    }
+                }
+            }
+            let box = ReceiveBox()
+
+            @Sendable func receiveNext() {
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+                    if let error {
+                        self?.cancel(transferID: transferID)
+                        box.finish(.failure(error), continuation: continuation)
+                        return
+                    }
+                    if let data, !data.isEmpty {
+                        if box.buffer.count + data.count > maxEncryptedBytes {
+                            self?.cancel(transferID: transferID)
+                            box.finish(.failure(WiFiBulkLinkError.payloadTooLarge), continuation: continuation)
+                            return
+                        }
+                        box.buffer.append(data)
+                        let fraction = min(0.99, Double(box.buffer.count) / Double(max(1, maxEncryptedBytes)))
+                        onProgress(fraction)
+                    }
+                    if isComplete {
+                        self?.cancel(transferID: transferID)
+                        onProgress(1.0)
+                        box.finish(.success(box.buffer), continuation: continuation)
+                        return
+                    }
+                    receiveNext()
+                }
+            }
+
+            connection.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    receiveNext()
+                case .failed(let error):
+                    self?.cancel(transferID: transferID)
+                    box.finish(.failure(error), continuation: continuation)
+                case .cancelled:
+                    box.finish(.failure(WiFiBulkLinkError.cancelled), continuation: continuation)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+    }
+
+    func cancel(transferID: String) {
+        lock.lock()
+        let listener = activeListeners.removeValue(forKey: transferID)
+        let conn = activeConnections.removeValue(forKey: transferID)
+        lock.unlock()
+        listener?.cancel()
+        conn?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let listeners = Array(activeListeners.values)
+        let conns = Array(activeConnections.values)
+        activeListeners.removeAll()
+        activeConnections.removeAll()
+        lock.unlock()
+        listeners.forEach { $0.cancel() }
+        conns.forEach { $0.cancel() }
+    }
+
+    private func streamBytes(
+        _ data: Data,
+        over connection: NWConnection,
+        onProgress: @escaping @Sendable (Double) -> Void,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        let total = data.count
+        let sliceSize = 65_536
+
+        @Sendable func sendSlice(offset: Int) {
+            if offset >= total {
+                connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                    if let error {
+                        completion(.failure(error))
+                    } else {
+                        onProgress(1.0)
+                        completion(.success(()))
+                    }
+                })
+                return
+            }
+            let end = min(offset + sliceSize, total)
+            let chunk = data.subdata(in: offset..<end)
+            let isLast = end >= total
+            connection.send(
+                content: chunk,
+                contentContext: isLast ? .finalMessage : .defaultMessage,
+                isComplete: isLast,
+                completion: .contentProcessed { error in
+                    if let error {
+                        completion(.failure(error))
+                        return
+                    }
+                    onProgress(Double(end) / Double(max(1, total)))
+                    if isLast {
+                        completion(.success(()))
+                    } else {
+                        sendSlice(offset: end)
+                    }
+                }
+            )
+        }
+        sendSlice(offset: 0)
+    }
+
+    private func storeListener(_ listener: NWListener, for id: String) {
+        lock.lock()
+        activeListeners[id]?.cancel()
+        activeListeners[id] = listener
+        lock.unlock()
+    }
+
+    private func removeListener(for id: String) {
+        lock.lock()
+        activeListeners.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private func storeConnection(_ connection: NWConnection, for id: String) {
+        lock.lock()
+        activeConnections[id]?.cancel()
+        activeConnections[id] = connection
+        lock.unlock()
+    }
+}
+
+// MARK: - WiFiBulkTransferService
+
+@MainActor
+final class WiFiBulkTransferService: ObservableObject {
+    static let shared = WiFiBulkTransferService()
+
+    enum Limits {
+        /// Payloads >= 16 KiB opportunistically upgrade from BLE fragments to P2P Wi-Fi.
+        static let bulkThresholdBytes = 16 * 1024
+        /// Maximum simultaneous inbound/outbound Wi-Fi bursts.
+        static let maxConcurrentTransfers = 4
+        /// Fast offer-accept timeout so non-responding peers seamlessly fall back to BLE.
+        static let offerTimeoutSeconds: TimeInterval = 2.5
+        /// Overall transfer deadline per burst.
+        static let transferTimeoutSeconds: TimeInterval = 30.0
+    }
+
+    private struct OutboundPendingTransfer {
+        let peerID: PeerID
+        let byteCount: Int
+        let startedAt: Date
+        let transportKind: WiFiBulkTransportKind
+        let onFallbackToBLE: @MainActor () -> Void
+        let onSucceeded: @MainActor () -> Void
+        var accepted: Bool
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    @Published private(set) var isEnabled: Bool
+    @Published private(set) var activeTransferCount: Int = 0
+    @Published private(set) var lastTransferStats: WiFiBulkTransferStats?
+    @Published private(set) var completedBurstCount: Int = 0
+
+    private let backend: any WiFiBulkLinkBackend
+    private let now: () -> Date
+    private let userDefaults: UserDefaults
+    private let offerTimeoutSeconds: TimeInterval
+
+    private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
+    private var inboundTasks: [String: Task<Void, Never>] = [:]
+
+    // MARK: - Wiring (closure-injected)
+
+    var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
+    var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
+
+    var isWiFiAwareSupported: Bool { backend.isWiFiAwareSupported }
+
+    var shouldAdvertiseCapability: Bool {
+        isEnabled && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+    }
+
+    init(
+        backend: (any WiFiBulkLinkBackend)? = nil,
+        now: @escaping () -> Date = Date.init,
+        userDefaults: UserDefaults = .standard,
+        offerTimeoutSeconds: TimeInterval = Limits.offerTimeoutSeconds
+    ) {
+        self.backend = backend ?? LiveNetworkWiFiBulkBackend()
+        self.now = now
+        self.userDefaults = userDefaults
+        self.offerTimeoutSeconds = offerTimeoutSeconds
+        self.isEnabled = TriBandRadioSettings.isWiFiBulkEnabled(in: userDefaults)
+    }
+
+    // MARK: - Controls
+
+    func setEnabled(_ enabled: Bool) {
+        let effective = enabled && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+        TriBandRadioSettings.setWiFiBulkEnabled(enabled, in: userDefaults)
+        guard isEnabled != effective else {
+            onAvailabilityChanged?(shouldAdvertiseCapability)
+            return
+        }
+        isEnabled = effective
+        if !effective {
+            cancelAllTransfers(triggerFallbacks: true)
+        }
+        onAvailabilityChanged?(shouldAdvertiseCapability)
+    }
+
+    func refreshForPrivacyMode() {
+        let effective = TriBandRadioSettings.isWiFiBulkEnabled(in: userDefaults)
+        if !effective {
+            isEnabled = false
+            cancelAllTransfers(triggerFallbacks: true)
+        } else {
+            isEnabled = true
+        }
+        onAvailabilityChanged?(shouldAdvertiseCapability)
+    }
+
+    // MARK: - Admission Check
+
+    /// Returns `true` when sending `filePacket` to `peerID` should attempt a
+    /// P2P Wi-Fi burst before falling back to BLE fragments.
+    func shouldAttemptBulkUpgrade(for filePacket: BitchatFilePacket, to peerID: PeerID) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard shouldAdvertiseCapability else { return false }
+        guard !(isPeerBlocked?(shortPeer) ?? false) else { return false }
+        guard peerSupportsWiFiBulk?(shortPeer) ?? false else { return false }
+        guard hasEstablishedNoiseSession?(shortPeer) ?? false else { return false }
+        guard activeTransferCount < Limits.maxConcurrentTransfers else { return false }
+        let approxBytes = filePacket.content.count
+        return approxBytes >= Limits.bulkThresholdBytes
+            && approxBytes <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes)
+    }
+
+    // MARK: - Outbound Transfer Initiation
+
+    /// Attempts to deliver `filePacket` to `peerID` over an authenticated P2P
+    /// Wi-Fi burst. Calls `onFallbackToBLE` automatically if the peer declines,
+    /// times out, or the local Wi-Fi link fails.
+    @discardableResult
+    func startBulkSend(
+        _ filePacket: BitchatFilePacket,
+        to peerID: PeerID,
+        transferID: String,
+        onSucceeded: @escaping @MainActor () -> Void = {},
+        onFallbackToBLE: @escaping @MainActor () -> Void
+    ) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard shouldAdvertiseCapability,
+              !(isPeerBlocked?(shortPeer) ?? false),
+              activeTransferCount < Limits.maxConcurrentTransfers,
+              let encodedFile = filePacket.encode(),
+              encodedFile.count >= Limits.bulkThresholdBytes,
+              encodedFile.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+            return false
+        }
+
+        let transferKey = Self.randomBytes(count: WiFiBulkOfferPayload.transferKeyBytes)
+        let serviceToken = "bc-" + Self.randomBytes(count: 8).hexEncodedString()
+        let digest = Data(SHA256.hash(data: encodedFile))
+
+        guard let sealedStream = try? WiFiBulkFrameCrypto.sealStream(
+            payload: encodedFile,
+            transferKey: transferKey,
+            transferID: transferID,
+            payloadSHA256: digest
+        ) else {
+            return false
+        }
+
+        let kind = backend.preferredTransportKind
+        let startedAt = now()
+
+        outboundTransfers[transferID] = OutboundPendingTransfer(
+            peerID: shortPeer,
+            byteCount: encodedFile.count,
+            startedAt: startedAt,
+            transportKind: kind,
+            onFallbackToBLE: onFallbackToBLE,
+            onSucceeded: onSucceeded,
+            accepted: false,
+            timeoutTask: nil
+        )
+        refreshActiveCount()
+
+        TransferProgressManager.shared.start(id: transferID, totalFragments: 1)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let port = try await self.backend.startSenderListener(
+                    transferID: transferID,
+                    serviceToken: serviceToken,
+                    sealedStream: sealedStream,
+                    onProgress: { _ in },
+                    onTransferCompleted: { [weak self] result in
+                        Task { @MainActor in
+                            self?.finishOutboundTransfer(transferID: transferID, result: result)
+                        }
+                    }
+                )
+
+                guard self.outboundTransfers[transferID] != nil,
+                      let offer = WiFiBulkOfferPayload(
+                        transferID: transferID,
+                        serviceToken: serviceToken,
+                        port: port,
+                        transportKind: kind,
+                        payloadSize: UInt32(encodedFile.count),
+                        payloadSHA256: digest,
+                        transferKey: transferKey,
+                        filenameHint: filePacket.fileName
+                      ) else {
+                    self.failOutboundToBLE(transferID: transferID)
+                    return
+                }
+
+                self.sendOfferPayload?(offer.encode(), shortPeer)
+                self.armOfferTimeout(for: transferID)
+            } catch {
+                SecureLogger.debug("WiFiBulk: listener failed for \(transferID.prefix(8))…, falling back to BLE: \(error)", category: .ble)
+                self.failOutboundToBLE(transferID: transferID)
+            }
+        }
+        return true
+    }
+
+    // MARK: - Inbound Noise Signaling (0x24 Offer / 0x25 Accept)
+
+    func handleInboundOfferPayload(_ rawData: Data, from peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        guard let offer = WiFiBulkOfferPayload.decode(rawData) else {
+            SecureLogger.warning("WiFiBulk: dropped malformed offer from \(shortPeer.id.prefix(8))…", category: .ble)
+            return
+        }
+
+        if isPeerBlocked?(shortPeer) ?? false {
+            return
+        }
+
+        guard shouldAdvertiseCapability else {
+            sendDecline(transferID: offer.transferID, reason: .disabled, to: shortPeer)
+            return
+        }
+
+        guard activeTransferCount < Limits.maxConcurrentTransfers else {
+            sendDecline(transferID: offer.transferID, reason: .busy, to: shortPeer)
+            return
+        }
+
+        let selectedKind = backend.preferredTransportKind
+        guard let accept = WiFiBulkAcceptPayload(
+            transferID: offer.transferID,
+            accepted: true,
+            selectedTransportKind: selectedKind
+        ) else {
+            return
+        }
+        sendAcceptPayload?(accept.encode(), shortPeer)
+
+        let startedAt = now()
+        // Allow framing overhead (+64 KiB + 16B tag per 32 KiB chunk).
+        let maxEncrypted = Int(offer.payloadSize) + ((Int(offer.payloadSize) / WiFiBulkFrameCrypto.defaultChunkSize) + 2) * 64 + 4096
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.inboundTasks.removeValue(forKey: offer.transferID)
+                self.refreshActiveCount()
+            }
+            do {
+                let encryptedStream = try await self.backend.receiveFromPeer(
+                    transferID: offer.transferID,
+                    serviceToken: offer.serviceToken,
+                    port: offer.port,
+                    maxEncryptedBytes: maxEncrypted,
+                    onProgress: { _ in }
+                )
+                guard !Task.isCancelled else { return }
+
+                let plaintext = try WiFiBulkFrameCrypto.openStream(
+                    encryptedStream,
+                    transferKey: offer.transferKey,
+                    transferID: offer.transferID,
+                    expectedSHA256: offer.payloadSHA256,
+                    expectedSize: Int(offer.payloadSize)
+                )
+                guard let filePacket = BitchatFilePacket.decode(plaintext) else {
+                    SecureLogger.warning("WiFiBulk: invalid BitchatFilePacket after AEAD verification", category: .security)
+                    return
+                }
+                let elapsed = max(0.001, self.now().timeIntervalSince(startedAt))
+                self.lastTransferStats = WiFiBulkTransferStats(
+                    byteCount: plaintext.count,
+                    durationSeconds: elapsed,
+                    transportKind: selectedKind,
+                    direction: .received
+                )
+                self.completedBurstCount += 1
+                self.onReceivedPrivateFile?(filePacket, shortPeer, offer.transferID)
+            } catch {
+                SecureLogger.debug("WiFiBulk: receive failed for \(offer.transferID.prefix(8))…: \(error)", category: .ble)
+            }
+        }
+        inboundTasks[offer.transferID] = task
+        refreshActiveCount()
+    }
+
+    func handleInboundAcceptPayload(_ rawData: Data, from peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        guard let accept = WiFiBulkAcceptPayload.decode(rawData),
+              var pending = outboundTransfers[accept.transferID],
+              pending.peerID == shortPeer else {
+            return
+        }
+
+        pending.timeoutTask?.cancel()
+        pending.timeoutTask = nil
+
+        guard accept.accepted else {
+            SecureLogger.debug("WiFiBulk: peer declined \(accept.transferID.prefix(8))… (\(String(describing: accept.declineReason))), falling back to BLE", category: .ble)
+            failOutboundToBLE(transferID: accept.transferID)
+            return
+        }
+
+        pending.accepted = true
+        // Arm the overall transfer deadline once the peer accepts.
+        let id = accept.transferID
+        pending.timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Limits.transferTimeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.failOutboundToBLE(transferID: id)
+        }
+        outboundTransfers[id] = pending
+    }
+
+    func cancelTransfer(_ transferID: String) {
+        if let pending = outboundTransfers.removeValue(forKey: transferID) {
+            pending.timeoutTask?.cancel()
+        }
+        inboundTasks.removeValue(forKey: transferID)?.cancel()
+        backend.cancel(transferID: transferID)
+        refreshActiveCount()
+    }
+
+    func handlePeerDisconnected(_ peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        let matching = outboundTransfers.compactMap { $0.value.peerID == shortPeer ? $0.key : nil }
+        for id in matching {
+            failOutboundToBLE(transferID: id)
+        }
+    }
+
+    // MARK: - Panic Wipe
+
+    func resetForPanic() {
+        cancelAllTransfers(triggerFallbacks: false)
+        lastTransferStats = nil
+        completedBurstCount = 0
+        isEnabled = false
+        onAvailabilityChanged?(false)
+    }
+
+    // MARK: - Internals
+
+    private func armOfferTimeout(for transferID: String) {
+        guard var pending = outboundTransfers[transferID] else { return }
+        let timeoutNs = UInt64(max(0.05, offerTimeoutSeconds) * 1_000_000_000)
+        pending.timeoutTask?.cancel()
+        pending.timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled,
+                  let self,
+                  let current = self.outboundTransfers[transferID],
+                  !current.accepted else {
+                return
+            }
+            SecureLogger.debug("WiFiBulk: offer timed out for \(transferID.prefix(8))…, falling back to BLE", category: .ble)
+            self.failOutboundToBLE(transferID: transferID)
+        }
+        outboundTransfers[transferID] = pending
+    }
+
+    private func finishOutboundTransfer(transferID: String, result: Result<Void, Error>) {
+        guard let pending = outboundTransfers.removeValue(forKey: transferID) else { return }
+        pending.timeoutTask?.cancel()
+        refreshActiveCount()
+
+        switch result {
+        case .success:
+            let elapsed = max(0.001, now().timeIntervalSince(pending.startedAt))
+            lastTransferStats = WiFiBulkTransferStats(
+                byteCount: pending.byteCount,
+                durationSeconds: elapsed,
+                transportKind: pending.transportKind,
+                direction: .sent
+            )
+            completedBurstCount += 1
+            TransferProgressManager.shared.recordFragmentSent(id: transferID)
+            pending.onSucceeded()
+        case .failure(let error):
+            SecureLogger.debug("WiFiBulk: stream send failed for \(transferID.prefix(8))…, falling back to BLE: \(error)", category: .ble)
+            backend.cancel(transferID: transferID)
+            pending.onFallbackToBLE()
+        }
+    }
+
+    private func failOutboundToBLE(transferID: String) {
+        guard let pending = outboundTransfers.removeValue(forKey: transferID) else { return }
+        pending.timeoutTask?.cancel()
+        backend.cancel(transferID: transferID)
+        refreshActiveCount()
+        pending.onFallbackToBLE()
+    }
+
+    private func cancelAllTransfers(triggerFallbacks: Bool) {
+        let pending = Array(outboundTransfers.values)
+        outboundTransfers.removeAll()
+        for item in pending {
+            item.timeoutTask?.cancel()
+        }
+        for task in inboundTasks.values {
+            task.cancel()
+        }
+        inboundTasks.removeAll()
+        backend.cancelAll()
+        refreshActiveCount()
+        if triggerFallbacks {
+            for item in pending {
+                item.onFallbackToBLE()
+            }
+        }
+    }
+
+    private func sendDecline(transferID: String, reason: WiFiBulkDeclineReason, to peerID: PeerID) {
+        guard let decline = WiFiBulkAcceptPayload(
+            transferID: transferID,
+            accepted: false,
+            declineReason: reason
+        ) else { return }
+        sendAcceptPayload?(decline.encode(), peerID)
+    }
+
+    private func refreshActiveCount() {
+        activeTransferCount = outboundTransfers.count + inboundTasks.count
+    }
+
+    private static func randomBytes(count: Int) -> Data {
+        var bytes = Data(count: count)
+        let status = bytes.withUnsafeMutableBytes { ptr in
+            SecRandomCopyBytes(kSecRandomDefault, count, ptr.baseAddress!)
+        }
+        if status != errSecSuccess {
+            return Data((0..<count).map { _ in UInt8.random(in: 0...255) })
+        }
+        return bytes
+    }
+}

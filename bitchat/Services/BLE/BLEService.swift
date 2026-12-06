@@ -116,6 +116,10 @@ final class BLEService: NSObject, @unchecked Sendable {
     // for every announce. `directedToUs` distinguishes an uplink deposit
     // addressed to this device from a downlink broadcast.
     var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
+    /// Tri-Band Radio bridge hook: called on the main actor when an eligible
+    /// local or relayed packet leaves the mesh so an attached LoRa radio can
+    /// relay it long-range.
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
