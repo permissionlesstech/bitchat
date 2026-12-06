@@ -268,6 +268,11 @@ struct PendingFriendInviteSheet: ViewModifier {
     }
 
     @Environment(AppChromeModel.self) private var appChromeModel
+    #if os(macOS)
+    // All windows share one pending link. Only the key window takes it, so the
+    // sheet opens in the window the user is looking at.
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     @State private var invite: Invite?
 
     let isActive: Bool
@@ -281,6 +286,11 @@ struct PendingFriendInviteSheet: ViewModifier {
             .onChange(of: isActive) { _, _ in
                 takePendingLink()
             }
+            #if os(macOS)
+            .onChange(of: controlActiveState) { _, _ in
+                takePendingLink()
+            }
+            #endif
             .sheet(item: $invite) { shown in
                 AddFriendSheet(
                     initialTab: .addFriend,
@@ -297,8 +307,16 @@ struct PendingFriendInviteSheet: ViewModifier {
             }
     }
 
+    private var isKeyWindow: Bool {
+        #if os(macOS)
+        controlActiveState == .key
+        #else
+        true
+        #endif
+    }
+
     private func takePendingLink() {
-        guard isActive, let link = appChromeModel.consumePendingFriendInviteLink() else { return }
+        guard isActive, isKeyWindow, let link = appChromeModel.consumePendingFriendInviteLink() else { return }
         // Set before the sheet appears: consuming the link must not let the
         // Bluetooth alert in.
         appChromeModel.isConfirmingFriendInvite = true

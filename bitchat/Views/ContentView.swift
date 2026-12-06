@@ -535,7 +535,11 @@ struct ContentView: View {
             isActive: !hasRootModalPresentation
                 && !showAddFriendSheet
                 && !showCreateGroupSheet
-                && !showPlacePeopleSheet,
+                && !showPlacePeopleSheet
+                // Not in the modal state above. The sheet would close these
+                // alerts, and closing the share review cancels the import.
+                && !appChromeModel.showPanicConfirmation
+                && sharedContentImportModel.offer == nil,
             onInviteAccepted: { _ in selectedTab = .chats }
         ))
         .mediaPickerPresentation(
