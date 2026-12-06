@@ -57,6 +57,7 @@ extension EnvironmentValues {
 }
 
 private struct ImagePreviewHostModifier: ViewModifier {
+    @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     var isPresented: Binding<Bool>?
     @State private var presentedImage: PresentedImagePreview?
 
@@ -72,6 +73,7 @@ private struct ImagePreviewHostModifier: ViewModifier {
                 )
                 #endif
                 presentedImage = PresentedImagePreview(url: url)
+                isPresented?.wrappedValue = true
             })
             .onChange(of: presentedImage != nil) { _, newValue in
                 isPresented?.wrappedValue = newValue
@@ -81,7 +83,10 @@ private struct ImagePreviewHostModifier: ViewModifier {
                     presentedImage = nil
                 }
             }
-            .onDisappear {
+            .onChange(of: appChromeModel?.panicResetToken) { _, _ in
+                if presentedImage != nil {
+                    presentedImage = nil
+                }
                 if isPresented?.wrappedValue == true {
                     isPresented?.wrappedValue = false
                 }
@@ -93,13 +98,27 @@ private struct ImagePreviewHostModifier: ViewModifier {
                 // host view.
                 #if os(iOS)
                 Color.clear
-                    .fullScreenCover(item: $presentedImage) { item in
+                    .fullScreenCover(
+                        item: $presentedImage,
+                        onDismiss: {
+                            if presentedImage == nil {
+                                isPresented?.wrappedValue = false
+                            }
+                        }
+                    ) { item in
                         ImagePreviewView(url: item.url)
                             .presentationBackground(.clear)
                     }
                 #else
                 Color.clear
-                    .sheet(item: $presentedImage) { item in
+                    .sheet(
+                        item: $presentedImage,
+                        onDismiss: {
+                            if presentedImage == nil {
+                                isPresented?.wrappedValue = false
+                            }
+                        }
+                    ) { item in
                         ImagePreviewView(url: item.url)
                     }
                 #endif
@@ -210,6 +229,7 @@ struct ImagePreviewView: View {
     @State private var platformImage: NSImage?
     #endif
     @State private var loadFailed = false
+    @State private var loadGeneration: Int = 0
     @State private var isChromeVisible = true
     @State private var lastZoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
     @State private var lastPanOffset: CGSize = .zero
@@ -224,16 +244,6 @@ struct ImagePreviewView: View {
 
     init(url: URL) {
         self.url = url
-        // Seed immediately with the cached full-screen or inline bitmap so the
-        // lightbox opens without a blank spinner flash while full-res decodes.
-        let seeded = ImageDownsampler.cachedImage(
-            for: url,
-            maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
-        ) ?? ImageDownsampler.cachedImage(
-            for: url,
-            maxPixelSize: ImageDownsampler.inlineMaxPixelSize
-        )
-        _platformImage = State(initialValue: seeded)
     }
 
     private var effectiveZoomScale: CGFloat {
@@ -445,6 +455,9 @@ struct ImagePreviewView: View {
         .frame(minWidth: 520, idealWidth: 760, minHeight: 420, idealHeight: 580)
         #endif
         .onAppear(perform: loadImage)
+        .onChange(of: url) { _, _ in
+            loadImage()
+        }
         #if os(iOS)
         .sheet(isPresented: $showExporter) {
             FileExportWrapper(url: url)
@@ -630,15 +643,35 @@ struct ImagePreviewView: View {
         lastPanOffset = .zero
     }
 
+    static func resolvedReloadState(
+        decodedFullScreenImage: ImageDownsampler.PlatformImage?
+    ) -> (image: ImageDownsampler.PlatformImage?, loadFailed: Bool) {
+        if let decodedFullScreenImage {
+            return (decodedFullScreenImage, false)
+        }
+        return (nil, true)
+    }
+
     private func loadImage() {
+        loadGeneration &+= 1
+        let expectedGeneration = loadGeneration
         let imageURL = url
         if let cached = ImageDownsampler.cachedImage(
             for: imageURL,
-            maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
+            maxPixelSizes: [
+                ImageDownsampler.fullScreenMaxPixelSize,
+                ImageDownsampler.inlineMaxPixelSize,
+                ImageDownsampler.contactThumbnailMaxPixelSize
+            ]
         ) {
-            self.platformImage = cached
+            self.platformImage = cached.image
             self.loadFailed = false
-            return
+            if cached.maxPixelSize >= ImageDownsampler.fullScreenMaxPixelSize {
+                return
+            }
+        } else {
+            self.platformImage = nil
+            self.loadFailed = false
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let image = ImageDownsampler.loadDownsampledImage(
@@ -646,12 +679,10 @@ struct ImagePreviewView: View {
                 maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
             )
             DispatchQueue.main.async {
-                if let image {
-                    self.platformImage = image
-                    self.loadFailed = false
-                } else if self.platformImage == nil {
-                    self.loadFailed = true
-                }
+                guard self.loadGeneration == expectedGeneration else { return }
+                let resolved = Self.resolvedReloadState(decodedFullScreenImage: image)
+                self.platformImage = resolved.image
+                self.loadFailed = resolved.loadFailed
             }
         }
     }
