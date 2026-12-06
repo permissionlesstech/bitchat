@@ -1202,12 +1202,14 @@ extension ConversationStore {
         return peerIDs
     }
 
-    /// Message IDs across all direct conversations (read-receipt pruning
-    /// keeps only receipts whose messages still exist).
+    /// Message IDs across the direct mesh and Noise-key conversations: the
+    /// threads that use the plain read-receipt records. Pruning keeps a plain
+    /// record only while one of these threads holds its message; `nostr_`
+    /// threads keep their own records (`ScopedReadReceipt`).
     func directMessageIDs() -> Set<String> {
         var messageIDs = Set<String>()
         for (id, conversation) in conversationsByID {
-            guard case .direct = id else { continue }
+            guard case .direct(let handle) = id, !handle.routingPeerID.isGeoDM else { continue }
             messageIDs.formUnion(conversation.messageIDs)
         }
         return messageIDs

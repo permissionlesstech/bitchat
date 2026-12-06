@@ -31,7 +31,8 @@ protocol ChatDeliveryContext: AnyObject {
     ) -> Bool
     /// Current delivery status of the message in whichever conversation holds it.
     func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus?
-    /// Message IDs across all direct conversations (read-receipt pruning).
+    /// Message IDs across the direct mesh and Noise-key conversations, whose
+    /// reads use the plain records (read-receipt pruning).
     func privateMessageIDs() -> Set<String>
     /// Drops every recorded read receipt whose message ID is not in `validMessageIDs`.
     /// Returns the number of receipts removed. (Single mutation path for the
@@ -116,11 +117,13 @@ extension ChatViewModel: ChatDeliveryContext {
         var stale: [String] = []
         for id in sentReadReceipts {
             let convIDs = conversations.conversationIDs(forMessageID: id)
-            let isInDirect = convIDs.contains {
-                if case .direct = $0 { return true }
+            // A plain record belongs to mesh and Noise-key threads only; a
+            // `nostr_` copy of the ID keeps its own record.
+            let isInPlainDirect = convIDs.contains {
+                if case .direct(let handle) = $0 { return !handle.routingPeerID.isGeoDM }
                 return false
             }
-            if !isInDirect {
+            if !isInPlainDirect {
                 stale.append(id)
             }
         }

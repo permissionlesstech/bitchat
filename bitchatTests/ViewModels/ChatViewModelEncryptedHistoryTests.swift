@@ -404,8 +404,10 @@ struct ChatViewModelEncryptedHistoryTests {
         vm1.markReadReceiptSent("read-1", in: locationPeer)
         vm1.markReadReceiptWithheld("held-1", in: locationPeer)
         // A record of a thread that is not saved must not reach the disk,
-        // even though another saved thread holds the same message ID.
+        // even though another saved thread holds the same message ID. A plain
+        // record of an ID that only a `nostr_` thread holds stays off it too.
         vm1.markReadReceiptSent("read-1", in: otherThread)
+        vm1.markReadReceiptSent("read-1")
         #expect(await TestHelpers.waitUntil({
             vm1.flushPersistedPrivateHistorySynchronously()
             return FileManager.default.fileExists(atPath: url.path)

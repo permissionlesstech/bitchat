@@ -1026,6 +1026,35 @@ struct ChatViewModelIntentOperationTests {
         #expect(viewModel.scopedReadReceipts.isEmpty)
     }
 
+    /// A plain read record belongs to mesh and Noise-key threads. When only a
+    /// `nostr_` thread still holds the ID, the plain record goes, so a later
+    /// mesh copy of that ID still gets its READ.
+    @Test @MainActor
+    func plainReadRecord_isPrunedWhenOnlyANostrThreadHoldsTheMessage() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let mesh = PeerID(str: "0011223344556677")
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        for peer in [mesh, location] {
+            _ = viewModel.conversations.append(
+                BitchatMessage(id: "m", sender: "alice", content: "hi", timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: peer),
+                to: .directPeer(peer)
+            )
+        }
+        viewModel.markReadReceiptSent("m", in: mesh)
+        #expect(viewModel.pruneStaleSentReadReceipts() == 0)
+
+        _ = viewModel.conversations.removeMessage(withID: "m", from: .directPeer(mesh))
+        #expect(viewModel.pruneStaleSentReadReceipts() == 1)
+        #expect(!viewModel.hasHandledRead("m", in: mesh))
+        #expect(!viewModel.hasHandledRead("m", in: location))
+
+        // The prune after a chat delete uses the same rule.
+        viewModel.markReadReceiptSent("m", in: mesh)
+        #expect(viewModel.pruneSentReadReceipts(keeping: viewModel.privateMessageIDs()) == 1)
+        #expect(viewModel.sentReadReceipts.isEmpty)
+    }
+
     /// An account Nostr alias that joins its Noise-key thread keeps its
     /// handled reads, so opening the joined thread sends no READ twice.
     @Test @MainActor

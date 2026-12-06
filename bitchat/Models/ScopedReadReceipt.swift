@@ -24,6 +24,16 @@ struct ScopedReadReceipt: Codable, Hashable, Sendable {
         records.sorted { ($0.threadID, $0.messageID) < ($1.threadID, $1.messageID) }
     }
 
+    /// Message IDs in the mesh and Noise-key threads of a snapshot, keyed by
+    /// peer ID string: the threads whose reads use the plain records.
+    static func plainThreadMessageIDs(_ messagesByPeerID: [String: [BitchatMessage]]) -> Set<String> {
+        var messageIDs = Set<String>()
+        for (rawPeerID, messages) in messagesByPeerID where threadID(for: PeerID(str: rawPeerID)) == nil {
+            messageIDs.formUnion(messages.map(\.id))
+        }
+        return messageIDs
+    }
+
     /// Keeps the records whose thread still holds their message.
     static func retained(
         _ records: [ScopedReadReceipt],

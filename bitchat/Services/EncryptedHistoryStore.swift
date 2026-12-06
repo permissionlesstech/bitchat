@@ -809,8 +809,10 @@ final class EncryptedHistoryStore: ObservableObject {
 
         // Only seal read-receipt IDs for retained non-ephemeral messages so
         // RAM-only or disappeared chats never leak message IDs onto disk.
-        let retainedReadReceipts = sentReadReceipts.intersection(persistedMessageIDs).sorted()
-        let retainedWithheldReceipts = withheldReadReceipts.intersection(persistedMessageIDs).sorted()
+        // Plain records belong to mesh and Noise-key threads only.
+        let plainThreadIDs = ScopedReadReceipt.plainThreadMessageIDs(messagesByPeerID)
+        let retainedReadReceipts = sentReadReceipts.intersection(plainThreadIDs).sorted()
+        let retainedWithheldReceipts = withheldReadReceipts.intersection(plainThreadIDs).sorted()
         // Thread records are kept only while their own thread is saved
         // with the message.
         let persistedIDsByThreadID = messagesByPeerID.mapValues { Set($0.map(\.id)) }
@@ -1002,9 +1004,10 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptGeohashes = snapshot.geoDMGeohashByPeerID.filter { prunedMessages[$0.key] != nil }
         let keptPubkeys = Set(keptKeys.values.map { $0.lowercased() })
         let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
-        let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
-        let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
-        let keptWithheldReceipts = snapshot.withheldReadReceipts.filter { retainedIDs.contains($0) }
+        // Plain records belong to mesh and Noise-key threads only.
+        let retainedPlainIDs = ScopedReadReceipt.plainThreadMessageIDs(prunedMessages)
+        let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedPlainIDs.contains($0) }
+        let keptWithheldReceipts = snapshot.withheldReadReceipts.filter { retainedPlainIDs.contains($0) }
         let retainedIDsByThreadID = prunedMessages.mapValues { Set($0.map(\.id)) }
         let keptScopedReceipts = ScopedReadReceipt.retained(
             snapshot.scopedReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
