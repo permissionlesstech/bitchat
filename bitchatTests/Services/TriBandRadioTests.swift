@@ -1449,6 +1449,63 @@ struct LoRaBridgeServiceTests {
         #expect(!bridge.shouldAdvertiseCapability)
         #expect(backend.didDisconnect)
     }
+
+    @Test func readingAirtimeUtilizationNeverPublishesObjectWillChange() {
+        let defaults = makeIsolatedDefaults()
+        var currentNow = Date(timeIntervalSince1970: 1_800_700_000)
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { currentNow }, userDefaults: defaults)
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: defaults),
+            loraBridgeService: bridge
+        )
+
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        var bridgeEmissions = 0
+        var coordinatorEmissions = 0
+        let c1 = bridge.objectWillChange.sink { _ in bridgeEmissions += 1 }
+        let c2 = coordinator.objectWillChange.sink { _ in coordinatorEmissions += 1 }
+        defer {
+            c1.cancel()
+            c2.cancel()
+        }
+
+        // Reading view-facing computed properties must NEVER publish objectWillChange
+        // (doing so inside SwiftUI `body` causes an infinite redraw freeze).
+        #expect(bridge.airtimeUtilizationFraction == 0.0)
+        #expect(TriBandRadioSheetView.activeBandsSummary(for: coordinator).contains("LoRa"))
+        #expect(bridgeEmissions == 0)
+        #expect(coordinatorEmissions == 0)
+
+        // Send a packet, then reset counters and verify repeated reads + clock expiry
+        // still do NOT publish during reads.
+        let msg = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_800_700_000_000,
+            payload: Data("hello-lora".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        #expect(bridge.enqueueForLoRaBridge(msg))
+        bridgeEmissions = 0
+        coordinatorEmissions = 0
+
+        #expect(bridge.airtimeUtilizationFraction > 0.0)
+        currentNow = currentNow.addingTimeInterval(65.0)
+        #expect(bridge.airtimeUtilizationFraction == 0.0)
+        #expect(bridgeEmissions == 0)
+        #expect(coordinatorEmissions == 0)
+
+        // Explicit lifecycle refresh (e.g. `.onAppear`) updates the published count once.
+        bridge.refreshAirtimeWindow()
+        #expect(bridge.recentFramesInLastMinute == 0)
+        #expect(bridgeEmissions == 1)
+    }
 }
 
 // MARK: - Coordinator & Panic Wipe Tests
