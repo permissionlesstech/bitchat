@@ -94,9 +94,9 @@ struct BridgeDropDedupStoreTests {
             now: now
         )
 
-        let snapshotAtInit = set.liveEntries(now: now)
-        #expect(snapshotAtInit["z-older"] == now)
-        #expect(snapshotAtInit["a-newer"] == now)
+        let snapshotAtInit = set.liveSnapshot(now: now)
+        #expect(snapshotAtInit.entries == ["z-older": now, "a-newer": now])
+        #expect(snapshotAtInit.orderedKeys == ["z-older", "a-newer"])
 
         // Inserting one more key must evict `z-older` (recorded earlier), not `a-newer` (alphabetically first).
         let insertedThird = set.insert("c-post", now: now.addingTimeInterval(10))
@@ -130,16 +130,96 @@ struct BridgeDropDedupStoreTests {
 
         // At `t0 + 85`, `"older"` aged 65s (> 60s) while `"ahead"` aged 45s from `steppedBack`.
         let afterOlderExpires = t0.addingTimeInterval(85)
-        let snapshotMidWindow = set.liveEntries(now: afterOlderExpires)
-        #expect(snapshotMidWindow == ["ahead": steppedBack])
+        let snapshotMidWindow = set.liveSnapshot(now: afterOlderExpires)
+        #expect(snapshotMidWindow == ExpiringIDSet.Snapshot(
+            entries: ["ahead": steppedBack],
+            orderedKeys: ["ahead"]
+        ))
 
-        // At `t0 + 101` (61s after `steppedBack`), `"ahead"` expires on both `liveEntries` and `contains`
+        // At `t0 + 101` (61s after `steppedBack`), `"ahead"` expires on both `liveSnapshot` and `contains`
         // rather than sliding forward to `t0 + 101`.
         let afterAllExpire = t0.addingTimeInterval(101)
-        let expiredSnapshot = set.liveEntries(now: afterAllExpire)
+        let expiredSnapshot = set.liveSnapshot(now: afterAllExpire)
         let presentAfterAllExpire = set.contains("ahead", now: afterAllExpire)
-        #expect(expiredSnapshot.isEmpty)
+        #expect(expiredSnapshot.entries.isEmpty)
+        #expect(expiredSnapshot.orderedKeys.isEmpty)
         #expect(!presentAfterAllExpire)
+    }
+
+    @Test func clampedEntriesPreserveFIFOOrderAcrossDiskReloadsAndRepeatedBackwardSteps() {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-fifo-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // Relaunch 1 clamps two future-dated entries (where the older key sorts
+        // alphabetically AFTER the newer key) onto the exact same timestamp `t0`.
+        var firstLaunch = ExpiringIDSet(
+            capacity: 2,
+            lifetime: 60,
+            entries: [
+                "z-older": t0.addingTimeInterval(100),
+                "a-newer": t0.addingTimeInterval(300)
+            ],
+            now: t0
+        )
+        let clamped = firstLaunch.liveSnapshot(now: t0)
+        #expect(clamped.entries == ["z-older": t0, "a-newer": t0])
+        #expect(clamped.orderedKeys == ["z-older", "a-newer"])
+
+        let store = BridgeDropDedupStore(fileURL: fileURL)
+        store.save(BridgeDropDedupStore.Snapshot(
+            publishedDropKeys: clamped.entries,
+            seenDropEventIDs: [:],
+            publishedDropOrder: clamped.orderedKeys,
+            seenDropOrder: []
+        ))
+
+        // Relaunch 2 loads equal-timestamp entries from disk, endures a second
+        // backward clock step, and must still evict `z-older` before `a-newer`.
+        let reloaded = BridgeDropDedupStore(fileURL: fileURL).load()
+        var secondLaunch = ExpiringIDSet(
+            capacity: 2,
+            lifetime: 60,
+            entries: reloaded.publishedDropKeys,
+            orderedKeys: reloaded.publishedDropOrder,
+            now: t0.addingTimeInterval(5)
+        )
+        let steppedAgain = t0.addingTimeInterval(-10)
+        let stillHasOlderAtStep = secondLaunch.contains("z-older", now: steppedAgain)
+        #expect(stillHasOlderAtStep)
+
+        let postInsertTime = steppedAgain.addingTimeInterval(1)
+        let insertedThird = secondLaunch.insert("m-third", now: postInsertTime)
+        #expect(insertedThird)
+        let hasOlderAfterEvict = secondLaunch.contains("z-older", now: postInsertTime)
+        let hasNewerAfterEvict = secondLaunch.contains("a-newer", now: postInsertTime)
+        let hasThirdAfterEvict = secondLaunch.contains("m-third", now: postInsertTime)
+        #expect(!hasOlderAfterEvict)
+        #expect(hasNewerAfterEvict)
+        #expect(hasThirdAfterEvict)
+    }
+
+    @Test func sameTimestampInsertsPreserveFIFOAcrossRepeatedInProcessBackwardSteps() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        var set = ExpiringIDSet(capacity: 2, lifetime: 60)
+
+        let insertedFirst = set.insert("z-first", now: t0.addingTimeInterval(100))
+        let insertedSecond = set.insert("a-second", now: t0.addingTimeInterval(100))
+        #expect(insertedFirst)
+        #expect(insertedSecond)
+
+        _ = set.contains("z-first", now: t0.addingTimeInterval(50))
+        _ = set.contains("z-first", now: t0)
+
+        let insertedThird = set.insert("m-third", now: t0.addingTimeInterval(1))
+        #expect(insertedThird)
+        let hasFirst = set.contains("z-first", now: t0.addingTimeInterval(1))
+        let hasSecond = set.contains("a-second", now: t0.addingTimeInterval(1))
+        let hasThird = set.contains("m-third", now: t0.addingTimeInterval(1))
+        #expect(!hasFirst)
+        #expect(hasSecond)
+        #expect(hasThird)
     }
 
     // MARK: - Store & Service flush round trip
@@ -153,7 +233,10 @@ struct BridgeDropDedupStoreTests {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         let store = BridgeDropDedupStore(fileURL: fileURL)
         store.save(BridgeDropDedupStore.Snapshot(
-            publishedDropKeys: ["future-pub": t0.addingTimeInterval(86_400 * 5)],
+            publishedDropKeys: [
+                "z-older-pub": t0.addingTimeInterval(86_400 * 2),
+                "a-newer-pub": t0.addingTimeInterval(86_400 * 5)
+            ],
             seenDropEventIDs: ["recent-seen": t0.addingTimeInterval(-10)]
         ))
 
@@ -163,15 +246,27 @@ struct BridgeDropDedupStoreTests {
             dedupStore: store
         )
 
-        // First flush clamps `"future-pub"` to `t0`.
+        // First flush clamps both future keys to `t0` and persists their FIFO order.
         service.flushDedupSnapshot()
         let clampedSnapshot = BridgeDropDedupStore(fileURL: fileURL).load()
-        #expect(clampedSnapshot.publishedDropKeys == ["future-pub": t0])
+        #expect(clampedSnapshot.publishedDropKeys == ["z-older-pub": t0, "a-newer-pub": t0])
+        #expect(clampedSnapshot.publishedDropOrder == ["z-older-pub", "a-newer-pub"])
         #expect(clampedSnapshot.seenDropEventIDs == ["recent-seen": t0.addingTimeInterval(-10)])
+        #expect(clampedSnapshot.seenDropOrder == ["recent-seen"])
 
-        // Advance injected clock past the 24h lifetime with zero new inserts; idle flush drops both keys.
+        // Simulated relaunch after clamping keeps `z-older-pub` ahead of `a-newer-pub` despite equal dates.
+        currentNow = t0.addingTimeInterval(5)
+        let relaunched = BridgeCourierService(
+            now: { currentNow },
+            dedupStore: BridgeDropDedupStore(fileURL: fileURL)
+        )
+        relaunched.flushDedupSnapshot()
+        let relaunchedSnapshot = BridgeDropDedupStore(fileURL: fileURL).load()
+        #expect(relaunchedSnapshot.publishedDropOrder == ["z-older-pub", "a-newer-pub"])
+
+        // Advance injected clock past the 24h lifetime with zero new inserts; idle flush drops all keys.
         currentNow = t0.addingTimeInterval(CourierEnvelope.maxLifetimeSeconds + 1)
-        service.flushDedupSnapshot()
+        relaunched.flushDedupSnapshot()
         let expiredSnapshot = BridgeDropDedupStore(fileURL: fileURL).load()
         #expect(expiredSnapshot.publishedDropKeys.isEmpty)
         #expect(expiredSnapshot.seenDropEventIDs.isEmpty)

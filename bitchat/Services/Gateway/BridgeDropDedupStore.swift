@@ -14,43 +14,71 @@ import Foundation
 /// instead of `BoundedIDSet` because their contents persist across relaunches
 /// and must age out with the 24h drop window they guard.
 struct ExpiringIDSet {
+    struct Snapshot: Equatable {
+        let entries: [String: Date]
+        let orderedKeys: [String]
+    }
+
+    private struct Entry {
+        let recorded: Date
+        let sequence: UInt64
+    }
+
     private let capacity: Int
     private let lifetime: TimeInterval
-    private var cache: BoundedCache<String, Date>
+    private var cache: BoundedCache<String, Entry>
     private var latestTimestamp: Date?
+    private var nextSequence: UInt64 = 0
 
-    init(capacity: Int, lifetime: TimeInterval, entries: [String: Date] = [:], now: Date = Date()) {
+    init(
+        capacity: Int,
+        lifetime: TimeInterval,
+        entries: [String: Date] = [:],
+        orderedKeys: [String]? = nil,
+        now: Date = Date()
+    ) {
         let sanitizedCapacity = max(1, capacity)
         let sanitizedLifetime = lifetime.isNaN ? 0 : max(0, lifetime)
         self.capacity = sanitizedCapacity
         self.lifetime = sanitizedLifetime
 
-        // Sort persisted entries by their recorded order before clamping future
-        // stamps (from backward NTP/manual clock steps across relaunch) to `now`,
-        // preserving FIFO eviction order without pinning keys past `lifetime` or
-        // stalling `BoundedCache` head pruning.
+        // Sort persisted entries by their recorded order (breaking equal-date
+        // ties with persisted `orderedKeys` before falling back to key) prior
+        // to clamping future stamps to `now`, preserving FIFO eviction order
+        // across repeated flushes and relaunches without pinning keys past
+        // `lifetime` or stalling `BoundedCache` head pruning.
         let clampedEntries = Self.clampedChronologicalEntries(
             from: entries,
+            orderedKeys: orderedKeys,
             now: now,
             lifetime: sanitizedLifetime
         )
-
-        var cache = BoundedCache<String, Date>(capacity: sanitizedCapacity, ttl: sanitizedLifetime)
-        var latest: Date?
-        for (id, clamped) in clampedEntries {
-            cache.set(id, value: clamped, now: clamped, refreshOrder: true)
-            latest = clamped
-        }
-        cache.pruneExpired(now: now)
-        self.cache = cache
-        self.latestTimestamp = cache.count > 0 ? latest : nil
+        let built = Self.makeCache(
+            capacity: sanitizedCapacity,
+            lifetime: sanitizedLifetime,
+            orderedEntries: clampedEntries,
+            now: now
+        )
+        self.cache = built.cache
+        self.latestTimestamp = built.latestTimestamp
+        self.nextSequence = built.nextSequence
     }
 
     /// Reconciles the set to `now` (clamping future stamps on a backward step
-    /// and pruning expired keys) and returns the surviving snapshot for disk.
-    mutating func liveEntries(now: Date) -> [String: Date] {
+    /// and pruning expired keys) and returns the surviving dictionary and
+    /// oldest-to-newest FIFO key order for disk persistence.
+    mutating func liveSnapshot(now: Date) -> Snapshot {
         reconcile(now: now)
-        return cache.allValues
+        let ordered = cache.allValues.sorted { $0.value.sequence < $1.value.sequence }
+        var entries: [String: Date] = [:]
+        entries.reserveCapacity(ordered.count)
+        var orderedKeys: [String] = []
+        orderedKeys.reserveCapacity(ordered.count)
+        for (id, entry) in ordered {
+            entries[id] = entry.recorded
+            orderedKeys.append(id)
+        }
+        return Snapshot(entries: entries, orderedKeys: orderedKeys)
     }
 
     mutating func contains(_ id: String, now: Date) -> Bool {
@@ -62,7 +90,9 @@ struct ExpiringIDSet {
     @discardableResult
     mutating func insert(_ id: String, now: Date) -> Bool {
         guard !contains(id, now: now) else { return false }
-        cache.set(id, value: now, now: now, refreshOrder: true)
+        let seq = nextSequence
+        nextSequence &+= 1
+        cache.set(id, value: Entry(recorded: now, sequence: seq), now: now, refreshOrder: true)
         latestTimestamp = now
         return true
     }
@@ -73,6 +103,7 @@ struct ExpiringIDSet {
         cache.remove(id)
         if cache.count == 0 {
             latestTimestamp = nil
+            nextSequence = 0
         }
     }
 
@@ -84,34 +115,80 @@ struct ExpiringIDSet {
         cache.pruneExpired(now: now)
         if cache.count == 0 {
             latestTimestamp = nil
+            nextSequence = 0
         }
     }
 
     private mutating func clampFutureEntries(to now: Date) {
-        let surviving = Self.clampedChronologicalEntries(
-            from: cache.allValues,
-            now: now,
-            lifetime: lifetime
+        let surviving = cache.allValues
+            .sorted { $0.value.sequence < $1.value.sequence }
+            .compactMap { id, entry -> (String, Date)? in
+                let clamped = min(entry.recorded, now)
+                guard now.timeIntervalSince(clamped) <= lifetime else { return nil }
+                return (id, clamped)
+            }
+        let rebuilt = Self.makeCache(
+            capacity: capacity,
+            lifetime: lifetime,
+            orderedEntries: surviving,
+            now: now
         )
-        var rebuilt = BoundedCache<String, Date>(capacity: capacity, ttl: lifetime)
+        cache = rebuilt.cache
+        latestTimestamp = rebuilt.latestTimestamp
+        nextSequence = rebuilt.nextSequence
+    }
+
+    private static func makeCache(
+        capacity: Int,
+        lifetime: TimeInterval,
+        orderedEntries: [(String, Date)],
+        now: Date
+    ) -> (cache: BoundedCache<String, Entry>, latestTimestamp: Date?, nextSequence: UInt64) {
+        var cache = BoundedCache<String, Entry>(capacity: capacity, ttl: lifetime)
         var latest: Date?
-        for (id, clamped) in surviving {
-            rebuilt.set(id, value: clamped, now: clamped, refreshOrder: true)
+        var seq: UInt64 = 0
+        for (id, clamped) in orderedEntries {
+            cache.set(
+                id,
+                value: Entry(recorded: clamped, sequence: seq),
+                now: clamped,
+                refreshOrder: true
+            )
+            seq &+= 1
             latest = clamped
         }
-        cache = rebuilt
-        latestTimestamp = rebuilt.count > 0 ? latest : nil
+        cache.pruneExpired(now: now)
+        let hasEntries = cache.count > 0
+        return (
+            cache: cache,
+            latestTimestamp: hasEntries ? latest : nil,
+            nextSequence: hasEntries ? seq : 0
+        )
     }
 
     private static func clampedChronologicalEntries(
         from source: [String: Date],
+        orderedKeys: [String]?,
         now: Date,
         lifetime: TimeInterval
     ) -> [(String, Date)] {
-        source
+        var rankByID: [String: Int] = [:]
+        for id in orderedKeys ?? [] where source[id] != nil && rankByID[id] == nil {
+            rankByID[id] = rankByID.count
+        }
+        return source
             .sorted { lhs, rhs in
                 if lhs.value != rhs.value { return lhs.value < rhs.value }
-                return lhs.key < rhs.key
+                switch (rankByID[lhs.key], rankByID[rhs.key]) {
+                case let (lhsRank?, rhsRank?):
+                    return lhsRank < rhsRank
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.key < rhs.key
+                }
             }
             .compactMap { id, recorded in
                 let clamped = min(recorded, now)
@@ -140,6 +217,11 @@ final class BridgeDropDedupStore {
     struct Snapshot: Codable {
         var publishedDropKeys: [String: Date]
         var seenDropEventIDs: [String: Date]
+        /// Oldest-first key order, so entries clamped to the same date by a
+        /// backward clock step keep FIFO eviction order across relaunches.
+        /// Optional for snapshots written before order was persisted.
+        var publishedDropOrder: [String]?
+        var seenDropOrder: [String]?
     }
 
     private let fileStore: AppSupportFileStore
