@@ -171,6 +171,44 @@ struct MeshtasticSessionHandshake: Sendable {
     }
 }
 
+/// Pure ownership tracker for CoreBluetooth pending and active LoRa peripheral
+/// connections so `disconnect()` cancels in-flight `manager.connect` requests
+/// and rejects late `didConnect` callbacks from cancelled attempts.
+struct LoRaBLEConnectionGate: Sendable {
+    private(set) var pendingID: UUID?
+    private(set) var activeID: UUID?
+
+    mutating func beginConnect(_ id: UUID) -> [UUID] {
+        var toCancel: [UUID] = []
+        if let prev = pendingID, prev != id { toCancel.append(prev) }
+        if let active = activeID, active != id, !toCancel.contains(active) { toCancel.append(active) }
+        pendingID = id
+        activeID = nil
+        return toCancel
+    }
+
+    /// Accepts `didConnect` only when `id` matches the currently pending request.
+    mutating func acceptDidConnect(_ id: UUID) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        activeID = id
+        return true
+    }
+
+    mutating func cancelAll() -> [UUID] {
+        var toCancel: [UUID] = []
+        if let active = activeID { toCancel.append(active) }
+        if let pending = pendingID, !toCancel.contains(pending) { toCancel.append(pending) }
+        pendingID = nil
+        activeID = nil
+        return toCancel
+    }
+
+    func owns(_ id: UUID) -> Bool {
+        activeID == id || pendingID == id
+    }
+}
+
 // MARK: - Live CoreBluetooth LoRa Backend (Meshtastic GATT + RNode KISS UART)
 
 @MainActor
@@ -191,7 +229,9 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
     private let bleQueue = DispatchQueue(label: "chat.bitchat.lora.ble", qos: .utility)
     private var centralManager: CBCentralManager?
     private var peripheralsByID: [String: CBPeripheral] = [:]
+    private var peripheralsByUUID: [UUID: CBPeripheral] = [:]
     private var protocolByID: [String: LoRaRadioProtocol] = [:]
+    private var connectionGate = LoRaBLEConnectionGate()
     private var connectedPeripheral: CBPeripheral?
     private var connectedDevice: LoRaHardwareDevice?
     private var pendingMeshtasticDevice: LoRaHardwareDevice?
@@ -244,10 +284,25 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
               let manager = centralManager else {
             return
         }
+        meshtasticHandshakeTask?.cancel()
+        meshtasticHandshakeTask = nil
+        meshtasticHandshake.reset()
+        connectedPeripheral = nil
+        connectedDevice = nil
+        pendingMeshtasticDevice = nil
+        writeCharacteristic = nil
+        meshtasticFromRadioCharacteristic = nil
+        kissDecoder.reset()
+
+        let previousToCancel = connectionGate.beginConnect(peripheral.identifier)
+            .compactMap { peripheralsByUUID[$0] }
         let name = peripheral.name ?? "LoRa Radio"
         onConnectionStateChanged?(.connecting(deviceName: name))
         bleQueue.async {
             manager.stopScan()
+            for previous in previousToCancel {
+                manager.cancelPeripheralConnection(previous)
+            }
             manager.connect(peripheral, options: nil)
         }
     }
@@ -257,18 +312,23 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
         meshtasticHandshakeTask?.cancel()
         meshtasticHandshakeTask = nil
         meshtasticHandshake.reset()
-        let peripheralToCancel = connectedPeripheral
+        var peripheralsToCancel = connectionGate.cancelAll().compactMap { peripheralsByUUID[$0] }
+        if let active = connectedPeripheral,
+           !peripheralsToCancel.contains(where: { $0.identifier == active.identifier }) {
+            peripheralsToCancel.append(active)
+        }
         connectedPeripheral = nil
         connectedDevice = nil
         pendingMeshtasticDevice = nil
         writeCharacteristic = nil
         meshtasticFromRadioCharacteristic = nil
         kissDecoder.reset()
+        let toCancel = peripheralsToCancel
         if let manager = centralManager {
             bleQueue.async {
                 manager.stopScan()
-                if let peripheralToCancel {
-                    manager.cancelPeripheralConnection(peripheralToCancel)
+                for peripheral in toCancel {
+                    manager.cancelPeripheralConnection(peripheral)
                 }
             }
         }
@@ -437,6 +497,7 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.peripheralsByID[id] = peripheral
+            self.peripheralsByUUID[peripheral.identifier] = peripheral
             self.protocolByID[id] = detectedProtocol
             let device = LoRaHardwareDevice(
                 id: id,
@@ -450,9 +511,18 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let id = peripheral.identifier.uuidString
-        peripheral.delegate = self
+        let uuid = peripheral.identifier
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Reject late `didConnect` callbacks for connection attempts that
+            // were already cancelled by `disconnect()` / panic teardown.
+            guard self.connectionGate.acceptDidConnect(uuid) else {
+                self.bleQueue.async {
+                    central.cancelPeripheralConnection(peripheral)
+                }
+                return
+            }
+            peripheral.delegate = self
             self.connectedPeripheral = peripheral
             let proto = self.protocolByID[id] ?? .meshtastic
             let targetService = proto == .meshtastic ? Self.meshtasticServiceUUID : Self.nusServiceUUID
@@ -467,8 +537,10 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         didFailToConnect peripheral: CBPeripheral,
         error: Error?
     ) {
+        let uuid = peripheral.identifier
         Task { @MainActor [weak self] in
-            self?.disconnect()
+            guard let self, self.connectionGate.owns(uuid) else { return }
+            self.disconnect()
         }
     }
 
@@ -477,8 +549,10 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
+        let uuid = peripheral.identifier
         Task { @MainActor [weak self] in
-            self?.disconnect()
+            guard let self, self.connectionGate.owns(uuid) else { return }
+            self.disconnect()
         }
     }
 
@@ -886,6 +960,17 @@ final class LoRaBridgeService: ObservableObject {
 
     private func handleConnectionStateChanged(_ newState: LoRaConnectionState) {
         let wasAdvertised = shouldAdvertiseCapability
+        // Refuse late `.connected` / `.connecting` callbacks after disable or panic wipe.
+        if !isEnabled, newState != .disconnected {
+            if newState.isConnected {
+                backend.disconnect()
+            }
+            connectionState = .disconnected
+            if wasAdvertised != shouldAdvertiseCapability {
+                onAvailabilityChanged?(shouldAdvertiseCapability)
+            }
+            return
+        }
         connectionState = newState
         if newState.isConnected {
             drainOutboundQueue()

@@ -78,6 +78,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
 
     private let lock = NSLock()
     private var streamsByToken: [String: Data] = [:]
+    private var expectedAuthByToken: [String: Data] = [:]
     private var senderCompletionByToken: [String: @Sendable (Result<Void, Error>) -> Void] = [:]
     private(set) var startedListenerTransferIDs: [String] = []
     private(set) var cancelledTransferIDs: [String] = []
@@ -92,6 +93,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func startSenderListener(
         transferID: String,
         serviceToken: String,
+        expectedReceiverAuth: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -112,6 +114,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         }
         lock.withLock {
             streamsByToken[serviceToken] = sealedStream
+            expectedAuthByToken[serviceToken] = expectedReceiverAuth
             senderCompletionByToken[serviceToken] = { result in
                 onProgress(1.0)
                 onTransferCompleted(result)
@@ -123,6 +126,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
+        receiverAuth: Data,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
@@ -132,15 +136,28 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
             }
             throw WiFiBulkLinkError.cancelled
         }
-        let (stream, completion) = lock.withLock {
-            (
-                streamsByToken.removeValue(forKey: serviceToken),
-                senderCompletionByToken.removeValue(forKey: serviceToken)
-            )
+        let outcome: Result<(Data, (@Sendable (Result<Void, Error>) -> Void)?), WiFiBulkLinkError> = lock.withLock {
+            guard let expected = expectedAuthByToken[serviceToken] else {
+                return .failure(.connectionFailed)
+            }
+            guard WiFiBulkFrameCrypto.verifyReceiverAuthProof(receiverAuth, expected: expected) else {
+                // Reject unauthenticated probes WITHOUT consuming the single-use listener!
+                return .failure(.authenticationFailed)
+            }
+            expectedAuthByToken.removeValue(forKey: serviceToken)
+            guard let stream = streamsByToken.removeValue(forKey: serviceToken) else {
+                return .failure(.connectionFailed)
+            }
+            let completion = senderCompletionByToken.removeValue(forKey: serviceToken)
+            return .success((stream, completion))
         }
 
-        guard let stream else {
-            throw WiFiBulkLinkError.connectionFailed
+        let (stream, completion): (Data, (@Sendable (Result<Void, Error>) -> Void)?)
+        switch outcome {
+        case .success(let pair):
+            (stream, completion) = pair
+        case .failure(let error):
+            throw error
         }
         guard stream.count <= maxEncryptedBytes else {
             completion?(.failure(WiFiBulkLinkError.payloadTooLarge))
@@ -160,6 +177,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func cancelAll() {
         lock.lock()
         streamsByToken.removeAll()
+        expectedAuthByToken.removeAll()
         senderCompletionByToken.removeAll()
         lock.unlock()
     }
@@ -948,6 +966,78 @@ struct WiFiBulkTransferServiceTests {
         #expect(sentOffersB.isEmpty)
         #expect(senderB.activeTransferCount == 0)
     }
+
+    @Test func unauthenticatedLANProbeDoesNotConsumeSingleUseListenerBeforeLegitimatePeer() async throws {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        let sharedBackend = LoopbackWiFiBulkBackend()
+        let sender = WiFiBulkTransferService(backend: sharedBackend, userDefaults: defaultsA)
+        let receiver = WiFiBulkTransferService(backend: sharedBackend, userDefaults: defaultsB)
+        sender.setEnabled(true)
+        receiver.setEnabled(true)
+
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+
+        var capturedOfferData: Data?
+        sender.sendOfferPayload = { data, _ in capturedOfferData = data }
+        receiver.sendAcceptPayload = { data, _ in sender.handleInboundAcceptPayload(data, from: bob) }
+
+        var senderSucceeded = false
+        var receivedFile: BitchatFilePacket?
+        receiver.onReceivedPrivateFile = { file, _, _ in receivedFile = file }
+
+        let imageBytes = Data((0..<40_000).map { UInt8(($0 * 17) & 0xFF) })
+        let packet = BitchatFilePacket(
+            fileName: "evidence.jpg",
+            fileSize: UInt64(imageBytes.count),
+            mimeType: "image/jpeg",
+            content: imageBytes
+        )
+        #expect(sender.startBulkSend(
+            packet,
+            to: bob,
+            transferID: "auth-burst-1",
+            onSucceeded: { senderSucceeded = true },
+            onFallbackToBLE: { Issue.record("Unexpected BLE fallback") }
+        ))
+
+        for _ in 0..<20 where capturedOfferData == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let offerData = try #require(capturedOfferData)
+        let offer = try #require(WiFiBulkOfferPayload.decode(offerData))
+
+        // Rogue LAN peer discovers the Bonjour service token and connects first
+        // without the Noise-negotiated transferKey -> MUST fail auth without
+        // consuming the listener or reporting false completion on the sender!
+        do {
+            _ = try await sharedBackend.receiveFromPeer(
+                transferID: "rogue-probe",
+                serviceToken: offer.serviceToken,
+                receiverAuth: Data(repeating: 0xEE, count: WiFiBulkFrameCrypto.receiverAuthTagBytes),
+                maxEncryptedBytes: 64_000,
+                onProgress: { _ in }
+            )
+            Issue.record("Expected rogue probe to be rejected with authenticationFailed")
+        } catch let error as WiFiBulkLinkError {
+            #expect(error == .authenticationFailed)
+        }
+        #expect(!senderSucceeded)
+        #expect(sender.activeTransferCount == 1)
+
+        // Legitimate Noise-authenticated peer now connects with the valid HMAC proof
+        // and receives the intact media burst cleanly.
+        receiver.handleInboundOfferPayload(offerData, from: alice)
+        for _ in 0..<30 where receivedFile == nil || !senderSucceeded {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(senderSucceeded)
+        #expect(receivedFile?.content == imageBytes)
+    }
 }
 
 // MARK: - Band 3: LoRa Bridge Tests
@@ -1228,6 +1318,61 @@ struct LoRaBridgeServiceTests {
         #expect(!emptyAction.shouldContinueDraining)
         #expect(emptyAction.completedDevice == nil)
         #expect(emptyAction.privateAppPayload == nil)
+    }
+
+    @Test func pendingLoRaConnectionCancelledDuringDisconnectAndLateDidConnectRejected() {
+        // 1. Connection gate tracks pending `manager.connect` peripheral before `didConnect`,
+        // returns it for cancellation on teardown, and rejects any late `didConnect`.
+        var gate = LoRaBLEConnectionGate()
+        let firstID = UUID()
+        let secondID = UUID()
+
+        #expect(gate.beginConnect(firstID).isEmpty)
+        #expect(gate.pendingID == firstID)
+        #expect(gate.activeID == nil)
+        #expect(gate.owns(firstID))
+
+        // Disconnect / panic wipe while still pending -> must cancel `firstID`.
+        let cancelledOnDisconnect = gate.cancelAll()
+        #expect(cancelledOnDisconnect == [firstID])
+        #expect(gate.pendingID == nil)
+        #expect(gate.activeID == nil)
+        #expect(!gate.owns(firstID))
+
+        // Late `didConnect` for the cancelled peripheral MUST be rejected!
+        let acceptedCancelled = gate.acceptDidConnect(firstID)
+        #expect(!acceptedCancelled)
+        #expect(gate.activeID == nil)
+
+        // Switching connect target cancels the previous pending attempt and accepts only the new one.
+        let initialCancel = gate.beginConnect(firstID)
+        #expect(initialCancel.isEmpty)
+        let switchedCancel = gate.beginConnect(secondID)
+        #expect(switchedCancel == [firstID])
+        let acceptedStale = gate.acceptDidConnect(firstID)
+        #expect(!acceptedStale)
+        let acceptedCurrent = gate.acceptDidConnect(secondID)
+        #expect(acceptedCurrent)
+        #expect(gate.activeID == secondID)
+        #expect(gate.owns(secondID))
+
+        // 2. Service layer also refuses late `.connected` after panic wipe and invokes `disconnect()`.
+        let defaults = makeIsolatedDefaults()
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, userDefaults: defaults)
+        bridge.setEnabled(true)
+        bridge.resetForPanic()
+
+        let lateDevice = LoRaHardwareDevice(
+            id: "late-radio",
+            name: "Heltec-Late",
+            radioProtocol: .meshtastic,
+            rssi: -65
+        )
+        backend.onConnectionStateChanged?(.connected(device: lateDevice))
+        #expect(bridge.connectionState == .disconnected)
+        #expect(!bridge.shouldAdvertiseCapability)
+        #expect(backend.didDisconnect)
     }
 }
 

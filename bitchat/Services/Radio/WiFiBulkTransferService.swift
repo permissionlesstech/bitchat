@@ -60,6 +60,7 @@ enum WiFiBulkLinkError: Error, Equatable, Sendable {
     case cancelled
     case listenerFailed
     case connectionFailed
+    case authenticationFailed
     case payloadTooLarge
 }
 
@@ -72,6 +73,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func startSenderListener(
         transferID: String,
         serviceToken: String,
+        expectedReceiverAuth: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -80,6 +82,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
+        receiverAuth: Data,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data
@@ -97,6 +100,9 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     private let lock = NSLock()
     private var activeListeners: [String: NWListener] = [:]
     private var activeConnections: [String: NWConnection] = [:]
+    private var pendingAuthProbes: [String: [NWConnection]] = [:]
+    private static let maxPendingProbesPerTransfer = 4
+    private static let receiverAuthTimeoutSeconds: TimeInterval = 3.0
 
     var isWiFiAwareSupported: Bool {
         #if canImport(WiFiAware) && os(iOS)
@@ -124,6 +130,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     func startSenderListener(
         transferID: String,
         serviceToken: String,
+        expectedReceiverAuth: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -136,6 +143,11 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         final class OnceFlag: @unchecked Sendable {
             private let lock = NSLock()
             private var fired = false
+            var isFired: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return fired
+            }
             func tryFire() -> Bool {
                 lock.lock()
                 defer { lock.unlock() }
@@ -176,35 +188,97 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                 }
 
                 listener.newConnectionHandler = { [weak self] connection in
-                    guard let self, acceptedGate.tryFire() else {
+                    guard let self,
+                          !acceptedGate.isFired,
+                          self.registerAuthProbe(connection, for: transferID) else {
                         connection.cancel()
                         return
                     }
-                    // Single-use listener: stop advertising as soon as the expected peer connects.
-                    listener.service = nil
-                    self.storeConnection(connection, for: transferID)
+
+                    // Require the connecting peer to prove possession of the Noise-negotiated
+                    // `transferKey` via HMAC-SHA256 BEFORE consuming `acceptedGate` or
+                    // stopping Bonjour advertisement (defeats LAN connection-hijacking DoS).
+                    let probeAuthFinished = OnceFlag()
+                    self.queue.asyncAfter(deadline: .now() + Self.receiverAuthTimeoutSeconds) { [weak self] in
+                        if probeAuthFinished.tryFire() {
+                            self?.removeAuthProbe(connection, for: transferID)
+                            connection.cancel()
+                        }
+                    }
 
                     connection.stateUpdateHandler = { [weak self] connState in
+                        guard let self else {
+                            connection.cancel()
+                            return
+                        }
                         switch connState {
                         case .ready:
-                            self?.streamBytes(
-                                sealedStream,
-                                over: connection,
-                                onProgress: onProgress
-                            ) { [weak self] result in
-                                self?.cancel(transferID: transferID)
-                                if completionGate.tryFire() {
-                                    onTransferCompleted(result)
+                            connection.receive(
+                                minimumIncompleteLength: WiFiBulkFrameCrypto.receiverAuthTagBytes,
+                                maximumLength: WiFiBulkFrameCrypto.receiverAuthTagBytes
+                            ) { [weak self] authBytes, _, _, authError in
+                                guard let self else {
+                                    connection.cancel()
+                                    return
+                                }
+                                guard probeAuthFinished.tryFire() else {
+                                    return
+                                }
+                                self.removeAuthProbe(connection, for: transferID)
+
+                                guard authError == nil,
+                                      let authBytes,
+                                      WiFiBulkFrameCrypto.verifyReceiverAuthProof(
+                                          authBytes,
+                                          expected: expectedReceiverAuth
+                                      ),
+                                      acceptedGate.tryFire() else {
+                                    // Unauthenticated probe or duplicate race: drop this socket
+                                    // without consuming the listener or reporting completion.
+                                    connection.cancel()
+                                    return
+                                }
+
+                                // Authenticated receiver confirmed: stop advertising, atomically
+                                // promote this connection (failing closed if transfer was just
+                                // cancelled), cancel remaining probes, and stream ciphertext.
+                                listener.service = nil
+                                guard let otherProbes = self.promoteAuthenticatedConnection(connection, for: transferID) else {
+                                    connection.cancel()
+                                    return
+                                }
+                                otherProbes.forEach { $0.cancel() }
+
+                                connection.stateUpdateHandler = { [weak self] postAuthState in
+                                    switch postAuthState {
+                                    case .failed(let error):
+                                        self?.cancel(transferID: transferID)
+                                        if completionGate.tryFire() {
+                                            onTransferCompleted(.failure(error))
+                                        }
+                                    case .cancelled:
+                                        if completionGate.tryFire() {
+                                            onTransferCompleted(.failure(WiFiBulkLinkError.cancelled))
+                                        }
+                                    default:
+                                        break
+                                    }
+                                }
+
+                                self.streamBytes(
+                                    sealedStream,
+                                    over: connection,
+                                    onProgress: onProgress
+                                ) { [weak self] result in
+                                    self?.cancel(transferID: transferID)
+                                    if completionGate.tryFire() {
+                                        onTransferCompleted(result)
+                                    }
                                 }
                             }
-                        case .failed(let error):
-                            self?.cancel(transferID: transferID)
-                            if completionGate.tryFire() {
-                                onTransferCompleted(.failure(error))
-                            }
-                        case .cancelled:
-                            if completionGate.tryFire() {
-                                onTransferCompleted(.failure(WiFiBulkLinkError.cancelled))
+                        case .failed, .cancelled:
+                            if probeAuthFinished.tryFire() {
+                                self.removeAuthProbe(connection, for: transferID)
                             }
                         default:
                             break
@@ -231,6 +305,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
+        receiverAuth: Data,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
@@ -294,7 +369,15 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
             connection.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    receiveNext()
+                    // Send our 32-byte key-authenticated proof before receiving ciphertext.
+                    connection.send(content: receiverAuth, completion: .contentProcessed { [weak self] sendError in
+                        if let sendError {
+                            self?.cancel(transferID: transferID)
+                            box.finish(.failure(sendError), continuation: continuation)
+                            return
+                        }
+                        receiveNext()
+                    })
                 case .failed(let error):
                     self?.cancel(transferID: transferID)
                     box.finish(.failure(error), continuation: continuation)
@@ -321,20 +404,59 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         lock.lock()
         let listener = activeListeners.removeValue(forKey: transferID)
         let conn = activeConnections.removeValue(forKey: transferID)
+        let probes = pendingAuthProbes.removeValue(forKey: transferID) ?? []
         lock.unlock()
         listener?.cancel()
         conn?.cancel()
+        probes.forEach { $0.cancel() }
     }
 
     func cancelAll() {
         lock.lock()
         let listeners = Array(activeListeners.values)
         let conns = Array(activeConnections.values)
+        let probes = pendingAuthProbes.values.flatMap { $0 }
         activeListeners.removeAll()
         activeConnections.removeAll()
+        pendingAuthProbes.removeAll()
         lock.unlock()
         listeners.forEach { $0.cancel() }
         conns.forEach { $0.cancel() }
+        probes.forEach { $0.cancel() }
+    }
+
+    private func registerAuthProbe(_ connection: NWConnection, for transferID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeListeners[transferID] != nil else { return false }
+        var probes = pendingAuthProbes[transferID] ?? []
+        guard probes.count < Self.maxPendingProbesPerTransfer else { return false }
+        probes.append(connection)
+        pendingAuthProbes[transferID] = probes
+        return true
+    }
+
+    private func removeAuthProbe(_ connection: NWConnection, for transferID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var probes = pendingAuthProbes[transferID] else { return }
+        probes.removeAll { $0 === connection }
+        if probes.isEmpty {
+            pendingAuthProbes.removeValue(forKey: transferID)
+        } else {
+            pendingAuthProbes[transferID] = probes
+        }
+    }
+
+    /// Atomically promotes an authenticated connection iff the listener is still
+    /// active, returning any remaining unauthenticated probes to cancel.
+    private func promoteAuthenticatedConnection(_ connection: NWConnection, for transferID: String) -> [NWConnection]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeListeners[transferID] != nil else { return nil }
+        let probes = pendingAuthProbes.removeValue(forKey: transferID) ?? []
+        activeConnections[transferID] = connection
+        return probes.filter { $0 !== connection }
     }
 
     private func streamBytes(
@@ -581,6 +703,12 @@ final class WiFiBulkTransferService: ObservableObject {
 
         TransferProgressManager.shared.start(id: transferID, totalFragments: 1)
 
+        let expectedReceiverAuth = WiFiBulkFrameCrypto.receiverAuthProof(
+            transferKey: transferKey,
+            transferID: transferID,
+            serviceToken: serviceToken
+        )
+
         let startupTask = Task { @MainActor [weak self] in
             guard let self else { return }
             // Gate 1: Do not start a Bonjour/AWDL listener if cancellation,
@@ -594,6 +722,7 @@ final class WiFiBulkTransferService: ObservableObject {
                 let port = try await self.backend.startSenderListener(
                     transferID: transferID,
                     serviceToken: serviceToken,
+                    expectedReceiverAuth: expectedReceiverAuth,
                     sealedStream: sealedStream,
                     onProgress: { _ in },
                     onTransferCompleted: { [weak self] result in
@@ -684,6 +813,11 @@ final class WiFiBulkTransferService: ObservableObject {
         // Allow framing overhead (+64 KiB + 16B tag per 32 KiB chunk).
         let maxEncrypted = Int(offer.payloadSize) + ((Int(offer.payloadSize) / WiFiBulkFrameCrypto.defaultChunkSize) + 2) * 64 + 4096
         let transferID = offer.transferID
+        let receiverAuth = WiFiBulkFrameCrypto.receiverAuthProof(
+            transferKey: offer.transferKey,
+            transferID: transferID,
+            serviceToken: offer.serviceToken
+        )
 
         let receiveTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -702,6 +836,7 @@ final class WiFiBulkTransferService: ObservableObject {
                 let encryptedStream = try await self.backend.receiveFromPeer(
                     transferID: transferID,
                     serviceToken: offer.serviceToken,
+                    receiverAuth: receiverAuth,
                     maxEncryptedBytes: maxEncrypted,
                     onProgress: { _ in }
                 )

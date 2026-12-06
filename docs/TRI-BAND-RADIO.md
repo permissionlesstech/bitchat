@@ -29,7 +29,8 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 - **Authenticated Negotiation (`0x24 wifiBulkOffer` / `0x25 wifiBulkAccept`)**:
   - For `.encrypted` private media `>= 16 KiB` sent to a Noise-authenticated peer advertising `.wifiBulk`, the sender generates a fresh 256-bit ephemeral `ChaChaPoly` transfer key and single-use random 128-bit Bonjour token (`bc-<16 hex>`), computes the plaintext SHA-256 digest, starts an ephemeral `NWListener` (`includePeerToPeer = true`, `_bitchat-bulk._tcp`), and sends `WiFiBulkOfferPayload` inside Noise.
   - On iOS/macOS 26+, hardware Wi-Fi Aware capability is probed via `WACapabilities.supportedFeatures`.
-- **Per-Chunk AEAD Framing (`WiFiBulkFrameCrypto`)**:
+- **Per-Chunk AEAD Framing & Receiver Proof (`WiFiBulkFrameCrypto`)**:
+  - Connecting receivers first send a 32-byte constant-time-verified `HMAC-SHA256` proof bound to `(transferKey, transferID, serviceToken)` before the sender consumes its single-use listener or streams ciphertext, defeating LAN connection-hijacking DoS.
   - Streams 32 KiB chunks encrypted with `ChaCha20-Poly1305` under the Noise-negotiated `transferKey`, deterministic monotonic chunk-index nonces, and AAD bound to `("bitchat-wifi-bulk-v1" || transferID || payloadSHA256 || chunkIndex || flags)`.
   - Receiver verifies full-stream SHA-256 before handing the decoded `BitchatFilePacket` directly into `BLEService.fileTransferHandler.handlePrivatePayload(...)` (preserving incoming-media quotas, validation, and delivery receipts).
 - **Zero-Friction BLE Fallback**: Any decline, `2.5 s` offer timeout, or socket failure immediately cancels the ephemeral listener and falls back transparently to BLE encrypted fragmentation.

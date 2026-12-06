@@ -470,9 +470,43 @@ enum WiFiBulkCryptoError: Error, Equatable {
 enum WiFiBulkFrameCrypto {
     static let defaultChunkSize = 32 * 1024 // 32 KiB chunks over P2P Wi-Fi
     static let maxChunkCiphertextBytes = 128 * 1024
+    static let receiverAuthTagBytes = 32
     private static let finalFlag: UInt8 = 0x01
     private static let noncePrefix: [UInt8] = [0x42, 0x57, 0x31, 0x00] // "BW1\0"
     private static let aadContext = Data("bitchat-wifi-bulk-v1".utf8)
+    private static let receiverAuthContext = Data("bitchat-wifi-bulk-auth-v1".utf8)
+
+    /// Computes a 32-byte HMAC-SHA256 proof sent by the connecting receiver
+    /// before the sender consumes its single-use listener or streams bytes,
+    /// proving possession of the Noise-negotiated `transferKey` against LAN
+    /// connection-hijacking DoS.
+    static func receiverAuthProof(
+        transferKey: Data,
+        transferID: String,
+        serviceToken: String
+    ) -> Data {
+        let key = SymmetricKey(data: transferKey)
+        var message = Data()
+        message.append(receiverAuthContext)
+        message.append(0x00)
+        message.append(Data(transferID.utf8))
+        message.append(0x00)
+        message.append(Data(serviceToken.utf8))
+        return Data(HMAC<SHA256>.authenticationCode(for: message, using: key))
+    }
+
+    /// Constant-time comparison for the 32-byte receiver authentication proof.
+    static func verifyReceiverAuthProof(_ candidate: Data, expected: Data) -> Bool {
+        guard candidate.count == receiverAuthTagBytes,
+              expected.count == receiverAuthTagBytes else {
+            return false
+        }
+        var diff: UInt8 = 0
+        for index in 0..<receiverAuthTagBytes {
+            diff |= candidate[candidate.startIndex + index] ^ expected[expected.startIndex + index]
+        }
+        return diff == 0
+    }
 
     static func sealStream(
         payload: Data,
