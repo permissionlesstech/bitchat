@@ -636,7 +636,7 @@ final class GroupStore: ObservableObject {
             && group.creator != nil
     }
 
-    private static func randomBytes(_ count: Int) -> Data? {
+    static func randomBytes(_ count: Int) -> Data? {
         var bytes = Data(count: count)
         let status = bytes.withUnsafeMutableBytes { buffer -> OSStatus in
             guard let baseAddress = buffer.baseAddress else { return errSecParam }
