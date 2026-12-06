@@ -67,10 +67,10 @@ extension ChatViewModel {
         torBlocked = false
     }
 
-    func handleTorDidGoDormant() {
-        // Background dormancy halts Arti without posting `.TorDidBecomeReady`;
-        // drop any pending or visible transient banner so returning from
-        // background starts fresh.
+    func handleTorDidStop() {
+        // Background dormancy, lost reachability, or closing the activation
+        // gate stops Arti without posting `.TorDidBecomeReady`; drop any
+        // pending or visible transient banner so the UI never spins while idle.
         clearTorTransientActivity()
     }
 
