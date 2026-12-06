@@ -122,17 +122,35 @@ enum PTTSettings {
         }
     }
 
-    static func chatAutoListenPolicy(for key: String, in defaults: UserDefaults = .standard) -> PTTAutoListenPolicy {
-        guard let map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String],
-              let raw = map[key],
-              let policy = PTTAutoListenPolicy(rawValue: raw) else {
+    static func chatAutoListenPolicy(
+        for key: String,
+        fallbackKeys: [String] = [],
+        in defaults: UserDefaults = .standard
+    ) -> PTTAutoListenPolicy {
+        guard let map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String] else {
             return .automatic
         }
-        return policy
+        if let raw = map[key], let policy = PTTAutoListenPolicy(rawValue: raw) {
+            return policy
+        }
+        for fallbackKey in fallbackKeys where fallbackKey != key {
+            if let raw = map[fallbackKey], let policy = PTTAutoListenPolicy(rawValue: raw) {
+                return policy
+            }
+        }
+        return .automatic
     }
 
-    static func setChatAutoListenPolicy(_ policy: PTTAutoListenPolicy, for key: String, in defaults: UserDefaults = .standard) {
+    static func setChatAutoListenPolicy(
+        _ policy: PTTAutoListenPolicy,
+        for key: String,
+        clearingLegacyKeys legacyKeys: [String] = [],
+        in defaults: UserDefaults = .standard
+    ) {
         var map = (defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
+        for legacyKey in legacyKeys where legacyKey != key {
+            map.removeValue(forKey: legacyKey)
+        }
         if policy == .automatic {
             map.removeValue(forKey: key)
         } else {
@@ -153,6 +171,7 @@ enum PTTSettings {
     static func shouldAutoPlayInbound(
         isPublicMesh: Bool,
         chatKey: String?,
+        fallbackChatKeys: [String] = [],
         isChatMuted: Bool,
         liveEnabled: Bool = PTTSettings.liveVoiceEnabled,
         publicAutoPlay: Bool = PTTSettings.publicAutoPlayEnabled,
@@ -163,7 +182,9 @@ enum PTTSettings {
         if isPublicMesh {
             return publicAutoPlay
         }
-        let policy = chatKey.map { chatAutoListenPolicy(for: $0, in: defaults) } ?? .automatic
+        let policy = chatKey.map {
+            chatAutoListenPolicy(for: $0, fallbackKeys: fallbackChatKeys, in: defaults)
+        } ?? .automatic
         switch policy {
         case .always:
             return true
@@ -294,12 +315,16 @@ final class PTTPreferences {
         setAutoListenMuted(!isAutoListenMuted)
     }
 
-    func chatAutoListenPolicy(for key: String) -> PTTAutoListenPolicy {
-        PTTSettings.chatAutoListenPolicy(for: key)
+    func chatAutoListenPolicy(for key: String, fallbackKeys: [String] = []) -> PTTAutoListenPolicy {
+        PTTSettings.chatAutoListenPolicy(for: key, fallbackKeys: fallbackKeys)
     }
 
-    func setChatAutoListenPolicy(_ policy: PTTAutoListenPolicy, for key: String) {
-        PTTSettings.setChatAutoListenPolicy(policy, for: key)
+    func setChatAutoListenPolicy(
+        _ policy: PTTAutoListenPolicy,
+        for key: String,
+        clearingLegacyKeys legacyKeys: [String] = []
+    ) {
+        PTTSettings.setChatAutoListenPolicy(policy, for: key, clearingLegacyKeys: legacyKeys)
         policyRevision &+= 1
         syncFromSettings()
     }

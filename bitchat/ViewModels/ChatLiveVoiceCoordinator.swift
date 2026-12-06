@@ -66,6 +66,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID)
     /// Stable preference key for per-chat live voice auto-listen rules.
     func autoListenPolicyKey(for peerID: PeerID) -> String
+    /// Legacy alias keys to consult for pre-migration per-chat auto-listen rules.
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String]
     /// Whether notifications/audio are muted for this conversation.
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool
     /// Whether `peerID`'s conversation still contains a message with `messageID`
@@ -88,6 +90,7 @@ extension ChatLiveVoiceContext {
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
     func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
@@ -149,7 +152,29 @@ extension ChatViewModel: ChatLiveVoiceContext {
         if peerID.isGroup {
             return peerID.id
         }
-        return getFingerprint(for: peerID) ?? peerID.id
+        let resolvedNoiseFingerprint: String? = (peerID.prefix == .empty || peerID.prefix == .noise)
+            ? (peerID.noiseKey ?? noisePublicKey(for: peerID) ?? knownOfflineNoiseKey(forShortPeerID: peerID))?.sha256Fingerprint()
+            : nil
+        return getFingerprint(for: peerID) ?? resolvedNoiseFingerprint ?? peerID.id
+    }
+
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] {
+        guard !peerID.isGroup else { return [] }
+        let canonicalKey = autoListenPolicyKey(for: peerID)
+        var candidates: [String] = []
+        func appendIfDistinct(_ key: String) {
+            guard !key.isEmpty, key != canonicalKey, !candidates.contains(key) else { return }
+            candidates.append(key)
+        }
+        appendIfDistinct(peerID.id)
+        if peerID.prefix == .empty || peerID.prefix == .noise {
+            if let noiseKey = peerID.noiseKey ?? noisePublicKey(for: peerID) ?? knownOfflineNoiseKey(forShortPeerID: peerID) {
+                appendIfDistinct(PeerID(hexData: noiseKey).id)
+                appendIfDistinct(PeerID(publicKey: noiseKey).id)
+            }
+            appendIfDistinct(peerID.toShort().id)
+        }
+        return candidates
     }
 
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {
@@ -894,6 +919,7 @@ final class ChatLiveVoiceCoordinator {
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: false,
                 chatKey: context.autoListenPolicyKey(for: peerID),
+                fallbackChatKeys: context.autoListenPolicyFallbackKeys(for: peerID),
                 isChatMuted: context.isConversationMutedForLiveVoice(peerID),
                 liveEnabled: liveVoiceEnabled(),
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
