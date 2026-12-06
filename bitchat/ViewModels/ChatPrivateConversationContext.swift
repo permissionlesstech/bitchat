@@ -146,8 +146,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
-    /// True when the peer's Noise fingerprint is explicitly verified (e.g. via QR).
-    func isVerifiedFingerprint(_ fingerprint: String) -> Bool
+    /// True when Stealth Mode is active (suppresses Nostr route exchange and persistence).
+    var isStealthMode: Bool { get }
     /// Catch-up aware private-message notification (coalesces older reconnect/courier arrivals).
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool)
     /// Absorbs a finalized remote voice-note descriptor into an already-streamed
@@ -161,7 +161,6 @@ extension ChatPrivateConversationContext {
     }
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
-    func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }

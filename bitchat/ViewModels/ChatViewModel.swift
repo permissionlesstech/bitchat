@@ -503,6 +503,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    /// Whether Stealth Mode is currently active for this app's privacy posture.
+    var isStealthMode: Bool {
+        PrivacyModeSettings.currentMode(in: userDefaults) == .stealth
+    }
+
     /// Whether outbound read receipts are currently enabled for this app's privacy posture.
     var sendReadReceiptsEnabled: Bool {
         PrivacyModeSettings.shouldSendReadReceipts(in: readReceiptsDefaults)
@@ -838,7 +843,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.nostrPeerRouteStore = NostrPeerRouteStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            persistenceEnabledProvider: { [userDefaults] in
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            }
         )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,

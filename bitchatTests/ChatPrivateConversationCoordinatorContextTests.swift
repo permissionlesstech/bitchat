@@ -170,8 +170,14 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
+    var isStealthMode = false
+    private(set) var currentNostrIdentityCallCount = 0
+
     var isNostrRelayConnected: Bool { nostrRelayConnected }
-    func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
+    func currentNostrIdentity() -> NostrIdentity? {
+        currentNostrIdentityCallCount += 1
+        return myNostrIdentityOverride
+    }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
         peerIDs.contains { peerID in
@@ -184,11 +190,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
         storedNostrPeerRoutes.append((noiseKey, nostrPubkey, nickname))
-    }
-
-    var verifiedFingerprints: Set<String> = []
-    func isVerifiedFingerprint(_ fingerprint: String) -> Bool {
-        verifiedFingerprints.contains(fingerprint)
     }
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
@@ -1872,15 +1873,43 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let bobNoise = Data(repeating: 0x22, count: 32)
         let aliceNostrHex = String(repeating: "aa", count: 32)
 
-        let store = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
         #expect(store.upsert(noisePublicKey: aliceNoise, nostrPubkey: aliceNostrHex, nickname: "alice"))
         // Another peer cannot claim Alice's Nostr pubkey.
         #expect(!store.upsert(noisePublicKey: bobNoise, nostrPubkey: aliceNostrHex, nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
-        let reloaded = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        let reloaded = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
         #expect(reloaded.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostrHex)
         #expect(reloaded.noisePublicKey(forNostrPubkey: aliceNostrHex) == aliceNoise)
         #expect(reloaded.nickname(forNoiseKey: aliceNoise) == "alice")
+
+        // Turning off history persistence deletes disk/keychain data while keeping active RAM routes.
+        reloaded.clearPersistedData()
+        #expect(reloaded.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostrHex)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // RAM-only / Stealth mode never writes peer_routes.sealed or loads surviving disk files.
+        let ramOnly = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { false }
+        )
+        #expect(ramOnly.upsert(noisePublicKey: bobNoise, nostrPubkey: String(repeating: "bb", count: 32), nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
         reloaded.wipe()
         #expect(reloaded.routes.isEmpty)
@@ -1921,42 +1950,89 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func nostrRouteExchange_sharesOnVerifiedOrAuthReconnectAndRetriesAfterDisconnect() async throws {
+    func nostrRouteExchange_requiresBilateralConsentRespectsStealthAndDropsUnsolicitedInbound() async throws {
         let context = MockChatPrivateConversationContext()
         let myIdentity = try NostrIdentity.generate()
+        let peerNostr = try NostrIdentity.generate()
         context.myNostrIdentityOverride = myIdentity
         let coordinator = ChatPrivateConversationCoordinator(context: context)
 
         let peerNoiseKey = Data((0..<32).map { UInt8($0 &+ 19) })
+        let peerSigningKey = Data((0..<32).map { UInt8($0 &+ 51) })
         let shortPeerID = PeerID(publicKey: peerNoiseKey)
         context.noiseKeysByPeerID[shortPeerID] = peerNoiseKey
         context.connectedPeers = [shortPeerID]
 
-        // 1. Unverified stranger with only 1-way outgoing DM: must NOT leak our npub yet.
-        coordinator.sendPrivateMessage("hey", to: shortPeerID)
+        let peerSigned = try #require(FriendInvite.makeSigned(
+            nickname: "peer",
+            noisePublicKey: peerNoiseKey,
+            signingPublicKey: peerSigningKey,
+            nostrIdentity: peerNostr
+        ))
+        let peerPayload = try #require(peerSigned.favoriteAcceptancePayload().data(using: .utf8))
+
+        // 0. Unsolicited BLE stranger (no DM sent by us and not favorited) cannot plant a route.
+        coordinator.handleNostrRouteExchangePayload(from: shortPeerID, payload: peerPayload)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
         #expect(context.sentNostrRouteExchanges.isEmpty)
 
-        // 2. Once explicitly verified (e.g. QR) or on Noise auth, exchanges immediately
-        // even without waiting for a reply.
-        context.verifiedFingerprints.insert(peerNoiseKey.sha256Fingerprint())
-        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        // 1. One-way outgoing DM or unilateral favorite alone must NOT disclose our npub yet.
+        coordinator.sendPrivateMessage("hey", to: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+        context.favoriteRelationshipsByNoiseKey[peerNoiseKey] = .init(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "peer",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+
+        // 2. Stealth Mode suppresses both outbound disclosure (without even touching currentNostrIdentity)
+        // and inbound route acceptance, even when mutual consent exists.
+        context.favoriteRelationshipsByNoiseKey[peerNoiseKey] = .init(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        context.isStealthMode = true
+        let identityCallsBeforeStealth = context.currentNostrIdentityCallCount
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
+        coordinator.handleNostrRouteExchangePayload(from: shortPeerID, payload: peerPayload)
+        #expect(context.currentNostrIdentityCallCount == identityCallsBeforeStealth)
+        #expect(context.sentNostrRouteExchanges.isEmpty)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+        context.isStealthMode = false
+
+        // 3. Blocked Nostr pubkey on inbound 0x22 is rejected even when peer is locally initiated.
+        context.blockedNostrPubkeys.insert(peerNostr.publicKeyHex.lowercased())
+        coordinator.handleNostrRouteExchangePayload(from: shortPeerID, payload: peerPayload)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+        context.blockedNostrPubkeys.removeAll()
+
+        // 4. In Everyday Mode with mutual favorite consent, Noise auth exchanges once per connection
+        // and retries after BLE disconnect clears the sent guard.
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 1)
         #expect(context.sentNostrRouteExchanges.first?.peerID == shortPeerID)
-
-        // Duplicate call during the same BLE connection is suppressed.
-        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 1)
 
-        // 3. Clearing on BLE disconnect allows re-exchange on the next BLE reconnect.
         coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
-        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 2)
 
-        // 4. Blocked peers (short OR stable ID) must never receive our signed
-        // Nostr bundle, even with retained mutual DM history or verified status.
+        // 5. Blocked peers (short OR stable ID) never receive our signed Nostr bundle.
         coordinator.clearNostrRouteExchangeSent(for: peerNoiseKey)
         context.blockedPeers.insert(PeerID(hexData: peerNoiseKey))
-        coordinator.exchangeNostrRouteIfEligible(with: shortPeerID)
+        coordinator.maybeExchangeNostrRouteOverNoise(with: shortPeerID)
         #expect(context.sentNostrRouteExchanges.count == 2)
     }
 

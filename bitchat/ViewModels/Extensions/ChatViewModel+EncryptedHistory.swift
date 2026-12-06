@@ -93,6 +93,12 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        if isStealthMode {
+            nostrPeerRouteStore.wipe()
+            syncDirectNostrRoutes()
+        } else {
+            nostrPeerRouteStore.clearPersistedData()
+        }
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
