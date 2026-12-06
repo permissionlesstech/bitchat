@@ -186,6 +186,10 @@ enum TransportConfig {
     static let bleReachabilityRetentionVerifiedSeconds: TimeInterval = 60.0    // verified/favorites
     static let bleReachabilityRetentionUnverifiedSeconds: TimeInterval = 45.0  // unknown/unverified
     static let bleFragmentLifetimeSeconds: TimeInterval = 30.0
+    // Hard upper bound on total reassembly age from the first fragment, well
+    // above a ~75s 1 MiB fragment train + targeted resyncs so slow trickles
+    // cannot hold slots or trigger resyncs indefinitely.
+    static let bleFragmentMaxLifetimeSeconds: TimeInterval = 300.0
     static let bleIngressRecordLifetimeSeconds: TimeInterval = 3.0
     // At most one rotation rebind per link per window: TTL is not signed, so
     // a replayed announce can forge "direct", and without a cooldown two

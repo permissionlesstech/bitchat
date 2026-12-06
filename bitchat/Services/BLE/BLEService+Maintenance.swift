@@ -168,7 +168,11 @@ extension BLEService {
             guard let self else { return }
             if !self.fragmentAssemblyBuffer.isEmpty {
                 let fragmentCutoff = now.addingTimeInterval(-TransportConfig.bleFragmentLifetimeSeconds)
-                self.fragmentAssemblyBuffer.removeExpired(before: fragmentCutoff)
+                let fragmentMaxAgeCutoff = now.addingTimeInterval(-TransportConfig.bleFragmentMaxLifetimeSeconds)
+                self.fragmentAssemblyBuffer.removeExpired(
+                    before: fragmentCutoff,
+                    startedBefore: fragmentMaxAgeCutoff
+                )
                 let stalledFragmentIDs = self.fragmentAssemblyBuffer.stalledBroadcastFragmentIDs(
                     stalledAfter: TransportConfig.bleFragmentResyncStallSeconds,
                     retryAfter: TransportConfig.bleFragmentResyncRetrySeconds,
