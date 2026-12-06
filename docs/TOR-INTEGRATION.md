@@ -13,8 +13,8 @@ Tor is provided by **Arti, in-process**, vendored as a Swift package under `loca
   - `isStarting` and `bootstrapProgress` describe an attempt in flight.
   - `bootstrapDidStall` becomes true when an attempt spends its whole 75-second deadline without completing, and posts `.TorBootstrapDidStall`. This is the state a network that blocks Tor produces, and it is deliberately distinct from `isStarting`: without it the UI says "starting tor…" indefinitely. It is cleared on each new start or restart.
   - Interface transitions (e.g. Wi-Fi ↔ Cellular) and macOS system wake trigger `handleNetworkPathChange(interfaceChanged:)` / `restartArti()` via `NetworkActivationService` and `AppRuntime` so stalled circuits recover cleanly without duplicate `NWPathMonitor` instances.
-- **`TorURLSession`** — lazily creates an ephemeral `URLSession` with the SOCKS5 proxy configured when Tor is on, and an unproxied ephemeral session only if Tor is explicitly turned off. `setProxyMode(useTor:)` is driven by `NetworkActivationService`.
-- **`NetworkActivationService`** — decides whether Tor and Nostr networking may run at all. Tor starts when the activation policy permits it *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
+- **`TorURLSession`** — lazily creates one ephemeral SOCKS5 `URLSession` per isolation context when Tor is on (for example `nostrDM`, `nostrGeo(<geohash>)`, `nostrCourier`, `directory`, `blossom`, `cashu`, `push`), and one unproxied ephemeral session only if Tor is explicitly turned off. Each Tor session sets RFC 1929 credentials with `ProxyConfiguration.applyCredential`: the username names the context, and the password is an epoch nonce that `rebuild()` rotates. `arti-bitchat/src/socks.rs` maps each credential pair to its own Arti isolation token (`StreamPrefs::set_isolation(...)`), so different contexts do not share circuits. `setProxyMode(useTor:)` is driven by `NetworkActivationService`.
+- **`NetworkActivationService`** — decides whether Tor and Nostr networking may run at all. Tor starts when the activation policy permits it (or a post-panic push unregister holds a temporary Tor lease) *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
 
 ## Complete outbound network inventory
 
@@ -24,7 +24,7 @@ Every app-initiated HTTP/WebSocket call site routes through `TorURLSession`:
 2. **`GeoRelayDirectory`** — geohash relay directory CSV refresh (only forces refresh after retry backoff, avoiding routine restart beacons).
 3. **`BlossomMediaService`** — Blossom media uploads and downloads (with tap-to-load in `BlossomMediaAttachmentView` to prevent zero-click media fetches).
 4. **`CashuMintClient`** — Cashu ecash mint API requests.
-5. **`PushWakeupService`** — silent push relay webhook registration (disabled in Stealth Mode; panic-wipe unregister uses an ephemeral session only when Tor was already off).
+5. **`PushWakeupService`** — silent push relay webhook registration (disabled in Stealth Mode). The post-panic unregister goes only over Tor, under a temporary Tor lease that starts Tor but not the relays. If Tor was off, the app sends no unregister.
 
 Non-`URLSession` OS-level network surfaces:
 - **Apple Maps reverse geocoding (`CLGeocoder` in `LocationStateManager`)** — resolves human-readable place names for GPS/bookmarked geohashes. **Suppressed in Stealth Mode** so coordinates never leave the device via Apple clearnet services.
@@ -34,7 +34,7 @@ Non-`URLSession` OS-level network surfaces:
 
 There is a **Tor Routing** toggle in Settings, persisted under `networkActivationService.userTorEnabled`, coordinated with Privacy Mode (`Everyday` vs `Stealth`):
 
-- Fresh installs default to **Everyday Mode** with **Tor ON** (`userTorEnabled` unset → defaults `true`, fail-closed). No outbound network calls run until the user grants location permission, adds a mutual friend, or opens a location channel.
+- Fresh installs default to **Everyday Mode** with **Tor ON** (`userTorEnabled` unset → defaults `true`, fail-closed). No outbound network calls run until the user grants location permission, adds a mutual friend, opens a location channel, is in a multi-member group or has a direct Nostr DM route, or follows a Nostr account or turns on a public handle for Home Feed.
 - **Stealth Mode** enforces Tor ON (`userTorEnabled = true`, fail-closed), disables disk history persistence, disables read receipts and push wakeups, suppresses clearnet `CLGeocoder`, and arms triple-tap panic wipe.
 - Upgrades from 1.x run `PrivacyModeSettings.migrateLegacyInstallIfNeeded()` before startup networking, pinning `.stealth` + RAM-only history for 1.x users who relied on 1.x's defaults (or preserving explicit `userTorEnabled = false`).
 
@@ -60,7 +60,7 @@ Private messages target the built-in relay set plus any relays added by hand (`N
 ## Known gaps in Arti (`localPackages/Arti/arti-bitchat`)
 
 1. **No bridges or pluggable transports:** `arti-client` is built with `default-features = false` and features `["tokio", "rustls", "onion-service-client"]` — no `pt-client`, no `bridge-client` — and `arti-bitchat/src/lib.rs` bootstraps from stock configuration with no bridge lines and no configurable directory authorities. In a network that blocks public Tor relays/authorities, bootstrap stalls at 75s (reported cleanly to the user while BLE mesh continues working), and obfs4/snowflake/meek are not yet available.
-2. **Swift-side per-context stream isolation:** `arti-bitchat/src/socks.rs` supports RFC 1929 username/password credentials mapped to Arti `StreamPrefs::set_isolation(...)` tokens (with handshake timeouts, typed `TorAddr` validation, and full-duplex `copy_bidirectional`), and `lib.rs` supports `DormantMode::Soft`/`Normal` and interruptible bootstrap; wiring distinct RFC 1929 isolation credentials per Swift transport context (DM / geohash / Blossom / directory) on iOS/macOS `URLSession` remains a follow-up.
+2. **No Arti dormant mode from Swift:** `lib.rs` exports `arti_go_dormant` / `arti_wake`, which map to Arti's `DormantMode::Soft` / `Normal`, but no Swift code binds or calls them. When the app goes to background, `TorManager.goDormantOnBackground()` only marks Tor not ready. Arti restarts when the app returns to foreground, or inside a silent-push or background-refresh fetch.
 
 ## Dev bypass (local only)
 
