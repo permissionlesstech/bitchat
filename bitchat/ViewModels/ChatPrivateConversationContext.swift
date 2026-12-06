@@ -401,12 +401,13 @@ extension ChatViewModel: ChatPrivateConversationContext {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         guard !isConversationMuted(for: peerID) else { return }
         let threadKey = canonicalMuteKey(for: peerID)
-        NotificationService.shared.sendPrivateMessageNotification(
+        notificationService.sendPrivateMessageNotification(
             from: senderName,
             message: message,
             peerID: peerID,
             threadKey: threadKey,
-            isCatchUp: isCatchUp
+            isCatchUp: isCatchUp,
+            forceRedact: !allowsEncryptedMediaDiskCache(for: peerID)
         )
     }
 

@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import Foundation
 import Testing
+import UserNotifications
 @testable import bitchat
 
 @Suite("ChatViewModel Encrypted History & Inbox Management Tests")
@@ -19,7 +20,9 @@ struct ChatViewModelEncryptedHistoryTests {
     private func makeViewModel(
         keychain: MockKeychain = MockKeychain(),
         historyURL: URL? = nil,
-        readReceiptsDefaults: UserDefaults? = nil
+        readReceiptsDefaults: UserDefaults? = nil,
+        encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
         let suiteName = "cvm-hist-\(UUID().uuidString)"
         let defaults = readReceiptsDefaults ?? UserDefaults(suiteName: suiteName)!
@@ -29,7 +32,7 @@ struct ChatViewModelEncryptedHistoryTests {
         let identityManager = MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let transport = MockTransport()
-        let historyStore = EncryptedHistoryStore(
+        let historyStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
             fileURL: url,
             persistenceEnabledProvider: { true }
@@ -42,7 +45,8 @@ struct ChatViewModelEncryptedHistoryTests {
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
-            encryptedHistoryStore: historyStore
+            encryptedHistoryStore: historyStore,
+            notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
     }
@@ -399,5 +403,102 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.statusChanged(direct, messageID: "m1", .delivered(to: "A", at: Date()))))
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
+    }
+
+    @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
+    func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
+        var delivered: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { delivered.append($0) }
+        let notifService = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { false }
+        )
+
+        let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // Wait for cold-launch async history load to settle before testing unredacted baseline.
+        let regularPeer = PeerID(str: "0102030405060708")
+        #expect(await TestHelpers.waitUntil(
+            { vm.allowsEncryptedMediaDiskCache(for: regularPeer) },
+            timeout: TestConstants.settleTimeout
+        ))
+
+        let groupPeer = PeerID(str: "group_11223344556677889900aabbccddeeff")
+        vm.notifyPrivateMessage(from: "Alice", message: "hello clear", peerID: regularPeer, isCatchUp: false)
+        vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "group clear", groupPeerID: groupPeer, isCatchUp: false)
+        #expect(delivered.count == 2)
+        #expect(delivered[0].content.title.contains("Alice"))
+        #expect(delivered[0].content.body == "hello clear")
+        #expect(delivered[1].content.title.contains("Bob"))
+        #expect(delivered[1].content.title.contains("Crew"))
+        #expect(delivered[1].content.body == "group clear")
+
+        // Disabling private history persistence force-redacts DM, group, and group invite notifications.
+        delivered.removeAll()
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+        vm.notifyPrivateMessage(from: "Alice", message: "no history dm", peerID: regularPeer, isCatchUp: false)
+        vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "no history group", groupPeerID: groupPeer, isCatchUp: false)
+        vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
+        #expect(delivered.count == 3)
+        #expect(!delivered[0].content.title.contains("Alice"))
+        #expect(!delivered[0].content.body.contains("no history dm"))
+        #expect(!delivered[1].content.title.contains("Bob"))
+        #expect(!delivered[1].content.title.contains("Crew"))
+        #expect(!delivered[1].content.body.contains("no history group"))
+        #expect(!delivered[2].content.title.contains("Crew"))
+        #expect(!delivered[2].content.body.contains("Crew"))
+
+        // Re-enabling history restores cleartext for non-ephemeral chats, while `.ephemeral` still redacts.
+        delivered.removeAll()
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+        vm.setDisappearingTimer(.ephemeral, for: groupPeer)
+        vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "ram only group", groupPeerID: groupPeer, isCatchUp: false)
+        #expect(delivered.count == 1)
+        #expect(!delivered[0].content.title.contains("Bob"))
+        #expect(!delivered[0].content.title.contains("Crew"))
+        #expect(!delivered[0].content.body.contains("ram only group"))
+
+        // Peer alias resolution: `.ephemeral` on 64-hex stable key redacts notifications for 16-hex short ID.
+        delivered.removeAll()
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeer = PeerID(hexData: noiseKey)
+        let shortPeer = PeerID(publicKey: noiseKey)
+        vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+        vm.notifyPrivateMessage(from: "Carol", message: "alias secret", peerID: shortPeer, isCatchUp: false)
+        #expect(delivered.count == 1)
+        #expect(!delivered[0].content.title.contains("Carol"))
+        #expect(!delivered[0].content.body.contains("alias secret"))
+
+        // Fail closed when history timers could not be loaded (e.g. locked device / EPERM).
+        delivered.removeAll()
+        let lockedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-locked-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        try FileManager.default.createDirectory(at: lockedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("sealed".utf8).write(to: lockedURL)
+        defer { try? FileManager.default.removeItem(at: lockedURL.deletingLastPathComponent()) }
+        let lockedStore = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            fileURL: lockedURL,
+            persistenceEnabledProvider: { true },
+            readData: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+        )
+        #expect(lockedStore.load() == nil)
+        let (lockedVM, _, _, lockedDefaults, lockedSuite) = makeViewModel(
+            historyURL: lockedURL,
+            encryptedHistoryStore: lockedStore,
+            notificationService: notifService
+        )
+        defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
+        lockedVM.notifyPrivateMessage(from: "Dave", message: "locked secret", peerID: regularPeer, isCatchUp: false)
+        #expect(delivered.count == 1)
+        #expect(!delivered[0].content.title.contains("Dave"))
+        #expect(!delivered[0].content.body.contains("locked secret"))
     }
 }

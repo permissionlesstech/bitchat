@@ -156,12 +156,13 @@ extension ChatViewModel: ChatGroupContext {
         isCatchUp: Bool
     ) {
         guard !isConversationMuted(for: groupPeerID) else { return }
-        NotificationService.shared.sendGroupMessageNotification(
+        notificationService.sendGroupMessageNotification(
             from: senderName,
             groupName: groupName,
             message: message,
             groupPeerID: groupPeerID,
-            isCatchUp: isCatchUp
+            isCatchUp: isCatchUp,
+            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }
 
@@ -172,10 +173,11 @@ extension ChatViewModel: ChatGroupContext {
         groupPeerID: PeerID
     ) {
         guard !isConversationMuted(for: groupPeerID) else { return }
-        NotificationService.shared.sendGroupInviteNotification(
+        notificationService.sendGroupInviteNotification(
             groupName: groupName,
             notice: notice,
-            groupPeerID: groupPeerID
+            groupPeerID: groupPeerID,
+            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }
 
