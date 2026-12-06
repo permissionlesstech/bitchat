@@ -668,8 +668,7 @@ private struct MessageListContentView: View {
     private func handleListAppear(proxy: ScrollViewProxy) {
         #if os(iOS)
         viewportMonitor.onUserInteraction = {
-            userInterruptedLanding = true
-            cancelLanding()
+            handleUserInterruptedLanding()
         }
         #endif
         land(on: proxy, privatePeer: privatePeer)
@@ -1015,6 +1014,34 @@ private extension MessageListContentView {
         landingTask?.cancel()
         landingTask = nil
         isLandingInFlight = false
+    }
+
+    /// Releases the initial landing pass once the reader actively takes over
+    /// viewport control (drag or jump), marking the current context as settled
+    /// so upward scrolling can immediately expand older history.
+    func handleUserInterruptedLanding() {
+        let wasLandingInFlight = isLandingInFlight
+        if !userInterruptedLanding {
+            userInterruptedLanding = true
+        }
+        if wasLandingInFlight || landingTask != nil {
+            cancelLanding()
+        }
+        let currentContextKey = liveContextKey(privatePeer)
+        if bottomSettledContextKey != currentContextKey {
+            bottomSettledContextKey = currentContextKey
+        }
+        if wasLandingInFlight {
+            #if os(iOS)
+            if let atBottom = viewportMonitor.isAtBottom {
+                isAtBottom = atBottom
+            } else {
+                isAtBottom = isBottomSentinelVisible
+            }
+            #else
+            isAtBottom = isBottomSentinelVisible
+            #endif
+        }
     }
 
     func keepBottomPinnedAfterViewportResize(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
@@ -1372,8 +1399,7 @@ private extension MessageListContentView {
             setWindowCount(neededCount, privatePeer)
             timelineMark = contextMark(for: liveContextKey(privatePeer))?.withWindowCount(neededCount, in: all)
         }
-        userInterruptedLanding = true
-        cancelLanding()
+        handleUserInterruptedLanding()
         cancelFollowScroll()
         let rowID = "\(liveContextKey(privatePeer))|\(targetID)"
         DispatchQueue.main.async {
