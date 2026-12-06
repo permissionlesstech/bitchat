@@ -276,8 +276,9 @@ final class PeerListModel {
                 results.append(row)
                 continue
             }
-            // Never surface RAM-only message text (or unverified previews while
-            // durable timers are still loading) in inbox search snippets.
+            // Never surface per-chat RAM-only (`.ephemeral`) message text (or
+            // unverified previews while durable timers are still loading) in
+            // inbox search snippets.
             guard row.disappearingTimer != .ephemeral,
                   !chatViewModel.encryptedHistoryStore.hasPendingTimerLoad else { continue }
             ensureDirectIndexes()
