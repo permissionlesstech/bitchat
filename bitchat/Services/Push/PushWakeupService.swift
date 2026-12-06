@@ -62,7 +62,6 @@ final class PushWakeupService: ObservableObject {
         var withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)?
         var isStealthMode: @Sendable () -> Bool
         var performRequest: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
-        var performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))?
         var currentNostrIdentity: @Sendable () -> NostrIdentity?
         var requestSystemPushRegistration: @MainActor @Sendable () -> Void
         var unregisterSystemPushRegistration: @MainActor @Sendable () -> Void
@@ -79,7 +78,6 @@ final class PushWakeupService: ObservableObject {
             withPanicTorSession: (@Sendable (@escaping @Sendable () async -> Void) async -> Void)? = nil,
             isStealthMode: @escaping @Sendable () -> Bool,
             performRequest: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse),
-            performPanicRevocationRequest: (@Sendable (URLRequest, Bool) async throws -> (Data, HTTPURLResponse))? = nil,
             currentNostrIdentity: @escaping @Sendable () -> NostrIdentity?,
             requestSystemPushRegistration: @escaping @MainActor @Sendable () -> Void,
             unregisterSystemPushRegistration: @escaping @MainActor @Sendable () -> Void = {},
@@ -109,7 +107,6 @@ final class PushWakeupService: ObservableObject {
             self.withPanicTorSession = withPanicTorSession
             self.isStealthMode = isStealthMode
             self.performRequest = performRequest
-            self.performPanicRevocationRequest = performPanicRevocationRequest
             self.currentNostrIdentity = currentNostrIdentity
             self.requestSystemPushRegistration = requestSystemPushRegistration
             self.unregisterSystemPushRegistration = unregisterSystemPushRegistration
@@ -188,19 +185,6 @@ final class PushWakeupService: ObservableObject {
                 PrivacyModeSettings.mode == .stealth
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .push)
-                return try await BoundedHTTPDataReader.fetchResponse(
-                    request: request,
-                    using: session,
-                    maximumBytes: PushWakeupService.maxResponseBytes
-                )
-            },
-            performPanicRevocationRequest: { request, torEnabled in
-                // Strictly fail-closed over Tor; never spawn a clearnet URLSession
-                // after panic wipe to transmit the wiped pubkey or APNs device token.
-                guard torEnabled else {
-                    throw URLError(.networkConnectionLost)
-                }
                 let session = TorURLSession.shared.session(for: .push)
                 return try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
@@ -527,11 +511,7 @@ final class PushWakeupService: ObservableObject {
         Task.detached(priority: .utility) {
             let runRevocation: @Sendable () async -> Void = {
                 guard await deps.awaitTorReadyForPanic() else { return }
-                if let performPanic = deps.performPanicRevocationRequest {
-                    _ = try? await performPanic(plan.request, true)
-                } else {
-                    _ = try? await deps.performRequest(plan.request)
-                }
+                _ = try? await deps.performRequest(plan.request)
             }
             if let withPanicTorSession = deps.withPanicTorSession {
                 await withPanicTorSession(runRevocation)
