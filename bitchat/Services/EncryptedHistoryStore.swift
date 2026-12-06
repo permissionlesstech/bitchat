@@ -221,11 +221,26 @@ final class EncryptedHistoryStore: ObservableObject {
     /// True when a transient Keychain or disk failure prevented reading durable
     /// data at launch (e.g. `.completeFileProtection` EPERM or locked Keychain).
     /// Refuses to overwrite durable history until protected data is available.
-    private var loadUnavailable = false
+    private var loadUnavailable = false {
+        didSet { syncPendingTimerLoad() }
+    }
     var isLoadUnavailable: Bool { loadUnavailable }
     /// True while a cold-launch or unlock-recovery `loadAsync` is in flight so
     /// early saves never overwrite unread durable history before restoration completes.
-    private var isLoadInFlight = false
+    private var isLoadInFlight = false {
+        didSet { syncPendingTimerLoad() }
+    }
+    /// True while durable disappearing timers have not finished loading (cold-launch
+    /// async read in flight or transient protected-data lock failure) so privacy
+    /// checks can fail closed until persisted timers are known.
+    @Published private(set) var hasPendingTimerLoad = false
+
+    private func syncPendingTimerLoad() {
+        let pending = isLoadInFlight || loadUnavailable
+        if hasPendingTimerLoad != pending {
+            hasPendingTimerLoad = pending
+        }
+    }
     /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
     /// caller can flush the merged/new state once `loadAsync` settles (even
     /// when the disk file did not exist yet).
@@ -313,7 +328,7 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Also `true` while persisted timers are not loaded yet: until then every
     /// timer reads `.off`, so this fails closed.
     func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
-        if isLoadInFlight || loadUnavailable {
+        if hasPendingTimerLoad {
             return true
         }
         if let selected = conversations.selectedPrivatePeerID,
@@ -512,33 +527,38 @@ final class EncryptedHistoryStore: ObservableObject {
                     completion(nil)
                     return
                 }
-                self.isLoadInFlight = false
                 guard self.persistenceEnabledProvider() else {
+                    self.isLoadInFlight = false
                     completion(nil)
                     return
                 }
                 switch outcome {
                 case .empty:
                     self.loadUnavailable = false
+                    self.isLoadInFlight = false
                     completion(nil)
                 case .loaded(let pruned, let orphanedMedia, let key):
                     self.cachedKey = key
-                    self.loadUnavailable = false
                     for descriptor in orphanedMedia {
                         BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
                     }
                     self.applyLoadedTimers(pruned.timersByPeerID)
                     self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+                    self.loadUnavailable = false
+                    self.isLoadInFlight = false
                     completion(pruned)
                 case .unavailable(let error):
                     self.loadUnavailable = true
+                    self.isLoadInFlight = false
                     SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
                     completion(nil)
                 case .keyUnavailable:
                     self.loadUnavailable = true
+                    self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil)
                 case .failed:
+                    self.isLoadInFlight = false
                     completion(nil)
                 }
             }
