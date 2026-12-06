@@ -8,6 +8,7 @@
 //
 
 import BitFoundation
+import Combine
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -1847,6 +1848,278 @@ struct NotificationServiceProcessorTests {
         )
         #expect(consumedGroup.isGroupMessage == true)
         #expect(consumedGroup.decryptedContent == nil)
+    }
+
+    private func makeCustomNIP17GiftWrap(
+        rumorDict: [String: Any],
+        sender: NostrIdentity,
+        recipient: NostrIdentity
+    ) throws -> NostrEvent {
+        let rumorData = try JSONSerialization.data(
+            withJSONObject: rumorDict,
+            options: [.withoutEscapingSlashes]
+        )
+        let rumorJSON = try #require(String(data: rumorData, encoding: .utf8))
+        let senderKey = try sender.schnorrSigningKey()
+        let recipientPubData = try #require(Data(hexString: recipient.publicKeyHex))
+        let sealConvKey = try NIP44v2.conversationKey(
+            privateKey: senderKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let sealCiphertext = try NIP44v2.encrypt(plaintext: rumorJSON, conversationKey: sealConvKey)
+        let seal = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: Date(),
+            kind: .seal,
+            tags: [],
+            content: sealCiphertext
+        ).sign(with: senderKey)
+
+        let wrapKey = try NostrIdentity.generate().schnorrSigningKey()
+        let wrapConvKey = try NIP44v2.conversationKey(
+            privateKey: wrapKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let wrapCiphertext = try NIP44v2.encrypt(plaintext: try seal.jsonString(), conversationKey: wrapConvKey)
+        return try NostrEvent(
+            pubkey: wrapKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: Date(),
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: wrapCiphertext
+        ).sign(with: wrapKey)
+    }
+
+    @Test @MainActor func pushHandoffAndRelayReplayDeduplicateOmittedAndEmptyRumorIDs() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let sender = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let now = Date()
+            let nowUnix = Int(now.timeIntervalSince1970)
+            let tags = [["p", recipient.publicKeyHex]]
+
+            let suiteName = "nse-rumor-id-dedup-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                in: defaults
+            )
+
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            try idBridge.importNostrIdentity(recipient)
+            var deps = AppRuntimeDependencies.live()
+            deps.attachNotificationDelegate = { _ in }
+            deps.prefetchGeoRelays = {}
+            deps.configureVerification = { _ in }
+            deps.startNetworkActivation = {}
+            deps.startGeohashPresence = {}
+            deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
+            deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
+            deps.performMediaMaintenance = {}
+            deps.registerNotificationCategories = {}
+            deps.requestNotificationAuthorization = {}
+            deps.shouldRequestNotificationsAtStart = { false }
+            deps.clearDeliveredNotifications = { _ in }
+            deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
+                PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                    id: id,
+                    expectedRecipientPubkeyHex: expectedRecipient,
+                    nostrPrivateKey: nostrPrivateKey,
+                    now: now,
+                    in: defaults
+                )
+            }
+            deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
+                PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+                    expectedRecipientPubkeyHex: expectedRecipient,
+                    nostrPrivateKey: nostrPrivateKey,
+                    now: now,
+                    in: defaults
+                )
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: idBridge,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            runtime.start()
+
+            let peerID = PeerID(nostr_: sender.publicKeyHex)
+
+            let omittedContent = "hello without rumor id"
+            let omittedCanonical = try NostrEvent(
+                from: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix,
+                    "kind": NostrProtocol.EventKind.dm.rawValue,
+                    "tags": tags,
+                    "content": omittedContent
+                ]
+            ).withComputedEventId()
+            let omittedWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix,
+                    "kind": 14,
+                    "tags": tags,
+                    "content": omittedContent
+                ],
+                sender: sender,
+                recipient: recipient
+            )
+
+            let emptyContent = "hello with empty rumor id"
+            let emptyCanonical = try NostrEvent(
+                from: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix + 1,
+                    "kind": NostrProtocol.EventKind.dm.rawValue,
+                    "tags": tags,
+                    "content": emptyContent
+                ]
+            ).withComputedEventId()
+            let emptyWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: [
+                    "id": "",
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix + 1,
+                    "kind": 14,
+                    "tags": tags,
+                    "content": emptyContent
+                ],
+                sender: sender,
+                recipient: recipient
+            )
+
+            for (wrap, expectedID) in [(omittedWrap, omittedCanonical.id), (emptyWrap, emptyCanonical.id)] {
+                let pushContent = UNMutableNotificationContent()
+                pushContent.userInfo = [
+                    "event_id": wrap.id,
+                    "gw": ["p": wrap.pubkey, "c": wrap.content]
+                ]
+                let decrypted = try #require(
+                    NotificationServiceProcessor.process(
+                        content: pushContent,
+                        sharedDefaults: defaults,
+                        recipientPrivateKey: recipient.privateKey,
+                        now: now
+                    )
+                )
+                #expect(decrypted.rumorID == expectedID)
+
+                runtime.handleNotificationResponse(
+                    identifier: UUID().uuidString,
+                    userInfo: pushContent.userInfo
+                )
+                runtime.chatViewModel.endPrivateChat()
+
+                await runtime.chatViewModel.nostrCoordinator.inbound.processNostrMessage(wrap)
+            }
+
+            let storedIDs = runtime.chatViewModel.privateMessages(for: peerID).map(\.id)
+            #expect(storedIDs == [omittedCanonical.id, emptyCanonical.id])
+            #expect(!runtime.conversations.unreadConversations.contains(.directPeer(peerID)))
+        }
+    }
+
+    @Test func decryptGiftWrapComputesCanonicalRumorIDForMalformedOrForgedIDsAndSuppressesRewrapDuplicates() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+        let nowUnix = Int(now.timeIntervalSince1970)
+        let tags = [["p", recipient.publicKeyHex, "wss://relay.example.com"]]
+        // Leading/trailing whitespace + slashes + quotes + emoji must hash raw untrimmed content.
+        let rawContent = "  check https://bitchat.free/a\"b 🌐  "
+
+        let expectedCanonical = try NostrEvent(
+            from: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": NostrProtocol.EventKind.dm.rawValue,
+                "tags": tags,
+                "content": rawContent
+            ]
+        ).withComputedEventId()
+
+        let malformedWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": "not-64-hex",
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        let forgedWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": String(repeating: "f", count: 64),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+
+        let malformedDecrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: malformedWrap.pubkey,
+                ciphertext: malformedWrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let forgedDecrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: forgedWrap.pubkey,
+                ciphertext: forgedWrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(malformedDecrypted.rumorID == expectedCanonical.id)
+        #expect(forgedDecrypted.rumorID == expectedCanonical.id)
+
+        // Late push carrying a different outer gift-wrap ID is suppressed once main app records canonical rumorID.
+        let suiteName = "nse-canonical-seen-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+        PushNotificationExtensionBridge.recordSeenEventIDs([expectedCanonical.id], in: defaults)
+
+        let latePush = UNMutableNotificationContent()
+        latePush.userInfo = [
+            "event_id": malformedWrap.id,
+            "gw": ["p": malformedWrap.pubkey, "c": malformedWrap.content]
+        ]
+        _ = NotificationServiceProcessor.process(
+            content: latePush,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(latePush))
+        #expect(latePush.userInfo["bitchat_handoff_id"] == nil)
     }
 }
 

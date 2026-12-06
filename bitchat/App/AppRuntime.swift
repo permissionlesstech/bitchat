@@ -852,7 +852,9 @@ final class AppRuntime {
                             markAsRead: false
                         ) ?? targetPeerID
                         chatViewModel.startPrivateChat(with: resolvedPeerID)
-                        if let msgID = handoff.embeddedMessageID ?? handoff.rumorID,
+                        let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                        let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                        if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
                            !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
                             conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
                         }
@@ -1007,7 +1009,9 @@ final class AppRuntime {
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
         if handoff.isBitChatEmbedded == true {
-            let messageID = handoff.embeddedMessageID ?? handoff.rumorID ?? UUID().uuidString
+            let messageID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? UUID().uuidString
             return chatViewModel.ingestPushDecryptedBitChatMessage(
                 messageID: messageID,
                 content: content,
@@ -1018,7 +1022,7 @@ final class AppRuntime {
                 markAsRead: markAsRead
             )
         } else {
-            let rumorID = handoff.rumorID ?? UUID().uuidString
+            let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
             chatViewModel.ingestPushDecryptedStandardNIP17Message(
                 messageID: rumorID,
                 content: content,
