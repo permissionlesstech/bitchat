@@ -10,6 +10,7 @@ import BitLogger
 struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.appTheme) private var theme
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @Environment(\.topCornerClearance) private var cornerClearance
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette var palette
@@ -124,7 +125,7 @@ struct AppInfoView: View {
         case info
     }
 
-    private static let selectedPaneStorageKey = "appInfo.selectedPane"
+    static let selectedPaneStorageKey = "appInfo.selectedPane"
 
     /// Overwrites the remembered pane so the next presentation opens there.
     /// `selectedPane` is sticky by design; a caller whose control promises a
@@ -183,16 +184,45 @@ struct AppInfoView: View {
         }
 
         return HStack(spacing: 0) {
-            splitPane(topBar: leadingBar) {
-                settingsContent
+            Group {
+                if usesVerticalChromeRail {
+                    VStack(spacing: 0) {
+                        CompactRailTitleHeader(
+                            title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
+                        )
+                        .stealthTripleTapPanicWipe {
+                            onTripleTapPanic?()
+                        }
+                        ScrollView {
+                            settingsContent
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .hideTopScrollEdgeEffect()
+                    }
+                } else {
+                    splitPane(topBar: leadingBar) {
+                        settingsContent
+                    }
+                }
             }
             .frame(width: layout.leadingWidth)
             .environment(\.topCornerClearance, cornerClearance.forLeadingPane)
 
             ContentColumnGap(width: layout.gapWidth)
 
-            splitPane(topBar: trailingBar) {
-                infoContent
+            Group {
+                if usesVerticalChromeRail {
+                    ScrollView {
+                        infoContent
+                            .padding(.top, 4)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .hideTopScrollEdgeEffect()
+                } else {
+                    splitPane(topBar: trailingBar) {
+                        infoContent
+                    }
+                }
             }
             .frame(width: layout.trailingWidth)
             .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
@@ -271,7 +301,23 @@ struct AppInfoView: View {
         .scrollDismissesKeyboard(.interactively)
 
         return Group {
-            if theme.usesGlassChrome {
+            if usesVerticalChromeRail {
+                VStack(spacing: 0) {
+                    if selectedPane == .settings {
+                        CompactRailTitleHeader(
+                            title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
+                        )
+                        .stealthTripleTapPanicWipe {
+                            onTripleTapPanic?()
+                        }
+                    }
+                    ScrollView {
+                        paneContent
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .hideTopScrollEdgeEffect()
+                }
+            } else if theme.usesGlassChrome {
                 scrollBody
                     .contentMargins(.top, floatingTopInset, for: .scrollContent)
                     .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
