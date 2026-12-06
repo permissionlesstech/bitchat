@@ -47,14 +47,13 @@ struct BoundedCacheTests {
         #expect(cache.contains("d"))
     }
 
-    @Test func timedContainsDropsAnEntryAfterItsTTL() {
+    @Test func timedContainsHonorsTTLBoundaryWithoutMutatingStorage() {
         var cache = BoundedCache<String, Void>(capacity: 4, ttl: 10)
-        let inserted = cache.containsOrInsert("announce-back-peer", value: (), nowSeconds: 1_000)
-        let stillLive = cache.contains("announce-back-peer", nowSeconds: 1_009)
-        let expired = cache.contains("announce-back-peer", nowSeconds: 1_011)
-        #expect(!inserted)
-        #expect(stillLive)
-        #expect(!expired)
+        let wasDuplicate = cache.containsOrInsert("announce-back-peer", value: (), nowSeconds: 1_000)
+        #expect(!wasDuplicate)
+        #expect(cache.contains("announce-back-peer", nowSeconds: 1_010))
+        #expect(!cache.contains("announce-back-peer", nowSeconds: 1_011))
+        #expect(cache.count == 1)
     }
 
     @Test func removedEntriesDoNotConsumeCapacitySlots() {
