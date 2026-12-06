@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Foundation
 
 extension BitchatMessage {
     /// Display an action under the original peer header. Routing and storage
@@ -18,8 +19,45 @@ extension BitchatMessage {
 
     /// Private notices render the actor as part of the full action text.
     var privateActionContent: String? {
-        guard isPrivate, let action = parsedAction else { return nil }
+        guard isPrivate, sender != "system", senderPeerID != nil, let action = parsedAction else {
+            return nil
+        }
         return String(action.content)
+    }
+
+    /// Formats a multi-device NIP-17 self-copy of our own private action from
+    /// the local sender's perspective (`"you took a screenshot"`,
+    /// `"🫂 you hugged <peer>"`), matching the local echo emitted on the
+    /// originating device instead of inverting `"you"` to mean ourselves.
+    func privateSelfActionContent(peerNickname: String) -> String? {
+        guard isPrivate,
+              sender != "system",
+              content.hasPrefix("* "),
+              content.hasSuffix(" *") else {
+            return nil
+        }
+        let actor = sender.splitSuffix().0
+        guard Self.isNameToken(actor, maxLength: 50) else { return nil }
+
+        let inner = content.dropFirst(2).dropLast(2)
+        if inner == "\(actor) took a screenshot" {
+            return String(
+                localized: "system.screenshot.you",
+                defaultValue: "you took a screenshot",
+                comment: "Local system line after your screenshot notice was sent to the DM peer"
+            )
+        }
+        if let target = Self.actionTarget(in: inner, prefix: "🫂 \(actor) hugs ", suffix: "") {
+            let resolvedTarget = (target == "you") ? peerNickname : target
+            return "🫂 you hugged \(resolvedTarget)"
+        }
+        if let target = Self.actionTarget(
+            in: inner, prefix: "🐟 \(actor) slaps ", suffix: " around a bit with a large trout"
+        ) {
+            let resolvedTarget = (target == "you") ? peerNickname : target
+            return "🐟 you slapped \(resolvedTarget) around a bit with a large trout"
+        }
+        return nil
     }
 
     private var parsedAction: (content: Substring, body: String)? {
