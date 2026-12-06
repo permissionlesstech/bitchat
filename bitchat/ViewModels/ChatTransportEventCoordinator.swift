@@ -83,10 +83,6 @@ protocol ChatTransportEventContext: ChatAccountConversationMigrationContext {
     func clearNostrRouteExchangeSent(for peerNoiseKey: Data)
 }
 
-extension ChatTransportEventContext {
-    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {}
-}
-
 extension ChatViewModel: ChatTransportEventContext {
     // `isConnected`, `nickname`, `myPeerID`, `privateMessages(for:)`,
     // `unreadPrivateMessages`, `selectedPrivateChatPeer`,

@@ -844,22 +844,25 @@ final class PeerListModel {
         }
 
         // 2b. Contacts learned from mutual 1:1 DM Nostr route exchanges
-        for (noiseKey, route) in chatViewModel.nostrPeerRouteStore.routes {
-            let peerID = PeerID(hexData: noiseKey)
-            guard !chatViewModel.isPeerBlocked(peerID) else { continue }
-            let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
-            favoriteFingerprintByPeerID[peerID] = fingerprint
-            if rowsByKey[fingerprint] != nil { continue }
-            let (targetPeerID, row) = makeContactInboxRow(
-                noiseKey: noiseKey,
-                fingerprint: fingerprint,
-                fallbackNickname: route.peerNickname,
-                fallbackDate: route.updatedAt,
-                isFavorite: false,
-                nostrAvailable: true
-            )
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-            rowsByKey[fingerprint] = row
+        if !chatViewModel.isStealthMode {
+            for (noiseKey, route) in chatViewModel.nostrPeerRouteStore.routes {
+                let peerID = PeerID(hexData: noiseKey)
+                guard !chatViewModel.isPeerBlocked(peerID),
+                      !chatViewModel.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+                let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
+                favoriteFingerprintByPeerID[peerID] = fingerprint
+                if rowsByKey[fingerprint] != nil { continue }
+                let (targetPeerID, row) = makeContactInboxRow(
+                    noiseKey: noiseKey,
+                    fingerprint: fingerprint,
+                    fallbackNickname: route.peerNickname,
+                    fallbackDate: route.updatedAt,
+                    isFavorite: false,
+                    nostrAvailable: true
+                )
+                favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+                rowsByKey[fingerprint] = row
+            }
         }
 
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)
