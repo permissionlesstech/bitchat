@@ -1595,6 +1595,14 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.hexData(hex) == expected)
         #expect(NotificationServiceProcessor.hexData("0A0b") == Data([0x0A, 0x0B]))
     }
+
+    @Test func lowercaseHexCoversEveryByteAndEmptyInput() {
+        #expect(NotificationServiceProcessor.lowercaseHex(Data()) == "")
+        let bytes = Data((0...255).map { UInt8($0) })
+        let hex = NotificationServiceProcessor.lowercaseHex(bytes)
+        #expect(hex.count == 512)
+        #expect(hex == bytes.map { String(format: "%02x", $0) }.joined())
+    }
 }
 
 private final class LockAsyncSignal: @unchecked Sendable {
