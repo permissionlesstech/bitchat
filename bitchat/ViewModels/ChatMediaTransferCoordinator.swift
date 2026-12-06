@@ -409,10 +409,16 @@ final class ChatMediaTransferCoordinator {
                 deliveryStatus: .sending
             )
             context.appendPublicMessage(message, to: .mesh)
+            // Private messages never pass the public pipeline, so only the
+            // public row needs a content-window key.
+            let key = PublicMessagePipeline.contentKey(
+                for: message,
+                normalizedContent: context.normalizedContentKey(message.content),
+                in: .mesh
+            )
+            context.recordContentKey(key, timestamp: timestamp)
         }
 
-        let key = context.normalizedContentKey(message.content)
-        context.recordContentKey(key, timestamp: timestamp)
         return message
     }
 

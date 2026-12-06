@@ -933,6 +933,48 @@ struct ChatViewModelPublicConversationTests {
     }
 
     @Test @MainActor
+    func ownMeshMessageReplayedWithNewID_isShownOnce() throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let text = "own replay probe"
+        viewModel.sendMessage(text)
+        let echo = try #require(viewModel.publicMessages(for: .mesh).first { $0.content == text })
+
+        // A gossip replay of our own packet, after its self-broadcast tracker
+        // entry is gone, arrives with no message ID and so gets a new one. The
+        // wire keeps the millisecond timestamp.
+        let wireMs = UInt64(echo.timestamp.timeIntervalSince1970 * 1000)
+        viewModel.didReceiveTransportEvent(.publicMessageReceived(
+            peerID: viewModel.myPeerID,
+            nickname: viewModel.nickname,
+            content: text,
+            timestamp: Date(timeIntervalSince1970: Double(wireMs) / 1000),
+            messageID: nil
+        ))
+        viewModel.publicMessagePipeline.flushIfNeeded()
+
+        #expect(viewModel.publicMessages(for: .mesh).filter { $0.content == text }.count == 1)
+    }
+
+    @Test @MainActor
+    func sameTextFromAnotherSender_isShownToo() throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let text = "gm"
+        viewModel.sendMessage(text)
+        let echo = try #require(viewModel.publicMessages(for: .mesh).first { $0.content == text })
+
+        viewModel.didReceiveTransportEvent(.publicMessageReceived(
+            peerID: PeerID(str: "1122334455667788"),
+            nickname: "bob",
+            content: text,
+            timestamp: echo.timestamp,
+            messageID: nil
+        ))
+        viewModel.publicMessagePipeline.flushIfNeeded()
+
+        #expect(viewModel.publicMessages(for: .mesh).filter { $0.content == text }.count == 2)
+    }
+
+    @Test @MainActor
     func addPublicSystemMessage_persistsAcrossTimelineRefresh() async {
         let (viewModel, _) = makeTestableViewModel()
 
