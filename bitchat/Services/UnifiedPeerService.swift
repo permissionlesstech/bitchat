@@ -448,6 +448,10 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
 
         if blocked {
+            messageRouter?.cancelPendingFavoriteNotification(for: peerID)
+            if let rel = matchingFavorite {
+                messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: rel.peerNoisePublicKey))
+            }
             // Purge while the fingerprint↔peerID mapping is still known: the
             // archived-echo seed filter can't resolve offline strangers, so
             // scrub their carried messages now rather than at relaunch.

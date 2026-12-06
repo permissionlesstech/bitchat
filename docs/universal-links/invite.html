@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <title>Open in bitchat</title>
   <style>
     :root { color-scheme: light dark; }
@@ -31,15 +33,58 @@
 <body>
   <h1>Join me on bitchat</h1>
   <p class="muted">End-to-end encrypted messaging over the internet and offline Bluetooth mesh.</p>
-  <a id="open-app" class="btn primary" href="#">Open in bitchat</a>
-  <a class="btn secondary" href="https://apps.apple.com/us/app/bitchat-mesh/id6748219622">Get bitchat on the App Store</a>
+  <a id="open-app" class="btn primary" href="bitchat://">Open in bitchat</a>
+  <a class="btn secondary" href="https://apps.apple.com/us/app/bitchat-mesh/id6748219622" rel="noopener noreferrer">Get bitchat on the App Store</a>
+  <noscript>
+    <p class="muted">JavaScript is disabled. Copy this link and paste it inside bitchat's Add Friend screen to import the invite.</p>
+  </noscript>
   <script>
     (function () {
-      var isCrew = location.pathname.indexOf('/crew') === 0;
-      var scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
-      var deepLink = scheme + location.search;
-      var openBtn = document.getElementById('open-app');
-      openBtn.href = deepLink;
+      const path = location.pathname.replace(/\/+$/, '');
+      const isCrew = path === '/crew';
+      const scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
+      const allowedKeys = isCrew
+        ? new Set(['v', 'g', 'gn', 'c', 'n', 'k', 's', 'p', 't', 'b'])
+        : new Set(['v', 'n', 'k', 's', 'p', 'b']);
+
+      function extractAllowedParams(raw) {
+        if (!raw) return [];
+        const seen = new Set();
+        const pairs = [];
+        for (const part of raw.split('&')) {
+          if (!part) continue;
+          const eq = part.indexOf('=');
+          if (eq <= 0) continue;
+          let key, value;
+          try {
+            key = decodeURIComponent(part.slice(0, eq));
+            value = decodeURIComponent(part.slice(eq + 1));
+          } catch (_) {
+            continue;
+          }
+          if (!allowedKeys.has(key) || seen.has(key)) continue;
+          seen.add(key);
+          pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
+        }
+        return pairs;
+      }
+
+      const hashRaw = location.hash.length > 1 ? location.hash.slice(1) : '';
+      const searchRaw = location.search.length > 1 ? location.search.slice(1) : '';
+      // Only an invite (it has the signature `b`) in `#` wins over `?`, so a
+      // stray anchor does not hide the query.
+      const fromHash = extractAllowedParams(hashRaw);
+      const fromSearch = extractAllowedParams(searchRaw);
+      const hashIsInvite = fromHash.some((pair) => pair.startsWith('b='));
+      const pairs = hashIsInvite || fromSearch.length === 0 ? fromHash : fromSearch;
+
+      // Leave the address bar as it is. Released apps read only `?` links, so a
+      // copied `#` link would not work for them. A reload keeps the invite.
+      const encodedParams = pairs.join('&');
+      const openBtn = document.getElementById('open-app');
+      if (openBtn) {
+        openBtn.href = encodedParams ? scheme + '?' + encodedParams : scheme;
+      }
     })();
   </script>
 </body>

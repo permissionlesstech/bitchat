@@ -714,6 +714,25 @@ enum NotificationServiceProcessor {
         return false
     }
 
+    /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
+    /// and event-id checks do this for every push.
+    static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
+        let source = Array(bytes)
+        if source.isEmpty { return "" }
+        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
+            guard let dst = buffer.baseAddress else { return 0 }
+            var out = 0
+            for byte in source {
+                let hi = byte &>> 4
+                let lo = byte & 0x0F
+                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
+                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
+                out &+= 2
+            }
+            return out
+        }
+    }
+
     // MARK: - NIP-17 / NIP-44 v2 Decryption
 
     static func decryptGiftWrap(
@@ -727,7 +746,7 @@ enum NotificationServiceProcessor {
               let ownKey = try? BitSecp256k1.SchnorrPrivateKey(dataRepresentation: recipientPrivateKey) else {
             return nil
         }
-        let ownPubHex = ownKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let ownPubHex = Self.lowercaseHex(ownKey.xonlyPublicKey)
         let outerIsLegacy = ciphertext.hasPrefix("v2:")
 
         // Layer 1: Gift Wrap (kind 1059) -> Seal (kind 13)
@@ -901,7 +920,7 @@ enum NotificationServiceProcessor {
             return false
         }
         let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
-        let computedID = digest.map { String(format: "%02x", $0) }.joined()
+        let computedID = Self.lowercaseHex(digest)
         guard computedID == idHex.lowercased() else {
             return false
         }

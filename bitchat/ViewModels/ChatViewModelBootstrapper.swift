@@ -38,6 +38,27 @@ struct ChatViewModelServiceBundle {
             transports: [meshService, nostrTransport],
             outboxStore: outboxStore
         )
+        messageRouter.isFavoriteRecipientBlocked = { [weak unifiedPeerService] peerID, nostrNpub in
+            if let noiseKey = peerID.noiseKey,
+               identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) {
+                return true
+            }
+            if let fingerprint = unifiedPeerService?.getFingerprint(for: peerID),
+               identityManager.isBlocked(fingerprint: fingerprint) {
+                return true
+            }
+            if identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).contains(where: {
+                identityManager.isBlocked(fingerprint: $0.fingerprint)
+            }) {
+                return true
+            }
+            if let nostrNpub,
+               let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub),
+               identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex) {
+                return true
+            }
+            return false
+        }
 
         self.commandProcessor = commandProcessor
         self.messageRouter = messageRouter
@@ -138,6 +159,9 @@ private extension ChatViewModelBootstrapper {
                 return PeerID(hexData: noiseKey)
             }
             return nil
+        }
+        viewModel.privateChatManager.resolveAccountNostrPeerID = { [weak viewModel] peerID in
+            viewModel?.peerIdentityCoordinator.accountNostrPeerID(for: peerID)
         }
         viewModel.privateChatManager.migrateDisappearingTimer = { [weak viewModel] sourcePeerID, targetPeerID in
             guard let viewModel else { return }

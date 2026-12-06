@@ -317,6 +317,7 @@ struct CrewModeTests {
         let universal = try #require(invite.universalURL)
         #expect(universal.absoluteString.hasPrefix("https://bitchat.free/crew?"))
         #expect(CrewInvite.parse(url: universal) == invite)
+        #expect(CrewInvite.parse(from: "Join our crew: \(universal.absoluteString)!") == invite)
 
         let custom = try #require(invite.customSchemeURL)
         #expect(custom.absoluteString.hasPrefix("bitchat://crew?"))
@@ -325,5 +326,63 @@ struct CrewModeTests {
         // Tamper with group name -> Schnorr signature MUST reject
         let tampered = URL(string: universal.absoluteString.replacingOccurrences(of: "Tahoe", with: "Evil"))!
         #expect(CrewInvite.parse(url: tampered) == nil)
+    }
+
+    @Test func crewInviteParsesFragmentsAndQueriesAndRejectsCleartextHTTP() throws {
+        let founder = makeTestMember("Alice")
+        let nostrID = try NostrIdentity.generate()
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x55, count: 16),
+            name: "Camp A+B & #1",
+            epoch: 2,
+            members: [founder.member],
+            creatorFingerprint: founder.member.fingerprint,
+            crewModeEnabled: true
+        )
+        let invite = try #require(CrewInvite.makeSigned(
+            group: group,
+            inviterNickname: "Alice + Co",
+            inviterNoisePublicKey: founder.noisePub,
+            inviterSigningPublicKey: founder.member.signingKey,
+            inviterNostrIdentity: nostrID
+        ))
+
+        let fragmentUniversal = try #require(invite.universalURL(useFragment: true))
+        let components = try #require(URLComponents(url: fragmentUniversal, resolvingAgainstBaseURL: false))
+        let encodedFragment = try #require(components.percentEncodedFragment)
+        let encodedToken = Base64URLCoding.encode(invite.inviteToken)
+
+        // Fragment helper keeps invite token and group metadata strictly in `#` and round-trips.
+        #expect(components.query == nil)
+        #expect(components.percentEncodedQuery == nil)
+        #expect(encodedFragment.contains("t=\(encodedToken)"))
+        #expect(!fragmentUniversal.absoluteString.contains("?"))
+        #expect(CrewInvite.parse(url: fragmentUniversal) == invite)
+        #expect(CrewInvite.parse(from: "Join our crew: \(fragmentUniversal.absoluteString)!") == invite)
+
+        // Both fragment and Phase-1 `?` query formats parse across apex, www, and stray #anchor.
+        let fragmentWWWURL = try #require(URL(string: "https://www.bitchat.free/crew#\(encodedFragment)"))
+        let queryURL = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)"))
+        let queryWWWURL = try #require(URL(string: "https://www.bitchat.free/crew?\(encodedFragment)"))
+        let queryAnchoredURL = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)#join"))
+        let fragmentOverQueryURL = try #require(URL(string: "https://bitchat.free/crew?v=99&g=bad#\(encodedFragment)"))
+        #expect(CrewInvite.parse(url: fragmentWWWURL) == invite)
+        #expect(CrewInvite.parse(url: queryURL) == invite)
+        #expect(CrewInvite.parse(url: queryWWWURL) == invite)
+        #expect(CrewInvite.parse(url: queryAnchoredURL) == invite)
+        #expect(CrewInvite.parse(url: fragmentOverQueryURL) == invite)
+        // An anchor with `key=value` after `#` must not hide the `?` invite.
+        for anchor in ["source=message", ":~:text=hello", "n=Eve", "_=_"] {
+            let anchored = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)#\(anchor)"))
+            #expect(CrewInvite.parse(url: anchored) == invite, "anchor \(anchor)")
+        }
+
+        // Cleartext http:// Universal Links must be rejected.
+        let httpFragmentURL = try #require(URL(string: "http://bitchat.free/crew#\(encodedFragment)"))
+        let httpQueryURL = try #require(URL(string: "http://bitchat.free/crew?\(encodedFragment)"))
+        let httpWWWURL = try #require(URL(string: "http://www.bitchat.free/crew#\(encodedFragment)"))
+        #expect(CrewInvite.parse(url: httpFragmentURL) == nil)
+        #expect(CrewInvite.parse(url: httpQueryURL) == nil)
+        #expect(CrewInvite.parse(url: httpWWWURL) == nil)
     }
 }

@@ -131,19 +131,33 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
-    /// Universal Link (`https://bitchat.free/invite?...`) accepted by `parse`
-    /// and `onContinueUserActivity` once associated domains are provisioned.
+    /// Universal Link accepted by `parse` and `onContinueUserActivity`.
+    /// Phase 1 continues emitting `?` query parameters so released v2.1.x
+    /// query-only clients can accept links from upgraded senders; flip to
+    /// `useFragment: true` once `#`-capable builds are live on the App Store.
     var universalURL: URL? {
-        buildURL(scheme: "https", host: Self.universalHost, path: Self.path)
+        universalURL(useFragment: false)
+    }
+
+    /// Builds a Universal Link carrying parameters either in the client-only
+    /// URL fragment (`#`, `useFragment: true`) or in the query string (`?`).
+    func universalURL(useFragment: Bool) -> URL? {
+        buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: useFragment)
     }
 
     /// Custom-scheme deep link (`bitchat://invite?...`) handled directly by
     /// the app's registered `bitchat` URL scheme.
     var deepLinkURL: URL? {
-        buildURL(scheme: "bitchat", host: "invite", path: "")
+        buildURL(scheme: "bitchat", host: "invite", path: "", useFragment: false)
     }
 
-    /// Share sheet text using the Universal Link (`https://bitchat.free/invite?...`)
+    /// Offline-first payload for in-person QR codes, preferring the custom
+    /// `bitchat://` scheme so scanning never triggers an HTTPS lookup.
+    var qrCodeURL: URL? {
+        deepLinkURL ?? universalURL
+    }
+
+    /// Share sheet text using the Universal Link (`https://bitchat.free/invite...`)
     /// so it auto-linkifies in SMS, iMessage, and other apps and opens bitchat
     /// directly (or falls back to the App Store landing page).
     var sharePayloadText: String {
@@ -220,8 +234,9 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
-    /// Parses a FriendInvite from a URL (`https://bitchat.free/invite?...` or
-    /// `bitchat://invite?...`) or from a pasted share message containing one.
+    /// Parses a FriendInvite from a URL (`https://bitchat.free/invite#...`,
+    /// legacy `https://bitchat.free/invite?...`, or `bitchat://invite?...`)
+    /// or from a pasted share message containing one.
     static func parse(from rawText: String) -> FriendInvite? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -246,22 +261,18 @@ struct FriendInvite: Equatable, Sendable {
             return nil
         }
 
+        let scheme = components.scheme?.lowercased()
         let host = components.host?.lowercased()
         let path = components.path.lowercased()
-        let isCustomScheme = components.scheme?.lowercased() == "bitchat"
+        let isCustomScheme = scheme == "bitchat"
             && host == "invite"
-        let isUniversalLink = (components.scheme?.lowercased() == "https" || components.scheme?.lowercased() == "http")
+        let isUniversalLink = scheme == "https"
             && (host == Self.universalHost || host == "www.\(Self.universalHost)")
             && (path == Self.path || path == "\(Self.path)/")
 
         guard isCustomScheme || isUniversalLink else { return nil }
 
-        var params: [String: String] = [:]
-        for item in components.queryItems ?? [] {
-            if let value = item.value {
-                params[item.name] = value
-            }
-        }
+        let params = extractParameters(from: components)
 
         if let version = params["v"], version != Self.currentVersion {
             return nil
@@ -296,7 +307,12 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
-    private func buildURL(scheme: String, host: String, path: String) -> URL? {
+    private func buildURL(
+        scheme: String,
+        host: String,
+        path: String,
+        useFragment: Bool
+    ) -> URL? {
         guard noisePublicKey.count == 32,
               signingPublicKey.count == 32,
               FavoritesPersistenceService.normalizeNostrNpub(nostrNpub) != nil,
@@ -309,13 +325,7 @@ struct FriendInvite: Equatable, Sendable {
               ) else {
             return nil
         }
-        var components = URLComponents()
-        components.scheme = scheme
-        components.host = host
-        if !path.isEmpty {
-            components.path = path
-        }
-        components.queryItems = [
+        let queryItems = [
             URLQueryItem(name: "v", value: Self.currentVersion),
             URLQueryItem(name: "n", value: Self.sanitizedNickname(nickname)),
             URLQueryItem(name: "k", value: Base64URLCoding.encode(noisePublicKey)),
@@ -323,7 +333,45 @@ struct FriendInvite: Equatable, Sendable {
             URLQueryItem(name: "p", value: nostrNpub),
             URLQueryItem(name: "b", value: Base64URLCoding.encode(bindingSignature))
         ]
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        if !path.isEmpty {
+            components.path = path
+        }
+        if useFragment {
+            var encoder = URLComponents()
+            encoder.queryItems = queryItems
+            components.percentEncodedFragment = encoder.percentEncodedQuery
+        } else {
+            components.queryItems = queryItems
+        }
         return components.url
+    }
+
+    private static func extractParameters(from components: URLComponents) -> [String: String] {
+        if let encodedFragment = components.percentEncodedFragment,
+           !encodedFragment.isEmpty,
+           let fragmentComponents = URLComponents(string: "https://invalid/?\(encodedFragment)"),
+           let fragmentItems = fragmentComponents.queryItems {
+            let fragmentParams = parameterMap(from: fragmentItems)
+            // Only an invite (it has the signature `b`) wins over `?`. Anchors
+            // such as `#source=message` must not hide the query.
+            if fragmentParams["b"] != nil {
+                return fragmentParams
+            }
+        }
+        return parameterMap(from: components.queryItems ?? [])
+    }
+
+    private static func parameterMap(from items: [URLQueryItem]) -> [String: String] {
+        var params: [String: String] = [:]
+        for item in items {
+            if let value = item.value, params[item.name] == nil {
+                params[item.name] = value
+            }
+        }
+        return params
     }
 
     private static func sanitizedNickname(_ raw: String) -> String {

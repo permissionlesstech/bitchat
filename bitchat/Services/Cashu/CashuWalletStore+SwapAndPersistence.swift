@@ -332,11 +332,28 @@ extension CashuWalletStore {
         }
     }
 
-    func recoverPendingSwaps(generation gen: UInt64) async {
+    /// After an attempt, an intent that is still pending waits 1, 2, 4… minutes (up to a
+    /// day) before the next one; a resolved intent drops its backoff.
+    func noteSwapRecoveryAttempt(intentID: String, generation gen: UInt64) {
+        guard wipeGeneration == gen else { return }
+        guard pendingSwaps.contains(where: { $0.id == intentID }) else {
+            swapRecoveryBackoff[intentID] = nil
+            return
+        }
+        let attempts = (swapRecoveryBackoff[intentID]?.attempts ?? 0) + 1
+        let delay = min(Self.swapRecoveryMaxDelay, Self.swapRecoveryBaseDelay * pow(2, Double(min(attempts - 1, 20))))
+        swapRecoveryBackoff[intentID] = (attempts, now().addingTimeInterval(delay))
+    }
+
+    func recoverPendingSwaps(generation gen: UInt64, respectingBackoff: Bool = false) async {
         let intents = pendingSwaps
         for intent in intents {
             guard wipeGeneration == gen else { return }
             guard !isIntentActive(intent) else { continue }
+            if respectingBackoff, let backoff = swapRecoveryBackoff[intent.id], now() < backoff.nextAttemptAt {
+                continue
+            }
+            defer { noteSwapRecoveryAttempt(intentID: intent.id, generation: gen) }
             do {
                 let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
 
@@ -942,12 +959,23 @@ extension CashuWalletStore {
                 return mintURL
             }
         }
-        // Otherwise pick the mint with the highest sufficient balance
-        return grouped
-            .map { ($0.key, $0.value.reduce(0) { $0 + $1.proof.amount }) }
-            .filter { $0.1 >= amount }
-            .sorted { $0.1 > $1.1 }
-            .first?.0
+        // Otherwise prefer the largest balance that still covers the amount after its
+        // cached input fees (unknown fees count as zero); ties go to the URL order.
+        let candidates = grouped
+            .map { (mintURL: $0.key, entries: $0.value, total: $0.value.reduce(0) { $0 + $1.proof.amount }) }
+            .filter { $0.total >= amount }
+            .sorted { $0.total != $1.total ? $0.total > $1.total : $0.mintURL < $1.mintURL }
+        let feeCovered = candidates.first { candidate in
+            let feeMap = cachedKeysetFees[candidate.mintURL] ?? [:]
+            let entries = candidate.entries
+            return Self.selectMinimalCoverWithFees(
+                indices: Array(entries.indices),
+                amounts: { entries[$0].proof.amount },
+                feePPK: { feeMap[entries[$0].proof.id] ?? 0 },
+                target: amount
+            ) != nil
+        }
+        return (feeCovered ?? candidates.first)?.mintURL
     }
 
     /// Greedy-first then bounded DP subset-sum selection for exact offline coin matching.

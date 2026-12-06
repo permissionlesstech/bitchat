@@ -876,7 +876,6 @@ struct HistoryUnreadAndCommandFixTests {
             func isPeerReachable(_: PeerID) -> Bool { false }
             func isPeerBlocked(_: PeerID) -> Bool { false }
             func noisePublicKey(for peerID: PeerID) -> Data? { peerID.noiseKey }
-            func ephemeralPeerID(forNoiseKey _: Data) -> PeerID? { nil }
             func getFingerprint(for peerID: PeerID) -> String? { peerID.noiseKey?.sha256Fingerprint() }
             func storedFingerprint(for _: PeerID) -> String? { nil }
             func clearStoredFingerprint(for _: PeerID) {}

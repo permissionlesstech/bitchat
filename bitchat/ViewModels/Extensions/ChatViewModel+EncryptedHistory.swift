@@ -33,16 +33,21 @@ extension ChatViewModel {
         }
         guard !descriptors.isEmpty else { return }
 
-        var survivingHashes = Set<String>()
+        var survivingCacheKeys = Set<String>()
         for conversation in conversations.conversationsByID.values {
             for existing in conversation.messages {
-                if let surviving = EncryptedRemoteMedia.parseMarker(from: existing.content) {
-                    survivingHashes.insert(surviving.p.lowercased())
+                if let surviving = EncryptedRemoteMedia.parseMarker(from: existing.content),
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: surviving) {
+                    survivingCacheKeys.insert(cacheKey)
                 }
             }
         }
 
-        for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
+        for descriptor in descriptors {
+            guard let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                  !survivingCacheKeys.contains(cacheKey) else {
+                continue
+            }
             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
         }
     }
@@ -450,8 +455,11 @@ extension ChatViewModel {
                 self.persistPrivateHistoryImmediately()
             }
         }
+        isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsync { [weak self] snapshot in
-            guard let self, !self.isPanicResetting else { return }
+            guard let self else { return }
+            defer { self.isInitialPrivateHistoryRestorePending = false }
+            guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
             if let snapshot {
                 self.applyRestoredPrivateHistory(snapshot)
@@ -460,6 +468,23 @@ extension ChatViewModel {
                 self.schedulePersistPrivateHistory()
             }
         }
+    }
+
+    /// Waits for initial cold-launch async stores (processed Nostr event dedup,
+    /// encrypted history, group roster, and peer routes) to settle before
+    /// evaluating network activation or snapshotting message counts on wakeup.
+    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async {
+        await deduplicationService.waitForPersistedNostrEventsLoaded()
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        while (isInitialPrivateHistoryRestorePending
+               || !groupStore.isInitialLoadSettled
+               || !nostrPeerRouteStore.isInitialLoadSettled),
+              !Task.isCancelled,
+              Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard !Task.isCancelled else { return }
+        syncDirectNostrRoutes()
     }
 
     private func applyRestoredPrivateHistory(

@@ -371,16 +371,21 @@ extension ChatViewModel {
         }
         guard !descriptors.isEmpty else { return }
 
-        var survivingHashes = Set<String>()
+        var survivingCacheKeys = Set<String>()
         for conversation in conversations.conversationsByID.values {
             for message in conversation.messages {
-                if let surviving = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                    survivingHashes.insert(surviving.p.lowercased())
+                if let surviving = EncryptedRemoteMedia.parseMarker(from: message.content),
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: surviving) {
+                    survivingCacheKeys.insert(cacheKey)
                 }
             }
         }
 
-        for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
+        for descriptor in descriptors {
+            guard let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                  !survivingCacheKeys.contains(cacheKey) else {
+                continue
+            }
             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
         }
     }

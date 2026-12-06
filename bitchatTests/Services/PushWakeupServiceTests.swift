@@ -135,6 +135,74 @@ struct PushWakeupServiceTests {
         #expect(!PushWakeupSettings.isEnabled(in: defaults))
     }
 
+    @Test @MainActor func backgroundWakeFetchInvokesFetchActionWithoutPreAwaitingTorAndMapsFailures() async throws {
+        let suiteName = "push-bg-wake-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let awaitTorCount = MutableBox(0)
+        let torReadyGate = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { true },
+                awaitTorReady: {
+                    awaitTorCount.value += 1
+                    await torReadyGate.wait()
+                    return true
+                },
+                isStealthMode: { false },
+                performRequest: { _ in throw URLError(.notConnectedToInternet) },
+                currentNostrIdentity: { nil },
+                requestSystemPushRegistration: {},
+                now: { Date() }
+            )
+        )
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        // With Tor ON and dormancy active (`torReadyGate` initially closed),
+        // `performBackgroundWakeFetch` must enter `fetchAction` immediately
+        // instead of stalling on `dependencies.awaitTorReady()`.
+        let newDataOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) {
+            #expect(awaitTorCount.value == 0)
+            await torReadyGate.open()
+            return 3
+        }
+        #expect(newDataOutcome == .newData)
+        #expect(awaitTorCount.value == 0)
+
+        let noDataOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) { 0 }
+        #expect(noDataOutcome == .noData)
+
+        let nilOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) { nil }
+        #expect(nilOutcome == .failed)
+
+        let timeoutOutcome = await service.performBackgroundWakeFetch(budgetSeconds: 1.0) {
+            try? await Task.sleep(for: .seconds(30))
+            return 1
+        }
+        #expect(timeoutOutcome == .failed)
+
+        // Panic wipe / Stealth cancellation during wake returns .noData rather than .failed.
+        let enteredFetch = AsyncGate()
+        let allowFinish = AsyncGate()
+        let cancelledByWipeTask = Task { @MainActor in
+            await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) {
+                await enteredFetch.open()
+                await allowFinish.wait()
+                return nil
+            }
+        }
+        await enteredFetch.wait()
+        service.resetForPanic()
+        await allowFinish.open()
+        let wipedOutcome = await cancelledByWipeTask.value
+        #expect(wipedOutcome == .noData)
+    }
+
     @Test func extensionDeliveredEventIDsConsumeOnceAndSeenEventIDsSyncAndClear() throws {
         let suiteName = "push-ext-dedup-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))

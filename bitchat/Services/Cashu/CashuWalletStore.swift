@@ -224,6 +224,11 @@ final class CashuWalletStore: ObservableObject {
     var loadUnavailable = false
     var canRetryProtectedLoad = false
     var wipeGeneration: UInt64 = 0
+    /// In-memory retry backoff per pending swap intent, so a mint that keeps failing
+    /// is not contacted on every app activation or wallet open.
+    var swapRecoveryBackoff: [String: (attempts: Int, nextAttemptAt: Date)] = [:]
+    static let swapRecoveryBaseDelay: TimeInterval = 60
+    static let swapRecoveryMaxDelay: TimeInterval = 24 * 60 * 60
     private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
     init(
@@ -1041,7 +1046,9 @@ final class CashuWalletStore: ObservableObject {
 
     /// Flushes `.pendingClaim` proofs (swapping them with their mints into fresh `.unspent`
     /// proofs) and refreshes `.pendingSend` states via NUT-07 `/v1/checkstate`.
-    func syncPendingWithMints() async {
+    /// Pass `respectingRecoveryBackoff` for automatic syncs (app activation), so a
+    /// failing mint is not contacted each time; a manual Sync always retries.
+    func syncPendingWithMints(respectingRecoveryBackoff: Bool = false) async {
         _ = reloadIfNeeded()
         guard !isSyncing, !loadUnavailable else { return }
         let gen = wipeGeneration
@@ -1050,7 +1057,7 @@ final class CashuWalletStore: ObservableObject {
         defer { isSyncing = false }
 
         // 0. Recover any interrupted/ambiguous swaps via NUT-09 /v1/restore + NUT-07 /v1/checkstate
-        await recoverPendingSwaps(generation: gen)
+        await recoverPendingSwaps(generation: gen, respectingBackoff: respectingRecoveryBackoff)
         guard wipeGeneration == gen else { return }
 
         // 1. Swap pending offline claims per (mintURL, unit), isolating spent or
@@ -1267,6 +1274,7 @@ final class CashuWalletStore: ObservableObject {
         reservedProofIDs.removeAll(keepingCapacity: false)
         inFlightClaimProofIDs.removeAll(keepingCapacity: false)
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
+        swapRecoveryBackoff.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
         cachedKnownProofIDs.removeAll(keepingCapacity: false)
