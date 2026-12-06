@@ -225,9 +225,10 @@ public final class TorManager: ObservableObject {
     nonisolated static func decodeBootstrapSummaryBuffer(_ buf: [CChar], written: Int32) -> String {
         guard written > 0 else { return "" }
         let count = min(Int(written), buf.count)
-        return buf.withUnsafeBufferPointer { ptr in
-            let raw = UnsafeRawBufferPointer(start: ptr.baseAddress, count: count)
-            return String(decoding: raw, as: UTF8.self)
+        var nullTerminated = buf.prefix(count).map { UInt8(bitPattern: $0) }
+        nullTerminated.append(0)
+        return nullTerminated.withUnsafeBufferPointer { ptr in
+            String.decodeCString(ptr.baseAddress, as: UTF8.self, repairingInvalidCodeUnits: true)?.result ?? ""
         }
     }
 
