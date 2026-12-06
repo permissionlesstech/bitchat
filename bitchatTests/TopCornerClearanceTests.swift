@@ -76,7 +76,10 @@ final class TopCornerClearanceTests: XCTestCase {
             contentTopOffset: 14,
             baseInset: 16
         )
-        XCTAssertEqual(headerExtra, 55 - sqrt(55 * 55 - 41 * 41) - 16, accuracy: 0.05)
+        let radius: CGFloat = 55
+        let dy: CGFloat = 41
+        let expectedExtra: CGFloat = radius - sqrt(radius * radius - dy * dy) - 16
+        XCTAssertEqual(headerExtra, expectedExtra, accuracy: 0.05)
         XCTAssertLessThan(headerExtra, 4.0)
 
         // Floating glass AppTopBar already has >= 24pt inset, which clears the
