@@ -33,7 +33,14 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     private(set) var sentReadReceipts: [(receipt: ReadReceipt, peerID: PeerID)] = []
     private(set) var talkerUpdates: [String?] = []
     private(set) var directTalkerUpdates: [LiveVoiceTalker?] = []
-    private(set) var appendedGroupMessages: [(message: BitchatMessage, groupPeerID: PeerID)] = []
+    private(set) var reportedSystemPTTSpeakers: [String?] = []
+    private(set) var systemPTTLeaveCount = 0
+    var pinnedSystemPTTTarget: VoiceNoteTarget?
+    var externalTargetChangesPublisher: AnyPublisher<Void, Never>?
+    let systemPTTTargetChangesSubject = PassthroughSubject<Void, Never>()
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? {
+        externalTargetChangesPublisher ?? systemPTTTargetChangesSubject.eraseToAnyPublisher()
+    }
     private(set) var privateMutationLog: [String] = []
     private var readReceiptMessageIDs: Set<String> = []
     var directConversationPeerIDByMessageID: [String: PeerID] = [:]
@@ -54,9 +61,22 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeers.contains(peerID) }
     func resolveNickname(for peerID: PeerID) -> String { nicknamesByPeerID[peerID] ?? "alice" }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {
-        if directTalkerUpdates.last ?? nil != talker {
+        if directTalkerUpdates.last != .some(talker) {
             directTalkerUpdates.append(talker)
         }
+    }
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?) {
+        reportedSystemPTTSpeakers.append(nickname)
+    }
+    func clearReportedSystemPTTSpeakers() {
+        reportedSystemPTTSpeakers.removeAll()
+    }
+    func leaveSystemPTTChannel() {
+        systemPTTLeaveCount += 1
+        pinnedSystemPTTTarget = nil
+        // Mirror `SystemPTTChannelManager.leaveCurrentChannel()` synchronously
+        // emitting `@Published` `willSet` on `$activeChannel`.
+        systemPTTTargetChangesSubject.send()
     }
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? {
         guard let group = authorizedGroups[groupID],
@@ -64,9 +84,6 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
             return nil
         }
         return group.groupPeerID
-    }
-    func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
-        appendedGroupMessages.append((message, groupPeerID))
     }
     func handlePrivateMessage(_ message: BitchatMessage) { handledPrivateMessages.append(message) }
     func appendPublicMeshMessage(_ message: BitchatMessage) { appendedPublicMessages.append(message) }
@@ -109,7 +126,7 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
         removedMessageIDs.append(messageID)
     }
     func setActivePublicVoiceTalker(_ nickname: String?) {
-        if talkerUpdates.last ?? nil != nickname {
+        if talkerUpdates.last != .some(nickname) {
             talkerUpdates.append(nickname)
         }
     }
@@ -1264,7 +1281,7 @@ struct ChatLiveVoiceCoordinatorTests {
         try? await Task.sleep(nanoseconds: 80_000_000)
     }
 
-    @Test func pinnedPublicMeshIgnoresDirectAndGroupBurstsAndClearsWhenMeshTalkerStops() throws {
+    @Test func pinnedPublicMeshIgnoresDirectAndGroupBurstsAndAlignsSimultaneousTalkerOrder() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
@@ -1272,21 +1289,20 @@ struct ChatLiveVoiceCoordinatorTests {
         let alice = PeerID(str: "aaaabbbbcccc0001")
         let bob = PeerID(str: "bbbbccccdddd0002")
         let carol = PeerID(str: "ccccddddeeee0003")
+        let dave = PeerID(str: "ddddeeeeffff0004")
         let groupID = Data(repeating: 0x41, count: BitchatGroup.groupIDLength)
         let groupPeerID = PeerID(groupID: groupID)
         context.nicknamesByPeerID = [alice: "alice", carol: "carol"]
         context.authorizedGroups[groupID] = (groupPeerID: groupPeerID, members: [carol])
         // Viewing Alice's DM in the app while #mesh is pinned on Lock Screen.
         context.selectedPrivateChatPeer = alice
+        context.pinnedSystemPTTTarget = .publicMesh
 
-        var reportedSpeakers: [String?] = []
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { .publicMesh },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
         coordinator.makeBurstPlayer = { nil }
@@ -1296,36 +1312,49 @@ struct ChatLiveVoiceCoordinatorTests {
         let groupBurstID = makeBurstID(0xA3)
         send(try #require(VoiceBurstPacket(burstID: groupBurstID, seq: 0, kind: .start(codec: .aacLC16kMono), groupID: groupID)), to: coordinator, from: carol)
 
-        // In-app direct indicator sees Alice, while pinned #mesh banner must stay clear.
+        // In-app direct indicator sees Alice, while pinned #mesh banner stays nil.
         #expect(context.directTalkerUpdates.last == LiveVoiceTalker(peerID: alice, nickname: "alice"))
-        #expect(reportedSpeakers.allSatisfy { $0 == nil })
+        #expect(context.reportedSystemPTTSpeakers == [nil, nil])
 
-        // While Alice's DM and Carol's group bursts are still active, Bob talks on #mesh.
+        // Bob starts on #mesh first, then Dave overlaps on #mesh: both in-app public
+        // indicator and Lock-Screen banner must pick the earliest burst ("bob").
         let meshBurstID = makeBurstID(0xA4)
+        let daveMeshBurstID = makeBurstID(0xA5)
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
             nickname: "bob",
             payload: try #require(VoiceBurstPacket(burstID: meshBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
             timestamp: Date()
         )
+        try await Task.sleep(nanoseconds: 2_000_000)
+        coordinator.handlePublicVoiceFramePayload(
+            from: dave,
+            nickname: "dave",
+            payload: try #require(VoiceBurstPacket(burstID: daveMeshBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+            timestamp: Date()
+        )
+        #expect(context.talkerUpdates.last == "bob")
+        #expect(context.reportedSystemPTTSpeakers.last == "bob")
+
+        // When Bob ends, both indicators advance to Dave; when Dave ends, #mesh clears to nil.
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
             nickname: "bob",
-            payload: try #require(VoiceBurstPacket(burstID: meshBurstID, seq: 1, kind: .frames([Data(repeating: 0x11, count: 40)]))).encode(),
+            payload: try #require(VoiceBurstPacket(burstID: meshBurstID, seq: 1, kind: .end(totalDataPackets: 0, durationMs: 64))).encode(),
             timestamp: Date()
         )
-        #expect(reportedSpeakers.last == "bob")
+        #expect(context.talkerUpdates.last == "dave")
+        #expect(context.reportedSystemPTTSpeakers.last == "dave")
 
-        // When Bob stops talking on #mesh, the pinned #mesh banner clears instead of leaking Alice.
         coordinator.handlePublicVoiceFramePayload(
-            from: bob,
-            nickname: "bob",
-            payload: try #require(VoiceBurstPacket(burstID: meshBurstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))).encode(),
+            from: dave,
+            nickname: "dave",
+            payload: try #require(VoiceBurstPacket(burstID: daveMeshBurstID, seq: 1, kind: .canceled)).encode(),
             timestamp: Date()
         )
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.talkerUpdates.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
 
-        // Cleanup remaining bursts.
         send(try #require(VoiceBurstPacket(burstID: dmBurstID, seq: 1, kind: .canceled)), to: coordinator, from: alice)
         send(try #require(VoiceBurstPacket(burstID: groupBurstID, seq: 1, kind: .canceled, groupID: groupID)), to: coordinator, from: carol)
     }
@@ -1342,23 +1371,19 @@ struct ChatLiveVoiceCoordinatorTests {
         let groupPeerID = PeerID(groupID: groupID)
         context.nicknamesByPeerID = [alice: "alice", charlie: "charlie"]
         context.authorizedGroups[groupID] = (groupPeerID: groupPeerID, members: [alice])
-        // Viewing #mesh or another DM in the app while @Alice is pinned on Lock Screen.
         context.selectedPrivateChatPeer = nil
         context.isViewingPublicMeshTimeline = true
+        context.pinnedSystemPTTTarget = .privateChat(alice)
 
-        var reportedSpeakers: [String?] = []
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { .privateChat(alice) },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
         coordinator.makeBurstPlayer = { nil }
 
-        // Bob talks on #mesh, Charlie talks in @Charlie DM, Alice talks inside #medics group.
         let meshBurstID = makeBurstID(0xB1)
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
@@ -1371,17 +1396,15 @@ struct ChatLiveVoiceCoordinatorTests {
         let aliceGroupBurstID = makeBurstID(0xB4)
         send(try #require(VoiceBurstPacket(burstID: aliceGroupBurstID, seq: 0, kind: .start(codec: .aacLC16kMono), groupID: groupID)), to: coordinator, from: alice)
 
-        #expect(reportedSpeakers.allSatisfy { $0 == nil })
+        #expect(context.reportedSystemPTTSpeakers == [nil, nil, nil])
 
-        // Now Alice starts a 1:1 DM burst: pinned @Alice banner surfaces "alice".
         let aliceDMBurstID = makeBurstID(0xB5)
         send(try #require(VoiceBurstPacket(burstID: aliceDMBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
         send(try #require(VoiceBurstPacket(burstID: aliceDMBurstID, seq: 1, kind: .frames([Data(repeating: 0x22, count: 40)]))), to: coordinator, from: alice)
-        #expect(reportedSpeakers.last == "alice")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
 
-        // When Alice stops her 1:1 DM burst, the banner clears even while Bob/Charlie/group remain active.
         send(try #require(VoiceBurstPacket(burstID: aliceDMBurstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: alice)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
 
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
@@ -1413,50 +1436,43 @@ struct ChatLiveVoiceCoordinatorTests {
             aliceStable: "alice-stable",
             bobStable: "bob"
         ]
+        context.pinnedSystemPTTTarget = .privateChat(aliceStable)
 
-        var pinnedTarget: VoiceNoteTarget? = .privateChat(aliceStable)
-        var reportedSpeakers: [String?] = []
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { pinnedTarget },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
 
-        // Pinned 64-hex stable ID matches inbound 16-hex short ID burst.
         let burstA = makeBurstID(0xC4)
         send(try #require(VoiceBurstPacket(burstID: burstA, seq: 1, kind: .frames([Data(repeating: 0x31, count: 40)]))), to: coordinator, from: aliceShort)
-        #expect(reportedSpeakers.last == "alice")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
         send(try #require(VoiceBurstPacket(burstID: burstA, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: aliceShort)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
 
-        // Unrelated 64-hex stable peer ID must not match Alice's 16-hex short pin.
-        pinnedTarget = .privateChat(aliceShort)
+        context.pinnedSystemPTTTarget = .privateChat(aliceShort)
         let bobBurst = makeBurstID(0xC5)
         send(try #require(VoiceBurstPacket(burstID: bobBurst, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: bobStable)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
         send(try #require(VoiceBurstPacket(burstID: bobBurst, seq: 1, kind: .canceled)), to: coordinator, from: bobStable)
 
-        // Pinned 16-hex short ID matches inbound 64-hex stable ID burst.
         let burstB = makeBurstID(0xC6)
         send(try #require(VoiceBurstPacket(burstID: burstB, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: aliceStable)
-        #expect(reportedSpeakers.last == "alice-stable")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice-stable")
         send(try #require(VoiceBurstPacket(burstID: burstB, seq: 1, kind: .canceled)), to: coordinator, from: aliceStable)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
 
-        // Pinned `noise:`-prefixed 64-hex stable ID also resolves via `toShort()`.
-        pinnedTarget = .privateChat(PeerID(str: "noise:\(aliceStable.id)"))
+        context.pinnedSystemPTTTarget = .privateChat(PeerID(str: "noise:\(aliceStable.id)"))
         let burstC = makeBurstID(0xC7)
         send(try #require(VoiceBurstPacket(burstID: burstC, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: aliceShort)
-        #expect(reportedSpeakers.last == "alice")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
         send(try #require(VoiceBurstPacket(burstID: burstC, seq: 1, kind: .canceled)), to: coordinator, from: aliceShort)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
     }
 
-    @Test func pinnedGroupChatMatchesOnlyAuthorizedGroupAndClearsWhenGroupTalkerStops() throws {
+    @Test func pinnedGroupChatMatchesOnlyAuthorizedGroupAndAlignsOverlapOrder() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
@@ -1472,19 +1488,18 @@ struct ChatLiveVoiceCoordinatorTests {
         context.nicknamesByPeerID = [alice: "alice", bob: "bob"]
         context.authorizedGroups[medicsGroupID] = (groupPeerID: medicsPeerID, members: [alice, bob])
         context.authorizedGroups[otherGroupID] = (groupPeerID: otherPeerID, members: [bob])
+        context.selectedPrivateChatPeer = medicsPeerID
+        context.pinnedSystemPTTTarget = .privateChat(medicsPeerID)
 
-        var reportedSpeakers: [String?] = []
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { .privateChat(medicsPeerID) },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
-        // 1:1 DM from Alice, another group from Bob, and #mesh from Carol must not match #medics.
         let dmBurst = makeBurstID(0xD1)
         let otherGroupBurst = makeBurstID(0xD2)
         let meshBurst = makeBurstID(0xD3)
@@ -1496,22 +1511,28 @@ struct ChatLiveVoiceCoordinatorTests {
             payload: try #require(VoiceBurstPacket(burstID: meshBurst, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
             timestamp: Date()
         )
-        #expect(reportedSpeakers.allSatisfy { $0 == nil })
+        #expect(context.reportedSystemPTTSpeakers == [nil, nil, nil])
 
         // Alice speaks in #medics -> reports "alice".
         let medicsAliceBurst = makeBurstID(0xD6)
         send(try #require(VoiceBurstPacket(burstID: medicsAliceBurst, seq: 1, kind: .frames([Data(repeating: 0x44, count: 40)]), groupID: medicsGroupID)), to: coordinator, from: alice)
-        #expect(reportedSpeakers.last == "alice")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
+        #expect(context.directTalkerUpdates.last == LiveVoiceTalker(peerID: medicsPeerID, nickname: "alice"))
 
-        // Bob also speaks in #medics; Alice stops while Bob continues -> transitions to "bob".
+        // Bob overlaps in #medics after Alice: both in-app and Lock-Screen indicators
+        // keep "alice" while overlapping, then transition to "bob" once Alice stops.
+        try await Task.sleep(nanoseconds: 2_000_000)
         let medicsBobBurst = makeBurstID(0xD7)
         send(try #require(VoiceBurstPacket(burstID: medicsBobBurst, seq: 1, kind: .frames([Data(repeating: 0x45, count: 40)]), groupID: medicsGroupID)), to: coordinator, from: bob)
-        send(try #require(VoiceBurstPacket(burstID: medicsAliceBurst, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64), groupID: medicsGroupID)), to: coordinator, from: alice)
-        #expect(reportedSpeakers.last == "bob")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
+        #expect(context.directTalkerUpdates.last == LiveVoiceTalker(peerID: medicsPeerID, nickname: "alice"))
 
-        // Bob stops -> clears to nil even though unrelated DM/group/mesh bursts remain active.
+        send(try #require(VoiceBurstPacket(burstID: medicsAliceBurst, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64), groupID: medicsGroupID)), to: coordinator, from: alice)
+        #expect(context.reportedSystemPTTSpeakers.last == "bob")
+        #expect(context.directTalkerUpdates.last == LiveVoiceTalker(peerID: medicsPeerID, nickname: "bob"))
+
         send(try #require(VoiceBurstPacket(burstID: medicsBobBurst, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64), groupID: medicsGroupID)), to: coordinator, from: bob)
-        #expect(reportedSpeakers.last == .some(nil))
+        #expect(context.reportedSystemPTTSpeakers.last == .some(nil))
 
         send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 1, kind: .canceled)), to: coordinator, from: alice)
         send(try #require(VoiceBurstPacket(burstID: otherGroupBurst, seq: 1, kind: .canceled, groupID: otherGroupID)), to: coordinator, from: bob)
@@ -1523,54 +1544,62 @@ struct ChatLiveVoiceCoordinatorTests {
         )
     }
 
-    @Test func unpinnedOrGeoTargetNeverSurfacesAnySpeaker() throws {
+    @Test func unpinnedOrNonDirectTargetsIncludingKeyByteCollisionsNeverSurfaceSpeaker() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
-        let alice = PeerID(str: "aaaabbbbcccc0001")
+        let aliceKey = Data(repeating: 0x7A, count: 32)
+        let aliceStable = PeerID(hexData: aliceKey)
+        let aliceShort = PeerID(publicKey: aliceKey)
         let bob = PeerID(str: "bbbbccccdddd0002")
-        let context = MockChatLiveVoiceContext()
-        context.nicknamesByPeerID = [alice: "alice"]
 
-        var pinnedTarget: VoiceNoteTarget?
-        var reportedSpeakers: [String?] = []
-        let targetChanges = PassthroughSubject<Void, Never>()
+        let context = MockChatLiveVoiceContext()
+        context.nicknamesByPeerID = [aliceShort: "alice"]
+
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { pinnedTarget },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) },
-            systemPTTTargetChanges: targetChanges.eraseToAnyPublisher()
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
 
         let dmBurst = makeBurstID(0xE1)
         let meshBurst = makeBurstID(0xE2)
-        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
+        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: aliceShort)
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
             nickname: "bob",
             payload: try #require(VoiceBurstPacket(burstID: meshBurst, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
             timestamp: Date()
         )
+        #expect(context.reportedSystemPTTSpeakers == [nil, nil])
 
+        // Includes 64-hex GeoDM and bridge IDs carrying Alice's exact Noise key bytes
+        // (which `PeerID.toShort()` would strip to `aliceShort` without the prefix check),
+        // plus malformed `noise:` and 16-hex `noise:` prefixes.
         let nonDirectTargets: [PeerID] = [
-            PeerID(nostr_: String(repeating: "a", count: 64)),
-            PeerID(nostr: String(repeating: "b", count: 64)),
-            PeerID(bridge: String(repeating: "c", count: 64)),
-            PeerID(str: "mesh:peer"),
+            PeerID(nostr_: aliceStable.id),
+            PeerID(bridge: aliceStable.id),
+            PeerID(nostr: String(aliceStable.id.prefix(8))),
+            PeerID(str: "mesh:\(aliceStable.id)"),
+            PeerID(str: "noise:"),
+            PeerID(str: "noise:\(aliceShort.id)"),
             PeerID(str: "")
         ]
         for nonDirectPeerID in nonDirectTargets {
-            pinnedTarget = .privateChat(nonDirectPeerID)
-            targetChanges.send()
+            context.clearReportedSystemPTTSpeakers()
+            context.pinnedSystemPTTTarget = .privateChat(nonDirectPeerID)
+            context.systemPTTTargetChangesSubject.send()
+            let didRefresh = await TestHelpers.waitUntil(
+                { context.reportedSystemPTTSpeakers.count == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(didRefresh)
+            #expect(context.reportedSystemPTTSpeakers == [nil])
         }
 
-        #expect(reportedSpeakers.allSatisfy { $0 == nil })
-
-        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 1, kind: .canceled)), to: coordinator, from: alice)
+        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 1, kind: .canceled)), to: coordinator, from: aliceShort)
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
             nickname: "bob",
@@ -1579,7 +1608,7 @@ struct ChatLiveVoiceCoordinatorTests {
         )
     }
 
-    @Test func switchingPinnedChannelWhileTalkerIsActiveSyncsRemoteSpeaker() throws {
+    @Test func switchingPinnedChannelWhileTalkerIsActiveSyncsRemoteSpeaker() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
@@ -1594,21 +1623,14 @@ struct ChatLiveVoiceCoordinatorTests {
         context.nicknamesByPeerID = [alice: "alice", carol: "carol"]
         context.authorizedGroups[groupID] = (groupPeerID: groupPeerID, members: [carol])
 
-        var pinnedTarget: VoiceNoteTarget?
-        var reportedSpeakers: [String?] = []
-        let targetChanges = PassthroughSubject<Void, Never>()
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { pinnedTarget },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) },
-            systemPTTTargetChanges: targetChanges.eraseToAnyPublisher()
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
 
-        // Start bursts across DM, #mesh, and group while unpinned.
         let dmBurst = makeBurstID(0xF1)
         let meshBurst = makeBurstID(0xF2)
         let groupBurst = makeBurstID(0xF3)
@@ -1620,37 +1642,29 @@ struct ChatLiveVoiceCoordinatorTests {
             timestamp: Date()
         )
         send(try #require(VoiceBurstPacket(burstID: groupBurst, seq: 0, kind: .start(codec: .aacLC16kMono), groupID: groupID)), to: coordinator, from: carol)
-        #expect(reportedSpeakers.allSatisfy { $0 == nil })
+        #expect(context.reportedSystemPTTSpeakers == [nil, nil, nil])
 
-        // Pin #mesh mid-burst -> surfaces "bob".
-        pinnedTarget = .publicMesh
-        targetChanges.send()
-        #expect(reportedSpeakers.last == "bob")
-
-        // Switch pin to @Alice mid-burst -> surfaces "alice".
-        pinnedTarget = .privateChat(alice)
-        targetChanges.send()
-        #expect(reportedSpeakers.last == "alice")
-
-        // Switch pin to #medics group mid-burst -> surfaces "carol".
-        pinnedTarget = .privateChat(groupPeerID)
-        targetChanges.send()
-        #expect(reportedSpeakers.last == "carol")
-
-        // Switch pin to quiet peer @Dave -> clears to nil.
-        pinnedTarget = .privateChat(dave)
-        targetChanges.send()
-        #expect(reportedSpeakers.last == .some(nil))
-
-        // Switch back to @Alice while Alice is still talking -> surfaces "alice" again.
-        pinnedTarget = .privateChat(alice)
-        targetChanges.send()
-        #expect(reportedSpeakers.last == "alice")
-
-        // Unpin -> clears to nil.
-        pinnedTarget = nil
-        targetChanges.send()
-        #expect(reportedSpeakers.last == .some(nil))
+        let transitions: [(VoiceNoteTarget?, String?)] = [
+            (.publicMesh, "bob"),
+            (.privateChat(alice), "alice"),
+            (.privateChat(groupPeerID), "carol"),
+            (.privateChat(dave), nil),
+            (.privateChat(alice), "alice"),
+            (nil, nil)
+        ]
+        for (target, expectedSpeaker) in transitions {
+            context.clearReportedSystemPTTSpeakers()
+            context.pinnedSystemPTTTarget = target
+            context.systemPTTTargetChangesSubject.send()
+            // Rapid duplicate emissions on the same turn must coalesce to a single refresh.
+            context.systemPTTTargetChangesSubject.send()
+            let refreshed = await TestHelpers.waitUntil(
+                { !context.reportedSystemPTTSpeakers.isEmpty },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(refreshed)
+            #expect(context.reportedSystemPTTSpeakers == [expectedSpeaker])
+        }
 
         send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 1, kind: .canceled)), to: coordinator, from: alice)
         coordinator.handlePublicVoiceFramePayload(
@@ -1662,118 +1676,85 @@ struct ChatLiveVoiceCoordinatorTests {
         send(try #require(VoiceBurstPacket(burstID: groupBurst, seq: 1, kind: .canceled, groupID: groupID)), to: coordinator, from: carol)
     }
 
-    @Test func resetForPanicClearsPinnedRemoteSpeaker() throws {
+    @Test func resetForPanicLeavesPinnedChannelBeforeCancelingOverlappingBursts() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
         let alice = PeerID(str: "aaaabbbbcccc0001")
         let bob = PeerID(str: "bbbbccccdddd0002")
         let context = MockChatLiveVoiceContext()
-        context.nicknamesByPeerID = [alice: "alice"]
+        context.pinnedSystemPTTTarget = .publicMesh
 
-        var reportedSpeakers: [String?] = []
         let coordinator = ChatLiveVoiceCoordinator(
             context: context,
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { .privateChat(alice) },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            idleTimeoutSeconds: 60
         )
         coordinator.liveVoiceEnabled = { true }
 
-        let dmBurst = makeBurstID(0xF6)
-        let meshBurst = makeBurstID(0xF7)
-        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
+        coordinator.handlePublicVoiceFramePayload(
+            from: alice,
+            nickname: "alice",
+            payload: try #require(VoiceBurstPacket(burstID: makeBurstID(0xF6), seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+            timestamp: Date()
+        )
+        try await Task.sleep(nanoseconds: 2_000_000)
         coordinator.handlePublicVoiceFramePayload(
             from: bob,
             nickname: "bob",
-            payload: try #require(VoiceBurstPacket(burstID: meshBurst, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+            payload: try #require(VoiceBurstPacket(burstID: makeBurstID(0xF7), seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
             timestamp: Date()
         )
-        #expect(reportedSpeakers.last == "alice")
+        #expect(context.reportedSystemPTTSpeakers.last == "alice")
+        context.clearReportedSystemPTTSpeakers()
 
+        // Queue a pre-panic target refresh to verify panicGeneration fences both it
+        // and the synchronous target-change emission inside `leaveSystemPTTChannel()`.
+        context.systemPTTTargetChangesSubject.send()
         coordinator.resetForPanic()
-        #expect(reportedSpeakers.last == .some(nil))
+
+        #expect(context.systemPTTLeaveCount == 1)
+        #expect(context.pinnedSystemPTTTarget == nil)
+        #expect(context.reportedSystemPTTSpeakers == [nil])
         #expect(context.talkerUpdates.last == .some(nil))
         #expect(context.directTalkerUpdates.last == .some(nil))
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        #expect(context.reportedSystemPTTSpeakers == [nil])
     }
 
-    #if os(iOS)
-    @Test func systemPTTChannelManagerIntegrationTracksPinnedChannelAcrossJoinsAndLeaves() async throws {
-        @MainActor
-        final class SpeakerRecorder {
-            var reported: [String?] = []
-        }
-
+    @Test func scheduledSystemPTTRefreshDoesNotTrapWhenContextDeallocates() async throws {
         let (store, _, cleanup) = try makeTempStore()
         defer { cleanup() }
 
-        let alice = PeerID(str: "aaaabbbbcccc0001")
-        let bob = PeerID(str: "bbbbccccdddd0002")
-        let context = MockChatLiveVoiceContext()
-        context.nicknamesByPeerID = [alice: "alice"]
-
-        let pttManager = SystemPTTChannelManager(isRuntimeAvailable: { true })
-        let recorder = SpeakerRecorder()
+        let outlivingSubject = PassthroughSubject<Void, Never>()
+        var context: MockChatLiveVoiceContext? = MockChatLiveVoiceContext()
+        context?.externalTargetChangesPublisher = outlivingSubject.eraseToAnyPublisher()
         let coordinator = ChatLiveVoiceCoordinator(
-            context: context,
+            context: try #require(context),
             fileStore: store,
             sweepsOnInit: false,
-            idleTimeoutSeconds: 60,
-            pinnedSystemPTTTarget: { pttManager.activeChannel?.target },
-            reportSystemPTTRemoteSpeaker: { recorder.reported.append($0) },
-            systemPTTTargetChanges: ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: pttManager)
+            idleTimeoutSeconds: 60
         )
-        coordinator.liveVoiceEnabled = { true }
 
-        let dmBurst = makeBurstID(0xF4)
-        let meshBurst = makeBurstID(0xF5)
-        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
-        coordinator.handlePublicVoiceFramePayload(
-            from: bob,
-            nickname: "bob",
-            payload: try #require(VoiceBurstPacket(burstID: meshBurst, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
-            timestamp: Date()
-        )
-        #expect(recorder.reported.allSatisfy { $0 == nil })
+        outlivingSubject.send()
+        // Drop `context` while `coordinator` remains strongly held across the main-queue hop,
+        // and emit again after `context` has already deallocated (as a singleton publisher can).
+        context = nil
+        outlivingSubject.send()
 
-        // Join #mesh -> syncs to "bob".
-        pttManager.joinChannel(SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh))
-        let syncedMesh = await TestHelpers.waitUntil(
-            { recorder.reported.last == "bob" },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(syncedMesh)
-
-        // Leave and join @Alice -> syncs to "alice".
-        pttManager.leaveCurrentChannel()
-        let clearedAfterLeave = await TestHelpers.waitUntil(
-            { recorder.reported.last == .some(nil) },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(clearedAfterLeave)
-
-        pttManager.joinChannel(SystemPTTChannelInfo(channelKey: "fp-alice", displayName: "@alice", target: .privateChat(alice)))
-        let syncedAlice = await TestHelpers.waitUntil(
-            { recorder.reported.last == "alice" },
-            timeout: TestConstants.settleTimeout
-        )
-        #expect(syncedAlice)
-
-        // Ending Alice's burst clears even while Bob is still talking on #mesh.
-        send(try #require(VoiceBurstPacket(burstID: dmBurst, seq: 1, kind: .canceled)), to: coordinator, from: alice)
-        #expect(recorder.reported.last == .some(nil))
-
-        pttManager.leaveCurrentChannel()
-        coordinator.handlePublicVoiceFramePayload(
-            from: bob,
-            nickname: "bob",
-            payload: try #require(VoiceBurstPacket(burstID: meshBurst, seq: 1, kind: .canceled)).encode(),
-            timestamp: Date()
-        )
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        _ = coordinator
     }
-    #endif
 
     @Test @MainActor func remoteAudioUpgradeEnforcesTrustStealthAndDiskCachePolicy() async throws {
         final class CounterBox: @unchecked Sendable {
