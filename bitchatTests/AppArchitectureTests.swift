@@ -600,7 +600,8 @@ struct AppArchitectureTests {
 
         let peerListModel = PeerListModel(
             chatViewModel: viewModel,
-            conversations: viewModel.conversations
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: viewModel.locationManager)
         )
 
         await waitUntil {
@@ -614,8 +615,9 @@ struct AppArchitectureTests {
 
         // A geoDM thread resolves through the Nostr mapping (bare-key
         // fallback here), never resolveNickname's mesh-only anon fallback.
+        // Its key comes from the geohash and the sender's pubkey.
         let pubkeyHex = String(repeating: "ab", count: 32)
-        let geoDMPeer = PeerID(nostr_: pubkeyHex)
+        let geoDMPeer = PeerID(nostr_: pubkeyHex, geohash: "u4pruy")
         viewModel.seedPrivateChat([
             BitchatMessage(
                 id: "geo-1",
@@ -635,9 +637,11 @@ struct AppArchitectureTests {
         let geoRow = peerListModel.recentChatRows.first { $0.peerID == geoDMPeer }
         #expect(geoRow?.displayName == geoDMPeer.bare)
 
-        // While that person is visible in the geohash roster, the chat row
-        // collapses — same absent-from-rosters contract as mesh.
-        //
+        // While that person is visible in the roster of the selected
+        // channel, the chat row collapses — same absent-from-rosters
+        // contract as mesh.
+        viewModel.locationManager.select(.location(GeohashChannel(level: .city, geohash: "u4pruy")))
+
         // Re-assert the tracker state on every poll: the view model's own
         // channel binding delivers its initial .mesh selection asynchronously
         // and resets the active participant geohash when it lands
