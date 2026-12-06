@@ -1351,7 +1351,8 @@ struct PrivateMediaEndToEndTests {
             content: m4aBytes
         )
         alice.sendFilePrivate(file, to: bob.myPeerID, transferId: "live-e2e-\(UUID().uuidString)", allowLegacyFallback: false)
-        #expect(await TestHelpers.waitUntil({ tap.hasCompleteFragmentTrain }, timeout: 10))
+        // A wait deadline, not a latency budget: the train is paced 25 ms per fragment.
+        try #require(await TestHelpers.waitUntil({ tap.hasCompleteFragmentTrain }, timeout: TestConstants.settleTimeout))
 
         let fragments = tap.snapshot()
             .filter { $0.type == MessageType.fragment.rawValue }
@@ -1586,7 +1587,8 @@ struct PrivateMediaEndToEndTests {
         let bobRoot = root.appendingPathComponent("bob", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let alice = makeService(baseDirectory: aliceRoot)
+        let aliceScheduler = BLEEngineManualScheduler()
+        let alice = makeService(baseDirectory: aliceRoot, engineScheduler: aliceScheduler)
         let bob = makeService(baseDirectory: bobRoot)
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
@@ -1615,11 +1617,20 @@ struct PrivateMediaEndToEndTests {
         )
         alice.sendFilePrivate(file, to: bob.myPeerID, transferId: "wire-\(UUID().uuidString)", allowLegacyFallback: false)
 
-        let fragmented = await TestHelpers.waitUntil(
-            { tap.hasCompleteFragmentTrain },
-            timeout: 10
-        )
-        #expect(fragmented)
+        // The sender paces fragments with the engine scheduler. Drive that pacing with a
+        // manual clock, so a slow CI runner cannot stretch the train past a wall-clock wait.
+        let fragmentSpacing = TimeInterval(TransportConfig.bleFragmentSpacingMs) / 1000
+        let trainStarted = await TestHelpers.waitUntil({
+            aliceScheduler.advance(by: 0)
+            return tap.snapshot().contains { $0.type == MessageType.fragment.rawValue }
+        })
+        try #require(trainStarted)
+        var pacingSteps = 0
+        while !tap.hasCompleteFragmentTrain, pacingSteps < 10_000 {
+            aliceScheduler.advance(by: fragmentSpacing)
+            pacingSteps += 1
+        }
+        try #require(tap.hasCompleteFragmentTrain)
 
         let outbound = tap.snapshot()
         let encryptedPackets = outbound.filter { $0.type == MessageType.noiseEncrypted.rawValue }
@@ -1678,7 +1689,8 @@ struct PrivateMediaEndToEndTests {
 
     private func makeService(
         baseDirectory: URL,
-        identityManager: SecureIdentityStateManagerProtocol? = nil
+        identityManager: SecureIdentityStateManagerProtocol? = nil,
+        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
     ) -> BLEService {
         let keychain = MockKeychain()
         return BLEService(
@@ -1686,7 +1698,8 @@ struct PrivateMediaEndToEndTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: identityManager ?? MockIdentityManager(keychain),
             initializeBluetoothManagers: false,
-            incomingFileStore: BLEIncomingFileStore(baseDirectory: baseDirectory)
+            incomingFileStore: BLEIncomingFileStore(baseDirectory: baseDirectory),
+            engineScheduler: engineScheduler
         )
     }
 
