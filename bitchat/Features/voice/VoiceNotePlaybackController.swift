@@ -176,6 +176,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
             let player = try AVAudioPlayer(contentsOf: url)
             player.delegate = self
             self.player = player
+            exclusivity.registerPrepared(self)
             duration = player.duration
             currentTime = player.currentTime
             progress = duration > 0 ? currentTime / duration : 0
@@ -311,11 +312,30 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 @MainActor
 protocol ExclusivePlayback: AnyObject {
     func pauseForExclusivity()
+    func stopForPanic()
+}
+
+extension ExclusivePlayback {
+    func stopForPanic() {
+        pauseForExclusivity()
+    }
 }
 
 extension VoiceNotePlaybackController: ExclusivePlayback {
     func pauseForExclusivity() {
         pause()
+    }
+
+    func stopForPanic() {
+        stopTimer()
+        player?.stop()
+        player = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        progress = 0
+        releaseSession()
+        exclusivity.deactivate(self)
     }
 }
 
@@ -330,32 +350,45 @@ final class VoiceNotePlaybackCoordinator {
 
     private weak var activeController: (any ExclusivePlayback)?
     private weak var latestReservedController: (any ExclusivePlayback)?
+    private let preparedControllers = NSHashTable<AnyObject>.weakObjects()
     private var latestReservation = Reservation(generation: 0)
 
     /// Internal so tests can isolate their own exclusivity slot; the app
     /// uses `shared`.
     init() {}
 
+    /// Tracks any controller holding an open `AVAudioPlayer` or in-memory audio
+    /// buffer (including paused scrubbed notes) so `stopAllForPanic()` tears it down.
+    func registerPrepared(_ controller: any ExclusivePlayback) {
+        preparedControllers.add(controller)
+    }
+
     /// Records playback intent without interrupting audio that is already
     /// audible. Async starters reserve before suspension, then activate only
     /// after their audio resource is ready.
     func reserve(_ controller: any ExclusivePlayback) -> Reservation {
+        preparedControllers.add(controller)
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         latestReservedController = controller
         return latestReservation
     }
 
-    /// Stops any active or reserved voice playback during panic wipe so unlinked
-    /// audio files cannot continue playing in memory.
+    /// Destroys any active, reserved, or prepared voice playback during panic wipe so
+    /// unlinked audio files or in-memory buffers cannot remain open or replayable.
     func stopAllForPanic() {
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         let active = activeController
         let reserved = latestReservedController
+        let prepared = preparedControllers.allObjects.compactMap { $0 as? any ExclusivePlayback }
         activeController = nil
         latestReservedController = nil
-        active?.pauseForExclusivity()
-        if let reserved, reserved !== active {
-            reserved.pauseForExclusivity()
+        preparedControllers.removeAllObjects()
+
+        var seen = Set<ObjectIdentifier>()
+        for candidate in ([active, reserved].compactMap { $0 } + prepared) {
+            if seen.insert(ObjectIdentifier(candidate)).inserted {
+                candidate.stopForPanic()
+            }
         }
     }
 

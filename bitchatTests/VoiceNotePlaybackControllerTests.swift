@@ -236,4 +236,63 @@ struct VoiceNotePlaybackControllerTests {
         #expect(decodeSession.activationCalls.isEmpty)
         #expect(!corruptPlayer.isPlaying)
     }
+
+    @Test func stopAllForPanicReleasesPreparedAndActivePlayersSoDeletedFilesCannotReplay() async throws {
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let exclusivity = VoiceNotePlaybackCoordinator()
+
+        let activeURL = try makeTempVoiceNote(seconds: 10)
+        let scrubbedURL = try makeTempVoiceNote(seconds: 10)
+        defer {
+            try? FileManager.default.removeItem(at: activeURL)
+            try? FileManager.default.removeItem(at: scrubbedURL)
+        }
+        let ephemeralBytes = try Data(contentsOf: activeURL)
+
+        let activeController = VoiceNotePlaybackController(
+            url: activeURL,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+        let scrubbedController = VoiceNotePlaybackController(
+            url: scrubbedURL,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+        let ephemeralPlayer = EphemeralDataAudioPlayer(
+            data: ephemeralBytes,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+
+        activeController.play()
+        await waitUntil { session.activationCalls == [true] && !activeController.isPlaybackStartPending }
+        scrubbedController.seek(to: 0.5)
+        #expect(scrubbedController.progress > 0.25)
+        #expect(scrubbedController.duration > 0)
+        #expect(ephemeralPlayer.duration > 0)
+
+        // Simulate panic wipe unlinking voice-note files on disk and tearing down audio playback.
+        try FileManager.default.removeItem(at: activeURL)
+        try FileManager.default.removeItem(at: scrubbedURL)
+        exclusivity.stopAllForPanic()
+        await waitUntil { session.activationCalls == [true, false] }
+
+        #expect(!activeController.isPlaying)
+        #expect(activeController.duration == 0)
+        #expect(activeController.progress == 0)
+        #expect(scrubbedController.duration == 0)
+        #expect(scrubbedController.progress == 0)
+        #expect(ephemeralPlayer.duration == 0)
+
+        // Neither the unlinked file controllers nor the wiped ephemeral buffer may replay post-panic.
+        activeController.play()
+        #expect(!activeController.isPlaying)
+        scrubbedController.play()
+        #expect(!scrubbedController.isPlaying)
+        ephemeralPlayer.play()
+        #expect(!ephemeralPlayer.isPlaying)
+        await coordinator.drain()
+    }
 }
