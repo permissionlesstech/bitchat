@@ -621,7 +621,7 @@ final class NostrRelayManager: ObservableObject {
     /// cleared yet when `.TorWillRestart` posts synchronously.
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
-        disconnect()
+        disconnect(preservingPendingEOSE: true)
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
@@ -644,6 +644,13 @@ final class NostrRelayManager: ObservableObject {
 
     /// Disconnect from all relays across all isolation pools.
     func disconnect() {
+        disconnect(preservingPendingEOSE: false)
+    }
+
+    /// Disconnect from all relays across all isolation pools, optionally
+    /// keeping Tor-parked EOSE callbacks intact when the caller will re-arm
+    /// or unblock them explicitly (such as a Tor restart).
+    func disconnect(preservingPendingEOSE: Bool) {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
         cancelAllConnectTimeoutTasks()
@@ -675,6 +682,9 @@ final class NostrRelayManager: ObservableObject {
             dependencies.evictSessionForContext?(context)
         }
         updateConnectionStatus()
+        if !preservingPendingEOSE {
+            unblockPendingEOSECallbacks(reason: "disconnect")
+        }
     }
 
     /// Disconnects and evicts all sockets, subscriptions, and queued sends
@@ -1357,12 +1367,9 @@ final class NostrRelayManager: ObservableObject {
         if !matchingPools.isEmpty {
             dropRelayPools(matchingPools, pruneSubscriptionIntent: pruneSubscriptionIntent)
         } else if pruneSubscriptionIntent {
-            for (id, var state) in subscriptionRequestState {
-                let before = state.relayURLs.count
-                state.relayURLs.subtract(urls)
-                if state.relayURLs.count != before {
-                    subscriptionRequestState[id] = state
-                }
+            let unblocked = pruneSubscriptionIntentRelays { _ in urls }
+            for callback in unblocked {
+                callback()
             }
         }
     }
@@ -1389,16 +1396,13 @@ final class NostrRelayManager: ObservableObject {
             }
             settleEOSETrackers(droppingPoolKey: poolKey)
         }
+        let unblockedParkedEOSE: [() -> Void]
         if pruneSubscriptionIntent {
-            for (id, var state) in subscriptionRequestState {
-                let matchingURLs = Set(poolKeys.filter { $0.context == state.isolationContext }.map(\.url))
-                guard !matchingURLs.isEmpty else { continue }
-                let before = state.relayURLs.count
-                state.relayURLs.subtract(matchingURLs)
-                if state.relayURLs.count != before {
-                    subscriptionRequestState[id] = state
-                }
-            }
+            let urlsByContext = Dictionary(grouping: poolKeys, by: \.context)
+                .mapValues { Set($0.map(\.url)) }
+            unblockedParkedEOSE = pruneSubscriptionIntentRelays { urlsByContext[$0] ?? [] }
+        } else {
+            unblockedParkedEOSE = []
         }
         for index in (0..<messageQueue.count).reversed() {
             var item = messageQueue[index]
@@ -1413,6 +1417,29 @@ final class NostrRelayManager: ObservableObject {
         removeRelayPools(in: poolKeys)
         syncActiveGeohashContexts()
         updateConnectionStatus()
+        for callback in unblockedParkedEOSE {
+            callback()
+        }
+    }
+
+    private func pruneSubscriptionIntentRelays(
+        matchingURLsForContext: (TorURLSession.IsolationContext) -> Set<String>
+    ) -> [() -> Void] {
+        var unblockedCallbacks: [() -> Void] = []
+        for id in subscriptionRequestState.keys.sorted() {
+            guard var state = subscriptionRequestState[id] else { continue }
+            let matchingURLs = matchingURLsForContext(state.isolationContext)
+            guard !matchingURLs.isEmpty else { continue }
+            let before = state.relayURLs.count
+            state.relayURLs.subtract(matchingURLs)
+            guard state.relayURLs.count != before else { continue }
+            subscriptionRequestState[id] = state
+            if state.relayURLs.isEmpty,
+               let parked = pendingEOSECallbacks.removeValue(forKey: id) {
+                unblockedCallbacks.append(parked.callback)
+            }
+        }
+        return unblockedCallbacks
     }
 
     /// Attaches newly added custom relays to existing default-relay durable
