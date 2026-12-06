@@ -177,7 +177,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 .normalizedNickname
                 .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
                 .trimmedOrNilIfEmpty ?? ""
-            if cleaned != nickname {
+            // Compare UTF-8 bytes rather than Swift `!=` (which equates NFC and NFD)
+            // so decomposed input is rewritten to canonical NFC bytes before announce encoding.
+            if !cleaned.utf8.elementsEqual(nickname.utf8) {
                 nickname = cleaned
                 return
             }
