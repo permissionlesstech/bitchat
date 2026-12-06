@@ -160,8 +160,10 @@ final class GeoChannelCoordinator {
 
     /// Regional geohashes eligible for background sampling.
     /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
-    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6) and block (7, ~153m)
-    /// cells are never subscribed passively while the user stays on Mesh.
+    /// so neighborhood (6) and block (7, ~153m) cells are never subscribed
+    /// passively while the user stays on Mesh. `docs/GeohashPresenceSpec.md`
+    /// sets this limit for presence broadcasts; this app uses the same limit
+    /// for passive sampling.
     /// The building-precision cell joins only after the session's explicit notes
     /// reveal act (and only while Location Notes are enabled). Bookmarks are
     /// explicit user choices and remain eligible.

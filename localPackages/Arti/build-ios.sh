@@ -162,7 +162,8 @@ create_xcframework() {
             log_info "Stripping $target library..."
             strip -x "$lib_path" 2>/dev/null || true
 
-            # Normalize archive metadata so repeated rebuilds are byte-stable.
+            # Normalize archive metadata (dates, user and group IDs, file modes)
+            # so these fields do not depend on the build time or the user.
             local normalized_path="$lib_path.normalized"
             xcrun libtool -static -D -no_warning_for_no_symbols "$lib_path" -o "$normalized_path"
             mv "$normalized_path" "$lib_path"
@@ -181,8 +182,8 @@ create_xcframework() {
         "$SCRIPT_DIR/target/x86_64-apple-ios/release/$LIB_NAME" \
         -output "$simulator_lib"
 
-    # Normalize the universal archive after lipo so repeated rebuilds remain
-    # byte-stable just like the single-architecture inputs.
+    # Normalize the universal archive after lipo in the same way as the
+    # single-architecture inputs.
     local normalized_simulator="$simulator_lib.normalized"
     xcrun libtool -static -D -no_warning_for_no_symbols "$simulator_lib" -o "$normalized_simulator"
     mv "$normalized_simulator" "$simulator_lib"
