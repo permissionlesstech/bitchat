@@ -419,6 +419,8 @@ final class PrivateConversationModel {
             chatViewModel.deduplicationService.clearAll()
             verificationService.resetForPanic()
             chatViewModel.verificationCoordinator.resetForPanic()
+            PTTSettings.clearChatAutoListenPolicies()
+            settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
@@ -655,19 +657,23 @@ final class PrivateConversationModel {
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        if peerID.isGroup {
-            return peerID.id
-        }
-        return chatViewModel.getFingerprint(for: peerID) ?? peerID.id
+        chatViewModel.autoListenPolicyKey(for: peerID)
     }
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
         _ = settingsRevision
-        return pttPreferences.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+        return pttPreferences.chatAutoListenPolicy(
+            for: chatViewModel.autoListenPolicyKey(for: peerID),
+            fallbackKeys: chatViewModel.autoListenPolicyFallbackKeys(for: peerID)
+        )
     }
 
     func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
-        pttPreferences.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
+        pttPreferences.setChatAutoListenPolicy(
+            policy,
+            for: chatViewModel.autoListenPolicyKey(for: peerID),
+            clearingLegacyKeys: chatViewModel.autoListenPolicyFallbackKeys(for: peerID)
+        )
         settingsRevision &+= 1
     }
 

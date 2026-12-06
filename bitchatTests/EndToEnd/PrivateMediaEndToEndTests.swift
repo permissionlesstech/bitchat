@@ -2043,4 +2043,6 @@ private final class E2ELiveVoiceContext: ChatLiveVoiceContext {
         messages.removeAll { $0.id == messageID }
     }
     func setActivePublicVoiceTalker(_ nickname: String?) {}
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
 }

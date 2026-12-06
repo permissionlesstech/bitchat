@@ -42,7 +42,7 @@ struct PrivateConversationModelTests {
         )
     }
 
-    private func makeModel() -> (PrivateConversationModel, ChatViewModel, ConversationStore, PeerIdentityStore) {
+    private func makeModel() -> (PrivateConversationModel, ChatViewModel, ConversationStore, PeerIdentityStore, MockTransport) {
         let keychain = MockKeychain()
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
@@ -69,12 +69,12 @@ struct PrivateConversationModelTests {
             locationChannelsModel: locationModel,
             peerIdentityStore: peerIdentityStore
         )
-        return (model, vm, conversations, peerIdentityStore)
+        return (model, vm, conversations, peerIdentityStore, transport)
     }
 
     @Test("contactProfileSummary resolves bridged, geo, and mesh peer summaries accurately")
     func contactProfileSummaryCoversAllPeerTypes() throws {
-        let (model, vm, conversations, _) = makeModel()
+        let (model, vm, conversations, _, _) = makeModel()
 
         // 1. Bridged peer -> cannot DM, cannot block, availability == .bridged.
         let bridgedPeer = PeerID(str: "bridge:bridged-node")
@@ -119,7 +119,7 @@ struct PrivateConversationModelTests {
 
     @Test("selectedHeaderState updates for mesh DM, GeoDM, and group conversations, and toggleBlock toggles geo block state")
     func headerStateAndBlockToggle() async throws {
-        let (model, vm, _, _) = makeModel()
+        let (model, vm, _, _, _) = makeModel()
 
         // Mesh DM header state.
         let meshPeer = PeerID(str: "fedcba9876543210")
@@ -887,6 +887,316 @@ struct PrivateConversationModelTests {
             #expect(!vm.nostrKeyMapping.isEmpty)
             #expect(vm.hasSentReadReceipt("rr-same-ble"))
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-same-ble"))
+        }
+    }
+
+    @Test("auto-listen policy uses canonical Noise fingerprint across offline 64-hex and online 16-hex DM transitions")
+    func autoListenPolicyCanonicalKeyOfflineOnlineAndLegacyMigration() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousPolicies = UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            defer {
+                if let previousPolicies {
+                    UserDefaults.standard.set(previousPolicies, forKey: PTTSettings.chatAutoListenPoliciesKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+                }
+            }
+
+            let noiseKey = Data((1...32).map(UInt8.init))
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+
+            // 1. Offline -> online: setting .never on an offline 64-hex Noise-key DM
+            // stores under the SHA-256 fingerprint and blocks autoplay when the peer
+            // reconnects over BLE under their 16-hex short ID.
+            let (model, vm, _, _, transport) = makeModel()
+            #expect(vm.getFingerprint(for: stablePeerID) == nil)
+            #expect(model.autoListenPolicyKey(for: stablePeerID) == fingerprint)
+            #expect(vm.autoListenPolicyKey(for: stablePeerID) == fingerprint)
+
+            model.setAutoListenPolicy(.never, for: stablePeerID)
+            let storedAfterOfflineSet = UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]
+            #expect(storedAfterOfflineSet?[fingerprint] == PTTAutoListenPolicy.never.rawValue)
+            #expect(storedAfterOfflineSet?[stablePeerID.id] == nil)
+
+            let liveSnapshot = TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: "Alice",
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )
+            transport.peerFingerprints[shortPeerID] = fingerprint
+            transport.connectedPeers.insert(shortPeerID)
+            transport.updatePeerSnapshots([liveSnapshot])
+            vm.unifiedPeerService.didUpdatePeerSnapshots([liveSnapshot])
+            #expect(model.autoListenPolicyKey(for: shortPeerID) == fingerprint)
+            #expect(model.autoListenPolicy(for: shortPeerID) == .never)
+            #expect(
+                !PTTSettings.shouldAutoPlayInbound(
+                    isPublicMesh: false,
+                    chatKey: vm.autoListenPolicyKey(for: shortPeerID),
+                    fallbackChatKeys: vm.autoListenPolicyFallbackKeys(for: shortPeerID),
+                    isChatMuted: false,
+                    liveEnabled: true,
+                    isSpeakerMuted: false
+                )
+            )
+
+            // 2. Online -> offline: setting .always while connected over BLE persists
+            // under the fingerprint and remains visible after disconnect / cold relaunch
+            // when the thread is keyed by the 64-hex Noise key.
+            model.setAutoListenPolicy(.always, for: shortPeerID)
+            let (offlineModel, offlineVM, _, _, _) = makeModel()
+            #expect(offlineVM.getFingerprint(for: stablePeerID) == nil)
+            #expect(offlineModel.autoListenPolicy(for: stablePeerID) == .always)
+
+            // Offline 16-hex short ID with a cached stable Noise key also resolves
+            // to the canonical fingerprint key instead of falling back to the short ID.
+            offlineVM.cacheStablePeerID(stablePeerID, for: shortPeerID)
+            #expect(offlineVM.getFingerprint(for: shortPeerID) == nil)
+            #expect(offlineModel.autoListenPolicyKey(for: shortPeerID) == fingerprint)
+            #expect(offlineModel.autoListenPolicy(for: shortPeerID) == .always)
+
+            // 3. Legacy raw 64-hex entry: readable both offline and online, and cleaned
+            // up when overwritten or reset to .automatic.
+            UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            PTTSettings.setChatAutoListenPolicy(.never, for: stablePeerID.id)
+            #expect(offlineModel.autoListenPolicy(for: stablePeerID) == .never)
+            #expect(model.autoListenPolicy(for: shortPeerID) == .never)
+            #expect(
+                !PTTSettings.shouldAutoPlayInbound(
+                    isPublicMesh: false,
+                    chatKey: vm.autoListenPolicyKey(for: shortPeerID),
+                    fallbackChatKeys: vm.autoListenPolicyFallbackKeys(for: shortPeerID),
+                    isChatMuted: false,
+                    liveEnabled: true,
+                    isSpeakerMuted: false
+                )
+            )
+
+            model.setAutoListenPolicy(.always, for: shortPeerID)
+            let migrated = UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]
+            #expect(migrated?[fingerprint] == PTTAutoListenPolicy.always.rawValue)
+            #expect(migrated?[stablePeerID.id] == nil)
+            #expect(migrated?[shortPeerID.id] == nil)
+
+            PTTSettings.setChatAutoListenPolicy(.never, for: stablePeerID.id)
+            offlineModel.setAutoListenPolicy(.automatic, for: stablePeerID)
+            #expect(offlineModel.autoListenPolicy(for: stablePeerID) == .automatic)
+            #expect(UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) == nil)
+
+            // Valid 64-hex Noise peer ID resolves directly from its 32-byte key without
+            // delegating through `getFingerprint(for:)` / `toShort()`.
+            let (directModel, directVM, _, _, directTransport) = makeModel()
+            directTransport.peerFingerprints[stablePeerID] = String(repeating: "ff", count: 32)
+            #expect(directModel.autoListenPolicyKey(for: stablePeerID) == fingerprint)
+            #expect(directVM.autoListenPolicyKey(for: stablePeerID) == fingerprint)
+
+            // 4. Groups, non-Noise prefixed peer IDs, and malformed 64-byte strings stay on their own IDs
+            // even when live transport fingerprint maps would match via toShort().
+            let groupPeerID = PeerID(groupID: Data(repeating: 0xAB, count: BitchatGroup.groupIDLength))
+            #expect(vm.autoListenPolicyKey(for: groupPeerID) == groupPeerID.id)
+            #expect(vm.autoListenPolicyFallbackKeys(for: groupPeerID).isEmpty)
+
+            let nonNoisePrefixed = PeerID(str: "mesh:\(stablePeerID.id)")
+            transport.peerFingerprints[nonNoisePrefixed] = fingerprint
+            #expect(vm.autoListenPolicyKey(for: nonNoisePrefixed) == nonNoisePrefixed.id)
+            #expect(vm.autoListenPolicyFallbackKeys(for: nonNoisePrefixed).isEmpty)
+
+            let malformed64 = PeerID(str: "0x" + String(repeating: "aa", count: 31))
+            transport.peerFingerprints[malformed64] = fingerprint
+            #expect(vm.autoListenPolicyKey(for: malformed64) == malformed64.id)
+            #expect(vm.autoListenPolicyFallbackKeys(for: malformed64).isEmpty)
+
+            // Verify against real BLEService whose peerRegistry resolves via `peerID.toShort()`.
+            let bleKeychain = MockKeychain()
+            let bleIDBridge = NostrIdentityBridge(keychain: bleKeychain)
+            let bleIdentityManager = MockIdentityManager(bleKeychain)
+            let ble = BLEService(
+                keychain: bleKeychain,
+                idBridge: bleIDBridge,
+                identityManager: bleIdentityManager,
+                initializeBluetoothManagers: false
+            )
+            _ = ble.peerRegistry.mutate {
+                $0.upsertVerifiedAnnounce(
+                    peerID: shortPeerID,
+                    nickname: "Alice",
+                    noisePublicKey: noiseKey,
+                    signingPublicKey: nil,
+                    isConnected: true,
+                    now: Date()
+                )
+            }
+            #expect(ble.getFingerprint(for: nonNoisePrefixed) == fingerprint)
+            let bleSuite = "priv-conv-ble-\(UUID().uuidString)"
+            let bleStorage = UserDefaults(suiteName: bleSuite) ?? .standard
+            bleStorage.removePersistentDomain(forName: bleSuite)
+            defer { bleStorage.removePersistentDomain(forName: bleSuite) }
+            let bleVM = ChatViewModel(
+                keychain: bleKeychain,
+                idBridge: bleIDBridge,
+                identityManager: bleIdentityManager,
+                transport: ble,
+                conversations: ConversationStore(),
+                locationManager: LocationChannelManager(storage: bleStorage),
+                userDefaults: bleStorage,
+                panicMediaWipe: {}
+            )
+            #expect(bleVM.autoListenPolicyKey(for: nonNoisePrefixed) == nonNoisePrefixed.id)
+            #expect(bleVM.autoListenPolicyFallbackKeys(for: nonNoisePrefixed).isEmpty)
+            #expect(bleVM.autoListenPolicyKey(for: malformed64) == malformed64.id)
+            #expect(bleVM.autoListenPolicyFallbackKeys(for: malformed64).isEmpty)
+        }
+    }
+
+    @Test("auto-listen policy resolves offline favorites/routes and clears on chat delete, group leave, and identity replacement")
+    func autoListenPolicyOfflineStoresAndLifecycleCleanup() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousPolicies = UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+            let favoriteKey = TestHelpers.generateRandomData(length: 32)
+            let routeKey = TestHelpers.generateRandomData(length: 32)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: favoriteKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: routeKey)
+                if let previousPolicies {
+                    UserDefaults.standard.set(previousPolicies, forKey: PTTSettings.chatAutoListenPoliciesKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: PTTSettings.chatAutoListenPoliciesKey)
+                }
+            }
+
+            // 1. Offline 16-hex short IDs resolve via FavoritesPersistenceService and NostrPeerRouteStore.
+            let favoriteShort = PeerID(publicKey: favoriteKey)
+            let favoriteFP = favoriteKey.sha256Fingerprint()
+            let routeShort = PeerID(publicKey: routeKey)
+            let routeFP = routeKey.sha256Fingerprint()
+
+            let (model, vm, _, _, _) = makeModel()
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: favoriteKey,
+                peerNickname: "FavAlice"
+            )
+            #expect(vm.autoListenPolicyKey(for: favoriteShort) == favoriteFP)
+            model.setAutoListenPolicy(.never, for: favoriteShort)
+            #expect(model.autoListenPolicy(for: PeerID(hexData: favoriteKey)) == .never)
+
+            let remoteNostr = try NostrIdentity.generate()
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeKey,
+                nostrPubkey: remoteNostr.publicKeyHex,
+                nickname: "RouteBob"
+            )
+            #expect(vm.autoListenPolicyKey(for: routeShort) == routeFP)
+            model.setAutoListenPolicy(.always, for: routeShort)
+            #expect(model.autoListenPolicy(for: PeerID(hexData: routeKey)) == .always)
+
+            // 2. Deleting a DM, leaving a group, or creator group removal clears its stored auto-listen policy
+            // and bumps `PTTPreferences.shared.policyRevision` for open SwiftUI views.
+            let revisionBeforeDelete = PTTPreferences.shared.policyRevision
+            vm.deleteInboxConversation(peerID: favoriteShort, pinKey: favoriteFP, isGroup: false)
+            #expect(model.autoListenPolicy(for: PeerID(hexData: favoriteKey)) == .automatic)
+            #expect(model.autoListenPolicy(for: PeerID(hexData: routeKey)) == .always)
+            let revisionAdvanced = await TestHelpers.waitUntil(
+                { PTTPreferences.shared.policyRevision > revisionBeforeDelete },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(revisionAdvanced)
+
+            let creator = GroupMember(
+                fingerprint: Data(repeating: 0xAA, count: 32).hexEncodedString(),
+                signingKey: Data(repeating: 0xBB, count: 32),
+                nickname: "me"
+            )
+            let group = try #require(vm.groupStore.createGroup(named: "VoiceOps", creator: creator))
+            model.setAutoListenPolicy(.never, for: group.peerID)
+            #expect(model.autoListenPolicy(for: group.peerID) == .never)
+            _ = model.leaveGroup(peerID: group.peerID)
+            #expect(model.autoListenPolicy(for: group.peerID) == .automatic)
+
+            let (_, kickVM, _, _, kickTransport) = makeModel()
+            let remoteSigningKey = Curve25519.Signing.PrivateKey()
+            let remoteCreatorKey = TestHelpers.generateRandomData(length: 32)
+            let remoteCreatorFP = remoteCreatorKey.sha256Fingerprint()
+            let remoteCreatorShort = PeerID(publicKey: remoteCreatorKey)
+            let remoteMember = GroupMember(
+                fingerprint: remoteCreatorFP,
+                signingKey: remoteSigningKey.publicKey.rawRepresentation,
+                nickname: "Creator"
+            )
+            let myMember = GroupMember(
+                fingerprint: kickVM.getMyFingerprint(),
+                signingKey: kickVM.meshService.noiseStaticPublicKeyData(),
+                nickname: "Me"
+            )
+            let joinedGroup = BitchatGroup(
+                groupID: Data(repeating: 0xCD, count: BitchatGroup.groupIDLength),
+                name: "FieldTeam",
+                epoch: 1,
+                members: [remoteMember, myMember],
+                creatorFingerprint: remoteCreatorFP
+            )
+            let joinedKey = Data(repeating: 0x55, count: BitchatGroup.keyLength)
+            #expect(kickVM.groupStore.upsert(joinedGroup, key: joinedKey))
+            model.setAutoListenPolicy(.always, for: joinedGroup.peerID)
+            #expect(model.autoListenPolicy(for: joinedGroup.peerID) == .always)
+
+            kickTransport.peerFingerprints[remoteCreatorShort] = remoteCreatorFP
+            let kickedGroup = BitchatGroup(
+                groupID: joinedGroup.groupID,
+                name: joinedGroup.name,
+                epoch: 2,
+                members: [remoteMember],
+                creatorFingerprint: remoteCreatorFP
+            )
+            let kickPayload = try #require(GroupStatePayload.makeSigned(
+                group: kickedGroup,
+                key: Data(repeating: 0x66, count: BitchatGroup.keyLength),
+                sign: { data in try? remoteSigningKey.signature(for: data) }
+            ))
+            let encodedKick = try #require(kickPayload.encode())
+            kickVM.groupCoordinator.handleGroupKeyUpdatePayload(from: remoteCreatorShort, payload: encodedKick)
+            #expect(kickVM.groupStore.group(withID: joinedGroup.groupID) == nil)
+            #expect(model.autoListenPolicy(for: joinedGroup.peerID) == .automatic)
+
+            // 3. Identity replacement clears per-chat policies while same-identity re-import keeps them.
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+            let restoreSuite = "priv-conv-autolisten-restore-\(UUID().uuidString)"
+            let restoreStorage = UserDefaults(suiteName: restoreSuite) ?? .standard
+            restoreStorage.removePersistentDomain(forName: restoreSuite)
+            defer { restoreStorage.removePersistentDomain(forName: restoreSuite) }
+            let restoreVM = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: ConversationStore(),
+                locationManager: LocationChannelManager(storage: restoreStorage),
+                userDefaults: restoreStorage,
+                panicMediaWipe: {}
+            )
+            let restoreModel = PrivateConversationModel(
+                chatViewModel: restoreVM,
+                conversations: restoreVM.conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            restoreModel.setAutoListenPolicy(.always, for: PeerID(hexData: routeKey))
+            restoreModel.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            #expect(restoreModel.autoListenPolicy(for: PeerID(hexData: routeKey)) == .always)
+
+            _ = try idBridge.importNostrIdentity(identityB)
+            restoreModel.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            #expect(restoreModel.autoListenPolicy(for: PeerID(hexData: routeKey)) == .automatic)
+            #expect(UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) == nil)
         }
     }
 }
