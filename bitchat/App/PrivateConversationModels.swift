@@ -198,6 +198,79 @@ struct PrivateConversationHeaderState: Equatable {
     var isGroupConversation: Bool {
         conversationPeerID.isGroup
     }
+
+    /// True when no live BLE/mesh Noise session icon is active, the peer is not
+    /// on an unhandshaken BLE/mesh link, and their verified Noise identity is
+    /// surfaced for Nostr/offline contact continuity.
+    var showsOfflineVerifiedBadge: Bool {
+        guard !isGroupConversation,
+              isVerified,
+              encryptionStatus?.icon == nil else {
+            return false
+        }
+        switch availability {
+        case .bluetoothConnected, .meshReachable:
+            return false
+        case .nostrAvailable, .nostrQueued, .offline:
+            return true
+        }
+    }
+
+    var accessibilityLabel: String {
+        let encryptionFormat = String(
+            localized: "content.accessibility.encryption_status",
+            defaultValue: "Encryption status: %@",
+            comment: "Accessibility label announcing encryption status"
+        )
+        var parts: [String] = []
+        if isGroupConversation {
+            parts.append(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
+            parts.append(displayName)
+            parts.append(String(
+                format: encryptionFormat,
+                locale: .current,
+                EncryptionStatus.noiseSecured.accessibilityDescription
+            ))
+        } else {
+            parts.append(String(
+                format: String(
+                    localized: "content.accessibility.private_chat_header",
+                    defaultValue: "Private chat with %@",
+                    comment: "Accessibility label describing the private chat header"
+                ),
+                locale: .current,
+                displayName
+            ))
+            switch availability {
+            case .bluetoothConnected:
+                parts.append(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
+            case .meshReachable:
+                parts.append(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
+            case .nostrAvailable:
+                parts.append(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
+            case .nostrQueued:
+                parts.append(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
+            case .offline:
+                parts.append(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
+            }
+            if let encryptionStatus, encryptionStatus.icon != nil {
+                parts.append(String(
+                    format: encryptionFormat,
+                    locale: .current,
+                    encryptionStatus.accessibilityDescription
+                ))
+            } else if showsOfflineVerifiedBadge {
+                parts.append(String(localized: "place_feed.badge.verified", defaultValue: "verified", comment: "Badge for an author directly verified in person"))
+            } else if let encryptionStatus {
+                parts.append(String(
+                    format: encryptionFormat,
+                    locale: .current,
+                    encryptionStatus.accessibilityDescription
+                ))
+            }
+        }
+        return parts.joined(separator: ", ")
+    }
 }
 
 @Observable
@@ -815,13 +888,12 @@ final class PrivateConversationModel {
         let encryptionStatus: EncryptionStatus? = conversationPeerID.isGeoDM
             ? nil
             : chatViewModel.getEncryptionStatus(for: headerPeerID)
-        let isVerified: Bool = {
-            guard !conversationPeerID.isGeoDM else { return false }
-            let fingerprint = chatViewModel.getFingerprint(for: headerPeerID)
-                ?? chatViewModel.getFingerprint(for: conversationPeerID)
-                ?? conversationPeerID.noiseKey?.sha256Fingerprint()
-            return fingerprint.map { peerIdentityStore.isVerified($0) } ?? false
-        }()
+        let isVerified = resolveIsVerified(
+            for: conversationPeerID,
+            headerPeerID: headerPeerID,
+            availability: availability,
+            encryptionStatus: encryptionStatus
+        )
 
         return PrivateConversationHeaderState(
             conversationPeerID: conversationPeerID,
@@ -831,6 +903,26 @@ final class PrivateConversationModel {
             encryptionStatus: encryptionStatus,
             isVerified: isVerified
         )
+    }
+
+    private func resolveIsVerified(
+        for conversationPeerID: PeerID,
+        headerPeerID: PeerID,
+        availability: PrivateConversationAvailability,
+        encryptionStatus: EncryptionStatus?
+    ) -> Bool {
+        guard !conversationPeerID.isGeoDM else { return false }
+        switch availability {
+        case .bluetoothConnected, .meshReachable:
+            return encryptionStatus == .noiseVerified
+        case .nostrAvailable, .nostrQueued, .offline:
+            guard let fingerprint = chatViewModel.getFingerprint(for: headerPeerID)
+                ?? chatViewModel.getFingerprint(for: conversationPeerID)
+                ?? conversationPeerID.noiseKey?.sha256Fingerprint() else {
+                return false
+            }
+            return peerIdentityStore.isVerified(fingerprint)
+        }
     }
 
     private func resolveDisplayName(

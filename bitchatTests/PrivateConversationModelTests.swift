@@ -146,4 +146,89 @@ struct PrivateConversationModelTests {
         model.endConversation()
         #expect(model.selectedPeerID == nil)
     }
+
+    @Test("Verified badge waits for live BLE handshake and aligns VoiceOver label offline and over Nostr")
+    func verifiedBadgeRespectsLiveHandshakeAndAlignsAccessibilityLabel() async throws {
+        let (model, vm, _, peerIdentityStore) = makeModel()
+        let noiseKey = Data((0..<32).map { UInt8($0 &+ 11) })
+        let stablePeer = PeerID(hexData: noiseKey)
+        let shortPeer = PeerID(publicKey: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        peerIdentityStore.setVerified(fingerprint, verified: true)
+
+        let transport = try #require(vm.meshService as? MockTransport)
+        transport.peerFingerprints[shortPeer] = fingerprint
+        transport.peerNicknames[shortPeer] = "Vera"
+        transport.reachablePeers.insert(shortPeer)
+        transport.updatePeerSnapshots([
+            TransportPeerSnapshot(
+                peerID: shortPeer,
+                nickname: "Vera",
+                isConnected: false,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )
+        ])
+
+        // 1. Reachable on BLE mesh with no completed Noise handshake (.noHandshake):
+        // must NOT show the verified seal or claim verified encryption in VoiceOver.
+        vm.selectedPrivateChatPeer = shortPeer
+        let meshLoaded = await TestHelpers.waitUntil(
+            {
+                model.selectedHeaderState?.headerPeerID == shortPeer
+                    && model.selectedHeaderState?.availability == .meshReachable
+            },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(meshLoaded)
+        let unhandshakenMesh = try #require(model.selectedHeaderState)
+        #expect(unhandshakenMesh.encryptionStatus == .noHandshake)
+        #expect(!unhandshakenMesh.isVerified)
+        #expect(!unhandshakenMesh.showsOfflineVerifiedBadge)
+        #expect(
+            unhandshakenMesh.accessibilityLabel.contains(
+                EncryptionStatus.noHandshake.accessibilityDescription
+            )
+        )
+        #expect(
+            !unhandshakenMesh.accessibilityLabel.contains(
+                EncryptionStatus.noiseVerified.accessibilityDescription
+            )
+        )
+
+        // 2. Offline / Nostr contact with verified fingerprint (.noHandshake):
+        // shows the verified contact seal and announces verified contact (never "No handshake"
+        // and never live Noise-session verified encryption).
+        transport.reachablePeers.removeAll()
+        transport.updatePeerSnapshots([])
+        vm.selectedPrivateChatPeer = stablePeer
+        let offlineLoaded = await TestHelpers.waitUntil(
+            {
+                model.selectedHeaderState?.conversationPeerID == stablePeer
+                    && model.selectedHeaderState?.availability == .offline
+            },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(offlineLoaded)
+        let offlineVerified = try #require(model.selectedHeaderState)
+        #expect(offlineVerified.encryptionStatus == .noHandshake)
+        #expect(offlineVerified.isVerified)
+        #expect(offlineVerified.showsOfflineVerifiedBadge)
+        let verifiedBadgeCopy = String(
+            localized: "place_feed.badge.verified",
+            defaultValue: "verified",
+            comment: "Badge for an author directly verified in person"
+        )
+        #expect(offlineVerified.accessibilityLabel.contains(verifiedBadgeCopy))
+        #expect(
+            !offlineVerified.accessibilityLabel.contains(
+                EncryptionStatus.noHandshake.accessibilityDescription
+            )
+        )
+        #expect(
+            !offlineVerified.accessibilityLabel.contains(
+                EncryptionStatus.noiseVerified.accessibilityDescription
+            )
+        )
+    }
 }

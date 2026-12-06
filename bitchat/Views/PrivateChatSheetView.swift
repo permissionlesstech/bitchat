@@ -658,36 +658,15 @@ private struct ContentPrivateHeaderInfoButton: View {
                             ? palette.secondary
                             : palette.alertRed
                         )
-                        .accessibilityLabel(
-                            String(
-                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                                locale: .current,
-                                encryptionStatus.accessibilityDescription
-                            )
-                        )
-                } else if !headerState.isGroupConversation && headerState.isVerified {
+                } else if headerState.showsOfflineVerifiedBadge {
                     Image(systemName: "checkmark.seal.fill")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(palette.secondary)
-                        .accessibilityLabel(
-                            String(
-                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                                locale: .current,
-                                EncryptionStatus.noiseVerified.accessibilityDescription
-                            )
-                        )
                 } else if headerState.isGroupConversation {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 13, weight: .medium))
                         .offset(y: -0.5)
                         .foregroundColor(palette.secondary)
-                        .accessibilityLabel(
-                            String(
-                                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                                locale: .current,
-                                EncryptionStatus.noiseSecured.accessibilityDescription
-                            )
-                        )
                 }
 
             }
@@ -695,58 +674,13 @@ private struct ContentPrivateHeaderInfoButton: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(headerAccessibilityLabel)
+        .accessibilityLabel(headerState.accessibilityLabel)
         .accessibilityHint(
             headerState.isGroupConversation
             ? String(localized: "content.accessibility.group_info_hint", defaultValue: "Double-tap to view group info and members", comment: "Accessibility hint for opening group info sheet")
             : String(localized: "content.accessibility.view_fingerprint_hint", comment: "Accessibility hint for viewing encryption fingerprint")
         )
         .frame(minHeight: headerHeight)
-    }
-
-    private var headerAccessibilityLabel: String {
-        var parts: [String] = []
-        if headerState.isGroupConversation {
-            parts.append(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
-            parts.append(headerState.displayName)
-            parts.append(String(
-                format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                locale: .current,
-                EncryptionStatus.noiseSecured.accessibilityDescription
-            ))
-        } else {
-            parts.append(String(
-                format: String(localized: "content.accessibility.private_chat_header", comment: "Accessibility label describing the private chat header"),
-                locale: .current,
-                headerState.displayName
-            ))
-            switch headerState.availability {
-            case .bluetoothConnected:
-                parts.append(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
-            case .meshReachable:
-                parts.append(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
-            case .nostrAvailable:
-                parts.append(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
-            case .nostrQueued:
-                parts.append(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
-            case .offline:
-                parts.append(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
-            }
-            if let encryptionStatus = headerState.encryptionStatus {
-                parts.append(String(
-                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                    locale: .current,
-                    encryptionStatus.accessibilityDescription
-                ))
-            } else if headerState.isVerified {
-                parts.append(String(
-                    format: String(localized: "content.accessibility.encryption_status", comment: "Accessibility label announcing encryption status"),
-                    locale: .current,
-                    EncryptionStatus.noiseVerified.accessibilityDescription
-                ))
-            }
-        }
-        return parts.joined(separator: ", ")
     }
 }
 
