@@ -172,7 +172,8 @@ struct ChatOutgoingCoordinatorContextTests {
         #expect(echo.message.senderPeerID == context.myPeerID)
         #expect(echo.message.mentions == ["bob"])
         #expect(echo.conversationID == .mesh)
-        #expect(context.recordedContentKeys.map(\.key) == ["key:hello @bob"])
+        // The same scoped key the public pipeline looks up.
+        #expect(context.recordedContentKeys.map(\.key) == ["mesh|\(context.myPeerID.id)|key:hello @bob"])
 
         // The mesh send carries the original (untrimmed) content and reuses
         // the echo's message ID and timestamp; activity is stamped for "mesh".

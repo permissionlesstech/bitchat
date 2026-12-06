@@ -70,6 +70,26 @@ final class PublicMessagePipeline {
         timer?.invalidate()
     }
 
+    /// Key for the 1 s content-window dedup: the same text from the same
+    /// sender in the same conversation, so two people who both say "gm" are
+    /// not merged. Code that records a key for a message it shows itself (a
+    /// local echo, a system line) must build it here, or the flush never
+    /// matches that record.
+    nonisolated static func contentKey(
+        for message: BitchatMessage,
+        normalizedContent: String,
+        in conversationID: ConversationID
+    ) -> String {
+        let conversationScope: String
+        switch conversationID {
+        case .mesh: conversationScope = "mesh"
+        case .geohash(let geohash): conversationScope = "geo:\(geohash)"
+        case .direct(let peer): conversationScope = "dm:\(peer.id)"
+        }
+        let senderScope = message.senderPeerID?.id ?? message.sender
+        return "\(conversationScope)|\(senderScope)|\(normalizedContent)"
+    }
+
     /// Buffers a message destined for `conversationID`; the next batched
     /// flush commits it to the store. Each entry carries its destination so
     /// a channel switch mid-batch can never misroute buffered messages.
@@ -134,19 +154,11 @@ private extension PublicMessagePipeline {
         var batchContentLatest: [String: Date] = [:]
 
         for item in buffer {
-            let normalized = delegate.pipeline(self, normalizeContent: item.message.content)
-            // Scope content dedup by conversation and sender so two different
-            // people replying "gm" / "yes" within 1s (or identical text across
-            // channels) are not falsely dropped.
-            let senderScope = item.message.senderPeerID?.id ?? item.message.sender
-            let convScope: String = {
-                switch item.conversationID {
-                case .mesh: return "mesh"
-                case .geohash(let gh): return "geo:\(gh)"
-                case .direct(let peer): return "dm:\(peer.id)"
-                }
-            }()
-            let contentKey = "\(convScope)|\(senderScope)|\(normalized)"
+            let contentKey = Self.contentKey(
+                for: item.message,
+                normalizedContent: delegate.pipeline(self, normalizeContent: item.message.content),
+                in: item.conversationID
+            )
             if let ts = delegate.pipeline(self, contentTimestampForKey: contentKey),
                abs(ts.timeIntervalSince(item.message.timestamp)) < dedupWindow {
                 continue

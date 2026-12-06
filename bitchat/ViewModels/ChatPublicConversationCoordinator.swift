@@ -366,7 +366,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         addSystemMessage(content, to: ConversationID(channelID: context.activeChannel), timestamp: timestamp)
     }
 
-    func addSystemMessage(_ content: String, to conversation: ConversationID, timestamp: Date = Date()) {
+    @discardableResult
+    func addSystemMessage(_ content: String, to conversation: ConversationID, timestamp: Date = Date()) -> BitchatMessage {
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -374,6 +375,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             isRelay: false
         )
         context.appendPublicMessage(systemMessage, to: conversation)
+        return systemMessage
     }
 
     func addMeshOnlySystemMessage(_ content: String) {
@@ -393,8 +395,13 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             timestamp: Date(),
             isRelay: false
         )
-        context.appendPublicMessage(systemMessage, to: ConversationID(channelID: context.activeChannel))
-        let contentKey = context.normalizedContentKey(systemMessage.content)
+        let conversationID = ConversationID(channelID: context.activeChannel)
+        context.appendPublicMessage(systemMessage, to: conversationID)
+        let contentKey = PublicMessagePipeline.contentKey(
+            for: systemMessage,
+            normalizedContent: context.normalizedContentKey(systemMessage.content),
+            in: conversationID
+        )
         context.recordContentKey(contentKey, timestamp: systemMessage.timestamp)
     }
 

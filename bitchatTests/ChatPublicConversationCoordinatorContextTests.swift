@@ -493,7 +493,8 @@ struct ChatPublicConversationCoordinatorContextTests {
 
         #expect(context.publicMessages(in: .mesh).count == 1)
         #expect(context.publicMessages(in: .mesh).first?.sender == "system")
-        #expect(context.recordedContentKeys.map(\.key) == ["tor ready"])
+        // The same scoped key the public pipeline looks up.
+        #expect(context.recordedContentKeys.map(\.key) == ["mesh|system|tor ready"])
 
         // On mesh, geohash-only system messages are queued for the next geo visit.
         coordinator.addGeohashOnlySystemMessage("geo notice")
