@@ -176,9 +176,155 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    @Test func selfMentionHighlightingMatchesCaseInsensitiveUnicodeAndSuffixedTokens() throws {
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "ab12cd34ef560123")
+        let viewModel = makeViewModel(transport: transport)
+        viewModel.nickname = "caf\u{00E9}"
+        // View geochat while formatting mesh messages to verify suffix resolution
+        // follows the message's own transport rather than activeChannel.
+        viewModel.activeChannel = .location(GeohashChannel(level: .city, geohash: geohash))
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+
+        let senderPeerID = PeerID(str: "0123456789abcdef")
+        let myMeshSuffix = String(viewModel.meshService.myPeerID.id.prefix(4))
+        let otherSuffix = myMeshSuffix.lowercased() == "ffff" ? "fffe" : "ffff"
+        let selfColorDark = PeerColorContrast.selfColor(isDark: true)
+
+        // 1. Uppercase decomposed @CAFE\u{0301} highlights inline as self and bolds body text.
+        let upperDecomposedToken = "CAFE\u{0301}"
+        let caseMsg = BitchatMessage(
+            id: "fmt-self-case",
+            sender: "bob",
+            content: "ping @\(upperDecomposedToken) now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: [upperDecomposedToken]
+        )
+        let unmentionedMsg = BitchatMessage(
+            id: "fmt-unmentioned",
+            sender: "bob",
+            content: "ping @stranger now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: nil
+        )
+
+        let matrixCase = formatter.formatMessageAsText(caseMsg, colorScheme: .dark, theme: .matrix)
+        let matrixPlain = formatter.formatMessageAsText(unmentionedMsg, colorScheme: .dark, theme: .matrix)
+        #expect(runColor(forSubstring: "CAFE\u{0301}", in: matrixCase) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: matrixCase) != runFont(forExactText: " now", in: matrixPlain))
+
+        let bodyCase = formatter.formatMessageBody(caseMsg, colorScheme: .dark, theme: .liquidGlass)
+        let bodyPlain = formatter.formatMessageBody(unmentionedMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@CAFE\u{0301}", in: bodyCase) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: bodyCase) != runFont(forExactText: " now", in: bodyPlain))
+
+        // 2. Suffixed self-mention (@café#<MY_MESH_SUFFIX> with uppercase hex) highlights inline and bolds body text.
+        let mySuffixedToken = "caf\u{00E9}#\(myMeshSuffix.uppercased())"
+        let mySuffixedMsg = BitchatMessage(
+            id: "fmt-self-suffixed",
+            sender: "bob",
+            content: "ping @\(mySuffixedToken) now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: [mySuffixedToken]
+        )
+        let matrixSuffixed = formatter.formatMessageAsText(mySuffixedMsg, colorScheme: .dark, theme: .matrix)
+        #expect(runColor(forSubstring: "caf\u{00E9}", in: matrixSuffixed) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: matrixSuffixed) != runFont(forExactText: " now", in: matrixPlain))
+
+        let bodySuffixed = formatter.formatMessageBody(mySuffixedMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@caf\u{00E9}", in: bodySuffixed) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: bodySuffixed) != runFont(forExactText: " now", in: bodyPlain))
+
+        // 3. Another peer sharing the same base nickname (@café#<otherSuffix>) must NOT highlight as self.
+        let otherSuffixedToken = "caf\u{00E9}#\(otherSuffix)"
+        let otherSuffixedMsg = BitchatMessage(
+            id: "fmt-other-suffixed",
+            sender: "bob",
+            content: "ping @\(otherSuffixedToken) now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: [otherSuffixedToken]
+        )
+        let matrixOther = formatter.formatMessageAsText(otherSuffixedMsg, colorScheme: .dark, theme: .matrix)
+        #expect(runColor(forSubstring: "caf\u{00E9}", in: matrixOther) != selfColorDark)
+        #expect(runFont(forExactText: " now", in: matrixOther) == runFont(forExactText: " now", in: matrixPlain))
+
+        let bodyOther = formatter.formatMessageBody(otherSuffixedMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@caf\u{00E9}", in: bodyOther) != selfColorDark)
+        #expect(runFont(forExactText: " now", in: bodyOther) == runFont(forExactText: " now", in: bodyPlain))
+
+        // 4. Geohash message cached while viewing `.mesh` (no active geohash) invalidates
+        // and highlights once `.location(geohash)` becomes active.
+        let geoIdentity = try #require(viewModel.geohashIdentity(for: geohash))
+        let myGeoSuffix = String(geoIdentity.publicKeyHex.suffix(4))
+        let geoSender = PeerID(nostr: String(repeating: "b", count: 64))
+        let geoToken = "CAFE\u{0301}#\(myGeoSuffix.uppercased())"
+        let geoMsg = BitchatMessage(
+            id: "fmt-geo-self-suffixed",
+            sender: "bob#bbbb",
+            content: "ping @\(geoToken) now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: geoSender,
+            mentions: [geoToken]
+        )
+        viewModel.activeChannel = .mesh
+        viewModel.currentGeohash = nil
+        let bodyGeoBefore = formatter.formatMessageBody(geoMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@CAFE\u{0301}", in: bodyGeoBefore) != selfColorDark)
+
+        viewModel.activeChannel = .location(GeohashChannel(level: .city, geohash: geohash))
+        viewModel.currentGeohash = geohash
+        let bodyGeoAfter = formatter.formatMessageBody(geoMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@CAFE\u{0301}", in: bodyGeoAfter) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: bodyGeoAfter) != runFont(forExactText: " now", in: bodyPlain))
+
+        // 5. Mesh nickname collision: when another mesh peer has `café#<otherSuffix>`,
+        // bare `@café` stops highlighting as self (matching `checkForMentions`), including on cached rows.
+        let bareMeshMsg = BitchatMessage(
+            id: "fmt-bare-collision",
+            sender: "bob",
+            content: "ping @caf\u{00E9} now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: ["caf\u{00E9}"]
+        )
+        let bareNoCollision = formatter.formatMessageBody(bareMeshMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@caf\u{00E9}", in: bareNoCollision) == selfColorDark)
+
+        transport.peerNicknames[PeerID(str: "9999000011112222")] = "caf\u{00E9}#9999"
+        let bareWithCollision = formatter.formatMessageBody(bareMeshMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@caf\u{00E9}", in: bareWithCollision) != selfColorDark)
+        #expect(runFont(forExactText: " now", in: bareWithCollision) == runFont(forExactText: " now", in: bodyPlain))
+        transport.peerNicknames.removeAll()
+
+        // 6. Own nickname containing `#` + 4 hex characters (`dev#dead`) matches `@DEV#DEAD` as self.
+        viewModel.nickname = "dev#dead"
+        let hashNickMsg = BitchatMessage(
+            id: "fmt-hash-own-nick",
+            sender: "bob",
+            content: "ping @DEV#DEAD now",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID,
+            mentions: ["DEV#DEAD"]
+        )
+        let bodyHashNick = formatter.formatMessageBody(hashNickMsg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@DEV", in: bodyHashNick) == selfColorDark)
+        #expect(runFont(forExactText: " now", in: bodyHashNick) != runFont(forExactText: " now", in: bodyPlain))
+    }
+
     // MARK: - Helpers
 
-    private func makeViewModel() -> ChatViewModel {
+    private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
         let keychain = MockKeychain()
         // A private location manager: the shared one is switched by other
         // suites running in parallel, and a switch resets the roster.
@@ -189,7 +335,7 @@ struct ChatMessageFormatterTests {
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: MockIdentityManager(keychain),
-            transport: MockTransport(),
+            transport: transport,
             locationManager: LocationChannelManager(storage: locationStorage),
             userDefaults: locationStorage,
             panicMediaWipe: {}
@@ -204,5 +350,19 @@ struct ChatMessageFormatterTests {
             tracker.recordParticipant(pubkeyHex: pubkey, geohash: geohash)
         }
         return pubkeys
+    }
+
+    private func runColor(forSubstring needle: String, in text: AttributedString) -> Color? {
+        for run in text.runs where String(text[run.range].characters).contains(needle) {
+            return run.attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self]
+        }
+        return nil
+    }
+
+    private func runFont(forExactText target: String, in text: AttributedString) -> Font? {
+        for run in text.runs where String(text[run.range].characters) == target {
+            return run.attributes[AttributeScopes.SwiftUIAttributes.FontAttribute.self]
+        }
+        return nil
     }
 }
