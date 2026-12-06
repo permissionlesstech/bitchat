@@ -204,6 +204,7 @@ public final class RegistrationStore: @unchecked Sendable {
     private let clock: @Sendable () -> Date
     private var devicesByPubkey: [String: [DeviceRegistration]] = [:]
     private var tombstones: [String: Date] = [:]
+    private var verifiedTombstones: Set<String> = []
     private var seenEventTimestamps: [String: Date] = [:]
     private var seenKeysByEventID: [String: Set<String>] = [:]
     private var inFlightDeliveries: [String: Date] = [:]
@@ -292,6 +293,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 effectiveUpdatedAt = device.updatedAt
             }
             tombstones.removeValue(forKey: pairKey)
+            verifiedTombstones.remove(pairKey)
 
             let effectiveDevice = DeviceRegistration(
                 token: device.token,
@@ -327,29 +329,48 @@ public final class RegistrationStore: @unchecked Sendable {
         return lock.withLock {
             _ = pruneLocked(at: current, persistIfChanged: false)
             let pairKey = Self.tombstoneKey(pubkeyHex: key, token: token)
+
+            var removed = false
+            if var list = devicesByPubkey[key] {
+                let before = list.count
+                list.removeAll { $0.token.caseInsensitiveCompare(token) == .orderedSame }
+                removed = list.count != before
+                if removed {
+                    if list.isEmpty {
+                        devicesByPubkey.removeValue(forKey: key)
+                        pubkeySetGeneration &+= 1
+                    } else {
+                        devicesByPubkey[key] = list
+                    }
+                }
+            }
+
+            if removed {
+                verifiedTombstones.insert(pairKey)
+                if let existingTombstone = tombstones[pairKey] {
+                    if current > existingTombstone {
+                        tombstones[pairKey] = current
+                    }
+                } else {
+                    tombstones[pairKey] = current
+                }
+                _ = trimTombstonesLocked()
+                persistLocked()
+                return true
+            }
+
             if let existingTombstone = tombstones[pairKey] {
                 if current > existingTombstone {
                     tombstones[pairKey] = current
+                    if verifiedTombstones.contains(pairKey) {
+                        persistLocked()
+                    }
                 }
-            } else {
+            } else if verifiedTombstones.count < maxTombstones {
                 tombstones[pairKey] = current
+                _ = trimTombstonesLocked()
             }
-            _ = trimTombstonesLocked()
-
-            guard var list = devicesByPubkey[key] else {
-                persistLocked()
-                return false
-            }
-            let before = list.count
-            list.removeAll { $0.token.caseInsensitiveCompare(token) == .orderedSame }
-            if list.isEmpty {
-                devicesByPubkey.removeValue(forKey: key)
-                pubkeySetGeneration &+= 1
-            } else {
-                devicesByPubkey[key] = list
-            }
-            persistLocked()
-            return list.count != before
+            return false
         }
     }
 
@@ -446,7 +467,12 @@ public final class RegistrationStore: @unchecked Sendable {
                 if owners == nil {
                     owners = deviceOwnersByTombstoneKeyLocked()
                 }
-                if mergeTombstoneLocked(key: pairKey, owner: owners?[pairKey], deletedAt: deletedAt, at: current) {
+                if mergeTombstoneLocked(
+                    key: pairKey,
+                    owner: owners?[pairKey],
+                    deletedAt: deletedAt,
+                    at: current
+                ) {
                     mutated = true
                 }
             }
@@ -1031,10 +1057,18 @@ public final class RegistrationStore: @unchecked Sendable {
         guard tombstones.count > maxTombstones else { return false }
         let overflow = tombstones.count - maxTombstones
         let oldest = tombstones
-            .sorted { $0.value < $1.value }
+            .sorted { lhs, rhs in
+                let lhsVerified = verifiedTombstones.contains(lhs.key)
+                let rhsVerified = verifiedTombstones.contains(rhs.key)
+                if lhsVerified != rhsVerified {
+                    return !lhsVerified
+                }
+                return lhs.value < rhs.value
+            }
             .prefix(overflow)
         for (pairKey, _) in oldest {
             tombstones.removeValue(forKey: pairKey)
+            verifiedTombstones.remove(pairKey)
         }
         return true
     }
@@ -1067,9 +1101,14 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: device.token)
         if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
+            if verifiedTombstones.insert(pairKey).inserted {
+                _ = trimTombstonesLocked()
+                return true
+            }
             return false
         }
         tombstones.removeValue(forKey: pairKey)
+        verifiedTombstones.remove(pairKey)
         upsertDeviceLocked(pubkeyHex: pubkeyHex, device: device)
         return true
     }
@@ -1083,11 +1122,33 @@ public final class RegistrationStore: @unchecked Sendable {
     ) -> Bool {
         guard !isExpired(deletedAt, at: current) else { return false }
 
-        var mutated = false
+        var removedDevice = false
+        if let owner, var list = devicesByPubkey[owner.pubkey] {
+            let before = list.count
+            list.removeAll {
+                $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt <= deletedAt
+            }
+            if list.count != before {
+                removedDevice = true
+                if list.isEmpty {
+                    devicesByPubkey.removeValue(forKey: owner.pubkey)
+                } else {
+                    devicesByPubkey[owner.pubkey] = list
+                }
+            }
+        }
+
+        if removedDevice {
+            verifiedTombstones.insert(pairKey)
+        }
+
+        var mutated = removedDevice
         if let existingTombstone = tombstones[pairKey] {
             if deletedAt > existingTombstone {
                 tombstones[pairKey] = deletedAt
-                mutated = true
+                if verifiedTombstones.contains(pairKey) {
+                    mutated = true
+                }
             }
         } else {
             // Only record tombstone if no strictly newer device registration exists.
@@ -1096,24 +1157,11 @@ public final class RegistrationStore: @unchecked Sendable {
                     $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt > deletedAt
                 }) ?? false
             } ?? false
-            if !newerDeviceExists {
+            if !newerDeviceExists && (removedDevice || verifiedTombstones.count < maxTombstones) {
                 tombstones[pairKey] = deletedAt
                 _ = trimTombstonesLocked()
-                mutated = true
-            }
-        }
-
-        if let owner, var list = devicesByPubkey[owner.pubkey] {
-            let before = list.count
-            list.removeAll {
-                $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt <= deletedAt
-            }
-            if list.count != before {
-                mutated = true
-                if list.isEmpty {
-                    devicesByPubkey.removeValue(forKey: owner.pubkey)
-                } else {
-                    devicesByPubkey[owner.pubkey] = list
+                if verifiedTombstones.contains(pairKey) {
+                    mutated = true
                 }
             }
         }
@@ -1151,6 +1199,7 @@ public final class RegistrationStore: @unchecked Sendable {
         var removedTombstones = 0
         for (pairKey, deletedAt) in tombstones where isExpired(deletedAt, at: date) {
             tombstones.removeValue(forKey: pairKey)
+            verifiedTombstones.remove(pairKey)
             removedTombstones += 1
         }
 
@@ -1175,6 +1224,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 for (storedKey, deletedAt) in decodedSnapshot.tombstones {
                     guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
                     tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
+                    verifiedTombstones.insert(pairKey)
                 }
                 for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
                     let seenKey = Self.hashedSeenKey(storedKey)
@@ -1196,6 +1246,7 @@ public final class RegistrationStore: @unchecked Sendable {
             lock.withLock {
                 devicesByPubkey = legacy
                 tombstones = [:]
+                verifiedTombstones = []
                 seenEventTimestamps = [:]
                 seenKeysByEventID = [:]
                 pubkeySetGeneration &+= 1
@@ -1223,7 +1274,7 @@ public final class RegistrationStore: @unchecked Sendable {
             isDirty = false
             return RegistrationSnapshot(
                 devicesByPubkey: devicesByPubkey,
-                tombstones: tombstones,
+                tombstones: tombstones.filter { verifiedTombstones.contains($0.key) },
                 seenEventIDs: seenEventTimestamps
             )
         }
