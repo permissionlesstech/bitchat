@@ -3121,10 +3121,29 @@ struct ChatViewModelOwnNicknameNormalizationTests {
     }
 
     @Test @MainActor
-    func appChromeModel_syncsCanonicalNFCBytesWithChatViewModel() async {
-        let (viewModel, _) = makeTestableViewModel()
+    func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
+        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let locationManager = LocationChannelManager(storage: locDefaults)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
         let inbox = PrivateInboxModel(conversations: viewModel.conversations)
         let chrome = AppChromeModel(chatViewModel: viewModel, privateInboxModel: inbox)
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verification = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        let conversationUI = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
         let decomposed = "cafe\u{0301}"
         let precomposed = "caf\u{00E9}"
 
@@ -3135,13 +3154,18 @@ struct ChatViewModelOwnNicknameNormalizationTests {
         #expect(Array(chrome.nickname.utf8) == Array(precomposed.utf8))
 
         // 2. Direct assignment on `ChatViewModel.nickname` (300-byte NFD -> 200-byte NFC)
-        // delivers canonical NFC bytes through `$nickname` without `removeDuplicates()` dropping it.
+        // publishes canonical NFC bytes once to every downstream model (`AppChromeModel`,
+        // `VerificationModel`, `ConversationUIModel`) without ever emitting raw NFD.
         let longDecomposed = String(repeating: "e\u{0301}", count: 100)
         viewModel.nickname = longDecomposed
         let mirrored = await TestHelpers.waitUntil({
             chrome.nickname.utf8.count == 200
-        }, timeout: TestConstants.defaultTimeout)
+                && verification.currentNickname.utf8.count == 200
+                && conversationUI.currentNickname.utf8.count == 200
+        }, timeout: TestConstants.settleTimeout)
         #expect(mirrored)
         #expect(Array(chrome.nickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(verification.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(conversationUI.currentNickname.utf8) == Array(viewModel.nickname.utf8))
     }
 }

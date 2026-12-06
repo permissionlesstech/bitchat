@@ -244,17 +244,12 @@ final class AppChromeModel {
             }
             .store(in: &cancellables)
 
-        // Compare UTF-8 bytes rather than `Equatable` (`String.==`), because
-        // `@Published` emits in `willSet` before `didSet` canonicalizes NFD -> NFC,
-        // and `removeDuplicates()` would otherwise drop the canonical NFC emission.
-        chatViewModel.$nickname
+        chatViewModel.nicknamePublisher
             .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                let canonical = self.chatViewModel.nickname
-                guard !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+            .sink { [weak self] canonical in
+                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
                 self.nickname = canonical
             }
             .store(in: &cancellables)

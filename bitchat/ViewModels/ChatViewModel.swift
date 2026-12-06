@@ -167,25 +167,27 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var currentTheme: AppTheme = .matrix
     @Published private(set) var panicRecoveryBlocked = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
-    @Published var nickname: String = "" {
-        didSet {
-            // Canonicalize whenever nickname is set: trim whitespace
-            // (whitespace-only becomes ""), apply Unicode NFC so accented
-            // names match regardless of how they were typed, and cap to
-            // AnnouncementPacket's 255-byte UTF-8 TLV limit.
-            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "")
+    @Published private var canonicalNicknameStorage: String = ""
+    var nicknamePublisher: Published<String>.Publisher { $canonicalNicknameStorage }
+    var nickname: String {
+        get { canonicalNicknameStorage }
+        set {
+            // Canonicalize before publishing: trim whitespace (whitespace-only
+            // becomes ""), apply Unicode NFC so accented names match regardless
+            // of how they were typed, and cap to AnnouncementPacket's 255-byte
+            // UTF-8 TLV limit. Normalizing before writing `@Published` storage
+            // ensures `objectWillChange` and `nicknamePublisher` never emit raw
+            // un-normalized NFD or overlong values to downstream models.
+            let cleaned = (newValue.trimmedOrNilIfEmpty ?? "")
                 .normalizedNickname
                 .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
                 .trimmedOrNilIfEmpty ?? ""
-            // Compare UTF-8 bytes rather than Swift `!=` (which equates NFC and NFD)
-            // so decomposed input is rewritten to canonical NFC bytes before announce encoding.
-            if !cleaned.utf8.elementsEqual(nickname.utf8) {
-                nickname = cleaned
-                return
+            if !cleaned.utf8.elementsEqual(canonicalNicknameStorage.utf8) {
+                canonicalNicknameStorage = cleaned
             }
             // Update mesh service nickname if it's initialized
             if !isPanicResetting, !meshService.myPeerID.isEmpty {
-                meshService.setNickname(nickname)
+                meshService.setNickname(canonicalNicknameStorage)
             }
         }
     }
