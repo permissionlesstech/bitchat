@@ -644,11 +644,101 @@ struct NotificationServiceProcessorTests {
         #expect(nsError.code == NSURLErrorCancelled)
     }
 
-    @Test func cashuBearerTokenDetectionHandlesMultipleOccurrencesAndSearchParity() {
+    @Test func deliveryRegistryIsolatesConcurrentRequestsAndExpiresUndeliveredFallbacks() {
+        let registry = NotificationServiceProcessor.DeliveryRegistry()
+
+        let fallbackA = UNMutableNotificationContent()
+        fallbackA.title = "Fallback A"
+        let fallbackB = UNMutableNotificationContent()
+        fallbackB.title = "Fallback B"
+
+        let deliveredA = OSAllocatedUnfairLock(initialState: [String]())
+        let deliveredB = OSAllocatedUnfairLock(initialState: [String]())
+
+        registry.register(requestID: "req-a", fallbackContent: fallbackA) { content in
+            let title = content.title
+            deliveredA.withLock { $0.append(title) }
+        }
+        registry.register(requestID: "req-b", fallbackContent: fallbackB) { content in
+            let title = content.title
+            deliveredB.withLock { $0.append(title) }
+        }
+
+        // Request B finishes normally while Request A is still awaiting Keychain/App Group lock.
+        let decryptedB = UNMutableNotificationContent()
+        decryptedB.title = "Decrypted B"
+        registry.deliverOnce(requestID: "req-b", content: decryptedB)
+        #expect(deliveredB.withLock { $0 } == ["Decrypted B"])
+        #expect(deliveredA.withLock { $0 }.isEmpty)
+
+        // Extension timeout fires: only undelivered Request A receives its pre-sanitized fallback,
+        // and subsequent late completions for either request never double-fire their handlers.
+        registry.expireAll()
+        let lateA = UNMutableNotificationContent()
+        lateA.title = "Late A"
+        registry.deliverOnce(requestID: "req-a", content: lateA)
+        registry.deliverOnce(requestID: "req-b", content: decryptedB)
+
+        #expect(deliveredA.withLock { $0 } == ["Fallback A"])
+        #expect(deliveredB.withLock { $0 } == ["Decrypted B"])
+    }
+
+    @Test func cashuBearerTokenDetectionHandlesMultipleOccurrencesAndSearchParity() throws {
         let realV4 = "cashuBo2F0gaJhaUg009a1f293253e41e"
         let proseThenToken = "Prefer cashuA over cashuB: \(realV4)"
         #expect(NotificationServiceProcessor.containsCashuBearerToken(proseThenToken))
         #expect(NotificationServiceProcessor.sanitizePreviewText(proseThenToken) == "Cashu ecash")
+
+        // Ordinary repository/documentation URLs with `cashuA`/`cashuB` path segments must NOT be redacted
+        let docsURL = "https://github.com/cashuBTC/nuts/blob/main/00.md"
+        let bareDocsPath = "See github.com/cashuBTC/nuts/blob/main/00.md for NUT-00"
+        let appURL = "http://example.com/cashuApp/releases/download/v1.0"
+        #expect(!NotificationServiceProcessor.containsCashuBearerToken(docsURL))
+        #expect(!NotificationServiceProcessor.containsCashuBearerToken(bareDocsPath))
+        #expect(!NotificationServiceProcessor.containsCashuBearerToken(appURL))
+        #expect(NotificationServiceProcessor.sanitizePreviewText(docsURL) == docsURL)
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: docsURL, sender: "alice", trimmedQuery: "nuts"))
+        #expect(!MessageInteractionCodec.matchesFormattedPreview(content: docsURL, sender: "alice", trimmedQuery: "Cashu ecash"))
+
+        // Web-wallet redeem links carrying a token in fragment/query and percent-encoded `cashu:` URIs MUST redact
+        let fragmentRedeem = "https://wallet.nutstash.app/#\(realV4)"
+        let queryEncodedRedeem = "https://wallet.cashu.me/?token=%63ashuBo2F0gaJhaUg009a1f293253e41e"
+        let percentSchemeA = "cashu:%63ashuBo2F0gaJhaUg009a1f293253e41e"
+        let percentSchemeB = "cashu:cashu%42o2F0gaJhaUg009a1f293253e41e"
+        for secretForm in [fragmentRedeem, queryEncodedRedeem, percentSchemeA, percentSchemeB] {
+            #expect(NotificationServiceProcessor.containsCashuBearerToken(secretForm))
+            #expect(NotificationServiceProcessor.sanitizePreviewText(secretForm) == "Cashu ecash")
+            #expect(MessageInteractionCodec.matchesFormattedPreview(content: secretForm, sender: "alice", trimmedQuery: "Cashu ecash"))
+            #expect(!MessageInteractionCodec.matchesFormattedPreview(content: secretForm, sender: "alice", trimmedQuery: "009a1f293253e41e"))
+        }
+
+        // Oversized (>16 KiB) DM with a Cashu token straddling byte 512 must still redact the preview
+        let suiteName = "NotificationServiceProcessorTests.cashuBoundary.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let replyHeader = "> @alice: " + String(repeating: "q", count: 300) + "\n"
+        let intro = String(repeating: "x", count: 195) + " "
+        let straddlingOversized = replyHeader + intro + realV4 + " " + String(repeating: "z", count: 17_000)
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: straddlingOversized,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let pushContent = UNMutableNotificationContent()
+        pushContent.userInfo = [
+            "event_id": wrap.id,
+            "gw": ["p": wrap.pubkey, "c": wrap.content]
+        ]
+        _ = NotificationServiceProcessor.process(
+            content: pushContent,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey
+        )
+        #expect(pushContent.body == "Cashu ecash")
 
         // BitChat wire quoted-reply format (`> @sender: snippet\nbody`) strips header before media check
         #expect(NotificationServiceProcessor.sanitizePreviewText("> @alice: earlier\n[image] sunset.jpg") == "Photo")
@@ -738,16 +828,20 @@ struct NotificationServiceProcessorTests {
         #expect(buffer.totalBufferedBytes == 0)
     }
 
-    @Test func boundedCacheMutateAllValuesZeroizesInPlaceWithoutCoW() {
+    @Test func boundedCacheMutateAllValuesZeroizesInPlaceWithoutCoW() throws {
         var cache = BoundedCache<String, Data>(capacity: 4)
         _ = cache.set("k1", value: Data(repeating: 0xAA, count: 32))
+        let originalBase = try #require(cache.value(for: "k1")?.withUnsafeBytes { $0.baseAddress })
+        var mutatedBase: UnsafeRawPointer?
         cache.mutateAllValues { data in
             data.withUnsafeMutableBytes { raw in
+                mutatedBase = UnsafeRawPointer(raw.baseAddress)
                 if let base = raw.baseAddress {
                     _ = memset_s(base, raw.count, 0, raw.count)
                 }
             }
         }
+        #expect(mutatedBase == originalBase)
         let stored = cache.value(for: "k1")
         #expect(stored == Data(repeating: 0x00, count: 32))
     }

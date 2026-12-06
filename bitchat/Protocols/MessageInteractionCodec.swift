@@ -516,8 +516,7 @@ enum MessageInteractionCodec {
         let isPlainSingleLine = firstByte != 0x3E /* '>' */
             && firstByte != 0x5B /* '[' */
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
-            && !content.contains("cashuA")
-            && !content.contains("cashuB")
+            && !NotificationServiceProcessor.mightContainCashuBearerToken(content)
         if isPlainSingleLine {
             if content.localizedCaseInsensitiveContains(query) {
                 return true
