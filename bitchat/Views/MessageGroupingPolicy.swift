@@ -33,8 +33,9 @@ struct MessageMetadataVisibility: Equatable, Sendable {
 }
 
 enum MessageGroupingPolicy {
-    /// Maximum time gap between consecutive messages from the same sender to
-    /// remain in one visual burst.
+    /// Maximum time from the first message of a visual burst to any later
+    /// message in it (so also between consecutive messages). A burst shows
+    /// one time, so this keeps that time close to every message it covers.
     static let groupIntervalSeconds: TimeInterval = 120
 
     /// Returns whether `current` continues the same visual group as `previous`.
@@ -64,6 +65,11 @@ enum MessageGroupingPolicy {
     }
 
     /// Computes group positions for a visible, ordered slice of messages.
+    ///
+    /// A burst also ends at the first message more than `maxInterval` after
+    /// the burst's first message. Without this limit a chain of short gaps
+    /// formed one burst of any length, and its one shown time (the first
+    /// row's header, or the last row's footer) could be many minutes off.
     static func positions(
         for messages: [BitchatMessage],
         isSelf: (BitchatMessage) -> Bool,
@@ -72,14 +78,19 @@ enum MessageGroupingPolicy {
         guard !messages.isEmpty else { return [] }
         let selfFlags = messages.map(isSelf)
         var linkedToPrevious = Array(repeating: false, count: messages.count)
+        var burstStart = messages[0].timestamp
         for index in 1..<messages.count {
-            linkedToPrevious[index] = continuesGroup(
+            let linked = continuesGroup(
                 previous: messages[index - 1],
                 previousIsSelf: selfFlags[index - 1],
                 current: messages[index],
                 currentIsSelf: selfFlags[index],
                 maxInterval: maxInterval
-            )
+            ) && messages[index].timestamp.timeIntervalSince(burstStart) <= maxInterval
+            linkedToPrevious[index] = linked
+            if !linked {
+                burstStart = messages[index].timestamp
+            }
         }
         return (0..<messages.count).map { index in
             let isFirst = !linkedToPrevious[index]
