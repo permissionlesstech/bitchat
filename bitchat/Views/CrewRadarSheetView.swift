@@ -137,9 +137,13 @@ struct CrewRadarSheetView: View {
             onSendLocationBeacon(beacon)
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         }
-        .task(id: radarStore.nextExpiryDate(for: group.groupID)) {
+        .task(id: radarStore.nextExpiryDate(
+            for: group.groupID,
+            memberFingerprints: Set(group.members.map(\.fingerprint))
+        )) {
+            let memberFPs = Set(group.members.map(\.fingerprint))
             while !Task.isCancelled,
-                  let nextExpiry = radarStore.nextExpiryDate(for: group.groupID) {
+                  let nextExpiry = radarStore.nextExpiryDate(for: group.groupID, memberFingerprints: memberFPs) {
                 let remaining = nextExpiry.timeIntervalSinceNow + 0.05
                 if remaining <= 0 {
                     radarStore.pruneExpired()

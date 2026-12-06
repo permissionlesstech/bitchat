@@ -117,13 +117,20 @@ final class CrewRadarStore: ObservableObject {
 
     func recordUWBSample(_ sample: UWBRangingSample, forFingerprint fingerprint: String) {
         guard !fingerprint.isEmpty else { return }
-        uwbSamplesByFingerprint[fingerprint] = sample
+        let current = now()
+        let expiresAt = sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
+        if expiresAt > current {
+            uwbSamplesByFingerprint[fingerprint] = sample
+        } else {
+            uwbSamplesByFingerprint.removeValue(forKey: fingerprint)
+        }
         pruneExpiredUWBSamples()
+        rescheduleExpiryTimerIfNeeded()
     }
 
     func activeUWBSample(forFingerprint fingerprint: String) -> UWBRangingSample? {
         guard let sample = uwbSamplesByFingerprint[fingerprint] else { return nil }
-        guard now().timeIntervalSince(sample.timestamp) <= UWBProximityVerificationPolicy.sampleTTLSeconds else {
+        guard sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds) > now() else {
             return nil
         }
         return sample
@@ -131,13 +138,19 @@ final class CrewRadarStore: ObservableObject {
 
     func pruneExpiredUWBSamples() {
         let current = now()
-        uwbSamplesByFingerprint = uwbSamplesByFingerprint.filter {
-            current.timeIntervalSince($0.value.timestamp) <= UWBProximityVerificationPolicy.sampleTTLSeconds
+        let filtered = uwbSamplesByFingerprint.filter {
+            $0.value.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds) > current
+        }
+        if filtered != uwbSamplesByFingerprint {
+            uwbSamplesByFingerprint = filtered
         }
     }
 
     func clearUWBSamples() {
-        uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
+        if !uwbSamplesByFingerprint.isEmpty {
+            uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
+        }
+        rescheduleExpiryTimerIfNeeded()
     }
 
     func recordTelemetry(
@@ -216,13 +229,27 @@ final class CrewRadarStore: ObservableObject {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// Returns the earliest upcoming expiry timestamp among stored pins for `groupID`,
-    /// or `nil` when no pins are stored. Used to drive expiry-based SwiftUI refreshes.
-    func nextExpiryDate(for groupID: Data) -> Date? {
-        guard let groupPins = pinsByGroupID[groupID] else { return nil }
+    /// Returns the earliest upcoming expiry timestamp among stored pins for `groupID`
+    /// (and, when supplied, active UWB fixes for `memberFingerprints`), or `nil` when none
+    /// are stored. Used to drive expiry-based SwiftUI refreshes.
+    func nextExpiryDate(for groupID: Data, memberFingerprints: Set<String> = []) -> Date? {
         var earliest: Date?
-        for pin in groupPins.values {
-            for candidate in [pin.locationExpiresAt, pin.checkInExpiresAt].compactMap({ $0 }) {
+        if let groupPins = pinsByGroupID[groupID] {
+            for pin in groupPins.values {
+                for candidate in [pin.locationExpiresAt, pin.checkInExpiresAt].compactMap({ $0 }) {
+                    if let currentEarliest = earliest {
+                        if candidate < currentEarliest {
+                            earliest = candidate
+                        }
+                    } else {
+                        earliest = candidate
+                    }
+                }
+            }
+        }
+        for fp in memberFingerprints {
+            if let sample = uwbSamplesByFingerprint[fp] {
+                let candidate = sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
                 if let currentEarliest = earliest {
                     if candidate < currentEarliest {
                         earliest = candidate
@@ -235,8 +262,8 @@ final class CrewRadarStore: ObservableObject {
         return earliest
     }
 
-    /// Returns the earliest upcoming expiry timestamp across all stored groups,
-    /// or `nil` when no pins are stored.
+    /// Returns the earliest upcoming expiry timestamp across all stored groups
+    /// and live UWB radar samples, or `nil` when nothing is scheduled to expire.
     func nextOverallExpiryDate() -> Date? {
         var earliest: Date?
         for groupPins in pinsByGroupID.values {
@@ -252,12 +279,21 @@ final class CrewRadarStore: ObservableObject {
                 }
             }
         }
+        for sample in uwbSamplesByFingerprint.values {
+            let candidate = sample.timestamp.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
+            if let currentEarliest = earliest {
+                if candidate < currentEarliest {
+                    earliest = candidate
+                }
+            } else {
+                earliest = candidate
+            }
+        }
         return earliest
     }
 
     func pruneExpired() {
         performPruneExpired()
-        pruneExpiredUWBSamples()
         rescheduleExpiryTimerIfNeeded()
     }
 
@@ -277,6 +313,7 @@ final class CrewRadarStore: ObservableObject {
                 pinsByGroupID[groupID] = prunedPins
             }
         }
+        pruneExpiredUWBSamples()
     }
 
     private func cancelExpiryTimer() {

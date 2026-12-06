@@ -15,8 +15,10 @@
 //
 
 import BitFoundation
+import Combine
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -722,6 +724,79 @@ struct UWBRangingServiceTests {
         service.resetForPanic()
         #expect(!TriBandRadioSettings.storedUWBEnabled(in: defaults))
         #expect(backend.invalidateAllCount >= 1)
+    }
+
+    @Test func crewRadarStoreAutonomouslyExpiresAndPublishesUWBSampleRemovalAfterTTL() async throws {
+        struct ClockAndGateState: Sendable {
+            var now: Date
+            var requestedSleep: TimeInterval?
+            var continuation: CheckedContinuation<Void, Never>?
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_800_600_000)
+        let stateLock = OSAllocatedUnfairLock(initialState: ClockAndGateState(now: t0))
+
+        let store = CrewRadarStore(
+            now: { stateLock.withLock { $0.now } },
+            sleepForInterval: { interval in
+                await withCheckedContinuation { continuation in
+                    stateLock.withLock {
+                        $0.requestedSleep = interval
+                        $0.continuation = continuation
+                    }
+                }
+            }
+        )
+
+        let groupID = Data(repeating: 0x33, count: 16)
+        let memberFP = String(repeating: "c", count: 64)
+        var publishedSnapshots: [[String: UWBRangingSample]] = []
+        let cancellable = store.$uwbSamplesByFingerprint.sink { snapshot in
+            publishedSnapshots.append(snapshot)
+        }
+        defer { cancellable.cancel() }
+
+        // Record UWB fix with ZERO GPS/check-in pins in the store.
+        let sample = UWBRangingSample(
+            peerID: PeerID(str: "cccccccccccccccc"),
+            distanceMeters: 2.4,
+            direction: UWBDirectionVector(x: 0.5, z: -0.866),
+            timestamp: t0
+        )
+        store.recordUWBSample(sample, forFingerprint: memberFP)
+
+        let expectedExpiry = t0.addingTimeInterval(UWBProximityVerificationPolicy.sampleTTLSeconds)
+        #expect(store.nextOverallExpiryDate() == expectedExpiry)
+        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == expectedExpiry)
+        #expect(store.activeUWBSample(forFingerprint: memberFP) == sample)
+
+        // Wait until the store's autonomous expiry scheduler arms for the 10 s UWB TTL.
+        for _ in 0..<40 {
+            let armed = stateLock.withLock { $0.continuation != nil }
+            if armed { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let armedSleep = stateLock.withLock { $0.requestedSleep }
+        #expect(armedSleep == UWBProximityVerificationPolicy.sampleTTLSeconds)
+
+        // Advance clock to exact TTL deadline and wake the scheduler:
+        // stale UWB sample MUST be removed and published with no other UI event!
+        let cont: CheckedContinuation<Void, Never>? = stateLock.withLock {
+            $0.now = expectedExpiry
+            let c = $0.continuation
+            $0.continuation = nil
+            return c
+        }
+        cont?.resume()
+
+        for _ in 0..<40 where !store.uwbSamplesByFingerprint.isEmpty {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(store.uwbSamplesByFingerprint.isEmpty)
+        #expect(store.activeUWBSample(forFingerprint: memberFP) == nil)
+        #expect(store.nextOverallExpiryDate() == nil)
+        #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == nil)
+        #expect(publishedSnapshots.last?.isEmpty == true)
     }
 }
 
