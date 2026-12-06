@@ -425,13 +425,34 @@ struct ChatGroupCoordinatorContextTests {
             return
         }
 
-        // The notice is a validly signed state, so its key must not be one anyone can compute.
+        // The notice is a validly signed state, so its key must not be one fixed value that anyone knows.
         let removedPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
         let notice = try #require(context.meshKeyUpdates.first { $0.1 == removedPeerID })
         let state = try #require(GroupStatePayload.decode(notice.0))
         #expect(state.epoch == group.epoch + 1)
         #expect(state.key.count == BitchatGroup.keyLength)
         #expect(state.key != Data(count: BitchatGroup.keyLength))
+        // It still sorts before real keys, so it wins the equal-epoch tie-break.
+        #expect(state.key.prefix(BitchatGroup.keyLength / 2) == Data(count: BitchatGroup.keyLength / 2))
+    }
+
+    @Test
+    func removalNoticeWinsOverAConcurrentRotationAtTheSameEpoch() throws {
+        let (context, coordinator, joined) = try makeJoinedGroup()
+
+        // Another admin's rotation reaches us first. It keeps us in the group, at the next epoch.
+        let concurrentKey = Data(repeating: 0x01, count: BitchatGroup.keyLength)
+        let concurrent = try creatorState(epoch: joinedEpoch + 1, members: joined.members, key: concurrentKey)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: concurrent)
+        #expect(context.groupStore.key(forGroupID: groupID) == concurrentKey)
+
+        // Then the removal notice for the same epoch arrives. We must still leave the group.
+        let noticeKey = try #require(ChatGroupCoordinator.removalNoticeKey())
+        let notice = try creatorState(epoch: joinedEpoch + 1, members: [creator.member, member.member], key: noticeKey)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: notice)
+
+        #expect(context.groupStore.group(withID: groupID) == nil)
+        #expect(context.removedPrivateChats == [joined.peerID])
     }
 
     @Test

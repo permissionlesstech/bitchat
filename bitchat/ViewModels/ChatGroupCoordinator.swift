@@ -1228,6 +1228,19 @@ final class ChatGroupCoordinator {
     }
 }
 
+extension ChatGroupCoordinator {
+    /// The key of a removal notice: the signed state that tells a removed member
+    /// it is out. Nobody uses this key. It starts with 16 zero bytes, so it sorts
+    /// before any real (random) group key. The equal-epoch tie-break keeps the
+    /// smaller key, so the removed member applies the removal even when a
+    /// concurrent rotation at the same epoch reached it first. The random second
+    /// half keeps the key from being one fixed value that anyone knows.
+    static func removalNoticeKey() -> Data? {
+        guard let randomHalf = GroupStore.randomBytes(BitchatGroup.keyLength / 2) else { return nil }
+        return Data(count: BitchatGroup.keyLength - randomHalf.count) + randomHalf
+    }
+}
+
 private extension ChatGroupCoordinator {
     func normalizedNickname(_ raw: String) -> String {
         let trimmed = raw.trimmed
@@ -1684,9 +1697,7 @@ private extension ChatGroupCoordinator {
     }
 
     func notifyRemovedMember(_ removed: GroupMember, rotated: BitchatGroup) {
-        // The notice is a validly signed state, so give it a random key, never a
-        // known one such as all zeros that would also win the equal-epoch tie-break.
-        guard let throwawayKey = GroupStore.randomBytes(BitchatGroup.keyLength),
+        guard let throwawayKey = Self.removalNoticeKey(),
               let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
         if let peerID = context.connectedPeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdatePayload(payload, to: peerID)
