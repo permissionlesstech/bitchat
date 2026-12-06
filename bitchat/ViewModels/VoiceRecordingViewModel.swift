@@ -91,9 +91,12 @@ final class VoiceRecordingViewModel {
     /// Brief non-modal hint shown above the composer on a quick tap (e.g., "Hold to talk").
     private(set) var briefHint: String? = nil
 
-    /// Supplies the capture backend per press. `ChatViewModel` swaps in a
-    /// live push-to-talk session when the current DM peer can hear it now.
+    /// Supplies the capture backend per press when `targetSessionProvider` is nil.
     @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
+    /// Target-aware capture backend provider so holds bound to an explicit
+    /// `VoiceNoteTarget` (such as Lock-Screen / Dynamic Island Push-to-Talk)
+    /// stream live frames to that pinned target rather than the UI's open chat.
+    @ObservationIgnored var targetSessionProvider: ((VoiceNoteTarget?) -> VoiceCaptureSession)?
     /// Clock for the recording start and the minimum-duration check.
     /// Tests set it to pass `VoiceRecorder.minRecordingDuration` without a sleep.
     @ObservationIgnored var now: () -> Date = Date.init
@@ -137,7 +140,7 @@ final class VoiceRecordingViewModel {
         clearBriefHint()
         holdGeneration &+= 1
         let generation = holdGeneration
-        let session = sessionProvider()
+        let session = targetSessionProvider?(target) ?? sessionProvider()
         session.onAudioLevel = { [weak self] level in
             Task { @MainActor [weak self] in
                 guard let self,
