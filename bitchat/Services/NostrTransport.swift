@@ -147,7 +147,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private var storedSenderPeerID = PeerID(str: "")
     /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
     /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
-    private var nip17RumorCreatedAtByKey: [String: Date] = [:]
+    private var nip17RumorCreatedAtByKey = BoundedCache<String, Date>(capacity: 256)
     private var nip17RumorCacheGeneration: UInt64 = 0
     private var _senderPeerIDProvider: (@Sendable () -> PeerID)?
     var senderPeerIDProvider: (@Sendable () -> PeerID)? {
@@ -173,21 +173,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
                 nip17RumorCacheGeneration = expectedGeneration
             }
-            if let cached = nip17RumorCreatedAtByKey[rumorKey] {
+            if let cached = nip17RumorCreatedAtByKey.value(for: rumorKey) {
                 return cached
             }
             let now = Date()
-            if nip17RumorCreatedAtByKey.count >= 256 {
-                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
-            }
-            nip17RumorCreatedAtByKey[rumorKey] = now
+            nip17RumorCreatedAtByKey.set(rumorKey, value: now, refreshOrder: false)
             return now
         }
     }
 
     private func clearNIP17RumorCreatedAt(for rumorKey: String) {
         stateLock.withLock {
-            _ = nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
+            _ = nip17RumorCreatedAtByKey.remove(rumorKey)
         }
     }
 
