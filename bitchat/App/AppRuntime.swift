@@ -110,6 +110,8 @@ struct AppRuntimeDependencies {
         guard duration > 0 else { return }
         try? await Task.sleep(for: .seconds(duration))
     }
+    var panicRecoveryOperations: PanicRecoveryOperations? = nil
+    var panicNetworkLifecycle: PanicNetworkLifecycle? = nil
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(
@@ -227,8 +229,8 @@ final class AppRuntime {
                 locationManager: locationManager,
                 userDefaults: userDefaults,
                 readReceiptsDefaults: userDefaults,
-                panicRecoveryOperations: .ephemeral(),
-                panicNetworkLifecycle: .noop
+                panicRecoveryOperations: dependencies.panicRecoveryOperations ?? .ephemeral(),
+                panicNetworkLifecycle: dependencies.panicNetworkLifecycle ?? .noop
             )
         } else {
             self.chatViewModel = ChatViewModel(
@@ -238,7 +240,11 @@ final class AppRuntime {
                 conversations: conversations,
                 peerIdentityStore: peerIdentityStore,
                 locationPresenceStore: locationPresenceStore,
-                locationManager: locationManager
+                locationManager: locationManager,
+                userDefaults: userDefaults,
+                readReceiptsDefaults: userDefaults,
+                panicRecoveryOperations: dependencies.panicRecoveryOperations,
+                panicNetworkLifecycle: dependencies.panicNetworkLifecycle ?? .live
             )
         }
         if dependencies.isApplicationBackgrounded() {
@@ -269,7 +275,9 @@ final class AppRuntime {
             chatViewModel: self.chatViewModel,
             conversations: conversations,
             locationChannelsModel: self.locationChannelsModel,
-            peerIdentityStore: peerIdentityStore
+            peerIdentityStore: peerIdentityStore,
+            nostrIdentityBridge: idBridge,
+            hasLinkedDevicesProvider: dependencies.hasLinkedDevices
         )
         self.verificationModel = VerificationModel(
             chatViewModel: self.chatViewModel,

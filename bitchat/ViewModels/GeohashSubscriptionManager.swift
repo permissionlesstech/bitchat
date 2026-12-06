@@ -589,7 +589,7 @@ final class GeohashSubscriptionManager {
 
         let filter = Self.accountInboxFilter(pubkey: currentIdentity.publicKeyHex)
 
-        context.nostrRelayManager?.subscribe(filter: filter, id: "chat-messages", isolationContext: .nostrDM) { [weak self] event in
+        relayManager(for: context).subscribe(filter: filter, id: "chat-messages", isolationContext: .nostrDM) { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }

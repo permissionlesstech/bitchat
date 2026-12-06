@@ -1401,7 +1401,7 @@ struct PushWakeupServiceTests {
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.mutedPubkeysKey) == nil)
     }
 
-    @Test @MainActor func syncExtensionBridgeIfAvailableUsesInjectedFavoritesBlocklistAndMutes() async throws {
+    @Test @MainActor func syncExtensionBridgeIfAvailableUsesInjectedFavoritesBlocklistAndMutes() throws {
         let localIdentity = try NostrIdentity.generate()
         let aliceIdentity = try NostrIdentity.generate()
         let bobIdentity = try NostrIdentity.generate()
@@ -1413,6 +1413,7 @@ struct PushWakeupServiceTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         PushWakeupSettings.setEnabled(true, in: defaults)
+        NotificationPrivacySettings.setHideMessagePreviews(false, in: defaults)
         let aliceNoiseKey = Data(repeating: 0xA1, count: 32)
         let bobNoiseKey = Data(repeating: 0xB2, count: 32)
         let alicePeerID = PeerID(hexData: aliceNoiseKey)
@@ -1458,8 +1459,8 @@ struct PushWakeupServiceTests {
                 isTorEnabled: { false },
                 awaitTorReady: { true },
                 isStealthMode: { stealthFlag.value },
-                performRequest: { req in
-                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                performRequest: { _ in
+                    throw URLError(.badServerResponse)
                 },
                 currentNostrIdentity: { localIdentity },
                 requestSystemPushRegistration: {},
@@ -1474,6 +1475,14 @@ struct PushWakeupServiceTests {
             )
         )
 
+        // Fallback `dependencies.blockedNostrPubkeys` applies before provider override,
+        // and `hideMessagePreviews` reads the injected `defaults` suite rather than `.standard`.
+        service.syncExtensionBridgeIfAvailable()
+        let fallbackPayload = try #require(syncedPayloads.value.last)
+        #expect(!fallbackPayload.hideMessagePreviews)
+        #expect(Set(fallbackPayload.blockedPubkeys) == [String(repeating: "c", count: 64)])
+        #expect(!String(describing: fallbackPayload).contains(localIdentity.privateKey.hexEncodedString()))
+
         service.configureExtensionSyncProviders(
             blockedNostrPubkeys: { [String(repeating: "d", count: 64).uppercased()] },
             isFingerprintBlocked: { $0 == bobFingerprint },
@@ -1482,6 +1491,7 @@ struct PushWakeupServiceTests {
 
         let payload = try #require(syncedPayloads.value.last)
         #expect(payload.nostrPrivateKey == localIdentity.privateKey)
+        #expect(!payload.hideMessagePreviews)
         #expect(payload.peerNames[aliceIdentity.publicKeyHex.lowercased()] == "alice")
         #expect(payload.peerNames[bobIdentity.publicKeyHex.lowercased()] == "bob")
         #expect(payload.peerIDs[aliceIdentity.publicKeyHex.lowercased()] == alicePeerID.id)

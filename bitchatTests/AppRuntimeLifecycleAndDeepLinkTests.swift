@@ -857,6 +857,39 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken + 1)
         #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
     }
+
+    @Test("AppRuntime without an explicit transport forwards userDefaults and wires idBridge and linked-device status into PrivateConversationModel")
+    func appRuntimeWithoutExplicitTransportForwardsUserDefaultsAndPrivateConversationSeams() throws {
+        let suiteName = "runtime-default-transport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridgeKeychain = MockKeychainHelper()
+        let customBridge = NostrIdentityBridge(keychain: bridgeKeychain)
+        let customIdentity = try #require(try customBridge.getCurrentNostrIdentity())
+
+        var deps = makeDeps(locationManager: LocationChannelManager(storage: defaults))
+        deps.hasLinkedDevices = { true }
+        deps.panicRecoveryOperations = .ephemeral()
+        deps.panicNetworkLifecycle = .noop
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: customBridge,
+            dependencies: deps,
+            userDefaults: defaults
+        )
+
+        #expect(runtime.chatViewModel.userDefaults === defaults)
+        #expect(runtime.chatViewModel.readReceiptsDefaults === defaults)
+        #expect(runtime.privateConversationModel.refreshMultiDeviceSelfCopySync())
+
+        _ = runtime.chatViewModel.groupCoordinator.createGroup(named: "Seam Check")
+        let createdGroup = try #require(runtime.chatViewModel.groupStore.groups.first)
+        let inviteURL = try #require(runtime.privateConversationModel.crewInviteURL(for: createdGroup))
+        let parsed = try #require(CrewInvite.parse(url: inviteURL))
+        #expect(parsed.inviterNostrNpub == customIdentity.npub)
+    }
 }
 
 private actor WakeAsyncGate {
