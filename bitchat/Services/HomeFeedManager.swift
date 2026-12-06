@@ -745,7 +745,12 @@ final class HomeFeedManager: ObservableObject {
         for tag in event.tags where tag.count >= 2 {
             switch tag[0].lowercased() {
             case "g":
-                if geohash.isEmpty { geohash = tag[1].lowercased() }
+                if geohash.isEmpty {
+                    let raw = tag[1]
+                    if Geohash.isValidGeohash(raw) {
+                        geohash = raw.lowercased()
+                    }
+                }
             case "n":
                 if nick == nil { nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty }
             case "expiration":

@@ -206,13 +206,22 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // Load selected channel
         if let data = storage.data(forKey: selectedChannelKey),
            let channel = try? JSONDecoder().decode(ChannelID.self, from: data) {
-            selectedChannel = channel
+            switch channel {
+            case .mesh:
+                selectedChannel = .mesh
+            case .location(let ch):
+                let gh = Self.normalizeGeohash(ch.geohash)
+                if !gh.isEmpty {
+                    let level = (ch.geohash.count == gh.count) ? ch.level : GeohashCoverage.level(forLength: gh.count)
+                    selectedChannel = .location(GeohashChannel(level: level, geohash: gh))
+                }
+            }
         }
 
         // Load teleported set
         if let data = storage.data(forKey: teleportedStoreKey),
            let arr = try? JSONDecoder().decode([String].self, from: data) {
-            teleportedSet = Set(arr)
+            teleportedSet = Set(arr.map(Self.normalizeGeohash).filter { !$0.isEmpty })
         }
 
         // Load bookmarks
@@ -233,7 +242,15 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // Load bookmark names
         if let data = storage.data(forKey: bookmarkNamesKey),
            let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            bookmarkNames = dict
+            var normalizedNames: [String: String] = [:]
+            for (rawKey, name) in dict {
+                let gh = Self.normalizeGeohash(rawKey)
+                guard !gh.isEmpty else { continue }
+                if rawKey == gh || normalizedNames[gh] == nil {
+                    normalizedNames[gh] = name
+                }
+            }
+            bookmarkNames = normalizedNames
         }
 
         migrateBookmarkNamesIfNeeded()
@@ -313,20 +330,30 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     // MARK: - Public API (Channel Selection)
 
     func select(_ channel: ChannelID) {
+        let validatedChannel: ChannelID
+        switch channel {
+        case .mesh:
+            validatedChannel = .mesh
+        case .location(let ch):
+            let gh = Self.normalizeGeohash(ch.geohash)
+            guard !gh.isEmpty else { return }
+            let level = (ch.geohash.count == gh.count) ? ch.level : GeohashCoverage.level(forLength: gh.count)
+            validatedChannel = .location(GeohashChannel(level: level, geohash: gh))
+        }
         let generation = panicGeneration
-        pendingSelectedChannel = channel
+        pendingSelectedChannel = validatedChannel
         Task { @MainActor in
             guard self.panicGeneration == generation else { return }
-            self.selectedChannel = channel
-            if self.pendingSelectedChannel == channel {
+            self.selectedChannel = validatedChannel
+            if self.pendingSelectedChannel == validatedChannel {
                 self.pendingSelectedChannel = nil
             }
             self.pruneStaleTransientDestinationNames()
-            if let data = try? JSONEncoder().encode(channel) {
+            if let data = try? JSONEncoder().encode(validatedChannel) {
                 self.storage.set(data, forKey: self.selectedChannelKey)
             }
 
-            switch channel {
+            switch validatedChannel {
             case .mesh:
                 self.teleported = false
             case .location(let ch):
@@ -345,13 +372,15 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     }
 
     func markTeleported(for geohash: String, _ flag: Bool) {
+        let gh = Self.normalizeGeohash(geohash)
+        guard !gh.isEmpty else { return }
         if flag {
-            teleportedSet.insert(geohash)
+            teleportedSet.insert(gh)
         } else {
-            teleportedSet.remove(geohash)
+            teleportedSet.remove(gh)
         }
         persistTeleportedSet()
-        if case .location(let ch) = selectedChannel, ch.geohash == geohash {
+        if case .location(let ch) = selectedChannel, ch.geohash == gh {
             Task { @MainActor in self.teleported = flag }
         }
     }
@@ -805,14 +834,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         selectedChannel = .mesh
     }
 
-    private static let allowedGeohashCharacters = Set("0123456789bcdefghjkmnpqrstuvwxyz")
-
     private static func normalizeGeohash(_ s: String) -> String {
-        return s
-            .trimmed
-            .lowercased()
-            .replacingOccurrences(of: "#", with: "")
-            .filter { allowedGeohashCharacters.contains($0) }
+        var candidate = s.trimmed
+        while candidate.hasPrefix("#") {
+            candidate.removeFirst()
+        }
+        guard Geohash.isValidGeohash(candidate) else { return "" }
+        return candidate.lowercased()
     }
 }
 

@@ -476,4 +476,57 @@ struct HomeFeedManagerTests {
         #expect(subscribedAuthors == [[me.publicKeyHex.lowercased()]])
         manager.deactivate()
     }
+
+    @Test("Following feed ignores non-geohash g tags while keeping valid fallback g tags")
+    func followingFeedRejectsInvalidGeohashTags() throws {
+        let me = try NostrIdentity.generate()
+        let alice = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var followingHandler: ((NostrEvent) -> Void)?
+
+        let manager = HomeFeedManager(
+            dependencies: HomeFeedDependencies(
+                acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                releasePlaceManager: { _ in },
+                subscribeDefaultRelays: { _, _, handler, onEOSE in
+                    followingHandler = handler
+                    onEOSE?()
+                },
+                unsubscribe: { _ in },
+                sendDefaultRelays: { _ in },
+                publicIdentity: { me },
+                ensureProfiles: { _ in },
+                isNetworkActivationAllowed: { true },
+                isLocationNotesEnabled: { false },
+                now: { now }
+            )
+        )
+
+        manager.activate(bookmarks: [], followedPubkeys: [alice.publicKeyHex])
+
+        let invalidTagEvent = try NostrEvent(
+            pubkey: alice.publicKeyHex,
+            createdAt: now,
+            kind: .textNote,
+            tags: [["g", "9q8yy\u{212A}"], ["g", "general"]],
+            content: "hello from non-geohash tag"
+        ).sign(with: alice.schnorrSigningKey())
+
+        let fallbackValidTagEvent = try NostrEvent(
+            pubkey: alice.publicKeyHex,
+            createdAt: now.addingTimeInterval(1),
+            kind: .textNote,
+            tags: [["g", "!!!"], ["g", "9Q8YYK"]],
+            content: "hello with fallback valid geohash"
+        ).sign(with: alice.schnorrSigningKey())
+
+        followingHandler?(invalidTagEvent)
+        followingHandler?(fallbackValidTagEvent)
+
+        #expect(manager.items.count == 2)
+        let byID = Dictionary(uniqueKeysWithValues: manager.items.map { ($0.id, $0.note.geohash) })
+        #expect(byID[invalidTagEvent.id.lowercased()] == "")
+        #expect(byID[fallbackValidTagEvent.id.lowercased()] == "9q8yyk")
+        manager.deactivate()
+    }
 }

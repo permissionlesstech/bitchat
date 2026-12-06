@@ -159,6 +159,18 @@ final class LocationNotesManager: ObservableObject {
     }
 
     init(geohash: String, dependencies: LocationNotesDependencies = .live) {
+        guard Geohash.isValidGeohash(geohash) else {
+            let lowered = geohash.lowercased()
+            self.geohash = lowered
+            self.dependencies = dependencies
+            self.allGeohashes = []
+            self.validGeohashes = []
+            self.initialLoadComplete = true
+            self.state = .noRelays
+            self.errorMessage = Strings.noRelays
+            SecureLogger.warning("LocationNotesManager: invalid geohash '\(lowered)' (expected 1-12 valid base32 chars)", category: .nostr)
+            return
+        }
         let norm = geohash.lowercased()
         self.geohash = norm
         self.dependencies = dependencies
@@ -166,9 +178,6 @@ final class LocationNotesManager: ObservableObject {
         let all = [norm] + neighbors
         self.allGeohashes = all
         self.validGeohashes = Set(all)
-        if !Geohash.isValidGeohash(norm) {
-            SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .nostr)
-        }
         ownPubkey = (try? dependencies.deriveIdentity(norm))?.publicKeyHex.lowercased()
         ownPublicPubkey = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
         subscribe()
@@ -331,14 +340,20 @@ final class LocationNotesManager: ObservableObject {
     }
 
     private func subscribe() {
-        state = .loading
-        errorMessage = nil
         connectivityRetryTimer?.invalidate()
         connectivityRetryTimer = nil
         if let sub = subscriptionID {
             dependencies.unsubscribe(sub)
             subscriptionID = nil
         }
+        guard Geohash.isValidGeohash(geohash), geohash == geohash.lowercased() else {
+            initialLoadComplete = true
+            state = .noRelays
+            errorMessage = Strings.noRelays
+            return
+        }
+        state = .loading
+        errorMessage = nil
         // Opaque subscription ID avoids duplicating the geohash in NIP-01 REQ IDs.
         let subID = "notes-\(UUID().uuidString.prefix(12).lowercased())"
         let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
@@ -827,6 +842,11 @@ final class LocationNotesManager: ObservableObject {
         }
         connectivityRetryTimer?.invalidate()
         connectivityRetryTimer = nil
+        guard Geohash.isValidGeohash(geohash), !allGeohashes.isEmpty else {
+            state = .noRelays
+            errorMessage = Strings.noRelays
+            return
+        }
         state = .idle
         errorMessage = nil
     }

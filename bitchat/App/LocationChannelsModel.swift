@@ -161,19 +161,29 @@ final class LocationChannelsModel {
     /// keeping saved teleport state intact when no current regional fix is
     /// loaded (for example after location permission is revoked).
     func selectPlaceChannel(_ channel: GeohashChannel) {
-        if !availableChannels.isEmpty {
-            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
-            markTeleported(for: channel.geohash, !isRegional)
+        let trimmed = channel.geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
+            return
         }
-        select(.location(channel))
+        let normalized = trimmed.lowercased()
+        let canonical = GeohashChannel(
+            level: GeohashCoverage.level(forLength: normalized.count),
+            geohash: normalized
+        )
+        if !availableChannels.isEmpty {
+            let isRegional = availableChannels.contains { $0.geohash == normalized }
+            markTeleported(for: normalized, !isRegional)
+        }
+        select(.location(canonical))
     }
 
     @discardableResult
     func openLocationChannel(for geohash: String) -> GeohashChannel? {
-        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Geohash.isValidGeohash(normalized) else {
+        let trimmed = geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
             return nil
         }
+        let normalized = trimmed.lowercased()
 
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         selectPlaceChannel(channel)
@@ -182,10 +192,11 @@ final class LocationChannelsModel {
 
     @discardableResult
     func teleport(to geohash: String) -> GeohashChannel? {
-        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Geohash.isValidGeohash(normalized) else {
+        let trimmed = geohash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Geohash.isValidGeohash(trimmed) else {
             return nil
         }
+        let normalized = trimmed.lowercased()
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         markTeleported(for: normalized, true)
         select(.location(channel))
