@@ -121,7 +121,7 @@ struct ContactProfileSummary: Equatable {
     let displayName: String
     /// Public/announced handle suitable for `@mention`, `/hug`, and `/slap`
     /// (never the user's private local alias).
-    let mentionName: String
+    let mentionName: String?
     let availability: ContactAvailability
     let isGeoPeer: Bool
     let isBridgedPeer: Bool
@@ -470,7 +470,7 @@ final class PrivateConversationModel {
         let mentionName = resolveAnnouncedNickname(
             headerPeerID: headerPeerID,
             fallbackDisplayName: nonEmptyFallback
-        ) ?? displayName
+        )
         let availability: ContactAvailability = {
             switch resolveAvailability(for: headerPeerID, peer: peer) {
             case .bluetoothConnected: return .bluetoothConnected
