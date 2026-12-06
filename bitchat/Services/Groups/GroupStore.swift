@@ -111,6 +111,10 @@ final class GroupStore: ObservableObject {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    /// True when a RAM-only key scrub failed (keychain locked or blocked).
+    /// See `retryKeyScrubIfPending()`.
+    private var keyScrubPending = false
     private var lastPersistenceEnabled: Bool
     private var cachedEncryptionKey: SymmetricKey?
     private var keyCache: [Data: Data] = [:]
@@ -177,6 +181,15 @@ final class GroupStore: ObservableObject {
                     self?.handlePrivacyModeChanged()
                 }
             }
+            protectedDataObserver = notificationCenter.addObserver(
+                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.retryKeyScrubIfPending()
+                }
+            }
         }
         if !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             // Stealth / RAM-only mode: never restore durable disk history and
@@ -186,10 +199,7 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: diskURL)
                 }
             }
-            _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
-            // Group IDs from an earlier Everyday launch are only in the deleted
-            // file, so their keys go by name prefix.
-            _ = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
+            scrubDurableKeys()
         } else if loadSynchronously {
             loadFromDisk()
         } else {
@@ -203,6 +213,9 @@ final class GroupStore: ObservableObject {
         }
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
+        }
+        if let protectedDataObserver {
+            notificationCenter.removeObserver(protectedDataObserver)
         }
     }
 
@@ -722,8 +735,7 @@ final class GroupStore: ObservableObject {
             loadUnavailable = false
             cachedEncryptionKey = nil
             // Delete by prefix: groups with a pending or failed load are not in `groups`.
-            _ = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
-            _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+            scrubDurableKeys()
             for group in groups {
                 _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
             }
@@ -741,6 +753,23 @@ final class GroupStore: ObservableObject {
             }
             persist()
         }
+    }
+
+    /// Deletes the store key and the key of every group. The deletion goes by
+    /// name prefix, because the IDs of unloaded groups were only in the deleted
+    /// file. A failure stays pending for `retryKeyScrubIfPending()`.
+    private func scrubDurableKeys() {
+        let storeKeyDeleted = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        let groupKeysDeleted = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
+        keyScrubPending = !(storeKeyDeleted && groupKeysDeleted)
+    }
+
+    /// Runs on every save and when protected data becomes available. Only in
+    /// RAM-only mode: in Everyday Mode the keys of live groups are saved again.
+    private func retryKeyScrubIfPending() {
+        guard keyScrubPending,
+              !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+        scrubDurableKeys()
     }
 
     private func reconcileVerifiedBindings(for group: inout BitchatGroup) {
@@ -813,6 +842,7 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
+        retryKeyScrubIfPending()
         guard let fileURL = fileStore.fileURL else { return }
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
