@@ -1639,7 +1639,7 @@ struct ViewSmokeTests {
 
         let expanded = await TestHelpers.waitUntil(
             { (state.windowCount[peerID] ?? 40) > 40 },
-            timeout: TestConstants.defaultTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(
             expanded,
