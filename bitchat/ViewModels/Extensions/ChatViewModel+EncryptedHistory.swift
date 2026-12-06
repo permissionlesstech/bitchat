@@ -285,6 +285,8 @@ extension ChatViewModel {
         }
 
         var deletedIDs: [String] = []
+        var plainDeletedIDs: [String] = []
+        var deletedThreadMessages: [EncryptedHistoryStore.ThreadTombstone] = []
         var deletedKeys: Set<String> = [peerID.id, pinKey]
         if let targetFingerprint {
             deletedKeys.insert(targetFingerprint)
@@ -298,8 +300,14 @@ extension ChatViewModel {
         for id in peerIDsToRemove {
             let existingMessages = conversations.conversationsByID[.directPeer(id)]?.messages ?? []
             allRemovedMessages.append(contentsOf: existingMessages)
+            let threadID = ScopedReadReceipt.threadID(for: id)
             for msg in existingMessages {
                 deletedIDs.append(msg.id)
+                if let threadID {
+                    deletedThreadMessages.append(.init(threadID: threadID, messageID: msg.id))
+                } else {
+                    plainDeletedIDs.append(msg.id)
+                }
                 if msg.timestamp > latestTimestamp {
                     latestTimestamp = msg.timestamp
                 }
@@ -326,7 +334,8 @@ extension ChatViewModel {
         }
         invalidateEncryptedRemoteMedia(in: allRemovedMessages)
         encryptedHistoryStore.recordDeletedPrivateMessages(
-            messageIDs: deletedIDs,
+            messageIDs: plainDeletedIDs,
+            threadMessages: deletedThreadMessages,
             keys: Array(deletedKeys),
             deletedAt: latestTimestamp
         )

@@ -472,6 +472,71 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(current.scopedReadReceipts.isEmpty)
     }
 
+    @Test("Deleting one nostr_ chat hides only that thread's copy of a message ID")
+    func deletingOneNostrChatKeepsOtherThreadsCopy() async throws {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let account = PeerID(nostr_: String(repeating: "c3", count: 32))
+        let mesh = PeerID(str: "0011223344556677")
+        for peer in [location, account, mesh] {
+            _ = vm.conversations.append(
+                BitchatMessage(id: "same-id", sender: "alice", content: "hi", timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: peer),
+                to: .directPeer(peer)
+            )
+        }
+
+        vm.deleteInboxConversation(peerID: location, pinKey: location.id, isGroup: false)
+
+        // A copy that arrives after the delete time passes the time cutoffs,
+        // so only the per-message tombstones decide.
+        let later = Date().addingTimeInterval(3_600)
+        #expect(vm.isDeletedPrivateMessage(messageID: "same-id", peerID: location, senderPubkey: nil, timestamp: later))
+        #expect(!vm.isDeletedPrivateMessage(messageID: "same-id", peerID: account, senderPubkey: nil, timestamp: later))
+        #expect(!vm.isDeletedPrivateMessage(messageID: "same-id", peerID: mesh, senderPubkey: nil, timestamp: later))
+        #expect(vm.conversations.conversationsByID[.directPeer(account)]?.containsMessage(withID: "same-id") == true)
+    }
+
+    @Test("Thread tombstones block only their own thread, also after a restart")
+    func threadTombstonesBlockOnlyTheirOwnThread() throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tombstone-thread-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let account = PeerID(nostr_: String(repeating: "c3", count: 32))
+        let mesh = PeerID(str: "0011223344556677")
+        let deletedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let later = deletedAt.addingTimeInterval(60)
+        func expectScopedTombstones(_ store: EncryptedHistoryStore) {
+            #expect(store.isDeletedPrivateMessage(messageID: "same-id", peerID: location, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "same-id", peerID: account, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "same-id", peerID: mesh, senderPubkey: nil, timestamp: later))
+            // A plain tombstone of a mesh thread does not reach a `nostr_` thread.
+            #expect(store.isDeletedPrivateMessage(messageID: "mesh-gone", peerID: mesh, senderPubkey: nil, timestamp: later))
+            #expect(!store.isDeletedPrivateMessage(messageID: "mesh-gone", peerID: account, senderPubkey: nil, timestamp: later))
+        }
+
+        let store1 = EncryptedHistoryStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        store1.recordDeletedPrivateMessages(
+            messageIDs: ["mesh-gone"],
+            threadMessages: [.init(threadID: location.id, messageID: "same-id")],
+            keys: [location.id],
+            deletedAt: deletedAt
+        )
+        expectScopedTombstones(store1)
+        store1.save(from: ConversationStore(), nostrKeyMapping: [:], now: deletedAt, synchronous: true)
+
+        let store2 = EncryptedHistoryStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        #expect(store2.load(now: later) != nil)
+        expectScopedTombstones(store2)
+    }
+
     @Test("changeAffectsDirectConversation filters partial delivery and non-direct events")
     func changeAffectsDirectConversationClassification() {
         let (vm, _, url, defaults, suiteName) = makeViewModel()

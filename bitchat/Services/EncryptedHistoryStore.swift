@@ -88,6 +88,14 @@ enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
 
 @MainActor
 final class EncryptedHistoryStore: ObservableObject {
+    /// A deleted message of one `nostr_` thread. It blocks that thread only,
+    /// so deleting one identity's chat never hides another identity's copy
+    /// of the same message ID.
+    struct ThreadTombstone: Codable, Hashable, Sendable {
+        let threadID: String
+        let messageID: String
+    }
+
     struct Snapshot: Codable, Equatable, @unchecked Sendable {
         static let currentVersion = 1
 
@@ -106,7 +114,10 @@ final class EncryptedHistoryStore: ObservableObject {
         var scopedReadReceipts: [ScopedReadReceipt]
         /// The subset of `scopedReadReceipts` whose READ was withheld.
         var scopedWithheldReadReceipts: [ScopedReadReceipt]
+        /// Deleted message IDs of mesh and Noise-key threads.
         var deletedMessageIDs: [String]
+        /// Deleted messages of `nostr_` threads, per thread.
+        var deletedThreadMessages: [ThreadTombstone]
         var deletedBeforeByKey: [String: Date]
 
         init(
@@ -123,6 +134,7 @@ final class EncryptedHistoryStore: ObservableObject {
             scopedReadReceipts: [ScopedReadReceipt] = [],
             scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
             deletedMessageIDs: [String] = [],
+            deletedThreadMessages: [ThreadTombstone] = [],
             deletedBeforeByKey: [String: Date] = [:]
         ) {
             self.version = version
@@ -138,6 +150,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.scopedReadReceipts = scopedReadReceipts
             self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
             self.deletedMessageIDs = deletedMessageIDs
+            self.deletedThreadMessages = deletedThreadMessages
             self.deletedBeforeByKey = deletedBeforeByKey
         }
 
@@ -155,6 +168,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case scopedReadReceipts
             case scopedWithheldReadReceipts
             case deletedMessageIDs
+            case deletedThreadMessages
             case deletedBeforeByKey
         }
 
@@ -177,6 +191,9 @@ final class EncryptedHistoryStore: ObservableObject {
                 [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
             ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
+            self.deletedThreadMessages = try container.decodeIfPresent(
+                [ThreadTombstone].self, forKey: .deletedThreadMessages
+            ) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
             if !container.contains(.scopedReadReceipts) {
                 movePlainReadRecordsIntoNostrThreads()
@@ -222,6 +239,7 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID.values.allSatisfy(\.isEmpty)
                 && timersByPeerID.isEmpty
                 && deletedMessageIDs.isEmpty
+                && deletedThreadMessages.isEmpty
                 && deletedBeforeByKey.isEmpty
         }
     }
@@ -239,6 +257,8 @@ final class EncryptedHistoryStore: ObservableObject {
     @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
     private var deletedMessageIDs: [String] = []
     private var deletedMessageIDSet: Set<String> = []
+    private var deletedThreadMessages: [ThreadTombstone] = []
+    private var deletedThreadMessageSet: Set<ThreadTombstone> = []
     private var deletedBeforeByKey: [String: Date] = [:]
 
     /// Thread-safe generation token shared between `@MainActor` callers and
@@ -412,8 +432,11 @@ final class EncryptedHistoryStore: ObservableObject {
 
     // MARK: - Deletion Tombstones (Prevent Nostr Replay Resurrection)
 
+    /// `messageIDs` are deleted messages of mesh and Noise-key threads;
+    /// `threadMessages` are deleted messages of `nostr_` threads.
     func recordDeletedPrivateMessages(
         messageIDs: [String],
+        threadMessages: [ThreadTombstone] = [],
         keys: [String],
         deletedAt: Date = Date()
     ) {
@@ -430,6 +453,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDSet.remove(id)
             }
         }
+        recordDeletedThreadMessages(threadMessages)
         for rawKey in keys {
             let key = rawKey.lowercased()
             guard !key.isEmpty else { continue }
@@ -443,13 +467,35 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
+    private func recordDeletedThreadMessages(_ threadMessages: [ThreadTombstone]) {
+        for tombstone in threadMessages where !tombstone.messageID.isEmpty {
+            if deletedThreadMessageSet.insert(tombstone).inserted {
+                deletedThreadMessages.append(tombstone)
+            }
+        }
+        if deletedThreadMessages.count > Self.maxDeletedMessageIDs {
+            let overflow = deletedThreadMessages.count - Self.maxDeletedMessageIDs
+            for tombstone in deletedThreadMessages.prefix(overflow) {
+                deletedThreadMessageSet.remove(tombstone)
+            }
+            deletedThreadMessages.removeFirst(overflow)
+        }
+    }
+
     func isDeletedPrivateMessage(
         messageID: String,
         peerID: PeerID,
         senderPubkey: String?,
         timestamp: Date
     ) -> Bool {
-        if deletedMessageIDSet.contains(messageID) {
+        // A `nostr_` thread checks only its own deleted messages, and other
+        // threads only the plain list: deleting one identity's chat must not
+        // hide another identity's copy of the same message ID.
+        if let threadID = ScopedReadReceipt.threadID(for: peerID) {
+            if deletedThreadMessageSet.contains(ThreadTombstone(threadID: threadID, messageID: messageID)) {
+                return true
+            }
+        } else if deletedMessageIDSet.contains(messageID) {
             return true
         }
         let candidateKeys: [String] = [
@@ -587,7 +633,11 @@ final class EncryptedHistoryStore: ObservableObject {
                         BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
                     }
                     self.applyLoadedTimers(pruned.timersByPeerID)
-                    self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+                    self.applyLoadedTombstones(
+                        messageIDs: pruned.deletedMessageIDs,
+                        threadMessages: pruned.deletedThreadMessages,
+                        beforeByKey: pruned.deletedBeforeByKey
+                    )
                     completion(pruned)
                 case .unavailable(let error):
                     self.loadUnavailable = true
@@ -663,7 +713,11 @@ final class EncryptedHistoryStore: ObservableObject {
             }
             loadUnavailable = false
             applyLoadedTimers(pruned.timersByPeerID)
-            applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+            applyLoadedTombstones(
+                messageIDs: pruned.deletedMessageIDs,
+                threadMessages: pruned.deletedThreadMessages,
+                beforeByKey: pruned.deletedBeforeByKey
+            )
             return pruned
         } catch {
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
@@ -841,6 +895,7 @@ final class EncryptedHistoryStore: ObservableObject {
             scopedReadReceipts: retainedScopedReceipts,
             scopedWithheldReadReceipts: retainedScopedWithheld,
             deletedMessageIDs: deletedMessageIDs,
+            deletedThreadMessages: deletedThreadMessages,
             deletedBeforeByKey: activeDeletedBefore
         )
     }
@@ -869,6 +924,8 @@ final class EncryptedHistoryStore: ObservableObject {
         loadUnavailable = false
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
+        deletedThreadMessages.removeAll()
+        deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
     }
@@ -885,12 +942,18 @@ final class EncryptedHistoryStore: ObservableObject {
         timers.removeAll()
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
+        deletedThreadMessages.removeAll()
+        deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         fileStore.removeIgnoringErrors()
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
     }
 
-    private func applyLoadedTombstones(messageIDs: [String], beforeByKey: [String: Date]) {
+    private func applyLoadedTombstones(
+        messageIDs: [String],
+        threadMessages: [ThreadTombstone],
+        beforeByKey: [String: Date]
+    ) {
         for id in messageIDs where !id.isEmpty {
             if deletedMessageIDSet.insert(id).inserted {
                 deletedMessageIDs.append(id)
@@ -904,6 +967,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDSet.remove(id)
             }
         }
+        recordDeletedThreadMessages(threadMessages)
         for (key, date) in beforeByKey {
             let normalized = key.lowercased()
             if let existing = deletedBeforeByKey[normalized] {
@@ -1020,6 +1084,7 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
             ? Array(snapshot.deletedMessageIDs.suffix(maxDeletedMessageIDs))
             : snapshot.deletedMessageIDs
+        let keptDeletedThreadMessages = Array(snapshot.deletedThreadMessages.suffix(maxDeletedMessageIDs))
 
         let pruned = Snapshot(
             version: Snapshot.currentVersion,
@@ -1035,6 +1100,7 @@ final class EncryptedHistoryStore: ObservableObject {
             scopedReadReceipts: keptScopedReceipts,
             scopedWithheldReadReceipts: keptScopedWithheld,
             deletedMessageIDs: keptDeletedIDs,
+            deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
         return (pruned, orphanedDescriptors)
@@ -1110,6 +1176,9 @@ final class EncryptedHistoryStore: ObservableObject {
             Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
         )
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
+        var seenThreadTombstones = Set<ThreadTombstone>()
+        let mergedDeletedThreadMessages = (disk.deletedThreadMessages + live.deletedThreadMessages)
+            .filter { seenThreadTombstones.insert($0).inserted }
         var mergedDeletedBefore = disk.deletedBeforeByKey
         for (k, v) in live.deletedBeforeByKey {
             mergedDeletedBefore[k] = max(mergedDeletedBefore[k] ?? .distantPast, v)
@@ -1129,6 +1198,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 scopedReadReceipts: mergedScoped,
                 scopedWithheldReadReceipts: mergedScopedWithheld,
                 deletedMessageIDs: mergedDeletedIDs,
+                deletedThreadMessages: mergedDeletedThreadMessages,
                 deletedBeforeByKey: mergedDeletedBefore
             ),
             now: now
