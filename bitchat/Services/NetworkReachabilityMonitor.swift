@@ -36,12 +36,10 @@ protocol NetworkReachabilityMonitoring: AnyObject {
     var reachabilityPublisher: AnyPublisher<Bool, Never> { get }
     /// Emits when the underlying network path recovers from a brief blip or
     /// switches interfaces (e.g. Wi-Fi ↔ Cellular) while `isReachable` stays
-    /// `true`. Lets relay managers clear transient DNS/backoff failures
-    /// without disrupting already-healthy sockets.
-    var pathDidChangePublisher: AnyPublisher<Void, Never> { get }
-    /// Typed variant distinguishing interface switches from short blips. No
-    /// default: mapping every event to a short blip would hide interface
-    /// switches, after which Tor must restart.
+    /// `true`, and says which. Lets relay managers clear transient DNS/backoff
+    /// failures without disrupting already-healthy sockets, and Tor restart
+    /// after an interface switch. No default: mapping every event to a short
+    /// blip would hide interface switches.
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { get }
     /// Begin monitoring. Idempotent.
     func start()
@@ -173,10 +171,6 @@ final class NWPathReachabilityMonitor: NetworkReachabilityMonitoring {
 
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
-    }
-
-    var pathDidChangePublisher: AnyPublisher<Void, Never> {
-        pathChangeSubject.map { _ in () }.eraseToAnyPublisher()
     }
 
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {

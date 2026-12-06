@@ -514,9 +514,6 @@ private final class MockNetworkActivationReachability:
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
-    var pathDidChangePublisher: AnyPublisher<Void, Never> {
-        Empty().eraseToAnyPublisher()
-    }
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
         Empty().eraseToAnyPublisher()
     }
