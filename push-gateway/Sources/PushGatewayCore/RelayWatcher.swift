@@ -125,9 +125,14 @@ public final class RelayWatcher: @unchecked Sendable {
     public var relayCount: Int { relayURLs.count }
 
     public func start() {
+        let pubkeys = currentOwnedPubkeys()
         lock.withLock {
             isRunning = true
             isStopped = false
+            // Relays that connect later get this set; after this, only broadcasts change it.
+            if lastSubscribedPubkeys == nil {
+                lastSubscribedPubkeys = pubkeys
+            }
             startExpirySweepTimerLocked()
         }
         for url in relayURLs {
@@ -199,18 +204,7 @@ public final class RelayWatcher: @unchecked Sendable {
         let now = clock()
         let chunksToSend: [(subID: String, frame: String)] = lock.withLock {
             simulatedSendersByRelay[key] = send
-            lastSubscribedPubkeys = pubkeys
-            guard !pubkeys.isEmpty else {
-                subStateByRelay[key] = RelaySubscriptionState()
-                return []
-            }
-            let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
-            subStateByRelay[key] = RelaySubscriptionState(
-                liveSubIDs: [],
-                pendingSubIDs: Set(chunks.map(\.subID)),
-                pendingEOSEDSubIDs: []
-            )
-            return chunks
+            return registerRelayConnectionLocked(relayKey: key, fallbackPubkeys: pubkeys, now: now)
         }
         for chunk in chunksToSend {
             send(chunk.frame)
@@ -258,6 +252,27 @@ public final class RelayWatcher: @unchecked Sendable {
             start = end
         }
         return result
+    }
+
+    /// Opens a new relay's pending chunks for the snapshot that the other relays hold.
+    /// It never writes `lastSubscribedPubkeys`, so the next refresh still reaches every relay.
+    private func registerRelayConnectionLocked(
+        relayKey: String,
+        fallbackPubkeys: [String],
+        now: Date
+    ) -> [(subID: String, frame: String)] {
+        let activePubkeys = lastSubscribedPubkeys ?? fallbackPubkeys
+        guard !activePubkeys.isEmpty else {
+            subStateByRelay[relayKey] = RelaySubscriptionState()
+            return []
+        }
+        let chunks = makeChunkedReqFramesLocked(for: activePubkeys, now: now)
+        subStateByRelay[relayKey] = RelaySubscriptionState(
+            liveSubIDs: [],
+            pendingSubIDs: Set(chunks.map(\.subID)),
+            pendingEOSEDSubIDs: []
+        )
+        return chunks
     }
 
     /// Prunes expired registrations and updates relay subscriptions whenever the
@@ -448,20 +463,7 @@ public final class RelayWatcher: @unchecked Sendable {
                     return (false, [])
                 }
                 self.socketsByURL[url] = ws
-                if self.lastSubscribedPubkeys?.isEmpty ?? true {
-                    self.lastSubscribedPubkeys = pubkeys
-                }
-                let activePubkeys = self.lastSubscribedPubkeys ?? pubkeys
-                guard !activePubkeys.isEmpty else {
-                    self.subStateByRelay[relayKey] = RelaySubscriptionState()
-                    return (true, [])
-                }
-                let chunks = self.makeChunkedReqFramesLocked(for: activePubkeys, now: now)
-                self.subStateByRelay[relayKey] = RelaySubscriptionState(
-                    liveSubIDs: [],
-                    pendingSubIDs: Set(chunks.map(\.subID)),
-                    pendingEOSEDSubIDs: []
-                )
+                let chunks = self.registerRelayConnectionLocked(relayKey: relayKey, fallbackPubkeys: pubkeys, now: now)
                 return (true, chunks.map(\.frame))
             }
             guard connectOutcome.stillRunning else {
@@ -501,18 +503,7 @@ public final class RelayWatcher: @unchecked Sendable {
         let now = clock()
         let initialReqs: [String] = lock.withLock {
             tasksByURL[url] = task
-            lastSubscribedPubkeys = pubkeys
-            guard !pubkeys.isEmpty else {
-                subStateByRelay[relayKey] = RelaySubscriptionState()
-                return []
-            }
-            let chunks = makeChunkedReqFramesLocked(for: pubkeys, now: now)
-            subStateByRelay[relayKey] = RelaySubscriptionState(
-                liveSubIDs: [],
-                pendingSubIDs: Set(chunks.map(\.subID)),
-                pendingEOSEDSubIDs: []
-            )
-            return chunks.map(\.frame)
+            return registerRelayConnectionLocked(relayKey: relayKey, fallbackPubkeys: pubkeys, now: now).map(\.frame)
         }
         task.resume()
         for msg in initialReqs {
