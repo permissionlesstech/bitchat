@@ -36,6 +36,8 @@ enum PushWakeupSettings {
     static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
     static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
     static let lastSyncedAtKey = "bitchat.pushWakeup.lastSyncedAt"
+    /// A gateway whose unregister failed while push was off; retried until it confirms.
+    static let pendingUnregisterGatewayURLKey = "bitchat.pushWakeup.pendingUnregisterGatewayURL"
     static let defaultGatewayURL = "https://bitchat-push.fly.dev"
     /// Refresh active registrations every 7 days so they never hit the gateway's 30-day inactivity TTL.
     static let registrationRefreshInterval: TimeInterval = 7 * 24 * 60 * 60
@@ -79,6 +81,19 @@ enum PushWakeupSettings {
         }
     }
 
+    static func pendingUnregisterGatewayURL(in defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: pendingUnregisterGatewayURLKey) ?? ""
+    }
+
+    static func setPendingUnregisterGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: pendingUnregisterGatewayURLKey)
+        } else {
+            defaults.set(trimmed, forKey: pendingUnregisterGatewayURLKey)
+        }
+    }
+
     static func lastSyncedAt(in defaults: UserDefaults = .standard) -> Date? {
         guard defaults.object(forKey: lastSyncedAtKey) != nil else { return nil }
         let ts = defaults.double(forKey: lastSyncedAtKey)
@@ -114,6 +129,7 @@ enum PushWakeupSettings {
         defaults.removeObject(forKey: gatewayURLKey)
         defaults.removeObject(forKey: registeredGatewayURLKey)
         defaults.removeObject(forKey: lastSyncedAtKey)
+        defaults.removeObject(forKey: pendingUnregisterGatewayURLKey)
     }
 }
 
