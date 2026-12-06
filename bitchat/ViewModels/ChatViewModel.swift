@@ -747,29 +747,33 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         conversations: ConversationStore? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
-        locationManager: LocationChannelManager = .shared
+        locationManager: LocationChannelManager = .shared,
+        userDefaults: UserDefaults = .standard,
+        readReceiptsDefaults: UserDefaults? = nil,
+        panicRecoveryOperations: PanicRecoveryOperations? = nil,
+        panicNetworkLifecycle: PanicNetworkLifecycle = .live
     ) {
-        let livePanicRecoveryOperations = PanicRecoveryOperations.live()
+        let basePanicRecovery = panicRecoveryOperations ?? PanicRecoveryOperations.live()
         let startSuspendedForRecovery: Bool
         do {
             startSuspendedForRecovery =
-                try livePanicRecoveryOperations.isPending()
+                try basePanicRecovery.isPending()
         } catch {
             startSuspendedForRecovery = true
         }
         // Preserve the preflight decision used to defer CoreBluetooth. A
         // transiently successful second read must not skip recovery and leave
         // the service permanently suspended without running the wipe.
-        let panicRecoveryOperations = PanicRecoveryOperations(
+        let resolvedPanicRecovery = PanicRecoveryOperations(
             isPending: {
                 if startSuspendedForRecovery {
                     return true
                 }
-                return try livePanicRecoveryOperations.isPending()
+                return try basePanicRecovery.isPending()
             },
-            begin: livePanicRecoveryOperations.begin,
-            wipeMedia: livePanicRecoveryOperations.wipeMedia,
-            complete: livePanicRecoveryOperations.complete
+            begin: basePanicRecovery.begin,
+            wipeMedia: basePanicRecovery.wipeMedia,
+            complete: basePanicRecovery.complete
         )
         let meshService = BLEService(
             keychain: keychain,
@@ -786,9 +790,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             peerIdentityStore: peerIdentityStore ?? PeerIdentityStore(),
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
+            userDefaults: userDefaults,
+            readReceiptsDefaults: readReceiptsDefaults,
             outboxStore: MessageOutboxStore(keychain: keychain),
-            panicRecoveryOperations: panicRecoveryOperations,
-            panicNetworkLifecycle: .live
+            panicRecoveryOperations: resolvedPanicRecovery,
+            panicNetworkLifecycle: panicNetworkLifecycle
         )
     }
 

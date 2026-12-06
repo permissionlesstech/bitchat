@@ -1036,6 +1036,36 @@ struct TorIsolationAndRoutingFixTests {
         #expect(torSession.activeGeohashContextCount == 0)
         #expect(torSession.cachedGeohashSessionCount == 0)
     }
+
+    @Test("GeohashSubscriptionManager uses dependencies.defaultRelayManager in setupNostrMessageHandling when context.nostrRelayManager is nil")
+    @MainActor
+    func geohashSubscriptionManagerRegistersChatMessagesOnDefaultRelayManagerFallback() throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let context = MinimalGeohashContext(relayManager: nil)
+        let presence = GeoPresenceTracker(context: context)
+        let inbound = NostrInboundPipeline(context: context, presence: presence)
+        let manager = GeohashSubscriptionManager(
+            context: context,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { harness.manager },
+                closestRelays: { _, _ in [] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+
+        #expect(!harness.manager.hasRegisteredSubscription(id: "chat-messages"))
+        manager.ensureNostrMessageHandlingSubscribed()
+        #expect(harness.manager.hasRegisteredSubscription(id: "chat-messages"))
+
+        manager.replaceNostrMessageHandlingSubscription()
+        #expect(harness.manager.hasRegisteredSubscription(id: "chat-messages"))
+        harness.manager.disconnect()
+    }
 }
 
 // MARK: - Test Doubles & Harnesses
@@ -1225,7 +1255,7 @@ private final class MinimalGeohashContext: ChatNostrContext {
     var geoNicknames: [String: String] = [:]
     let spamFilter = SpamFilter()
 
-    init(relayManager: NostrRelayManager) {
+    init(relayManager: NostrRelayManager? = nil) {
         self.nostrRelayManager = relayManager
     }
 

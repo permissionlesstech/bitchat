@@ -218,12 +218,12 @@ final class PrivateConversationModel {
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private let locationChannelsModel: LocationChannelsModel
     @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
-    @ObservationIgnored private let favoritesService: FavoritesPersistenceService
-    @ObservationIgnored private let pttPreferences: PTTPreferences
-    @ObservationIgnored private let pushWakeupService: PushWakeupService
+    @ObservationIgnored private let favoritesService: FavoritesPersistenceService = .shared
+    @ObservationIgnored private let pttPreferences: PTTPreferences = .shared
+    @ObservationIgnored private let pushWakeupService: PushWakeupService = .shared
     @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
-    @ObservationIgnored private let nostrRelayManager: NostrRelayManager
-    @ObservationIgnored private let networkActivationService: NetworkActivationService
+    @ObservationIgnored private let nostrRelayManager: NostrRelayManager = .shared
+    @ObservationIgnored private let networkActivationService: NetworkActivationService = .shared
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
@@ -238,12 +238,7 @@ final class PrivateConversationModel {
         conversations: ConversationStore,
         locationChannelsModel: LocationChannelsModel? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
-        favoritesService: FavoritesPersistenceService? = nil,
-        pttPreferences: PTTPreferences? = nil,
-        pushWakeupService: PushWakeupService? = nil,
         nostrIdentityBridge: NostrIdentityBridge? = nil,
-        nostrRelayManager: NostrRelayManager? = nil,
-        networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
         notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
@@ -252,12 +247,7 @@ final class PrivateConversationModel {
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
-        self.favoritesService = favoritesService ?? .shared
-        self.pttPreferences = pttPreferences ?? .shared
-        self.pushWakeupService = pushWakeupService ?? .shared
         self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
-        self.nostrRelayManager = nostrRelayManager ?? .shared
-        self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
         self.notificationCenter = notificationCenter
@@ -376,9 +366,8 @@ final class PrivateConversationModel {
     @discardableResult
     func refreshMultiDeviceSelfCopySync() -> Bool {
         let isEnabled = hasLinkedDevicesProvider()
-        let linkedDevicesProvider = hasLinkedDevicesProvider
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = isEnabled
-            ? { linkedDevicesProvider() }
+            ? hasLinkedDevicesProvider
             : { false }
         settingsRevision &+= 1
         return isEnabled
@@ -402,9 +391,8 @@ final class PrivateConversationModel {
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
         _ = refreshMultiDeviceSelfCopySync()
         pushWakeupService.syncExtensionBridgeIfAvailable()
-        let pushService = pushWakeupService
-        Task {
-            await pushService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
+        Task { [pushWakeupService] in
+            await pushWakeupService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
     }
