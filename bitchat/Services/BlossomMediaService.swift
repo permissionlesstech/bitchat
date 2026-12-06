@@ -214,7 +214,31 @@ final class BlossomMediaService {
         }
     }
 
+    private final class LockedLegacySweepState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sweptScopes: Set<String> = []
+
+        func hasSwept(scope: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return sweptScopes.contains(scope)
+        }
+
+        func markSwept(scope: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            sweptScopes.insert(scope)
+        }
+
+        func reset(scope: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            sweptScopes.remove(scope)
+        }
+    }
+
     private nonisolated static let cacheState = LockedCacheState()
+    private nonisolated static let legacySweepState = LockedLegacySweepState()
 
     private nonisolated static func cacheScopeKey() -> String {
         if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
@@ -234,6 +258,7 @@ final class BlossomMediaService {
     ) {
         self.defaults = defaults
         self.dependencies = dependencies
+        Self.purgeLegacyDecryptedCacheFilesIfNeeded()
     }
 
     func cachedImage(for sha256Hex: String) -> ImageDownsampler.PlatformImage? {
@@ -606,16 +631,31 @@ final class BlossomMediaService {
 
     private nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
 
+    nonisolated static let decryptedCacheFilenamePrefix = "v2-"
+
+    /// Derives a 64-character hex cache key binding ciphertext digest (`h`),
+    /// plaintext digest (`p`), and decryption key (`k`) via SHA-256 so a
+    /// descriptor lacking the true key/ciphertext cannot hit another chat's
+    /// cached plaintext, while never exposing raw key bytes in filenames.
+    nonisolated static func decryptedCacheKey(for descriptor: EncryptedRemoteMediaDescriptor) -> String? {
+        let h = descriptor.h.lowercased()
+        let p = descriptor.p.lowercased()
+        guard h.count == 64, h.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              p.count == 64, p.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              !descriptor.k.isEmpty else {
+            return nil
+        }
+        return Data("\(h)|\(p)|\(descriptor.k)".utf8).sha256Fingerprint()
+    }
+
     nonisolated static func cachedEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) -> Data? {
-        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
-        guard safeHash.count == 64 else { return nil }
-        return ephemeralPlaintextCache.lookup(safeHash)
+        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
+        return ephemeralPlaintextCache.lookup(cacheKey)
     }
 
     nonisolated static func clearEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) {
-        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
-        guard safeHash.count == 64 else { return }
-        ephemeralPlaintextCache.remove(safeHash)
+        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return }
+        ephemeralPlaintextCache.remove(cacheKey)
     }
 
     nonisolated static func decodeInMemoryImage(
@@ -635,7 +675,7 @@ final class BlossomMediaService {
         #endif
     }
 
-    nonisolated static func encryptedMediaCacheDirectory(create: Bool) throws -> URL {
+    nonisolated private static func rawEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
         if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
             if create {
                 try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
@@ -658,14 +698,101 @@ final class BlossomMediaService {
         return dir
     }
 
+    nonisolated static func encryptedMediaCacheDirectory(create: Bool) throws -> URL {
+        let dir = try rawEncryptedMediaCacheDirectory(create: create)
+        purgeLegacyDecryptedCacheFilesIfNeeded(in: dir)
+        return dir
+    }
+
+    /// One-time per-scope upgrade sweep removing pre-upgrade `<p>.<ext>`
+    /// decrypted cache files (anything lacking the `v2-` prefix) so orphaned
+    /// plaintext attachments from earlier versions are not left behind on disk.
+    nonisolated static func purgeLegacyDecryptedCacheFilesIfNeeded() {
+        guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
+        purgeLegacyDecryptedCacheFilesIfNeeded(in: dir)
+    }
+
+    nonisolated private static func purgeLegacyDecryptedCacheFilesIfNeeded(in dir: URL) {
+        let scope = cacheScopeKey()
+        guard !legacySweepState.hasSwept(scope: scope) else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return
+        }
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var removedAll = true
+        for url in urls where !url.lastPathComponent.hasPrefix(decryptedCacheFilenamePrefix) {
+            let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
+            if (try? FileManager.default.removeItem(at: url)) != nil {
+                purgeDecodedCaches(targets: purgeTargets)
+            } else {
+                removedAll = false
+            }
+        }
+        // Not marked after a failed delete, so a later cache access tries again.
+        if removedAll {
+            legacySweepState.markSwept(scope: scope)
+        }
+    }
+
+    /// Prunes decrypted cache files on disk, removing all legacy non-`v2-`
+    /// files and any `v2-<cacheKey>.<ext>` files whose key is not in
+    /// `survivingCacheKeys`.
+    nonisolated static func pruneDecryptedCache(retaining survivingCacheKeys: Set<String>) {
+        guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return
+        }
+        let retained = Set(survivingCacheKeys.map { $0.lowercased() })
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for url in urls {
+            let fileName = url.lastPathComponent
+            let shouldRemove: Bool
+            if fileName.hasPrefix(decryptedCacheFilenamePrefix) {
+                let stem = url.deletingPathExtension().lastPathComponent
+                let cacheKey = String(stem.dropFirst(decryptedCacheFilenamePrefix.count)).lowercased()
+                shouldRemove = !retained.contains(cacheKey)
+            } else {
+                shouldRemove = true
+            }
+            guard shouldRemove else { continue }
+            let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
+            if (try? FileManager.default.removeItem(at: url)) != nil {
+                purgeDecodedCaches(targets: purgeTargets)
+            }
+        }
+        legacySweepState.markSwept(scope: cacheScopeKey())
+    }
+
     nonisolated private static func expectedDecryptedFileURL(
         for descriptor: EncryptedRemoteMediaDescriptor,
         createDirectory: Bool
     ) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory(create: createDirectory) else { return nil }
-        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
-        guard safeHash.count == 64 else { return nil }
-        return dir.appendingPathComponent("\(safeHash).\(descriptor.safeFileExtension)")
+        guard let dir = try? encryptedMediaCacheDirectory(create: createDirectory),
+              let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
+        return dir.appendingPathComponent("\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)")
+    }
+
+    nonisolated private static func legacyDecryptedFileURL(
+        for descriptor: EncryptedRemoteMediaDescriptor,
+        in dir: URL
+    ) -> URL? {
+        let legacyKey = descriptor.p.lowercased()
+        guard legacyKey.count == 64, legacyKey.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            return nil
+        }
+        return dir.appendingPathComponent("\(legacyKey).\(descriptor.safeFileExtension)")
     }
 
     nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
@@ -693,10 +820,9 @@ final class BlossomMediaService {
         defaults: UserDefaults = .standard,
         allowDiskCache: Bool = true
     ) -> URL? {
-        let safeHash = descriptor.p.lowercased().filter { $0.isHexDigit }
-        guard safeHash.count == 64 else { return nil }
+        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
         guard allowDiskCache, PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
-            ephemeralPlaintextCache.store(plaintext, for: safeHash)
+            ephemeralPlaintextCache.store(plaintext, for: cacheKey)
             return nil
         }
         guard let target = expectedDecryptedFileURL(for: descriptor, createDirectory: true) else { return nil }
@@ -769,7 +895,8 @@ final class BlossomMediaService {
         let scope = cacheScopeKey()
         cacheState.performWipe(scope: scope) {
             ephemeralPlaintextCache.reset()
-            guard let dir = try? encryptedMediaCacheDirectory(create: false) else { return }
+            legacySweepState.reset(scope: scope)
+            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
             let urls = (try? FileManager.default.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: nil,
@@ -815,16 +942,29 @@ final class BlossomMediaService {
             )
     }
 
-    /// Removes the decrypted local cache file and ephemeral RAM buffer for a
-    /// single encrypted remote media attachment and purges decoded image/waveform caches.
+    /// Removes the decrypted local cache file (both current `v2-` and legacy
+    /// `<p>.<ext>` layouts) and ephemeral RAM buffer for a single encrypted
+    /// remote media attachment and purges decoded image/waveform caches.
     nonisolated static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
         let scope = cacheScopeKey()
-        let hashKey = descriptor.p.lowercased()
+        guard let hashKey = decryptedCacheKey(for: descriptor) else { return }
         cacheState.performHashInvalidation(scope: scope, hashKey: hashKey) {
             clearEphemeralPlaintext(for: descriptor)
-            guard let url = expectedDecryptedFileURL(for: descriptor, createDirectory: false) else { return }
-            let purgeTargets = decodedCachePurgeTargets(for: url, in: url.deletingLastPathComponent())
-            try? FileManager.default.removeItem(at: url)
+            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
+            let v2URL = dir.appendingPathComponent("\(decryptedCacheFilenamePrefix)\(hashKey).\(descriptor.safeFileExtension)")
+            var candidateURLs = [v2URL]
+            if let legacyURL = legacyDecryptedFileURL(for: descriptor, in: dir) {
+                candidateURLs.append(legacyURL)
+            }
+            var seenPaths = Set<String>()
+            var purgeTargets: [URL] = []
+            for url in candidateURLs {
+                for target in decodedCachePurgeTargets(for: url, in: dir)
+                where seenPaths.insert(target.path).inserted {
+                    purgeTargets.append(target)
+                }
+                try? FileManager.default.removeItem(at: url)
+            }
             purgeDecodedCaches(targets: purgeTargets)
         }
     }
@@ -907,13 +1047,18 @@ final class BlossomMediaService {
     /// When `allowDiskCache` is false OR Stealth/RAM-only history mode is active
     /// (`!PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)`), keeps
     /// the decrypted bytes strictly in memory (`cachedFileURL == nil`).
+    /// `mayWriteDisk` is the caller's own rule. It is asked right before a
+    /// write, because the rule can change while the download waits.
     func downloadAndDecryptData(
         _ descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true
+        allowDiskCache: Bool = true,
+        mayWriteDisk: (@MainActor () -> Bool)? = nil
     ) async throws -> (plaintext: Data, cachedFileURL: URL?) {
         let generation = panicGeneration
         let scope = Self.cacheScopeKey()
-        let hashKey = descriptor.p.lowercased()
+        guard let hashKey = Self.decryptedCacheKey(for: descriptor) else {
+            throw EncryptedRemoteMediaError.invalidKey
+        }
         let cacheGens = Self.cacheState.generations(scope: scope, hashKey: hashKey)
         let wipeGeneration = cacheGens.wipe
         let hashGeneration = cacheGens.hash
@@ -925,7 +1070,7 @@ final class BlossomMediaService {
             return (data, cached)
         }
         if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
-            if effectiveAllowDiskCache {
+            if effectiveAllowDiskCache, mayWriteDisk?() ?? true {
                 let localURL = Self.precacheDecryptedFile(
                     plaintext: ramCached,
                     descriptor: descriptor,
@@ -1016,8 +1161,11 @@ final class BlossomMediaService {
             throw CancellationError()
         }
         // Re-evaluate persistence policy after async work so switching into Stealth
-        // Mode mid-download never writes decrypted plaintext to disk.
-        let canWriteDiskNow = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        // Mode mid-download never writes decrypted plaintext to disk. There is no
+        // await between this check and the write.
+        let canWriteDiskNow = allowDiskCache
+            && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+            && (mayWriteDisk?() ?? true)
         let stored: (wroteDisk: Bool, localURL: URL?)? = Self.cacheState.performStoreIfCurrent(
             scope: scope,
             wipeGen: wipeGeneration,
@@ -1057,12 +1205,23 @@ final class BlossomMediaService {
     /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
     /// decrypts locally with AES-256-GCM, verifies its plaintext SHA-256, and
     /// caches the decrypted file when disk persistence is permitted.
-    /// Throws `BlossomMediaError.diskCacheDisabled` without writing to disk
-    /// when Stealth Mode / RAM-only history is active.
+    /// Throws `BlossomMediaError.diskCacheDisabled` before issuing any network
+    /// request when `allowDiskCache` is false or Stealth Mode / RAM-only
+    /// history is active.
     func downloadAndDecryptBlob(
-        _ descriptor: EncryptedRemoteMediaDescriptor
+        _ descriptor: EncryptedRemoteMediaDescriptor,
+        allowDiskCache: Bool = true,
+        mayWriteDisk: (@MainActor () -> Bool)? = nil
     ) async throws -> URL {
-        let (_, localURL) = try await downloadAndDecryptData(descriptor, allowDiskCache: true)
+        guard allowDiskCache,
+              PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            throw BlossomMediaError.diskCacheDisabled
+        }
+        let (_, localURL) = try await downloadAndDecryptData(
+            descriptor,
+            allowDiskCache: true,
+            mayWriteDisk: mayWriteDisk
+        )
         guard let localURL else {
             throw BlossomMediaError.diskCacheDisabled
         }
