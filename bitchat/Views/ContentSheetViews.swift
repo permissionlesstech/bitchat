@@ -79,11 +79,13 @@ struct ContentPeopleSheetView: View {
             get: {
                 scenePhase == .active
                     && appChromeModel.showBluetoothAlert
+                    && !appChromeModel.isFriendInviteHoldingAlerts
                     && !hasModalPresentation
             },
             set: { isPresented in
                 guard !isPresented,
                       scenePhase == .active,
+                      !appChromeModel.isFriendInviteHoldingAlerts,
                       !hasModalPresentation else {
                     return
                 }
@@ -182,6 +184,7 @@ struct ContentPeopleSheetView: View {
         .environment(\.composerDraftModel, draftModel)
         .foregroundColor(palette.primary)
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: true))
+        .modifier(PendingFriendInviteSheet(isActive: !hasModalPresentation))
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
         #endif

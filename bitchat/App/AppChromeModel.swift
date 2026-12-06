@@ -34,6 +34,18 @@ final class AppChromeModel {
     private(set) var panicWipeBlocked = false
     /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
     var requestedRootTab: AppRootTab?
+    /// One-shot friend or crew invite link opened from a URL (consumed by
+    /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
+    /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
+    var pendingFriendInviteLink: String?
+    /// True while that confirmation sheet is open.
+    var isConfirmingFriendInvite = false
+    /// The Bluetooth alert does not open while an invite link waits or its sheet
+    /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
+    /// the sheet while the alert closes. Either way the link is lost.
+    var isFriendInviteHoldingAlerts: Bool {
+        pendingFriendInviteLink != nil || isConfirmingFriendInvite
+    }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
@@ -62,6 +74,8 @@ final class AppChromeModel {
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void
+    /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
+    @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> Void)?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// Per-window panic preparation hooks (voice capture + per-window composer
     /// draft). Keyed by window ID so closing one macOS window does not clear
@@ -143,6 +157,15 @@ final class AppChromeModel {
         return requestedRootTab
     }
 
+    func requestFriendInviteConfirmation(_ link: String) {
+        pendingFriendInviteLink = link
+    }
+
+    func consumePendingFriendInviteLink() -> String? {
+        defer { pendingFriendInviteLink = nil }
+        return pendingFriendInviteLink
+    }
+
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
     }
@@ -187,10 +210,14 @@ final class AppChromeModel {
     }
 
     func acceptFriendInvite(from rawText: String) -> Result<PeerID, FriendInviteError> {
-        guard let invite = FriendInvite.parse(from: rawText) else {
-            return .failure(.invalidLink)
+        if let invite = FriendInvite.parse(from: rawText) {
+            return chatViewModel.acceptFriendInvite(invite)
         }
-        return chatViewModel.acceptFriendInvite(invite)
+        if let crewInvite = CrewInvite.parse(from: rawText), let acceptCrewInvite {
+            acceptCrewInvite(crewInvite)
+            return .success(PeerID(hexData: crewInvite.inviterNoisePublicKey))
+        }
+        return .failure(.invalidLink)
     }
 
     func setPanicPreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
@@ -217,6 +244,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        pendingFriendInviteLink = nil
 
         for preparation in panicPreparations.values {
             preparation()

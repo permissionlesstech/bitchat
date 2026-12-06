@@ -82,7 +82,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         return deps
     }
 
-    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and handles signed crew invite links")
+    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()
         let clearedThreads = Box<[Set<String>]>([])
@@ -125,7 +125,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleOpenURL(URL(string: "bitchat://geohash/not-valid-!!!")!)
         #expect(clearedThreads.withLock { $0.count } == countBefore)
 
-        // Signed crew invite deep link records favorite and posts system notice.
+        // Signed crew invite link.
         let inviter = try NostrIdentity.generate()
         let inviterNoise = Data((1...32).map(UInt8.init))
         let inviterSigning = Data((33...64).map(UInt8.init))
@@ -150,8 +150,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterSigningPublicKey: inviterSigning,
             inviterNostrIdentity: inviter
         ))
+        // Both link forms only wait for the Add Friend sheet.
+        for url in [try #require(invite.universalURL), try #require(invite.customSchemeURL)] {
+            runtime.handleOpenURL(url)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            #expect(runtime.appChromeModel.consumePendingFriendInviteLink() == url.absoluteString)
+        }
+
+        // The sheet's Add button records the favorite.
         let crewURL = try #require(invite.universalURL)
-        runtime.handleOpenURL(crewURL)
+        #expect(runtime.appChromeModel.acceptFriendInvite(from: crewURL.absoluteString) == .success(PeerID(hexData: inviterNoise)))
         let recorded = crewInvites.withLock { $0 }
         #expect(recorded.count == 1)
         #expect(recorded[0].0 == inviterNoise)

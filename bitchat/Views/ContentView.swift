@@ -184,11 +184,15 @@ struct ContentView: View {
             get: {
                 scenePhase == .active
                     && appChromeModel.showBluetoothAlert
+                    && !appChromeModel.isFriendInviteHoldingAlerts
                     && !hasRootModalPresentation
             },
             set: { isPresented in
+                // The invite check keeps the alert due: when an invite closes
+                // it, that is not the user dismissing it.
                 guard !isPresented,
                       scenePhase == .active,
+                      !appChromeModel.isFriendInviteHoldingAlerts,
                       !hasRootModalPresentation else {
                     return
                 }
@@ -537,6 +541,17 @@ struct ContentView: View {
                 .installAppEnvironment(models)
             }
         }
+        .modifier(PendingFriendInviteSheet(
+            isActive: !hasRootModalPresentation
+                && !showAddFriendSheet
+                && !showCreateGroupSheet
+                && !showPlacePeopleSheet
+                // Not in the modal state above. The sheet would close these
+                // alerts, and closing the share review cancels the import.
+                && !appChromeModel.showPanicConfirmation
+                && sharedContentImportModel.offer == nil,
+            onInviteAccepted: { _ in selectedTab = .chats }
+        ))
         .mediaPickerPresentation(
             mode: $mediaPickerMode,
             isActive: !isPeopleSheetPresented,
