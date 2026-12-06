@@ -246,6 +246,8 @@ final class EncryptedHistoryStore: ObservableObject {
     var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
     private let generationGate = GenerationGate()
+    /// Load-only gate bumped when a synchronous flush supersedes an in-flight `loadAsync`.
+    private let loadGate = GenerationGate()
     /// Write-only coalescing gate bumped on each save so newer off-main
     /// encodes supersede stale queued writes without cancelling an active load.
     private let writeGate = GenerationGate()
@@ -459,6 +461,7 @@ final class EncryptedHistoryStore: ObservableObject {
             return
         }
         let generation = generationGate.current()
+        let loadGeneration = loadGate.current()
         let gate = generationGate
         let existingCachedKey = cachedKey
         let keychainRef = keychain
@@ -515,6 +518,14 @@ final class EncryptedHistoryStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.generationGate.matches(generation) else {
                     completion(nil)
+                    return
+                }
+                guard self.loadGate.matches(loadGeneration) else {
+                    if case .loaded(let pruned, _, _) = outcome {
+                        completion(pruned)
+                    } else {
+                        completion(nil)
+                    }
                     return
                 }
                 self.isLoadInFlight = false
@@ -617,6 +628,22 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
+    /// Completes any in-flight `loadAsync` synchronously on `@MainActor` so a
+    /// lifecycle flush (`synchronous: true`) can merge existing on-disk history
+    /// before sealing without double-applying the async callback later.
+    func completePendingLoadSynchronously(now: Date = Date()) -> Snapshot? {
+        guard isLoadInFlight else { return nil }
+        loadGate.bump()
+        isLoadInFlight = false
+        let snapshot = load(now: now)
+        if !loadUnavailable {
+            deferredSaveDuringLoad = false
+            deferredSaveWhileUnavailable = false
+            pendingUnavailableSnapshot = nil
+        }
+        return snapshot
+    }
+
     /// Seals and persists private conversations + disappearing timers to disk.
     /// Removes the file if persistence is disabled or the sanitized snapshot is empty.
     /// Pass `synchronous: true` on lifecycle boundaries (`background` / `terminate`)
@@ -651,9 +678,41 @@ final class EncryptedHistoryStore: ObservableObject {
             SecureLogger.warning("Skipping private history save while prior load was unavailable", category: .security)
             return
         }
-        guard !isLoadInFlight else {
-            deferredSaveDuringLoad = true
-            SecureLogger.warning("Deferring private history save while initial load is in flight", category: .security)
+        if isLoadInFlight {
+            guard synchronous else {
+                deferredSaveDuringLoad = true
+                SecureLogger.warning("Deferring private history save while initial load is in flight", category: .security)
+                return
+            }
+            let diskSnapshot = completePendingLoadSynchronously(now: now)
+            guard !loadUnavailable else {
+                deferredSaveWhileUnavailable = true
+                if onProtectedDataRecovery == nil {
+                    pendingUnavailableSnapshot = buildSnapshot(
+                        from: store,
+                        nostrKeyMapping: nostrKeyMapping,
+                        geoDMGeohashByPeerID: geoDMGeohashByPeerID,
+                        nostrWireModesByPubkey: nostrWireModesByPubkey,
+                        sentReadReceipts: sentReadReceipts,
+                        withheldReadReceipts: withheldReadReceipts,
+                        now: now
+                    )
+                }
+                SecureLogger.warning("Skipping synchronous private history save while load became unavailable", category: .security)
+                return
+            }
+            guard fileStore.fileURL != nil else { return }
+            let liveSnapshot = buildSnapshot(
+                from: store,
+                nostrKeyMapping: nostrKeyMapping,
+                geoDMGeohashByPeerID: geoDMGeohashByPeerID,
+                nostrWireModesByPubkey: nostrWireModesByPubkey,
+                sentReadReceipts: sentReadReceipts,
+                withheldReadReceipts: withheldReadReceipts,
+                now: now
+            )
+            let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
+            persistSnapshot(merged, synchronous: true)
             return
         }
         guard fileStore.fileURL != nil else { return }
@@ -787,6 +846,7 @@ final class EncryptedHistoryStore: ObservableObject {
     /// untouched (e.g., when switching to Stealth Mode).
     func clearPersistedHistory() {
         generationGate.bump()
+        loadGate.bump()
         isLoadInFlight = false
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
@@ -801,6 +861,7 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
     func wipe() {
         generationGate.bump()
+        loadGate.bump()
         isLoadInFlight = false
         deferredSaveDuringLoad = false
         deferredSaveWhileUnavailable = false
@@ -973,12 +1034,34 @@ final class EncryptedHistoryStore: ObservableObject {
             timersByPeerID[rawID] = DisappearingTimer.stricter(timersByPeerID[rawID] ?? .off, timer)
         }
 
+        var mergedKeys = disk.nostrKeyMapping
+        for (k, v) in live.nostrKeyMapping { mergedKeys[k] = v }
+        var mergedGeo = disk.geoDMGeohashByPeerID
+        for (k, v) in live.geoDMGeohashByPeerID { mergedGeo[k] = v }
+        var mergedModes = disk.nostrWireModesByPubkey
+        for (k, v) in live.nostrWireModesByPubkey { mergedModes[k] = v }
+
+        var seenDeletedIDs = Set<String>()
+        let mergedDeletedIDs = (disk.deletedMessageIDs + live.deletedMessageIDs).filter {
+            !$0.isEmpty && seenDeletedIDs.insert($0).inserted
+        }
+        var mergedDeletedBefore = disk.deletedBeforeByKey
+        for (k, v) in live.deletedBeforeByKey {
+            let normalized = k.lowercased()
+            mergedDeletedBefore[normalized] = max(mergedDeletedBefore[normalized] ?? .distantPast, v)
+        }
+
         let allPeerIDs = Set(disk.messagesByPeerID.keys).union(live.messagesByPeerID.keys)
         var mergedMessages: [String: [BitchatMessage]] = [:]
         for rawID in allPeerIDs {
+            let peerCutoff = mergedDeletedBefore[rawID.lowercased()]
+            let pubkeyCutoff = mergedKeys[rawID].flatMap { mergedDeletedBefore[$0.lowercased()] }
             var byID: [String: BitchatMessage] = [:]
             var ordered: [BitchatMessage] = []
             for msg in (disk.messagesByPeerID[rawID] ?? []) + (live.messagesByPeerID[rawID] ?? []) {
+                if seenDeletedIDs.contains(msg.id) { continue }
+                if let peerCutoff, msg.timestamp <= peerCutoff { continue }
+                if let pubkeyCutoff, msg.timestamp <= pubkeyCutoff { continue }
                 if let existing = byID[msg.id] {
                     if !Conversation.shouldSkipStatusUpdate(current: existing.deliveryStatus, new: msg.deliveryStatus) {
                         existing.deliveryStatus = msg.deliveryStatus
@@ -989,17 +1072,14 @@ final class EncryptedHistoryStore: ObservableObject {
                 }
             }
             ordered.sort { $0.timestamp < $1.timestamp }
-            mergedMessages[rawID] = ordered.compactMap { byID[$0.id] }
+            let retained = ordered.compactMap { byID[$0.id] }
+            if !retained.isEmpty {
+                mergedMessages[rawID] = retained
+            }
         }
 
-        var mergedKeys = disk.nostrKeyMapping
-        for (k, v) in live.nostrKeyMapping { mergedKeys[k] = v }
-        var mergedGeo = disk.geoDMGeohashByPeerID
-        for (k, v) in live.geoDMGeohashByPeerID { mergedGeo[k] = v }
-        var mergedModes = disk.nostrWireModesByPubkey
-        for (k, v) in live.nostrWireModesByPubkey { mergedModes[k] = v }
-
         let mergedUnread = Array(Set(disk.unreadPeerIDs).union(live.unreadPeerIDs))
+            .filter { mergedMessages[$0] != nil }
         var mergedFirstUnread: [String: String] = [:]
         for rawID in mergedUnread {
             let ordered = mergedMessages[rawID] ?? []
@@ -1020,11 +1100,6 @@ final class EncryptedHistoryStore: ObservableObject {
         }
         let mergedReceipts = Array(Set(disk.sentReadReceipts).union(live.sentReadReceipts)).sorted()
         let mergedWithheld = Array(Set(disk.withheldReadReceipts).union(live.withheldReadReceipts)).sorted()
-        let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
-        var mergedDeletedBefore = disk.deletedBeforeByKey
-        for (k, v) in live.deletedBeforeByKey {
-            mergedDeletedBefore[k] = max(mergedDeletedBefore[k] ?? .distantPast, v)
-        }
 
         return prunedSnapshot(
             Snapshot(
