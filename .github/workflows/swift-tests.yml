@@ -414,6 +414,7 @@ jobs:
               NotificationServiceProcessorTests \
               PushExtensionsMediaFixTests \
               SharedContentHandoffTests \
+              KeychainTransientReadSafetyTests \
               BLEServiceCoreTests; do
               test_filters+=("-only-testing:bitchatTests_iOS/$suite")
             done

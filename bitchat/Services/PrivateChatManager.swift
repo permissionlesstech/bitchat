@@ -31,6 +31,10 @@ final class PrivateChatManager {
     /// to its 64-hex Noise-key `PeerID` when `unifiedPeerService` doesn't have
     /// a live mesh snapshot.
     var resolveStablePeerID: ((PeerID) -> PeerID?)?
+    /// Optional resolver for an authenticated account-DM Nostr alias
+    /// (`nostr_<16hex>`) bound to `peerID`. Must return `nil` for location
+    /// GeoDMs and unverified or colliding keys so geohash threads stay isolated.
+    var resolveAccountNostrPeerID: ((PeerID) -> PeerID?)?
     /// Optional hook to reconcile disappearing-message timers when folding an
     /// authenticated alias conversation into the target peer ID.
     var migrateDisappearingTimer: ((_ from: PeerID, _ to: PeerID) -> Void)?
@@ -74,10 +78,12 @@ final class PrivateChatManager {
     /// - Returns: True if any unread messages were found during consolidation
     @MainActor
     func consolidateMessages(for peerID: PeerID, persistedReadReceipts: Set<String>) -> Bool {
+        let isAllowedPrefix = peerID.prefix == .empty
+            || (peerID.prefix == .noise && peerID.isNoiseKeyHex)
         guard meshService != nil,
               let store = conversationStore,
               !peerID.isEmpty,
-              peerID.prefix == .empty,
+              isAllowedPrefix,
               !peerID.isGroup,
               !peerID.isGeoDM,
               !peerID.isGeoChat else {
@@ -85,9 +91,14 @@ final class PrivateChatManager {
         }
 
         var sourcePeerIDs: [PeerID] = []
-        if peerID.noiseKey != nil {
-            let shortPeerID = peerID.toShort()
-            if shortPeerID != peerID {
+        if let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            let unprefixedPeerID = PeerID(hexData: noiseKey)
+            if unprefixedPeerID != peerID {
+                sourcePeerIDs.append(unprefixedPeerID)
+            }
+            let shortPeerID = unprefixedPeerID.toShort()
+            if shortPeerID != peerID, !sourcePeerIDs.contains(shortPeerID) {
                 sourcePeerIDs.append(shortPeerID)
             }
         } else if peerID.isShort {
@@ -102,6 +113,13 @@ final class PrivateChatManager {
                       stablePeerID != peerID {
                 sourcePeerIDs.append(stablePeerID)
             }
+        }
+
+        if let nostrPeerID = resolveAccountNostrPeerID?(peerID),
+           nostrPeerID.isGeoDM,
+           nostrPeerID != peerID,
+           !sourcePeerIDs.contains(nostrPeerID) {
+            sourcePeerIDs.append(nostrPeerID)
         }
 
         guard !sourcePeerIDs.isEmpty else { return false }

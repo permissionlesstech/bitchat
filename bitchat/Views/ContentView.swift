@@ -105,6 +105,9 @@ struct ContentView: View {
     @State private var publicSearchMatchIndex: Int? = nil
     @State private var publicSearchJumpNonce = 0
     @State private var publicSearchTask: Task<Void, Never>?
+    /// Set by a query change and kept until a search task runs, so a
+    /// timeline refresh that replaces that task still jumps to the newest match.
+    @State private var publicSearchPendingJump = false
 
     private let shouldPersistSelection: Bool
 
@@ -308,6 +311,7 @@ struct ContentView: View {
             publicSearchQuery = ""
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             sharedContentImportModel.updateDestination(sharedContentDestination)
             switch newChannel {
             case .mesh:
@@ -348,6 +352,7 @@ struct ContentView: View {
             publicSearchQuery = ""
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             if shouldPersistSelection {
                 AppRootTab.persist(newTab)
             }
@@ -1037,19 +1042,25 @@ struct ContentView: View {
         guard isPublicSearchPresented, !trimmed.isEmpty else {
             publicSearchMatches = []
             publicSearchMatchIndex = nil
+            publicSearchPendingJump = false
             return
+        }
+        if jumpToLatest {
+            publicSearchPendingJump = true
         }
         let previousActiveID = activePublicSearchMessageID
         publicSearchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isPublicSearchPresented else { return }
+            let shouldJump = publicSearchPendingJump
+            publicSearchPendingJump = false
             let latest = appEnvironmentModels.require("ContentView.publicSearchQuery").map {
                 MessageInteractionCodec.matchingMessageIDs(in: $0.publicChatModel.messages, query: query)
             } ?? []
             publicSearchMatches = latest
             if latest.isEmpty {
                 publicSearchMatchIndex = nil
-            } else if jumpToLatest {
+            } else if shouldJump {
                 publicSearchMatchIndex = latest.count - 1
                 publicSearchJumpNonce &+= 1
             } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
@@ -1084,6 +1095,7 @@ struct ContentView: View {
                             publicSearchQuery = ""
                             publicSearchMatches = []
                             publicSearchMatchIndex = nil
+                            publicSearchPendingJump = false
                         }
                     }
                 },
@@ -1141,6 +1153,7 @@ struct ContentView: View {
                             publicSearchQuery = ""
                             publicSearchMatches = []
                             publicSearchMatchIndex = nil
+                            publicSearchPendingJump = false
                         }
                     }
                 )

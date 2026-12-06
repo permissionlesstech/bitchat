@@ -259,6 +259,11 @@ final class PrivateConversationModel {
         return chatViewModel.disappearingTimer(for: peerID)
     }
 
+    func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        _ = settingsRevision
+        return chatViewModel.allowsEncryptedMediaDiskCache(for: peerID)
+    }
+
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
         chatViewModel.setDisappearingTimer(timer, for: peerID)
         settingsRevision &+= 1
@@ -342,6 +347,7 @@ final class PrivateConversationModel {
     }
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+        chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
         if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
            previousPubkey != currentNostrPubkey {
