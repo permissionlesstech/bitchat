@@ -368,17 +368,28 @@ final class InMemorySharedContentKeyStore: SharedContentKeyStore, @unchecked Sen
     }
 }
 
-/// Shared Keychain key store used across the main app and `bitchatShareExtension`,
-/// with automatic in-memory fallback when running under unentitled XCTest / SwiftPM runners.
+/// Shared Keychain key store used across the main app and `bitchatShareExtension`.
+/// The key lives in its own Keychain group (`SHARE_KEYCHAIN_GROUP`), so the share
+/// extension holds no other group. Debug test runners without entitlements use
+/// an in-memory key.
 final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Sendable {
+    typealias KeychainWrite = (_ match: [String: Any], _ attributes: [String: Any]) -> OSStatus
+
     private static let defaultMainBundleID = "chat.bitchat"
     private static let accountName = "envelopeSealingKeyV2"
 
     private let fallback: InMemorySharedContentKeyStore
     private let forceInMemory: Bool
+    private let writeItem: KeychainWrite
 
-    init(scopeID: String) {
+    init(
+        scopeID: String,
+        forceInMemory: Bool? = nil,
+        writeItem: @escaping KeychainWrite = SystemSharedContentKeyStore.updateOrAddItem
+    ) {
         self.fallback = InMemorySharedContentKeyStore(scope: scopeID)
+        self.writeItem = writeItem
+        #if DEBUG
         let env = ProcessInfo.processInfo.environment
         let isTestProcess = env["XCTestConfigurationFilePath"] != nil
             || env["XCTestBundlePath"] != nil
@@ -386,7 +397,17 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             || NSClassFromString("XCTestCase") != nil
             || Bundle.main.bundlePath.hasSuffix(".xctest")
             || ProcessInfo.processInfo.processName.contains("swiftpm-testing-helper")
-        self.forceInMemory = isTestProcess
+        self.forceInMemory = forceInMemory ?? isTestProcess
+        #else
+        self.forceInMemory = forceInMemory ?? false
+        #endif
+    }
+
+    static func updateOrAddItem(match: [String: Any], attributes: [String: Any]) -> OSStatus {
+        let status = SecItemUpdate(match as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status }
+        let addQuery = match.merging(attributes) { _, new in new }
+        return SecItemAdd(addQuery as CFDictionary, nil)
     }
 
     private static func resolveMainBundleID() -> String {
@@ -402,16 +423,23 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
         return raw
     }
 
-    private static func resolvedAccessGroup(mainBundleID: String) -> String? {
+    /// `<TeamID>.<SHARE_KEYCHAIN_GROUP>`, from the `DevelopmentTeamID` and
+    /// `ShareKeychainGroup` Info.plist keys, or `<main bundle ID>.share` when
+    /// the group key is missing. The push group is not used here: it holds the
+    /// account Nostr key.
+    static func resolvedAccessGroup(
+        mainBundleID: String,
+        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+        developmentTeamID: String? = Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+        shareKeychainGroup: String? = Bundle.main.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String
+    ) -> String? {
         let prefix: String? = {
-            if let raw = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
+            if let raw = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty,
                !raw.contains("$(") {
                 return raw.hasSuffix(".") ? raw : "\(raw)."
             }
-            if let team = (Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
+            if let team = developmentTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !team.isEmpty,
                !team.contains("$("),
                team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
@@ -420,13 +448,12 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             return nil
         }()
         guard let prefix else { return nil }
-        if let rawGroup = (Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        if let rawGroup = shareKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawGroup.isEmpty,
            !rawGroup.contains("$(") {
             return "\(prefix)\(rawGroup)"
         }
-        return "\(prefix)\(mainBundleID).push"
+        return "\(prefix)\(mainBundleID).share"
     }
 
     func loadKey() -> SymmetricKey? {
@@ -449,6 +476,9 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             }
             var result: AnyObject?
             var status = SecItemCopyMatching(query as CFDictionary, &result)
+            // Without a group the query matches every group this process holds,
+            // so the app still finds a key that an older extension wrote to
+            // the push group.
             if (status == errSecMissingEntitlement || status == errSecItemNotFound),
                query[kSecAttrAccessGroup as String] != nil {
                 query.removeValue(forKey: kSecAttrAccessGroup as String)
@@ -458,10 +488,10 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
                 return SymmetricKey(data: data)
             }
             if status == errSecMissingEntitlement {
-                return fallback.loadKey()
+                return nil
             }
         }
-        return fallback.loadKey()
+        return nil
     }
 
     @discardableResult
@@ -487,28 +517,15 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             kSecValueData as String: keyData,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
-        var status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
-        if status == errSecItemNotFound {
-            var addQuery = matchQuery
-            addQuery[kSecValueData as String] = keyData
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            status = SecItemAdd(addQuery as CFDictionary, nil)
-        }
+        var status = writeItem(matchQuery, attrs)
         if status == errSecMissingEntitlement, matchQuery[kSecAttrAccessGroup as String] != nil {
             matchQuery.removeValue(forKey: kSecAttrAccessGroup as String)
-            status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
-            if status == errSecItemNotFound {
-                var addQuery = matchQuery
-                addQuery[kSecValueData as String] = keyData
-                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-                status = SecItemAdd(addQuery as CFDictionary, nil)
-            }
+            status = writeItem(matchQuery, attrs)
         }
-        if status == errSecSuccess {
-            fallback.deleteKey()
-            return true
-        }
-        return fallback.saveKey(key)
+        // A key kept only in this process's memory cannot be read by the app,
+        // which would then drop the share without a message. Failing here
+        // lets the extension show the save error instead.
+        return status == errSecSuccess
     }
 
     func deleteKey() {

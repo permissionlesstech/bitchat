@@ -8,6 +8,8 @@
 	<string>$(DEVELOPMENT_TEAM)</string>
 	<key>PushKeychainGroup</key>
 	<string>$(PUSH_KEYCHAIN_GROUP)</string>
+	<key>ShareKeychainGroup</key>
+	<string>$(SHARE_KEYCHAIN_GROUP)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
