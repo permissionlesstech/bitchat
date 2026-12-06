@@ -830,6 +830,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicNetworkLifecycle = panicNetworkLifecycle
         self.groupStore = GroupStore(
             keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: userDefaults,
             loadSynchronously: TestEnvironment.isRunningTests
         )
         self.groupOutboxStore = GroupOutboxStore(
