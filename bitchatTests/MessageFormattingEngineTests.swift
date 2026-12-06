@@ -105,6 +105,50 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 2)
     }
 
+    @Test func scanContentHints_matchesURLPrefixesCaseInsensitively() {
+        let urlInputs = [
+            "www.example.com",
+            "Www.example.com",
+            "WWW.EXAMPLE.COM",
+            "Visit WwW.example.com/docs",
+            "Http:example.com",
+            "HTTP:EXAMPLE.COM",
+            "hTtP example.com",
+            "Https://example.com"
+        ]
+        for content in urlInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(hints.hasURLs, "Expected URL hint for \(content)")
+            #expect(hints.any)
+        }
+
+        let plainInputs = [
+            "hello world",
+            "What a day",
+            "Www",
+            "WWW",
+            "ww.",
+            "Htt",
+            "HT"
+        ]
+        for content in plainInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
+            #expect(!hints.any)
+        }
+    }
+
+    @Test func linkDetector_detectsCapitalizedWwwURLsAfterHintScan() {
+        for content in ["Www.example.com", "WWW.EXAMPLE.COM"] {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(hints.hasURLs)
+            let nsContent = content as NSString
+            let range = NSRange(location: 0, length: nsContent.length)
+            let matches = MessageFormattingEngine.Patterns.linkDetector?.matches(in: content, options: [], range: range) ?? []
+            #expect(matches.count == 1)
+        }
+    }
+
     // MARK: - String Extension Tests
 
     @Test func splitSuffix_withSuffix() {
