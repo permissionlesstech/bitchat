@@ -137,9 +137,12 @@ struct PrivateConversationModelTests {
         #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
 
         // Mute toggle and disappearing timer update settingsRevision.
-        let revBefore = model.settingsRevision
-        model.toggleMute(for: meshPeer)
-        #expect(model.settingsRevision > revBefore)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            defer { InboxMutedChats.unmute(meshPeer.id) }
+            let revBefore = model.settingsRevision
+            model.toggleMute(for: meshPeer)
+            #expect(model.settingsRevision > revBefore)
+        }
         model.setDisappearingTimer(.hours24, for: meshPeer)
         #expect(model.disappearingTimer(for: meshPeer) == .hours24)
         model.clearHistory(for: meshPeer)
