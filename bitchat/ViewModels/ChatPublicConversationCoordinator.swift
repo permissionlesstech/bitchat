@@ -597,8 +597,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         return .location(channel)
                     }
                     if let geohash = context.currentGeohash {
-                        let level = GeohashChannelLevel.allCases.first { $0.precision == geohash.count } ?? .city
-                        return .location(GeohashChannel(level: level, geohash: geohash))
+                        return .location(GeohashChannel(level: GeohashCoverage.level(forLength: geohash.count), geohash: geohash))
                     }
                 }
                 return .mesh

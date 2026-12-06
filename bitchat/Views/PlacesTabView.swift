@@ -494,10 +494,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             ThemedSectionLabel(text: String(localized: "places.section.regional", defaultValue: "POPULAR REGION", comment: "Section header for quick join region"))
 
             Button {
-                let level = GeohashCoverage.level(forLength: suggestion.geohash.count)
+                guard let channel = locationChannelsModel.teleport(to: suggestion.geohash) else { return }
                 activeLocationTitle = suggestion.localizedName
-                activeLocationChannel = GeohashChannel(level: level, geohash: suggestion.geohash)
-                locationChannelsModel.teleport(to: suggestion.geohash)
+                activeLocationChannel = channel
             } label: {
                 ThemedCard {
                     HStack(spacing: 12) {
@@ -653,16 +652,14 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
             return
         }
-        guard Geohash.isValidGeohash(normalized) else {
+        guard let channel = locationChannelsModel.teleport(to: normalized) else {
             customError = String(localized: "location_channels.error.invalid_geohash", comment: "Error shown when a custom geohash is invalid")
             return
         }
         customError = nil
         activeLocationTitle = nil
-        locationChannelsModel.teleport(to: normalized)
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
-        let level = GeohashCoverage.level(forLength: normalized.count)
-        activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+        activeLocationChannel = channel
     }
 
     private func placeRow(
@@ -796,12 +793,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     }
 
     private func enterPickedGeohash(_ geohash: String) {
-        guard Geohash.isValidGeohash(geohash) else { return }
+        guard let channel = locationChannelsModel.teleport(to: geohash) else { return }
         activeLocationTitle = nil
-        locationChannelsModel.teleport(to: geohash)
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
-        let level = GeohashCoverage.level(forLength: geohash.count)
-        activeLocationChannel = GeohashChannel(level: level, geohash: geohash)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+        activeLocationChannel = channel
     }
 
     private func requestShare(forGeohash geohash: String) {
