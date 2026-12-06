@@ -629,6 +629,90 @@ struct PushGatewayTests {
         #expect(deliveredEventIDs.snapshot.contains(sub2LiveID))
     }
 
+    @Test func relayWatcherAcceptsLegacyV2FutureJitterWithClockSkewAndRejectsExcessiveFutureSkew() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let baseEpoch = Int(baseDate.timeIntervalSince1970)
+        let store = RegistrationStore(now: { baseDate })
+        let p256 = P256.Signing.PrivateKey()
+        let deliveredEventIDs = LockedList<String>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eventID = json["event_id"] as? String {
+                    deliveredEventIDs.append(eventID)
+                }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let pubkey = String(repeating: "c", count: 64)
+        let token = "cccc3333"
+        store.register(
+            pubkeyHex: pubkey,
+            device: DeviceRegistration(
+                token: token,
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            ),
+            now: baseDate
+        )
+
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, now: { baseDate })
+        let relayKey = "wss://relay.example"
+        let subID = try #require(watcher.attachSimulatedRelay(key: relayKey) { _ in })
+        watcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: relayKey)
+
+        // Legacy `v2:` gift wraps randomize `created_at` up to +15m; +16m and +30m stay within
+        // the 30m future bound (15m jitter + 15m clock skew), while +31m must be rejected.
+        let (withinMarginFrame, withinMarginID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (16 * 60),
+            content: "legacy-v2-16m-ahead"
+        )
+        let (atCapFrame, atCapID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (30 * 60),
+            content: "legacy-v2-30m-ahead"
+        )
+        let (beyondCapFrame, beyondCapID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch + (31 * 60),
+            content: "excessive-31m-ahead"
+        )
+        let (controlFrame, controlID) = try makeSignedGiftWrapFrame(
+            subID: subID,
+            recipientPubkeys: [pubkey],
+            createdAt: baseEpoch,
+            content: "control-now"
+        )
+
+        watcher.handleRelayMessage(beyondCapFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(withinMarginFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(atCapFrame, fromRelay: relayKey)
+        watcher.handleRelayMessage(controlFrame, fromRelay: relayKey)
+
+        try await waitUntil {
+            Set(deliveredEventIDs.snapshot).isSuperset(of: [withinMarginID, atCapID, controlID])
+        }
+        #expect(Set(deliveredEventIDs.snapshot) == Set([withinMarginID, atCapID, controlID]))
+        #expect(!deliveredEventIDs.snapshot.contains(beyondCapID))
+        #expect(!store.hasDelivered(eventID: beyondCapID, deviceToken: token, now: baseDate))
+    }
+
     @Test func seenEventIDsPersistAcrossRestartAndReplicateAcrossClusterSnapshots() throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
