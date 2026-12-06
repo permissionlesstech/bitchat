@@ -340,7 +340,10 @@ struct LoRaReassemblyBuffer {
     }
 
     static let maxAssemblies = 24
-    static let assemblyTimeoutSeconds: TimeInterval = 60
+    /// Accommodates worst-case multi-chunk LongFast transfers (up to 12 chunks
+    /// at 6 frames per 60 s rolling airtime window, including partially consumed
+    /// budgets and propagation delay) while bounding memory to 24 * 2 KiB.
+    static let assemblyTimeoutSeconds: TimeInterval = 240
 
     private var assemblies: [UInt32: Assembly] = [:]
 

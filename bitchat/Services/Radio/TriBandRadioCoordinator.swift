@@ -81,6 +81,7 @@ final class TriBandRadioCoordinator: ObservableObject {
 
     func configure(
         transport: any MeshTriBandTransporting,
+        localFingerprint: @escaping @MainActor () -> String?,
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
@@ -94,6 +95,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         uwbService.sendHandshakePayload = { [weak transport] payload, peerID in
             transport?.sendUWBHandshake(payload, to: peerID)
         }
+        uwbService.localFingerprintProvider = localFingerprint
         uwbService.peerFingerprintProvider = peerFingerprint
         uwbService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
         uwbService.isPeerBlocked = isPeerBlocked
@@ -224,11 +226,11 @@ final class TriBandRadioCoordinator: ObservableObject {
         return startedCount
     }
 
-    /// Commits a converged speed-of-light UWB proximity verification to the
-    /// identity manager and propagates transitive vouches.
+    /// Commits a converged speed-of-light UWB proximity verification ONLY after
+    /// the user confirms the Noise-bound 6-digit SAS code matches on both phones.
     @discardableResult
-    func confirmUWBProximityVerification() -> Bool {
-        guard let confirmed = uwbService.consumeConfirmedProximityVerification() else {
+    func confirmUWBProximityVerification(confirmedSASCode: String) -> Bool {
+        guard let confirmed = uwbService.consumeConfirmedProximityVerification(confirmedSASCode: confirmedSASCode) else {
             return false
         }
         onPeerVerifiedByUWB?(confirmed.peerID)

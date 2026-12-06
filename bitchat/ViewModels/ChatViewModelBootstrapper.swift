@@ -823,6 +823,9 @@ private extension ChatViewModelBootstrapper {
         guard let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
         TriBandRadioCoordinator.shared.configure(
             transport: triBandTransport,
+            localFingerprint: { [weak viewModel] in
+                viewModel?.meshService.noiseIdentityFingerprint()
+            },
             isPeerBlocked: { [weak viewModel] peerID in
                 viewModel?.isPeerBlocked(peerID) ?? false
             },

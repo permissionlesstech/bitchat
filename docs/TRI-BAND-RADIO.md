@@ -15,10 +15,11 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 
 - **Authenticated Token Exchange (`NoisePayloadType.uwbHandshake = 0x23`)**: `NIDiscoveryToken` archives (`NSKeyedArchiver` with `requiringSecureCoding: true`) travel strictly inside an established Noise XX session — never in cleartext BLE announces.
 - **Indoor Crew Radar Precision**: When a group member has an active UWB fix (`CrewRadarStore.uwbSamplesByFingerprint`), `CrewRadarSheetView` renders a cyan precision pin with live centimeter/meter distance and relative directional azimuth even with zero GPS fix (indoors, underground, or GPS-denied environments). Samples expire automatically after 10 seconds and live in RAM only.
-- **Speed-of-Light Point-to-Verify (`UWBProximityVerificationPolicy`)**:
-  - Requires an authenticated Noise XX session and peer static-key fingerprint.
+- **Speed-of-Light Point-to-Verify + Mutual SAS (`UWBProximityVerificationPolicy`)**:
+  - Requires an authenticated Noise XX session, both peers' Noise static fingerprints, and fresh mutual 16-byte nonces + UWB discovery tokens.
   - Requires `distanceMeters <= 0.35 m` sustained across `3` consecutive readings within a `4.0 s` sliding window (preventing single-spike multipath false positives).
-  - Once converged, the user explicitly confirms verification against the displayed key prefix, committing to `SecureIdentityStateManager` and triggering transitive vouching.
+  - Once converged, both phones compute an order-independent **6-digit Short Authentication String (SAS)** (`SHA-256("bitchat-uwb-sas-v1" || sorted(fingerprints) || sorted(nonces) || sorted(tokenHashes))`) that users compare side-by-side before tapping **Codes Match · Verify**. Because UWB PHY frames do not carry Noise static keys, the Noise-bound SAS defeats token-forwarding MITM attacks where an attacker relays discovery tokens between two nearby honest phones.
+  - If a Crew Radar UWB session is already active with the peer, upgrading to Point-to-Verify reciprocates the peer's existing discovery token with a fresh verification nonce in a two-message exchange so the replacement session converges cleanly.
 - **Privacy & Safety**: Opt-in (`TriBandRadioSettings.uwbEnabled`, default off), hard-disabled in Stealth Mode, and synchronously torn down + RAM-wiped on panic wipe.
 
 ---
@@ -42,7 +43,7 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
   - **Meshtastic BLE GATT** (`6BA1B218-15A8-461F-9FA8-5DCAE273EAFD`): Zero-dependency protobuf encoder/decoder tunneling compact bitchat frames inside Meshtastic `PRIVATE_APP` (portnum `256`) packets.
   - **RNode / Reticulum KISS TNC** (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E` Nordic UART): Standard KISS (`0xC0`/`0xDB`) stream framing.
 - **Compact Airtime Envelope & Reassembly**:
-  - 11-byte header (`"BC"`, version/compressed flags, 4-byte packet ID, chunk index/total, CRC-16/CCITT-FALSE), opportunistic zlib compression, and bounded 24-slot / 60-second `LoRaReassemblyBuffer`.
+  - 11-byte header (`"BC"`, version/compressed flags, 4-byte packet ID, chunk index/total, CRC-16/CCITT-FALSE), opportunistic zlib compression, and bounded 24-slot / 240-second `LoRaReassemblyBuffer` (surviving multi-window `LongFast` airtime schedules up to 12 chunks).
 - **Priority Admission & Fair-Use Duty Cycle (`LoRaRelayPolicy`)**:
   - Priority 0 (Critical): Encrypted Group messages (`groupMessage` — Crew SOS, Check-Ins, Radar pins, `<= 1200 B`).
   - Priority 1 (High): Noise-sealed offline `courierEnvelope` (`<= 1536 B`) and compact `noiseEncrypted` (`<= 768 B`).

@@ -689,8 +689,20 @@ struct VerificationSheetView: View {
 
     @ViewBuilder
     private func uwbProximityVerificationCard(for peerID: PeerID) -> some View {
-        VStack(spacing: 8) {
+        let targetPeer = peerID.toShort()
+        let activeState: UWBProximityVerificationState = {
             switch uwbService.verificationState {
+            case .awaitingToken(let activePeer),
+                 .ranging(let activePeer, _, _, _),
+                 .readyToConfirm(let activePeer, _, _, _):
+                return activePeer == targetPeer ? uwbService.verificationState : .idle
+            case .idle, .failed:
+                return uwbService.verificationState
+            }
+        }()
+
+        VStack(spacing: 8) {
+            switch activeState {
             case .idle, .failed:
                 Button {
                     _ = uwbService.startProximityVerification(with: peerID)
@@ -704,7 +716,7 @@ struct VerificationSheetView: View {
                 .buttonStyle(.bordered)
                 .tint(.cyan)
 
-                if case .failed(let reason) = uwbService.verificationState {
+                if case .failed(let reason) = activeState {
                     Text(verbatim: reason)
                         .bitchatFont(size: 11)
                         .foregroundColor(.orange)
@@ -748,25 +760,45 @@ struct VerificationSheetView: View {
                 .buttonStyle(.plain)
                 .foregroundColor(palette.secondary)
 
-            case let .readyToConfirm(_, fingerprint, distanceMeters, _):
+            case let .readyToConfirm(_, fingerprint, distanceMeters, sasCode):
                 let cm = max(1, Int((distanceMeters * 100.0).rounded()))
                 VStack(spacing: 6) {
                     Text(verbatim: "Physical Proximity Proven (\(cm) cm)")
                         .bitchatFont(size: 12, weight: .bold)
                         .foregroundColor(.green)
-                    Text(verbatim: "Key: \(fingerprint.prefix(16))…")
+                    Text(verbatim: "Confirm both screens show:")
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
-                    Button {
-                        if TriBandRadioCoordinator.shared.confirmUWBProximityVerification() {
-                            isPresented = false
+                    Text(verbatim: sasCode)
+                        .font(.system(size: 26, weight: .bold, design: .monospaced))
+                        .foregroundColor(palette.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14))
+                        .cornerRadius(8)
+                    Text(verbatim: "Key: \(fingerprint.prefix(16))…")
+                        .bitchatFont(size: 10)
+                        .foregroundColor(palette.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            uwbService.cancelProximityVerification()
+                        } label: {
+                            Text(verbatim: "Mismatch")
+                                .bitchatFont(size: 12)
                         }
-                    } label: {
-                        Text(verbatim: "Confirm Verified")
-                            .bitchatFont(size: 13, weight: .semibold)
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        Button {
+                            if TriBandRadioCoordinator.shared.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
+                                isPresented = false
+                            }
+                        } label: {
+                            Text(verbatim: "Codes Match · Verify")
+                                .bitchatFont(size: 13, weight: .semibold)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
                 }
             }
         }

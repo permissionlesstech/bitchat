@@ -81,6 +81,9 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     private var senderCompletionByToken: [String: @Sendable (Result<Void, Error>) -> Void] = [:]
     private(set) var cancelledTransferIDs: [String] = []
     var failListener = false
+    /// When true, `receiveFromPeer` suspends until cancelled to simulate a
+    /// peer that opens TCP and stops sending without closing the socket.
+    var stallReceiveForever = false
 
     func startSenderListener(
         transferID: String,
@@ -108,6 +111,12 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
+        if stallReceiveForever {
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            throw WiFiBulkLinkError.cancelled
+        }
         let (stream, completion) = lock.withLock {
             (
                 streamsByToken.removeValue(forKey: serviceToken),
@@ -460,9 +469,11 @@ struct UWBRangingServiceTests {
         service.setEnabled(true)
 
         let peer = PeerID(str: "0102030405060708")
+        let localFP = String(repeating: "1", count: 64)
         let peerFP = String(repeating: "a", count: 64)
         var sentHandshakes: [Data] = []
         service.sendHandshakePayload = { payload, _ in sentHandshakes.append(payload) }
+        service.localFingerprintProvider = { localFP }
         service.peerFingerprintProvider = { _ in peerFP }
         service.hasEstablishedNoiseSession = { _ in true }
 
@@ -470,14 +481,18 @@ struct UWBRangingServiceTests {
         #expect(sentHandshakes.count == 1)
         #expect(service.verificationState == .awaitingToken(peerID: peer))
 
-        // Peer replies with its UWB discovery token over Noise
+        // Peer replies with its UWB discovery token + fresh 16-byte nonce over Noise
+        let peerNonce = Data(repeating: 0x55, count: 16)
         let reply = UWBHandshakePayload(
             purpose: .proximityVerify,
             discoveryTokenData: Data("remote-peer-token".utf8),
+            challengeNonce: peerNonce,
             timestampMs: 1_765_000_000_000
         )!
         service.handleInboundHandshakePayload(reply.encode(), from: peer)
         #expect(backend.ranPeers.count == 1)
+        // Must not ping-pong a second handshake after receiving the reply
+        #expect(sentHandshakes.count == 1)
 
         // Two close samples, then peer moves away (0.80 m) -> resets consecutive count
         backend.emitSample(for: peer, distance: 0.25)
@@ -491,7 +506,7 @@ struct UWBRangingServiceTests {
             Issue.record("Expected ranging state with reset count, got \(service.verificationState)")
         }
 
-        // Three consecutive close samples within 4s window -> readyToConfirm!
+        // Three consecutive close samples within 4s window -> readyToConfirm with SAS!
         currentTime = currentTime.addingTimeInterval(0.5)
         backend.emitSample(for: peer, distance: 0.30)
         currentTime = currentTime.addingTimeInterval(0.5)
@@ -499,18 +514,148 @@ struct UWBRangingServiceTests {
         currentTime = currentTime.addingTimeInterval(0.5)
         backend.emitSample(for: peer, distance: 0.19)
 
-        if case let .readyToConfirm(confirmedPeer, fp, dist, _) = service.verificationState {
+        if case let .readyToConfirm(confirmedPeer, fp, dist, sasCode) = service.verificationState {
             #expect(confirmedPeer == peer)
             #expect(fp == peerFP)
             #expect(dist <= 0.35)
+            #expect(sasCode.count == 7) // "XXX XXX"
+            // Wrong SAS code must be rejected
+            let wrongSAS = sasCode == "000 000" ? "999 999" : "000 000"
+            #expect(service.consumeConfirmedProximityVerification(confirmedSASCode: wrongSAS) == nil)
+            // Exact matching SAS code succeeds
+            let consumed = service.consumeConfirmedProximityVerification(confirmedSASCode: sasCode)
+            #expect(consumed?.peerID == peer)
+            #expect(consumed?.fingerprint == peerFP)
         } else {
             Issue.record("Expected readyToConfirm, got \(service.verificationState)")
         }
 
-        let consumed = service.consumeConfirmedProximityVerification()
-        #expect(consumed?.peerID == peer)
-        #expect(consumed?.fingerprint == peerFP)
         #expect(service.verificationState == .idle)
+    }
+
+    @Test func proximityVerificationDefeatsTokenForwardingMITMWithNoiseBoundSAS() {
+        // Direct honest pair (Alice <-> Bob) computes identical SAS codes.
+        let aliceFP = String(repeating: "a", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+        let malloryFP = String(repeating: "e", count: 64)
+        let nonceA = Data(repeating: 0x11, count: 16)
+        let nonceB = Data(repeating: 0x22, count: 16)
+        let tokenA = Data("alice-uwb-token".utf8)
+        let tokenB = Data("bob-uwb-token".utf8)
+
+        let honestAliceSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+            localFingerprint: aliceFP,
+            remoteFingerprint: bobFP,
+            localNonce: nonceA,
+            remoteNonce: nonceB,
+            localTokenData: tokenA,
+            remoteTokenData: tokenB
+        )
+        let honestBobSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+            localFingerprint: bobFP,
+            remoteFingerprint: aliceFP,
+            localNonce: nonceB,
+            remoteNonce: nonceA,
+            localTokenData: tokenB,
+            remoteTokenData: tokenA
+        )
+        #expect(honestAliceSAS == honestBobSAS)
+
+        // Token-forwarding MITM: Mallory terminates separate Noise sessions with Alice
+        // and Bob and forwards (tokenA, nonceA) and (tokenB, nonceB) unchanged.
+        // Alice sees Mallory's Noise fingerprint; Bob also sees Mallory's Noise fingerprint.
+        let mitmAliceSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+            localFingerprint: aliceFP,
+            remoteFingerprint: malloryFP,
+            localNonce: nonceA,
+            remoteNonce: nonceB,
+            localTokenData: tokenA,
+            remoteTokenData: tokenB
+        )
+        let mitmBobSAS = UWBProximityVerificationPolicy.deriveShortAuthCode(
+            localFingerprint: bobFP,
+            remoteFingerprint: malloryFP,
+            localNonce: nonceB,
+            remoteNonce: nonceA,
+            localTokenData: tokenB,
+            remoteTokenData: tokenA
+        )
+        #expect(mitmAliceSAS != mitmBobSAS)
+    }
+
+    @Test func proximityVerificationReciprocatesWhenReplacingActiveCrewRadarSession() {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-crew-token-v1".utf8)
+        backendB.tokenToReturn = Data("bob-crew-token-v1".utf8)
+
+        let alice = UWBRangingService(backend: backendA, now: { currentTime }, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, now: { currentTime }, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let aliceFP = String(repeating: "a", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+
+        alice.localFingerprintProvider = { aliceFP }
+        alice.peerFingerprintProvider = { _ in bobFP }
+        alice.hasEstablishedNoiseSession = { _ in true }
+        bob.localFingerprintProvider = { bobFP }
+        bob.peerFingerprintProvider = { _ in aliceFP }
+        bob.hasEstablishedNoiseSession = { _ in true }
+
+        var aToBCount = 0
+        var bToACount = 0
+        alice.sendHandshakePayload = { payload, _ in
+            aToBCount += 1
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            bToACount += 1
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        // 1. Establish Crew Radar UWB session first.
+        #expect(alice.startCrewRanging(with: bobID, groupID: Data(repeating: 0x09, count: 16)))
+        #expect(aToBCount == 1)
+        #expect(bToACount == 1)
+        #expect(backendA.ranPeers.count == 1)
+        #expect(backendB.ranPeers.count == 1)
+
+        // 2. Alice now starts Point-to-Verify, creating a replacement NISession with a new token.
+        backendA.tokenToReturn = Data("alice-verify-token-v2".utf8)
+        #expect(alice.startProximityVerification(with: bobID))
+
+        // Bob MUST reciprocate his existing token + fresh nonce exactly once (no loop),
+        // and Alice MUST call runSession on her replacement NISession!
+        #expect(aToBCount == 2)
+        #expect(bToACount == 2)
+        #expect(backendA.ranPeers.count == 2)
+        #expect(backendB.ranPeers.count == 2)
+        #expect(backendB.ranPeers.last?.1 == Data("alice-verify-token-v2".utf8))
+        #expect(backendA.ranPeers.last?.1 == Data("bob-crew-token-v1".utf8))
+
+        // 3. Emit 3 close samples on both sides -> both converge with the exact same SAS code!
+        for _ in 0..<3 {
+            backendA.emitSample(for: bobID, distance: 0.20)
+            backendB.emitSample(for: aliceID, distance: 0.21)
+            currentTime = currentTime.addingTimeInterval(0.4)
+        }
+
+        guard case let .readyToConfirm(_, _, _, sasAlice) = alice.verificationState,
+              case let .readyToConfirm(_, _, _, sasBob) = bob.verificationState else {
+            Issue.record("Expected both phones readyToConfirm, got A=\(alice.verificationState) B=\(bob.verificationState)")
+            return
+        }
+        #expect(sasAlice == sasBob)
     }
 
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
@@ -652,6 +797,69 @@ struct WiFiBulkTransferServiceTests {
         }
         #expect(timeoutFallback)
     }
+
+    @Test func stalledInboundTransferTimesOutAndPeerDisconnectReleasesAdmissionSlot() async throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = LoopbackWiFiBulkBackend()
+        backend.stallReceiveForever = true
+
+        let receiver = WiFiBulkTransferService(
+            backend: backend,
+            userDefaults: defaults,
+            transferTimeoutSeconds: 0.08
+        )
+
+        var acceptReplies: [WiFiBulkAcceptPayload] = []
+        receiver.sendAcceptPayload = { raw, _ in
+            if let decoded = WiFiBulkAcceptPayload.decode(raw) {
+                acceptReplies.append(decoded)
+            }
+        }
+
+        let alice = PeerID(str: "1111111111111111")
+        let key = Data(repeating: 0xAA, count: 32)
+        let digest = Data(repeating: 0xBB, count: 32)
+
+        func makeOffer(_ id: String) -> Data {
+            WiFiBulkOfferPayload(
+                transferID: id,
+                serviceToken: "bc-\(id)",
+                transportKind: .awdlBonjour,
+                payloadSize: 32_768,
+                payloadSHA256: digest,
+                transferKey: key
+            )!.encode()
+        }
+
+        // Fill all 4 inbound slots with stalled transfers -> 5th offer must be declined `.busy`.
+        for i in 0..<WiFiBulkTransferService.Limits.maxConcurrentTransfers {
+            receiver.handleInboundOfferPayload(makeOffer("stall-\(i)"), from: alice)
+        }
+        #expect(receiver.activeTransferCount == WiFiBulkTransferService.Limits.maxConcurrentTransfers)
+        receiver.handleInboundOfferPayload(makeOffer("overflow"), from: alice)
+        #expect(acceptReplies.last?.accepted == false)
+        #expect(acceptReplies.last?.declineReason == .busy)
+
+        // Wait for inbound deadline -> stalled transfers cancel and release all slots!
+        for _ in 0..<40 where receiver.activeTransferCount > 0 {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(receiver.activeTransferCount == 0)
+        #expect(backend.cancelledTransferIDs.contains("stall-0"))
+
+        // Peer disconnect must also immediately cancel an active inbound transfer.
+        let longReceiver = WiFiBulkTransferService(
+            backend: backend,
+            userDefaults: defaults,
+            transferTimeoutSeconds: 30.0
+        )
+        longReceiver.handleInboundOfferPayload(makeOffer("disconnect-inbound"), from: alice)
+        #expect(longReceiver.activeTransferCount == 1)
+        longReceiver.handlePeerDisconnected(alice)
+        #expect(longReceiver.activeTransferCount == 0)
+        #expect(backend.cancelledTransferIDs.contains("disconnect-inbound"))
+    }
 }
 
 // MARK: - Band 3: LoRa Bridge Tests
@@ -783,6 +991,40 @@ struct LoRaBridgeServiceTests {
         #expect(seventhPacket.type == MessageType.groupMessage.rawValue)
         #expect(seventhPacket.payload == Data("CRITICAL-SOS".utf8))
     }
+
+    @Test func loraReassemblySurvivesMultiWindowLongFastAirtimeSchedule() throws {
+        // High-entropy 1,250-byte courier payload requires 7 LongFast chunks (6 sent at t=0,
+        // 7th sent after the 60s rolling airtime window at t=61s).
+        let payload = Data((0..<1250).map { i in UInt8((i * 131 ^ (i >> 3) ^ 0x5A) & 0xFF) })
+        let courierPacket = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: Data([8, 7, 6, 5, 4, 3, 2, 1]),
+            timestamp: 1_765_000_000_000,
+            payload: payload,
+            signature: nil,
+            ttl: 5
+        )
+        let frames = try #require(LoRaFrameCodec.encodePacket(courierPacket, preset: .longFast))
+        #expect(frames.count >= 7)
+
+        var reassembler = LoRaReassemblyBuffer()
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+
+        // First 6 chunks arrive in window 1 (t = 0)
+        for frame in frames.prefix(6) {
+            #expect(reassembler.insert(frame, now: t0) == nil)
+        }
+        // Remaining chunks arrive in window 2 (t = 61 s) — MUST still reassemble!
+        let t1 = t0.addingTimeInterval(61.0)
+        var completed: Data?
+        for frame in frames.dropFirst(6) {
+            completed = reassembler.insert(frame, now: t1)
+        }
+        let reassembledRaw = try #require(completed)
+        let decodedPacket = try #require(BitchatPacket.from(reassembledRaw))
+        #expect(decodedPacket.payload == payload)
+    }
 }
 
 // MARK: - Coordinator & Panic Wipe Tests
@@ -807,6 +1049,7 @@ struct TriBandRadioCoordinatorTests {
         var verifiedPeers: [PeerID] = []
         coordinator.configure(
             transport: transport,
+            localFingerprint: { String(repeating: "a", count: 64) },
             isPeerBlocked: { _ in false },
             hasEstablishedNoiseSession: { _ in true },
             peerFingerprint: { _ in String(repeating: "f", count: 64) },

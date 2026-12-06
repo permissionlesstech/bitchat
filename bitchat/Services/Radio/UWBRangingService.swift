@@ -22,6 +22,7 @@
 import BitFoundation
 import BitLogger
 import Combine
+import CryptoKit
 import Foundation
 import Security
 #if canImport(NearbyInteraction) && os(iOS)
@@ -67,7 +68,11 @@ enum UWBProximityVerificationState: Equatable, Sendable {
     case idle
     case awaitingToken(peerID: PeerID)
     case ranging(peerID: PeerID, distanceMeters: Float?, consecutiveCloseSamples: Int, requiredSamples: Int)
-    case readyToConfirm(peerID: PeerID, fingerprint: String, measuredDistanceMeters: Float, challengeNonce: Data)
+    /// Proximity (`<= 35 cm`) converged AND both peers exchanged Noise-bound
+    /// nonces and discovery tokens. The user MUST confirm `sasCode` matches
+    /// on both phones before marking the Noise identity verified (defeats
+    /// token-forwarding MITM attacks).
+    case readyToConfirm(peerID: PeerID, fingerprint: String, measuredDistanceMeters: Float, sasCode: String)
     case failed(reason: String)
 }
 
@@ -81,6 +86,53 @@ enum UWBProximityVerificationPolicy {
     static let convergenceWindowSeconds: TimeInterval = 4.0
     /// Maximum allowed age for a UWB reading before it is considered stale.
     static let sampleTTLSeconds: TimeInterval = 10.0
+
+    private static let sasDomainSeparator = Data("bitchat-uwb-sas-v1".utf8)
+
+    /// Derives a symmetric 6-digit Short Authentication String (SAS) bound to
+    /// BOTH peers' Noise static fingerprints, BOTH ephemeral nonces, and BOTH
+    /// UWB discovery tokens. Order-independent so initiator and responder
+    /// compute the exact same code iff they share the same Noise identities;
+    /// a token-forwarding MITM causes the two phones to show mismatched codes.
+    static func deriveShortAuthCode(
+        localFingerprint: String,
+        remoteFingerprint: String,
+        localNonce: Data,
+        remoteNonce: Data,
+        localTokenData: Data,
+        remoteTokenData: Data
+    ) -> String {
+        let fpA = Data(localFingerprint.lowercased().utf8)
+        let fpB = Data(remoteFingerprint.lowercased().utf8)
+        let (fpLo, fpHi) = fpA.lexicographicallyPrecedes(fpB) ? (fpA, fpB) : (fpB, fpA)
+
+        let (nonceLo, nonceHi) = localNonce.lexicographicallyPrecedes(remoteNonce)
+            ? (localNonce, remoteNonce)
+            : (remoteNonce, localNonce)
+
+        let tokHashA = Data(SHA256.hash(data: localTokenData))
+        let tokHashB = Data(SHA256.hash(data: remoteTokenData))
+        let (tokLo, tokHi) = tokHashA.lexicographicallyPrecedes(tokHashB)
+            ? (tokHashA, tokHashB)
+            : (tokHashB, tokHashA)
+
+        var preimage = Data()
+        preimage.append(sasDomainSeparator)
+        preimage.append(0x00)
+        preimage.append(fpLo)
+        preimage.append(0x00)
+        preimage.append(fpHi)
+        preimage.append(0x00)
+        preimage.append(nonceLo)
+        preimage.append(nonceHi)
+        preimage.append(tokLo)
+        preimage.append(tokHi)
+
+        let digest = Data(SHA256.hash(data: preimage))
+        let raw = digest.prefix(4).readBigEndian(UInt32.self) ?? 0
+        let code = raw % 1_000_000
+        return String(format: "%03u %03u", code / 1000, code % 1000)
+    }
 }
 
 // MARK: - Hardware Backend Abstraction
@@ -245,14 +297,21 @@ final class UWBRangingService: ObservableObject {
     static let maxActiveSessions = 6
 
     private struct PeerSessionMeta {
-        let purpose: UWBRangingPurpose
+        var purpose: UWBRangingPurpose
+        let localTokenData: Data
+        var remoteTokenData: Data?
+        var remoteNonce: Data?
         let startedAt: Date
     }
 
     private struct VerificationProgress {
         let peerID: PeerID
-        let fingerprint: String
-        let nonce: Data
+        let localFingerprint: String
+        let remoteFingerprint: String
+        let localNonce: Data
+        var remoteNonce: Data?
+        let localTokenData: Data
+        var remoteTokenData: Data?
         var closeSampleTimestamps: [Date]
     }
 
@@ -271,6 +330,8 @@ final class UWBRangingService: ObservableObject {
 
     /// Sends a serialized `UWBHandshakePayload` inside an established Noise session.
     var sendHandshakePayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    /// Resolves our own Noise static key fingerprint (required for SAS binding).
+    var localFingerprintProvider: (@MainActor () -> String?)?
     /// Resolves a peer's authenticated Noise static key fingerprint.
     var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
     /// Checks whether a peer has an active Noise XX session right now.
@@ -346,7 +407,11 @@ final class UWBRangingService: ObservableObject {
         guard !(isPeerBlocked?(shortPeer) ?? false) else { return false }
         guard hasEstablishedNoiseSession?(shortPeer) ?? true else { return false }
 
-        return beginSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil)
+        guard let prepared = prepareSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil) else {
+            return false
+        }
+        sendHandshakePayload?(prepared.handshakeData, shortPeer)
+        return true
     }
 
     /// Starts a speed-of-light physical proximity verification session with `peerID`.
@@ -365,30 +430,38 @@ final class UWBRangingService: ObservableObject {
             verificationState = .failed(reason: "Establish an encrypted BLE session with this peer first.")
             return false
         }
-        guard let fingerprint = peerFingerprintProvider?(shortPeer), !fingerprint.isEmpty else {
-            verificationState = .failed(reason: "Peer cryptographic fingerprint is not ready yet.")
+        guard let localFingerprint = localFingerprintProvider?(), !localFingerprint.isEmpty,
+              let remoteFingerprint = peerFingerprintProvider?(shortPeer), !remoteFingerprint.isEmpty else {
+            verificationState = .failed(reason: "Cryptographic fingerprints are not ready yet.")
             return false
         }
 
-        let nonce = Self.randomNonce()
-        verificationProgress = VerificationProgress(
-            peerID: shortPeer,
-            fingerprint: fingerprint,
-            nonce: nonce,
-            closeSampleTimestamps: []
-        )
+        let localNonce = Self.randomNonce()
         verificationState = .awaitingToken(peerID: shortPeer)
 
-        guard beginSession(
+        guard let prepared = prepareSession(
             for: shortPeer,
             purpose: .proximityVerify,
             groupID: nil,
-            challengeNonce: nonce
+            challengeNonce: localNonce
         ) else {
             verificationProgress = nil
             verificationState = .failed(reason: "Unable to initialize Ultra Wideband session.")
             return false
         }
+        // Install verificationProgress BEFORE sending the handshake so even a
+        // fast/synchronous reply populates `remoteNonce` and `remoteTokenData`.
+        verificationProgress = VerificationProgress(
+            peerID: shortPeer,
+            localFingerprint: localFingerprint,
+            remoteFingerprint: remoteFingerprint,
+            localNonce: localNonce,
+            remoteNonce: nil,
+            localTokenData: prepared.localToken,
+            remoteTokenData: nil,
+            closeSampleTimestamps: []
+        )
+        sendHandshakePayload?(prepared.handshakeData, shortPeer)
         return true
     }
 
@@ -400,11 +473,12 @@ final class UWBRangingService: ObservableObject {
         verificationState = .idle
     }
 
-    /// Consumes a completed `.readyToConfirm` proximity proof and returns the
-    /// verified `(peerID, fingerprint)` pair so `ChatVerificationCoordinator`
-    /// can persist verification and propagate transitive vouches.
-    func consumeConfirmedProximityVerification() -> (peerID: PeerID, fingerprint: String)? {
-        guard case let .readyToConfirm(peerID, fingerprint, _, _) = verificationState else {
+    /// Consumes a completed `.readyToConfirm` proximity proof ONLY when the
+    /// caller confirms the exact Noise-bound 6-digit SAS code displayed on both
+    /// phones, returning `(peerID, fingerprint)` for verification persistence.
+    func consumeConfirmedProximityVerification(confirmedSASCode: String) -> (peerID: PeerID, fingerprint: String)? {
+        guard case let .readyToConfirm(peerID, fingerprint, _, expectedSAS) = verificationState,
+              confirmedSASCode == expectedSAS else {
             return nil
         }
         stopSession(for: peerID, notifyPeer: true)
@@ -471,45 +545,173 @@ final class UWBRangingService: ObservableObject {
 
         guard shouldAdvertiseCapability else { return }
 
-        // If we haven't created a local session yet, reciprocate automatically
-        // so both phones exchange tokens inside the authenticated Noise channel.
-        if sessions[shortPeer] == nil {
-            if payload.purpose == .proximityVerify,
-               let fingerprint = peerFingerprintProvider?(shortPeer),
-               !fingerprint.isEmpty {
-                verificationProgress = VerificationProgress(
+        if payload.purpose == .proximityVerify {
+            guard payload.challengeNonce != nil else {
+                SecureLogger.warning("UWB: dropped proximityVerify handshake missing challenge nonce from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+        }
+
+        if var existing = sessions[shortPeer] {
+            // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
+            // and this is the peer's reciprocal reply -> run our session without replying
+            // again so the exchange terminates in exactly two messages.
+            if existing.remoteTokenData == nil {
+                guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
+                    SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
+                    stopSession(for: shortPeer, notifyPeer: false)
+                    return
+                }
+                existing.remoteTokenData = payload.discoveryTokenData
+                existing.remoteNonce = payload.challengeNonce
+                sessions[shortPeer] = existing
+                activeSessionPeers.insert(shortPeer)
+
+                if existing.purpose == .proximityVerify,
+                   let remoteNonce = payload.challengeNonce,
+                   var progress = verificationProgress,
+                   progress.peerID == shortPeer {
+                    progress.remoteNonce = remoteNonce
+                    progress.remoteTokenData = payload.discoveryTokenData
+                    verificationProgress = progress
+                    if case .awaitingToken(shortPeer) = verificationState {
+                        verificationState = .ranging(
+                            peerID: shortPeer,
+                            distanceMeters: nil,
+                            consecutiveCloseSamples: 0,
+                            requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
+                        )
+                    }
+                }
+                return
+            }
+
+            // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
+            // and the peer replaced its NISession to start Point-to-Verify). If the
+            // incoming token, purpose, or verification nonce changed, update our state,
+            // run with their new token, and reciprocate our existing local token once
+            // so their replacement session can converge.
+            let changed = existing.remoteTokenData != payload.discoveryTokenData
+                || existing.purpose != payload.purpose
+                || (payload.purpose == .proximityVerify && existing.remoteNonce != payload.challengeNonce)
+            guard changed else { return }
+
+            var replyNonce: Data?
+            var nextProgress: VerificationProgress?
+            if payload.purpose == .proximityVerify {
+                if let active = verificationProgress, active.peerID != shortPeer {
+                    return
+                }
+                guard let remoteNonce = payload.challengeNonce,
+                      let localFP = localFingerprintProvider?(), !localFP.isEmpty,
+                      let remoteFP = peerFingerprintProvider?(shortPeer), !remoteFP.isEmpty else {
+                    return
+                }
+                let freshLocalNonce = Self.randomNonce()
+                replyNonce = freshLocalNonce
+                nextProgress = VerificationProgress(
                     peerID: shortPeer,
-                    fingerprint: fingerprint,
-                    nonce: payload.challengeNonce ?? Self.randomNonce(),
+                    localFingerprint: localFP,
+                    remoteFingerprint: remoteFP,
+                    localNonce: freshLocalNonce,
+                    remoteNonce: remoteNonce,
+                    localTokenData: existing.localTokenData,
+                    remoteTokenData: payload.discoveryTokenData,
                     closeSampleTimestamps: []
                 )
+            }
+
+            guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
+                SecureLogger.warning("UWB: failed to run replacement NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
+                stopSession(for: shortPeer, notifyPeer: false)
+                return
+            }
+
+            existing.purpose = payload.purpose
+            existing.remoteTokenData = payload.discoveryTokenData
+            existing.remoteNonce = payload.challengeNonce
+            sessions[shortPeer] = existing
+            activeSessionPeers.insert(shortPeer)
+
+            if let nextProgress {
+                verificationProgress = nextProgress
                 verificationState = .ranging(
                     peerID: shortPeer,
                     distanceMeters: nil,
                     consecutiveCloseSamples: 0,
                     requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
                 )
+            } else if verificationProgress?.peerID == shortPeer {
+                verificationProgress = nil
+                verificationState = .idle
             }
-            guard beginSession(
-                for: shortPeer,
+
+            if let reply = UWBHandshakePayload(
                 purpose: payload.purpose,
+                discoveryTokenData: existing.localTokenData,
+                challengeNonce: replyNonce,
                 groupID: payload.groupID,
-                challengeNonce: payload.challengeNonce
-            ) else {
-                return
+                timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+            ) {
+                sendHandshakePayload?(reply.encode(), shortPeer)
             }
+            return
         }
 
-        guard let meta = sessions[shortPeer] else { return }
-        let started = backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData)
-        guard started else {
+        // Fresh inbound session: create a local session and reciprocate our token
+        // (plus a fresh responder nonce when `purpose == .proximityVerify`).
+        var responderNonce: Data?
+        var localFPForVerify: String?
+        var remoteFPForVerify: String?
+        if payload.purpose == .proximityVerify {
+            if let active = verificationProgress, active.peerID != shortPeer {
+                return
+            }
+            guard payload.challengeNonce != nil,
+                  let localFP = localFingerprintProvider?(), !localFP.isEmpty,
+                  let remoteFP = peerFingerprintProvider?(shortPeer), !remoteFP.isEmpty else {
+                return
+            }
+            responderNonce = Self.randomNonce()
+            localFPForVerify = localFP
+            remoteFPForVerify = remoteFP
+        }
+
+        guard let prepared = prepareSession(
+            for: shortPeer,
+            purpose: payload.purpose,
+            groupID: payload.groupID,
+            challengeNonce: responderNonce
+        ) else {
+            return
+        }
+
+        guard var meta = sessions[shortPeer] else { return }
+        guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
             SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
             stopSession(for: shortPeer, notifyPeer: false)
             return
         }
+        meta.remoteTokenData = payload.discoveryTokenData
+        meta.remoteNonce = payload.challengeNonce
+        sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
-        if meta.purpose == .proximityVerify, case .awaitingToken(shortPeer) = verificationState {
+        if payload.purpose == .proximityVerify,
+           let localNonce = responderNonce,
+           let remoteNonce = payload.challengeNonce,
+           let localFP = localFPForVerify,
+           let remoteFP = remoteFPForVerify {
+            verificationProgress = VerificationProgress(
+                peerID: shortPeer,
+                localFingerprint: localFP,
+                remoteFingerprint: remoteFP,
+                localNonce: localNonce,
+                remoteNonce: remoteNonce,
+                localTokenData: prepared.localToken,
+                remoteTokenData: payload.discoveryTokenData,
+                closeSampleTimestamps: []
+            )
             verificationState = .ranging(
                 peerID: shortPeer,
                 distanceMeters: nil,
@@ -517,6 +719,7 @@ final class UWBRangingService: ObservableObject {
                 requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
             )
         }
+        sendHandshakePayload?(prepared.handshakeData, shortPeer)
     }
 
     // MARK: - Panic Wipe
@@ -530,12 +733,12 @@ final class UWBRangingService: ObservableObject {
 
     // MARK: - Internal Session Orchestration
 
-    private func beginSession(
+    private func prepareSession(
         for peerID: PeerID,
         purpose: UWBRangingPurpose,
         groupID: Data?,
         challengeNonce: Data?
-    ) -> Bool {
+    ) -> (localToken: Data, handshakeData: Data)? {
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
             if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
@@ -553,7 +756,7 @@ final class UWBRangingService: ObservableObject {
                 self?.stopSession(for: peerID, notifyPeer: false)
             }
         ) else {
-            return false
+            return nil
         }
 
         guard let handshake = UWBHandshakePayload(
@@ -564,16 +767,18 @@ final class UWBRangingService: ObservableObject {
             timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
         ) else {
             backend.invalidateSession(for: peerID)
-            return false
+            return nil
         }
 
         sessions[peerID] = PeerSessionMeta(
             purpose: purpose,
+            localTokenData: localToken,
+            remoteTokenData: nil,
+            remoteNonce: nil,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)
-        sendHandshakePayload?(handshake.encode(), peerID)
-        return true
+        return (localToken, handshake.encode())
     }
 
     private func handleMeasurement(
@@ -622,12 +827,22 @@ final class UWBRangingService: ObservableObject {
 
         let count = progress.closeSampleTimestamps.count
         let required = UWBProximityVerificationPolicy.requiredConsecutiveSamples
-        if count >= required {
+        if count >= required,
+           let remoteNonce = progress.remoteNonce,
+           let remoteTokenData = progress.remoteTokenData {
+            let sasCode = UWBProximityVerificationPolicy.deriveShortAuthCode(
+                localFingerprint: progress.localFingerprint,
+                remoteFingerprint: progress.remoteFingerprint,
+                localNonce: progress.localNonce,
+                remoteNonce: remoteNonce,
+                localTokenData: progress.localTokenData,
+                remoteTokenData: remoteTokenData
+            )
             verificationState = .readyToConfirm(
                 peerID: peerID,
-                fingerprint: progress.fingerprint,
+                fingerprint: progress.remoteFingerprint,
                 measuredDistanceMeters: distanceMeters,
-                challengeNonce: progress.nonce
+                sasCode: sasCode
             )
         } else {
             verificationState = .ranging(
