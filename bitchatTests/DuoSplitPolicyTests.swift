@@ -108,11 +108,20 @@ final class DuoSplitPolicyTests: XCTestCase {
                 showWalkieTalkieSheet: true
             )
         )
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
+                showingContactFor: peer,
+                isPeopleSheetPresented: false,
+                showWalkieTalkieSheet: false,
+                showPlacePeopleSheet: true
+            )
+        )
         XCTAssertTrue(
             PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
                 showingContactFor: peer,
                 isPeopleSheetPresented: false,
-                showWalkieTalkieSheet: false
+                showWalkieTalkieSheet: false,
+                showPlacePeopleSheet: false
             )
         )
     }

@@ -484,7 +484,8 @@ struct ContentView: View {
                     PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
                         showingContactFor: appChromeModel.showingFingerprintFor,
                         isPeopleSheetPresented: isPeopleSheetPresented,
-                        showWalkieTalkieSheet: showWalkieTalkieSheet
+                        showWalkieTalkieSheet: showWalkieTalkieSheet,
+                        showPlacePeopleSheet: showPlacePeopleSheet
                     )
                 },
                 set: { isPresented in

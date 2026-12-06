@@ -318,6 +318,60 @@ struct ViewSmokeTests {
         )
         #expect(aliasedSummary.displayName == "PrivateAlias")
         #expect(aliasedSummary.mentionName == "Alice")
+
+        // When an offline or archived signed BLE packet stamped `BitchatMessage.sender`
+        // via `signedSenderDisplayName` (`localPetname ?? claimedNickname`), passing that
+        // petname back in as `fallbackDisplayName` must not leak it into `mentionName`
+        // ahead of the peer's claimed/announced nickname.
+        let verifiedNoiseKey = Data(repeating: 0x11, count: 32)
+        transport.updatePeerSnapshots([])
+        viewModel.identityManager.updateSocialIdentity(
+            SocialIdentity(
+                fingerprint: verifiedNoiseKey.sha256Fingerprint(),
+                localPetname: "PrivateAlias",
+                claimedNickname: "ClaimedAlice",
+                trustLevel: .verified,
+                isFavorite: false,
+                isBlocked: false,
+                notes: nil
+            )
+        )
+        let archivedEchoSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: verifiedPeer,
+            fallbackDisplayName: "PrivateAlias"
+        )
+        #expect(archivedEchoSummary.displayName == "PrivateAlias")
+        #expect(archivedEchoSummary.mentionName == "ClaimedAlice")
+
+        _ = FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: verifiedNoiseKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "PrivateAlias"
+        )
+        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: verifiedNoiseKey) }
+        let favoritedAliasSummary = featureModels.privateConversationModel.contactProfileSummary(
+            for: PeerID(hexData: verifiedNoiseKey),
+            fallbackDisplayName: "PrivateAlias"
+        )
+        #expect(favoritedAliasSummary.displayName == "PrivateAlias")
+        #expect(favoritedAliasSummary.mentionName == "ClaimedAlice")
+
+        // Unverified peers with a toggleable fingerprint expand fingerprints and
+        // `verify_hint` by default so "Mark as verified" never sits under hidden
+        // fingerprints; verified and pending-handshake peers open collapsed, and
+        // an explicit chevron override wins in either direction.
+        #expect(ContactDetailSheet.shouldExpandFingerprints(override: nil, canToggleVerification: true, isVerified: false))
+        #expect(!ContactDetailSheet.shouldExpandFingerprints(override: nil, canToggleVerification: true, isVerified: true))
+        #expect(!ContactDetailSheet.shouldExpandFingerprints(override: nil, canToggleVerification: false, isVerified: false))
+        #expect(!ContactDetailSheet.shouldExpandFingerprints(override: false, canToggleVerification: true, isVerified: false))
+        #expect(ContactDetailSheet.shouldExpandFingerprints(override: true, canToggleVerification: true, isVerified: true))
+
+        // Bridged senders omit non-functional Hug/Slap quick actions while regular
+        // public/group senders keep them when the list owns composer actions.
+        #expect(!ContactDetailActions.allowsEmoteQuickActions(for: bridgedPeer, isCurrentOneToOneDM: false, actionsTargetThisList: true))
+        #expect(ContactDetailActions.allowsEmoteQuickActions(for: pendingPeer, isCurrentOneToOneDM: false, actionsTargetThisList: true))
+        #expect(!ContactDetailActions.allowsEmoteQuickActions(for: pendingPeer, isCurrentOneToOneDM: true, actionsTargetThisList: true))
+        #expect(!ContactDetailActions.allowsEmoteQuickActions(for: pendingPeer, isCurrentOneToOneDM: false, actionsTargetThisList: false))
     }
 
     @Test

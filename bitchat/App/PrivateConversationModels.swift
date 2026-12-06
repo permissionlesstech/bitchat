@@ -504,6 +504,26 @@ final class PrivateConversationModel {
         } ?? favoritesService.getFavoriteStatus(forPeerID: headerPeerID)
     }
 
+    private func socialIdentity(for headerPeerID: PeerID) -> SocialIdentity? {
+        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
+           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint) {
+            return social
+        }
+        if headerPeerID.id.count == 16 {
+            let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
+            if let identity = candidates.first,
+               let social = chatViewModel.identityManager.getSocialIdentity(for: identity.fingerprint) {
+                return social
+            }
+        } else if let noiseKey = headerPeerID.noiseKey {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            if let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint) {
+                return social
+            }
+        }
+        return nil
+    }
+
     private func resolveAnnouncedNickname(
         headerPeerID: PeerID,
         fallbackDisplayName: String?
@@ -511,30 +531,21 @@ final class PrivateConversationModel {
         if let announced = chatViewModel.meshService.peerNickname(peerID: headerPeerID), !announced.isEmpty {
             return announced
         }
-        if let fallbackDisplayName, !fallbackDisplayName.isEmpty {
+        let social = socialIdentity(for: headerPeerID)
+        let localPetname = social?.localPetname?.trimmedOrNilIfEmpty
+        if let fallbackDisplayName,
+           !fallbackDisplayName.isEmpty,
+           fallbackDisplayName != localPetname {
             return fallbackDisplayName
         }
-        if let favorite = favoriteStatus(for: headerPeerID), !favorite.peerNickname.isEmpty {
+        if let favorite = favoriteStatus(for: headerPeerID),
+           !favorite.peerNickname.isEmpty,
+           favorite.peerNickname != localPetname {
             return favorite.peerNickname
         }
-        if let fingerprint = chatViewModel.getFingerprint(for: headerPeerID),
-           let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
-           !social.claimedNickname.isEmpty {
-            return social.claimedNickname
-        }
-        if headerPeerID.id.count == 16 {
-            let candidates = chatViewModel.identityManager.getCryptoIdentitiesByPeerIDPrefix(headerPeerID)
-            if let identity = candidates.first,
-               let social = chatViewModel.identityManager.getSocialIdentity(for: identity.fingerprint),
-               !social.claimedNickname.isEmpty {
-                return social.claimedNickname
-            }
-        } else if let noiseKey = headerPeerID.noiseKey {
-            let fingerprint = noiseKey.sha256Fingerprint()
-            if let social = chatViewModel.identityManager.getSocialIdentity(for: fingerprint),
-               !social.claimedNickname.isEmpty {
-                return social.claimedNickname
-            }
+        if let claimed = social?.claimedNickname.trimmedOrNilIfEmpty,
+           claimed != localPetname {
+            return claimed
         }
         return nil
     }
