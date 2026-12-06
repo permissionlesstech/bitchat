@@ -455,8 +455,11 @@ extension ChatViewModel {
                 self.persistPrivateHistoryImmediately()
             }
         }
+        isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsync { [weak self] snapshot in
-            guard let self, !self.isPanicResetting else { return }
+            guard let self else { return }
+            defer { self.isInitialPrivateHistoryRestorePending = false }
+            guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
             if let snapshot {
                 self.applyRestoredPrivateHistory(snapshot)
@@ -465,6 +468,23 @@ extension ChatViewModel {
                 self.schedulePersistPrivateHistory()
             }
         }
+    }
+
+    /// Waits for initial cold-launch async stores (processed Nostr event dedup,
+    /// encrypted history, group roster, and peer routes) to settle before
+    /// evaluating network activation or snapshotting message counts on wakeup.
+    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async {
+        await deduplicationService.waitForPersistedNostrEventsLoaded()
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        while (isInitialPrivateHistoryRestorePending
+               || !groupStore.isInitialLoadSettled
+               || !nostrPeerRouteStore.isInitialLoadSettled),
+              !Task.isCancelled,
+              Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard !Task.isCancelled else { return }
+        syncDirectNostrRoutes()
     }
 
     private func applyRestoredPrivateHistory(

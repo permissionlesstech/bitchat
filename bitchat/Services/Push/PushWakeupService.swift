@@ -887,29 +887,27 @@ final class PushWakeupService: ObservableObject {
     // MARK: - Background Silent Push & BGAppRefresh Fetch Orchestration
 
     /// Runs a bounded background sync pass (triggered by a silent APNs wakeup or
-    /// `BGAppRefreshTask`): wakes relays, allows inbound kind-1059 DMs to decrypt
-    /// and post local notifications, flushes history, and disconnects cleanly.
+    /// `BGAppRefreshTask`): delegates Tor wake/readiness and relay sync to
+    /// `fetchAction` inside the overall wake budget, then enforces Stealth /
+    /// activation / wipe guards and maps `nil` (timeout or Tor failure) to `.failed`.
     func performBackgroundWakeFetch(
         budgetSeconds: TimeInterval = 18.0,
-        fetchAction: @escaping @MainActor @Sendable () async -> Int
+        fetchAction: @escaping @MainActor @Sendable () async -> Int?
     ) async -> PushWakeupFetchOutcome {
         let gen = wipeGeneration
         guard !dependencies.isStealthMode(),
-              PushWakeupSettings.isEnabled(in: defaults),
-              await dependencies.isNetworkActivationAllowed() else {
+              PushWakeupSettings.isEnabled(in: defaults) else {
             return .noData
         }
-        let isTorEnabled = dependencies.isTorEnabled
-        let awaitTorReady = dependencies.awaitTorReady
-        let isNetworkActivationAllowed = dependencies.isNetworkActivationAllowed
+        let activationAllowed = await dependencies.isNetworkActivationAllowed()
+        if Task.isCancelled {
+            return wipeGeneration == gen ? .failed : .noData
+        }
+        guard activationAllowed else {
+            return .noData
+        }
         let receivedCount = await withTaskGroup(of: Int?.self) { group in
             group.addTask {
-                if isTorEnabled() {
-                    let ready = await awaitTorReady()
-                    guard ready, !Task.isCancelled else { return nil }
-                    let stillAllowed = await isNetworkActivationAllowed()
-                    guard stillAllowed, !Task.isCancelled else { return nil }
-                }
                 let stillValid = await MainActor.run { self.wipeGeneration == gen }
                 guard stillValid, !Task.isCancelled else { return nil }
                 return await fetchAction()
@@ -923,8 +921,8 @@ final class PushWakeupService: ObservableObject {
             return first
         }
 
-        guard let receivedCount else { return .failed }
         guard wipeGeneration == gen else { return .noData }
+        guard let receivedCount else { return .failed }
         lastWakeupAt = dependencies.now()
         return receivedCount > 0 ? .newData : .noData
     }
