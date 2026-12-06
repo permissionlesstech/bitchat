@@ -29,13 +29,13 @@ struct PrivateMediaReconnectRetryLimits: Equatable {
 
 /// The narrow surface `ChatMediaTransferCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatMediaTransferCoordinatorContextTests`) and makes its
-/// true dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `GeoChannelContext` exemplar: the
+/// coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// the owner retains the coordinator and async media/upload callbacks can never
+/// trap on owner teardown (see `ChatMediaTransferCoordinatorContextTests`).
 @MainActor
-protocol ChatMediaTransferContext: ChatIdentityContext, Sendable {
+protocol ChatMediaTransferContext: ChatIdentityContext {
     // MARK: Composition state
     var canSendMediaInCurrentContext: Bool { get }
     var selectedPrivateChatPeer: PeerID? { get }
