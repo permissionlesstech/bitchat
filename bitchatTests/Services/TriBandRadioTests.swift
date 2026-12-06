@@ -105,7 +105,6 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        port: UInt16,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {

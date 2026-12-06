@@ -344,7 +344,6 @@ struct LoRaReassemblyBuffer {
 
     private var assemblies: [UInt32: Assembly] = [:]
 
-    // periphery:ignore - inspected by unit tests
     var activeCount: Int { assemblies.count }
 
     mutating func reset() {

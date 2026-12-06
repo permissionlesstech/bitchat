@@ -21,7 +21,6 @@ struct CrewRadarSheetView: View {
     @ThemedPalette private var palette
     @ObservedObject private var radarStore = CrewRadarStore.shared
     @ObservedObject private var locationManager = LocationStateManager.shared
-    @ObservedObject private var uwbService = UWBRangingService.shared
 
     let group: BitchatGroup
     let crewInviteURL: URL?

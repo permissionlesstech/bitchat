@@ -489,7 +489,7 @@ final class LoRaBridgeService: ObservableObject {
     var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
     /// Fired when the `.loraBridge` capability bit should be advertised/withdrawn.
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
-    // periphery:ignore - injected by unit tests for deterministic drain timing
+    /// Injectable drain scheduler for deterministic tests.
     var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
     /// Advertise `.loraBridge` on BLE mesh only when enabled AND an external

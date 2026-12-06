@@ -169,11 +169,8 @@ enum WiFiBulkTransportKind: UInt8, Equatable, Sendable {
 enum WiFiBulkDeclineReason: UInt8, Equatable, Sendable {
     case disabled = 0x01
     case busy = 0x02
-    // periphery:ignore - reserved wire-format decline reasons decoded from remote peers
     case payloadTooLarge = 0x03
-    // periphery:ignore - reserved wire-format decline reasons decoded from remote peers
     case transportUnavailable = 0x04
-    // periphery:ignore - reserved wire-format decline reasons decoded from remote peers
     case rejectedByPolicy = 0x05
 }
 

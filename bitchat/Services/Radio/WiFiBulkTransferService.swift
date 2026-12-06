@@ -58,9 +58,7 @@ struct WiFiBulkTransferStats: Equatable, Sendable {
 
 enum WiFiBulkLinkError: Error, Equatable, Sendable {
     case cancelled
-    // periphery:ignore - thrown by test doubles and backend failures
     case listenerFailed
-    // periphery:ignore - thrown by test doubles and backend failures
     case connectionFailed
     case payloadTooLarge
 }
@@ -82,7 +80,6 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        port: UInt16,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data
@@ -223,7 +220,6 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        port: UInt16,
         maxEncryptedBytes: Int,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
@@ -639,7 +635,6 @@ final class WiFiBulkTransferService: ObservableObject {
                 let encryptedStream = try await self.backend.receiveFromPeer(
                     transferID: offer.transferID,
                     serviceToken: offer.serviceToken,
-                    port: offer.port,
                     maxEncryptedBytes: maxEncrypted,
                     onProgress: { _ in }
                 )
