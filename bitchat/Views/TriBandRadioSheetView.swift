@@ -64,6 +64,9 @@ struct TriBandRadioSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .onAppear {
+            lora.refreshAirtimeWindow()
+        }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 580)
         #endif
