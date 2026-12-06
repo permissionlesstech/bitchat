@@ -82,7 +82,9 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func route(forPeerID peerID: PeerID) -> Route? {
-        if let noiseKey = peerID.noiseKey {
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey {
             return routes[noiseKey]
         }
         guard peerID.prefix == .empty else { return nil }
