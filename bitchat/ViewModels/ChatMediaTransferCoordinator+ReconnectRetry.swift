@@ -601,19 +601,17 @@ extension ChatMediaTransferCoordinator {
         }
     }
 
+    nonisolated static func makeApplicationFilesDirectory(
+        in baseDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        try BLEIncomingFileStore.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
+        )
+    }
+
     func applicationFilesDirectory() throws -> URL {
-        let base = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let filesDirectory = base.appendingPathComponent("files", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: filesDirectory,
-            withIntermediateDirectories: true,
-            attributes: BLEIncomingFileStore.mediaProtectionAttributes
-        )
-        return filesDirectory
+        try Self.makeApplicationFilesDirectory()
     }
 }
