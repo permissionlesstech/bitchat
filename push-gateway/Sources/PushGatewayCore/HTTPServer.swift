@@ -102,6 +102,16 @@ public final class PushGatewayRouter: @unchecked Sendable {
         var lastRefill: Date
     }
 
+    private struct RateBucket {
+        var timestamps: [Date]
+        var limitPerMinute: Int
+        var lastSeen: Date
+
+        var isSaturated: Bool {
+            timestamps.count >= limitPerMinute
+        }
+    }
+
     private let store: RegistrationStore
     private let apns: APNSClient
     private let allowedOrigins: Set<String>
@@ -120,7 +130,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
 
     private let guardLock = NSLock()
     private var seenNIP98EventIDs: [String: Date] = [:]
-    private var rateBuckets: [String: [Date]] = [:]
+    private var rateBuckets: [String: RateBucket] = [:]
     private var preAuthIPBuckets: [String: TokenBucket] = [:]
     private var preAuthGlobalBucket: TokenBucket?
     private var healthIPBuckets: [String: TokenBucket] = [:]
@@ -132,11 +142,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let preAuthGlobalCapacity: Double
     private let healthPerIPCapacity: Double
     private let healthGlobalCapacity: Double
+    private let maxRateBuckets: Int
     private static let healthCacheTTLSeconds: TimeInterval = 2.0
     private static let maxLegacySyncResponseBytes = 3_500_000
     private static let nip98ReplayTTLSeconds: TimeInterval = TimeInterval(NIP98Verifier.maxClockSkewSeconds * 2 + 60)
     private static let maxSeenNIP98Events = 16_384
-    private static let maxRateBuckets = 8_192
+    public static let defaultMaxRateBuckets = 8_192
     private static let maxPreAuthIPBuckets = 16_384
 
     public static func defaultTrustFlyClientIP(
@@ -173,6 +184,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         preAuthGlobalRatePerMinute: Int = 1_200,
         healthPerIPRatePerMinute: Int? = nil,
         healthGlobalRatePerMinute: Int? = nil,
+        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
         onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = nil,
         onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
     ) {
@@ -199,6 +211,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
         self.healthPerIPCapacity = Double(max(1, healthPerIPRatePerMinute ?? preAuthPerIPRatePerMinute))
         self.healthGlobalCapacity = Double(max(1, healthGlobalRatePerMinute ?? preAuthGlobalRatePerMinute))
+        self.maxRateBuckets = max(1, maxRateBuckets)
         self.onRegisterReplicated = onRegisterReplicated
         self.onUnregisterReplicated = onUnregisterReplicated
     }
@@ -374,27 +387,50 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
         guardLock.withLock {
             let cutoff = now.addingTimeInterval(-60)
-            var timestamps = (rateBuckets[bucketKey] ?? []).filter { $0 > cutoff }
+            let existing = rateBuckets[bucketKey]
+            var timestamps = (existing?.timestamps ?? []).filter { $0 > cutoff }
             guard timestamps.count < limitPerMinute else {
-                rateBuckets[bucketKey] = timestamps
+                rateBuckets[bucketKey] = RateBucket(
+                    timestamps: timestamps,
+                    limitPerMinute: limitPerMinute,
+                    lastSeen: now
+                )
                 return false
             }
             timestamps.append(now)
-            if rateBuckets[bucketKey] == nil && rateBuckets.count >= Self.maxRateBuckets {
-                rateBuckets = rateBuckets.filter { ($0.value.last ?? .distantPast) > cutoff }
-                if rateBuckets.count >= Self.maxRateBuckets {
-                    // Evict only the oldest 25% of buckets so ephemeral-key flooding
-                    // cannot reset active rate limits for targeted pubkeys.
+            if existing == nil && rateBuckets.count >= maxRateBuckets {
+                rateBuckets = rateBuckets.compactMapValues { bucket in
+                    let active = bucket.timestamps.filter { $0 > cutoff }
+                    guard !active.isEmpty else { return nil }
+                    return RateBucket(
+                        timestamps: active,
+                        limitPerMinute: bucket.limitPerMinute,
+                        lastSeen: bucket.lastSeen
+                    )
+                }
+                if rateBuckets.count >= maxRateBuckets {
+                    // Evict non-saturated (ephemeral flood) buckets ahead of actively
+                    // rate-limited buckets, breaking ties by oldest `lastSeen` so
+                    // flooding fresh keys cannot reset active rate limits on target pubkeys.
                     let evictCount = max(1, rateBuckets.count / 4)
-                    let oldest = rateBuckets
-                        .sorted { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) }
+                    let victims = rateBuckets
+                        .sorted { lhs, rhs in
+                            if lhs.value.isSaturated != rhs.value.isSaturated {
+                                return !lhs.value.isSaturated
+                            }
+                            return lhs.value.lastSeen < rhs.value.lastSeen
+                        }
                         .prefix(evictCount)
-                    for (key, _) in oldest {
+                    for (key, _) in victims {
                         rateBuckets.removeValue(forKey: key)
                     }
                 }
             }
-            rateBuckets[bucketKey] = timestamps
+            rateBuckets[bucketKey] = RateBucket(
+                timestamps: timestamps,
+                limitPerMinute: limitPerMinute,
+                lastSeen: now
+            )
             return true
         }
     }
@@ -1656,14 +1692,10 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                 }
                 let bodyLimit = Self.bodyLimit(forHeaderText: headerText, router: router)
                 maxTotalBytes = headerRange.upperBound + bodyLimit
-                switch Self.parseContentLength(from: headerText) {
-                case .none:
-                    expectedContentLength = 0
-                case .valid(let length):
-                    expectedContentLength = length
-                case .invalid:
+                guard let contentLength = Self.parseContentLength(from: headerText) else {
                     return .malformed(boundIP: boundIP)
                 }
+                expectedContentLength = contentLength
                 if expectedContentLength > bodyLimit {
                     return .payloadTooLarge(boundIP: boundIP)
                 }
@@ -1683,9 +1715,6 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         let bodySoFar = buffer.count - endOffset
         guard bodySoFar >= expectedContentLength else {
             return .malformed(boundIP: boundIP)
-        }
-        if expectedContentLength > (maxTotalBytes - endOffset) {
-            return .payloadTooLarge(boundIP: boundIP)
         }
         let exactRequestData = Data(buffer[..<(endOffset + expectedContentLength)])
         guard let req = PushGatewayRouter.parseHTTPRequest(exactRequestData, remoteAddress: peerIP) else {
@@ -1757,13 +1786,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         return maxPublicBodyBytes
     }
 
-    private enum ContentLengthResult {
-        case none
-        case valid(Int)
-        case invalid
-    }
-
-    private static func parseContentLength(from headerText: String) -> ContentLengthResult {
+    private static func parseContentLength(from headerText: String) -> Int? {
         var parsed: Int?
         for line in headerText.components(separatedBy: "\r\n").dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
@@ -1772,18 +1795,14 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             let rawValue = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !rawValue.isEmpty,
                   rawValue.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-                  let val = Int(rawValue),
-                  val >= 0 else {
-                return .invalid
+                  let val = Int(rawValue) else {
+                return nil
             }
             if let existing = parsed, existing != val {
-                return .invalid
+                return nil
             }
             parsed = val
         }
-        if let parsed {
-            return .valid(parsed)
-        }
-        return .none
+        return parsed ?? 0
     }
 }
