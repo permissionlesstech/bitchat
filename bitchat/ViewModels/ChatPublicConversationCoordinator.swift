@@ -527,7 +527,20 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         // get its first verdict without being counted again.
         if shouldRateLimit, !isOwnMessage(message) {
             let senderKey = normalizedSenderKey(for: message)
-            if context.spamFilter.shouldHide(message, senderKey: senderKey) {
+            let hidden: Bool
+            if isGeo {
+                // Geohash keeps the 1-hour window; mesh sync history is
+                // judged on its own time (see `SpamFilterConfig.maxBackdate`).
+                hidden = context.spamFilter.check(
+                    senderKey: senderKey,
+                    messageID: message.id,
+                    content: message.content,
+                    timestamp: SpamFilterConfig.geohashJudgedTime(message.timestamp)
+                ).isSpam
+            } else {
+                hidden = context.spamFilter.shouldHide(message, senderKey: senderKey)
+            }
+            if hidden {
                 SecureLogger.debug("🧹 Hiding public spam \(message.id.prefix(8))…", category: .session)
                 return false
             }

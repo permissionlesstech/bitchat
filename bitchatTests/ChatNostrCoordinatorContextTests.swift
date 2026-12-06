@@ -880,6 +880,42 @@ struct GeoPresenceTrackerTests {
     }
 
     @Test @MainActor
+    func subscribeNostrEvent_judgesSampledChatInTheOneHourGeohashWindow() async throws {
+        let context = MockChatNostrContext()
+        let tracker = GeoPresenceTracker(context: context)
+        let sender = try NostrIdentity.generate()
+        let threeHoursAgo = Date().addingTimeInterval(-3 * 60 * 60)
+
+        // Seven lines, one minute apart, three hours ago. Clamped to one hour
+        // ago they are one burst, so the seventh is over the 6-message budget.
+        let lines = [
+            "anyone near the north gate right now",
+            "the coffee truck by stage two is open again",
+            "lost a blue jacket somewhere near the food court",
+            "battery at ten percent, heading to the charging tent",
+            "rain is starting, bring a poncho if you have one",
+            "who is going to the late set tonight",
+            "the shuttle back to town leaves every half hour",
+        ]
+        var events: [NostrEvent] = []
+        for (i, line) in lines.enumerated() {
+            events.append(try NostrEvent(
+                pubkey: sender.publicKeyHex,
+                createdAt: threeHoursAgo.addingTimeInterval(Double(i) * 60),
+                kind: .ephemeralEvent,
+                tags: [["g", "9q8yy"]],
+                content: line
+            ).sign(with: sender.schnorrSigningKey()))
+        }
+        for event in events {
+            tracker.subscribeNostrEvent(event, gh: "9q8yy")
+        }
+
+        #expect(events.prefix(6).allSatisfy { !context.spamFilter.wasHidden(messageID: $0.id) })
+        #expect(context.spamFilter.wasHidden(messageID: events[6].id))
+    }
+
+    @Test @MainActor
     func notificationCooldown_skipsWithinWindow() async throws {
         let context = MockChatNostrContext()
         let tracker = GeoPresenceTracker(context: context)

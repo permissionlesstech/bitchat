@@ -18,15 +18,29 @@ struct SpamFilterConfig: Equatable {
     /// Links per sender: 2 per minute, refilled continuously (one every 30 seconds).
     var linkBucket = TokenBucketConfig(capacity: 2, refillPerSecond: 2.0 / 60.0)
     var repetition = RepetitionConfig()
-    /// How far in the past a message timestamp is trusted. Relay backfill
-    /// (geohash subscribes to the last hour) and gossip sync deliver history in
-    /// bursts, so buckets run on message time; older or future timestamps are
-    /// clamped into `[now - maxBackdate, now]`.
-    var maxBackdate: TimeInterval = 60 * 60
+    /// How far in the past a message timestamp is trusted. Relay backfill and
+    /// gossip sync deliver history in bursts, so buckets run on message time;
+    /// older or future timestamps are clamped into `[now - maxBackdate, now]`.
+    /// Gossip sync serves public mesh messages up to 6 hours old, so a
+    /// shorter window would charge all older history at one instant and hide
+    /// most of it. Geohash messages keep a 1-hour window (`geohashMaxBackdate`).
+    var maxBackdate: TimeInterval = TransportConfig.syncPublicMessageMaxAgeSeconds
     /// Least recently active senders beyond this are forgotten.
     var maxTrackedSenders = 1_000
     /// Verdicts remembered by message ID so multi-path duplicates are judged once.
     var maxRememberedVerdicts = 4_000
+
+    /// How far in the past a geohash message timestamp is trusted: the
+    /// history a geohash subscription asks relays for, as on Android. A
+    /// relay's `since` is fixed when the subscription starts, so in a long
+    /// session an older backdated event can still arrive.
+    static let geohashMaxBackdate = TransportConfig.nostrGeohashInitialLookbackSeconds
+
+    /// The time a geohash message is judged at: its timestamp, clamped into
+    /// `[now - geohashMaxBackdate, now]`.
+    static func geohashJudgedTime(_ timestamp: Date, now: Date = Date()) -> Date {
+        min(max(timestamp, now.addingTimeInterval(-geohashMaxBackdate)), now)
+    }
 }
 
 struct TokenBucketConfig: Equatable {
