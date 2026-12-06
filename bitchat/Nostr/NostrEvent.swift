@@ -28,6 +28,28 @@ struct NostrEvent: Codable, Sendable {
         self.sig = nil
         self.id = "" // Will be set during signing
     }
+
+    init(
+        id: String = "",
+        pubkey: String,
+        createdAtTimestamp: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String? = nil
+    ) throws {
+        guard Self.isWithinInboundTagLimits(tags) else {
+            throw NostrError.invalidEvent
+        }
+
+        self.id = id
+        self.pubkey = pubkey
+        self.created_at = createdAtTimestamp
+        self.kind = kind
+        self.tags = tags
+        self.content = content
+        self.sig = sig
+    }
     
     init(from dict: [String: Any]) throws {
         guard let pubkey = dict["pubkey"] as? String,
