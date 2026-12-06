@@ -2100,10 +2100,11 @@ struct PushGatewayTests {
                 )
             }
             let partial = Array("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n{\"a\":".utf8)
-            _ = partial.withUnsafeBytes { ptr in
-                send(clientFD, ptr.baseAddress, partial.count, 0)
+            _ = partial.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return send(clientFD, base, partial.count, 0)
             }
-            _ = shutdown(clientFD, SHUT_WR)
+            _ = shutdown(clientFD, Int32(SHUT_WR))
             return await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { close(clientFD) }
