@@ -282,6 +282,30 @@ struct ContentNormalizerTests {
         #expect(trailing == plain)
         #expect(both == plain)
     }
+
+    @Test func normalizedKey_boundedRepliesPreserveBodyAndSnippetBehindLongNickname() {
+        let longNickname = String(
+            "north-ridge-station-alpha-bravo-charlie-delta-echo-foxtrot-golf-hotel-india-juliet-kilo-lima-mike-november-oscar-papa-quebec-romeo-sierra-tango-uniform-victor-whiskey-xray-yankee-zulu-creek-summit-valley-harbor-beacon-cedar-maple-spruce-lantern-compass-meadow-bridge"
+                .prefix(String.maxNicknameUTF8Bytes)
+        )
+        #expect(longNickname.utf8.count == String.maxNicknameUTF8Bytes)
+        let replyOne = "> @\(longNickname): first snippet\nFirst distinct body"
+        let replyTwo = "> @\(longNickname): first snippet\nSecond distinct body"
+        let diffSnippet = "> @\(longNickname): second snippet\nFirst distinct body"
+        #expect(ContentNormalizer.normalizedKey(replyOne) != ContentNormalizer.normalizedKey(replyTwo))
+        #expect(ContentNormalizer.normalizedKey(replyOne) != ContentNormalizer.normalizedKey(diffSnippet))
+
+        // URL query/fragment normalization still applies inside reply bodies behind long nicknames.
+        let urlOne = "> @\(longNickname): first snippet\nCheck https://example.com/item?ref=1"
+        let urlTwo = "> @\(longNickname): first snippet\nCheck https://example.com/item#frag"
+        #expect(ContentNormalizer.normalizedKey(urlOne) == ContentNormalizer.normalizedKey(urlTwo))
+
+        // Forged oversized quote headers fall back to standard 256-character prefix hashing.
+        let oversizedNickname = String(repeating: "b", count: 300)
+        let forgedOne = "> @\(oversizedNickname): snippet\nBody one"
+        let forgedTwo = "> @\(oversizedNickname): snippet\nBody two"
+        #expect(ContentNormalizer.normalizedKey(forgedOne) == ContentNormalizer.normalizedKey(forgedTwo))
+    }
 }
 
 // MARK: - Message Deduplication Service Tests

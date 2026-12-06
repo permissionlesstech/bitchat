@@ -68,6 +68,33 @@ enum ContentNormalizer {
         _ content: String,
         prefixLength: Int = TransportConfig.contentKeyPrefixLength
     ) -> String {
+        // Hash bounded quoted replies by (sender, snippet, body) separately so a
+        // long quoted nickname (>256 chars) cannot push the snippet or authored
+        // body past the prefix cap and make distinct replies collide.
+        if prefixLength >= TransportConfig.contentKeyPrefixLength,
+           let bounded = SpamFilter.parseBoundedReply(content) {
+            let senderHash = normalizedPlainHash(
+                bounded.parsed.quotedSender,
+                prefixLength: SpamFilter.maxReplyQuotedSenderUTF8Bytes
+            )
+            let snippetHash = normalizedPlainHash(
+                bounded.parsed.quotedSnippet,
+                prefixLength: prefixLength
+            )
+            let bodyHash = normalizedPlainHash(
+                bounded.parsed.body,
+                prefixLength: prefixLength
+            )
+            let combined = "\(formatHashKey(senderHash))|\(formatHashKey(snippetHash))|\(formatHashKey(bodyHash))".djb2()
+            return formatHashKey(combined, prefix: UInt8(ascii: "r"))
+        }
+        return formatHashKey(normalizedPlainHash(content, prefixLength: prefixLength))
+    }
+
+    private static func normalizedPlainHash(
+        _ content: String,
+        prefixLength: Int
+    ) -> UInt64 {
         // Lowercase for case-insensitive comparison
         let lowered = content.lowercased()
 
@@ -124,14 +151,13 @@ enum ContentNormalizer {
 
         let collapsed = String(collapsedScalars)
         let prefix = prefixLength > 0 ? String(collapsed.prefix(prefixLength)) : ""
-        let hash = prefix.djb2()
-        return formatHashKey(hash)
+        return prefix.djb2()
     }
 
-    private static func formatHashKey(_ hash: UInt64) -> String {
+    private static func formatHashKey(_ hash: UInt64, prefix: UInt8 = UInt8(ascii: "h")) -> String {
         String(unsafeUninitializedCapacity: 18) { buffer in
             guard let dst = buffer.baseAddress else { return 0 }
-            dst[0] = UInt8(ascii: "h")
+            dst[0] = prefix
             dst[1] = UInt8(ascii: ":")
             var value = hash
             var i = 17

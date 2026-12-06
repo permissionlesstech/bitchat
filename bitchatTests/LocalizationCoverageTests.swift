@@ -1397,4 +1397,29 @@ struct LocalizationCoverageTests {
         }
         return references
     }
+
+    @Test func fixedMediaPreviewLabelsMatchCatalogTranslations() throws {
+        let strings = try Self.loadStrings(Self.mainCatalogPath)
+        let previewKeys = [
+            "chats.nearby_banner.voice_preview",
+            "chats.nearby_banner.photo_preview",
+            "message.preview.file"
+        ]
+        for key in previewKeys {
+            let entry = try #require(strings[key] as? [String: Any], "Missing \(key)")
+            let localizations = try #require(entry["localizations"] as? [String: Any], "Missing localizations for \(key)")
+            for (locale, rawLoc) in localizations {
+                guard let loc = rawLoc as? [String: Any],
+                      let unit = loc["stringUnit"] as? [String: Any],
+                      let value = unit["value"] as? String,
+                      !value.isEmpty else {
+                    continue
+                }
+                #expect(
+                    MessageInteractionCodec.fixedPreviewLabels.contains(value),
+                    "MessageInteractionCodec.fixedPreviewLabels missing \(key)[\(locale)]: \(value)"
+                )
+            }
+        }
+    }
 }
