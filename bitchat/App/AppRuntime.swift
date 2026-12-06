@@ -408,7 +408,9 @@ final class AppRuntime {
             if Geohash.isValidGeohash(geohash) {
                 appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
+                appChromeModel.requestPlaceChatMode()
                 locationChannelsModel.teleport(to: geohash)
+                publicChatModel.requestLanding()
                 dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
             }
         }
@@ -802,6 +804,7 @@ final class AppRuntime {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
+            conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
             return
         }
@@ -833,6 +836,7 @@ final class AppRuntime {
                         timestamp: createdAt
                     )
                 }
+                conversations.requestPrivateLanding()
                 clearDeliveredNotifications(forPrivatePeer: targetPeerID)
             }
             return
@@ -844,6 +848,7 @@ final class AppRuntime {
             chatViewModel.endPrivateChat()
             locationChannelsModel.select(.mesh)
             appChromeModel.requestRootTab(.nearby)
+            publicChatModel.requestLanding()
             dependencies.clearDeliveredNotifications([
                 NotificationService.nearbyThreadID,
                 NotificationService.meshMentionsThreadID

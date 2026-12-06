@@ -22,7 +22,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
     let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
     let activePlaceChannel: GeohashChannel?
-    let activePlaceMode: PlaceRoomMode
+    @Binding var activePlaceMode: PlaceRoomMode
     let onSyncViewingState: () -> Void
 
     func body(content: Content) -> some View {
@@ -34,6 +34,11 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
                 if showWalkieTalkieSheet {
                     showWalkieTalkieSheet = false
+                }
+            }
+            .onChange(of: appChromeModel.requestPlaceChatModeToken) { _, _ in
+                if activePlaceMode != .chat {
+                    activePlaceMode = .chat
                 }
             }
             .onChange(of: activePlaceMode) { _, _ in
@@ -382,7 +387,7 @@ struct ContentView: View {
             onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
             activePlaceChannel: activePlaceChannel,
-            activePlaceMode: activePlaceMode,
+            activePlaceMode: $activePlaceMode,
             onSyncViewingState: syncNearbyViewingState
         ))
         .onChange(of: scenePhase) { _, phase in

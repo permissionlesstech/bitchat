@@ -48,6 +48,22 @@ enum MessageListScrollPolicy {
         case hold
     }
 
+    /// Resolved unread boundary for a private conversation session: the first
+    /// rendered message from another participant at or after the recorded
+    /// unread anchor, plus the count of unread human messages from there on.
+    struct UnreadBoundary: Equatable {
+        let firstUnreadMessageID: String
+        let unreadCount: Int
+    }
+
+    /// Where an entering or re-landing chat timeline should scroll.
+    enum LandingTarget: Equatable {
+        /// Scroll to the newest message at the bottom of the timeline.
+        case bottom
+        /// Scroll to the inline unread divider above `messageID`.
+        case unreadDivider(messageID: String)
+    }
+
     /// The reaction to a timeline change. `mark` is the mark taken in this
     /// timeline's context, if any; `appendedCount` what `appended(since:in:)`
     /// counted after it; `windowCount` the window size the list renders.
@@ -65,6 +81,12 @@ enum MessageListScrollPolicy {
         guard let mark else { return .land }
         // Emptied (e.g. /clear): nothing to scroll to.
         guard !messages.isEmpty else { return .hold }
+        // Transitioning from an empty timeline to its first populated batch
+        // (e.g., cold-launch encrypted history restore or initial room
+        // backfill) needs a full landing pass rather than a single-shot follow.
+        if mark.count == 0 {
+            return .land
+        }
         // A new message of mine takes the reader to it from anywhere. New
         // means appended since the mark (the newest message is then the last
         // one counted): an older message of mine that a removal left newest
@@ -121,6 +143,84 @@ enum MessageListScrollPolicy {
     static func needsScroll(toNewestRowID newestRowID: String?, bottomRowID: String?) -> Bool {
         guard let newestRowID else { return false }
         return newestRowID != bottomRowID
+    }
+
+    /// Whether a bottom landing retry still needs to scroll. When real
+    /// `UIScrollView` geometry (`isViewportAtBottom`) is available on iOS,
+    /// trust it directly so `LazyVStack` prefetch callbacks never suppress a
+    /// needed scroll AND already-at-bottom viewports never queue a no-op
+    /// `scrollTo`. Falls back to sentinel + row confirmation on macOS.
+    static func needsBottomLanding(
+        newestRowID: String?,
+        bottomRowID: String?,
+        isBottomSentinelVisible: Bool,
+        isViewportAtBottom: Bool?
+    ) -> Bool {
+        guard let newestRowID else { return false }
+        if let isViewportAtBottom {
+            return !isViewportAtBottom
+        }
+        return !isBottomSentinelVisible || newestRowID != bottomRowID
+    }
+
+    /// Resolves the first rendered unread message and count starting from
+    /// `preferredMessageID`. Skips consumed reaction controls, whitespace-only
+    /// messages, and the current user's own messages.
+    static func resolvedUnreadBoundary(
+        preferredMessageID: String?,
+        in messages: [BitchatMessage],
+        consumedControlMessageIDs: Set<String>,
+        isSentByCurrentUser: (BitchatMessage) -> Bool
+    ) -> UnreadBoundary? {
+        guard let preferredMessageID,
+              let startIndex = messages.firstIndex(where: { $0.id == preferredMessageID }) else {
+            return nil
+        }
+        var firstRenderedID: String?
+        var count = 0
+        for message in messages[startIndex...] {
+            guard message.content.hasNonWhitespaceContent,
+                  !consumedControlMessageIDs.contains(message.id) else {
+                continue
+            }
+            let isOwn = isSentByCurrentUser(message)
+            if firstRenderedID == nil {
+                guard !isOwn, isUnseenEligible(message) else { continue }
+                firstRenderedID = message.id
+            }
+            if !isOwn && isUnseenEligible(message) {
+                count += 1
+            }
+        }
+        guard let firstRenderedID, count > 0 else { return nil }
+        return UnreadBoundary(firstUnreadMessageID: firstRenderedID, unreadCount: count)
+    }
+
+    /// Landing target for a conversation: DMs and groups land on their first
+    /// unread divider when unread messages exist; public channels always land
+    /// at the bottom.
+    static func landingTarget(
+        isPrivate: Bool,
+        unreadBoundary: UnreadBoundary?
+    ) -> LandingTarget {
+        guard isPrivate, let unreadBoundary else { return .bottom }
+        return .unreadDivider(messageID: unreadBoundary.firstUnreadMessageID)
+    }
+
+    /// Minimum suffix window count required so `messageID` (plus `contextAbove`
+    /// earlier messages) is rendered in the viewport.
+    static func windowCountIncludingMessage(
+        current: Int,
+        messageID: String?,
+        contextAbove: Int = 5,
+        in messages: [BitchatMessage]
+    ) -> Int {
+        guard let messageID,
+              let index = messages.firstIndex(where: { $0.id == messageID }) else {
+            return current
+        }
+        let needed = min(messages.count, messages.count - index + max(0, contextAbove))
+        return max(current, needed)
     }
 
     /// The newest message that actually renders a row (excluding whitespace-only
@@ -196,15 +296,17 @@ enum MessageListScrollPolicy {
     /// Whether the window's first row coming on screen may grow the window.
     /// Not while an earlier expansion's position restore is still queued: the
     /// rows it inserted put a new first row on screen at once, and expanding
-    /// again cascades straight to the oldest message. And not before the list
-    /// has settled at the bottom of this context: the initial scroll down to
-    /// the newest row starts with the top rows on screen.
+    /// again cascades straight to the oldest message. Not while an initial or
+    /// notification landing pass is still settling, and not before the list
+    /// has settled in this context: the initial scroll down to the newest row
+    /// starts with the top rows on screen.
     static func canExpandWindow(
         isRestoringExpansion: Bool,
+        isLandingInFlight: Bool = false,
         bottomSettledContextKey: String?,
         contextKey: String
     ) -> Bool {
-        !isRestoringExpansion && bottomSettledContextKey == contextKey
+        !isRestoringExpansion && !isLandingInFlight && bottomSettledContextKey == contextKey
     }
 
     /// Whether a throttled follow-scroll should still run when its timer

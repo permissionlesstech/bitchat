@@ -220,6 +220,7 @@ struct AppInfoView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         let scroll = ScrollView { content() }
+            .scrollDismissesKeyboard(.interactively)
         if theme.usesGlassChrome {
             scroll
                 .contentMargins(.top, floatingTopInset, for: .scrollContent)
@@ -267,6 +268,7 @@ struct AppInfoView: View {
         let scrollBody = ScrollView {
             paneContent
         }
+        .scrollDismissesKeyboard(.interactively)
 
         return Group {
             if theme.usesGlassChrome {
@@ -315,6 +317,7 @@ struct AppInfoView: View {
             ScrollView {
                 paneContent
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
     }

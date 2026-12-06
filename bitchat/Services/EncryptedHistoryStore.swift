@@ -95,6 +95,7 @@ final class EncryptedHistoryStore: ObservableObject {
         var messagesByPeerID: [String: [BitchatMessage]]
         var timersByPeerID: [String: DisappearingTimer]
         var unreadPeerIDs: [String]
+        var firstUnreadMessageIDByPeerID: [String: String]
         var nostrKeyMapping: [String: String]
         var geoDMGeohashByPeerID: [String: String]
         var nostrWireModesByPubkey: [String: String]
@@ -109,6 +110,7 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID: [String: [BitchatMessage]] = [:],
             timersByPeerID: [String: DisappearingTimer] = [:],
             unreadPeerIDs: [String] = [],
+            firstUnreadMessageIDByPeerID: [String: String] = [:],
             nostrKeyMapping: [String: String] = [:],
             geoDMGeohashByPeerID: [String: String] = [:],
             nostrWireModesByPubkey: [String: String] = [:],
@@ -121,6 +123,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.messagesByPeerID = messagesByPeerID
             self.timersByPeerID = timersByPeerID
             self.unreadPeerIDs = unreadPeerIDs
+            self.firstUnreadMessageIDByPeerID = firstUnreadMessageIDByPeerID
             self.nostrKeyMapping = nostrKeyMapping
             self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
             self.nostrWireModesByPubkey = nostrWireModesByPubkey
@@ -135,6 +138,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case messagesByPeerID
             case timersByPeerID
             case unreadPeerIDs
+            case firstUnreadMessageIDByPeerID
             case nostrKeyMapping
             case geoDMGeohashByPeerID
             case nostrWireModesByPubkey
@@ -150,6 +154,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.messagesByPeerID = try container.decode([String: [BitchatMessage]].self, forKey: .messagesByPeerID)
             self.timersByPeerID = try container.decode([String: DisappearingTimer].self, forKey: .timersByPeerID)
             self.unreadPeerIDs = try container.decode([String].self, forKey: .unreadPeerIDs)
+            self.firstUnreadMessageIDByPeerID = try container.decodeIfPresent([String: String].self, forKey: .firstUnreadMessageIDByPeerID) ?? [:]
             self.nostrKeyMapping = try container.decode([String: String].self, forKey: .nostrKeyMapping)
             self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
             self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
@@ -676,6 +681,7 @@ final class EncryptedHistoryStore: ObservableObject {
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
         var unreadPeerIDs: [String] = []
+        var firstUnreadMessageIDByPeerID: [String: String] = [:]
         var mappedKeys: [String: String] = [:]
         var mappedGeohashes: [String: String] = [:]
         var persistedMessageIDs = Set<String>()
@@ -721,6 +727,10 @@ final class EncryptedHistoryStore: ObservableObject {
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
+                if let firstUnreadID = conversation.firstUnreadMessageID,
+                   persistedMessageIDs.contains(firstUnreadID) {
+                    firstUnreadMessageIDByPeerID[rawPeerID] = firstUnreadID
+                }
             }
             if let nostrKey = nostrKeyMapping[peerID] {
                 mappedKeys[rawPeerID] = nostrKey
@@ -749,6 +759,7 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID: messagesByPeerID,
             timersByPeerID: timersByPeerID,
             unreadPeerIDs: unreadPeerIDs,
+            firstUnreadMessageIDByPeerID: firstUnreadMessageIDByPeerID,
             nostrKeyMapping: mappedKeys,
             geoDMGeohashByPeerID: mappedGeohashes,
             nostrWireModesByPubkey: keptWireModes,
@@ -856,6 +867,7 @@ final class EncryptedHistoryStore: ObservableObject {
     ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
+        var validFirstUnread: [String: String] = [:]
         let unreadSet = Set(snapshot.unreadPeerIDs)
         var droppedMessages: [BitchatMessage] = []
 
@@ -882,6 +894,10 @@ final class EncryptedHistoryStore: ObservableObject {
             prunedMessages[rawPeerID] = bounded
             if unreadSet.contains(rawPeerID) {
                 validUnread.append(rawPeerID)
+                if let savedAnchorID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID],
+                   bounded.contains(where: { $0.id == savedAnchorID }) {
+                    validFirstUnread[rawPeerID] = savedAnchorID
+                }
             }
         }
 
@@ -927,6 +943,7 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID: prunedMessages,
             timersByPeerID: activeTimers,
             unreadPeerIDs: validUnread,
+            firstUnreadMessageIDByPeerID: validFirstUnread,
             nostrKeyMapping: keptKeys,
             geoDMGeohashByPeerID: keptGeohashes,
             nostrWireModesByPubkey: keptWireModes,
@@ -983,6 +1000,24 @@ final class EncryptedHistoryStore: ObservableObject {
         for (k, v) in live.nostrWireModesByPubkey { mergedModes[k] = v }
 
         let mergedUnread = Array(Set(disk.unreadPeerIDs).union(live.unreadPeerIDs))
+        var mergedFirstUnread: [String: String] = [:]
+        for rawID in mergedUnread {
+            let ordered = mergedMessages[rawID] ?? []
+            let diskAnchor = disk.firstUnreadMessageIDByPeerID[rawID]
+            let liveAnchor = live.firstUnreadMessageIDByPeerID[rawID]
+            let diskIdx = diskAnchor.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
+            let liveIdx = liveAnchor.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
+            switch (diskIdx, liveIdx) {
+            case let (d?, l?):
+                mergedFirstUnread[rawID] = d <= l ? diskAnchor : liveAnchor
+            case (_?, nil):
+                mergedFirstUnread[rawID] = diskAnchor
+            case (nil, _?):
+                mergedFirstUnread[rawID] = liveAnchor
+            case (nil, nil):
+                break
+            }
+        }
         let mergedReceipts = Array(Set(disk.sentReadReceipts).union(live.sentReadReceipts)).sorted()
         let mergedWithheld = Array(Set(disk.withheldReadReceipts).union(live.withheldReadReceipts)).sorted()
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
@@ -996,6 +1031,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 messagesByPeerID: mergedMessages,
                 timersByPeerID: timersByPeerID,
                 unreadPeerIDs: mergedUnread,
+                firstUnreadMessageIDByPeerID: mergedFirstUnread,
                 nostrKeyMapping: mergedKeys,
                 geoDMGeohashByPeerID: mergedGeo,
                 nostrWireModesByPubkey: mergedModes,

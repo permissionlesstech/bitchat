@@ -37,6 +37,9 @@ final class AppChromeModel {
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// Monotonic token incremented when a geohash notification/deep link needs
+    /// to ensure an already-open Place room switches from Feed back to Chat.
+    private(set) var requestPlaceChatModeToken: UInt = 0
     /// Lowercased geohash of the Places Chat currently visible on screen
     /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
@@ -142,6 +145,10 @@ final class AppChromeModel {
 
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
+    }
+
+    func requestPlaceChatMode() {
+        requestPlaceChatModeToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped

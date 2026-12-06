@@ -133,7 +133,7 @@ extension ChatViewModel: ChatLiveVoiceContext {
         _ = appendPrivateMessage(message, to: groupPeerID)
         let isViewing = isAppActive && selectedPrivateChatPeer == groupPeerID
         if !isViewing {
-            markPrivateChatUnread(groupPeerID)
+            markPrivateChatUnread(groupPeerID, firstUnreadMessageID: message.id)
             let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
             notifyGroupMessage(
                 from: message.sender,

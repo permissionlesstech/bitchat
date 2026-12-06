@@ -72,10 +72,14 @@ struct PublicMessageListView: View {
             bottomContentInset: bottomContentInset,
             highlightedMessageID: highlightedMessageID,
             jumpRequestID: jumpRequestID,
+            unreadAnchorMessageID: nil,
+            landingRequestToken: publicChatModel.landingRequestToken,
             liveMessages: { _ in publicChatModel.messages },
             liveContextKey: { _ in publicChatModel.activeChannel.contextKey },
             liveWindowCount: { _ in windowCountPublic },
             setWindowCount: { count, _ in windowCountPublic = count },
+            liveUnreadAnchorMessageID: { _ in nil },
+            onClearUnreadAnchor: nil,
             isAtBottom: $isAtBottom,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
@@ -132,6 +136,8 @@ struct PrivateMessageListView: View {
             bottomContentInset: 0,
             highlightedMessageID: highlightedMessageID,
             jumpRequestID: jumpRequestID,
+            unreadAnchorMessageID: privateInboxModel.unreadAnchorMessageID(for: privatePeer),
+            landingRequestToken: privateInboxModel.landingRequestToken,
             liveMessages: { peer in privateInboxModel.messages(for: peer) },
             liveContextKey: { peer in Self.contextKey(for: peer) },
             liveWindowCount: { peer in
@@ -145,6 +151,8 @@ struct PrivateMessageListView: View {
                     windowCountPrivate[peer] = count
                 }
             },
+            liveUnreadAnchorMessageID: { peer in privateInboxModel.unreadAnchorMessageID(for: peer) },
+            onClearUnreadAnchor: { peer in privateInboxModel.clearUnreadAnchor(for: peer) },
             isAtBottom: $isAtBottom,
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
@@ -164,6 +172,7 @@ private struct MessageListContentView: View {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @Environment(\.scenePhase) private var scenePhase
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
@@ -179,10 +188,14 @@ private struct MessageListContentView: View {
     let bottomContentInset: CGFloat
     let highlightedMessageID: String?
     let jumpRequestID: Int
+    let unreadAnchorMessageID: String?
+    let landingRequestToken: UInt64
     let liveMessages: (PeerID?) -> [BitchatMessage]
     let liveContextKey: (PeerID?) -> String
     let liveWindowCount: (PeerID?) -> Int
     let setWindowCount: (Int, PeerID?) -> Void
+    let liveUnreadAnchorMessageID: (PeerID?) -> String?
+    let onClearUnreadAnchor: ((PeerID?) -> Void)?
 
     @Binding var isAtBottom: Bool
     @Binding var showSidebar: Bool
@@ -214,6 +227,26 @@ private struct MessageListContentView: View {
     /// landed in it, i.e. whose scroll to the bottom has landed. Window
     /// expansion waits for it.
     @State private var bottomSettledContextKey: String?
+    /// True while the 1pt bottom sentinel at the end of the LazyVStack is visible.
+    @State private var isBottomSentinelVisible = false
+    /// True while the inline unread divider (when present) is visible.
+    @State private var isUnreadDividerVisible = false
+    /// Cancellable settling task for initial / notification / jump-to-latest
+    /// scroll landing across sheet transitions and LazyVStack layout passes.
+    @State private var landingTask: Task<Void, Never>?
+    /// True while a landing pass is still settling; prevents `expandWindow`
+    /// and transient layout `onDisappear` events from hijacking the scroll.
+    @State private var isLandingInFlight = false
+    /// Set as soon as the user touches/drags or triggers a manual jump, so
+    /// pending landing checkpoints stop immediately and never fight the finger.
+    @State private var userInterruptedLanding = false
+    /// Set when messages arrive while `scenePhase != .active` so returning to
+    /// the foreground reconciles any `scrollTo` UIKit skipped while backgrounded.
+    @State private var didReceiveTimelineChangeWhileInactive = false
+    @State private var lastViewportSize: CGSize = .zero
+    #if os(iOS)
+    @State private var viewportMonitor = ScrollViewportMonitor()
+    #endif
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
     /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
@@ -236,15 +269,31 @@ private struct MessageListContentView: View {
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
         let activeHighlightID = highlightedMessageID ?? quoteHighlightMessageID
+        let unreadBoundary: MessageListScrollPolicy.UnreadBoundary? = privatePeer != nil
+            ? MessageListScrollPolicy.resolvedUnreadBoundary(
+                preferredMessageID: unreadAnchorMessageID,
+                in: messages,
+                consumedControlMessageIDs: reactionSummary.consumedControlMessageIDs,
+                isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+            )
+            : nil
+
+        // Ensure any active unread boundary is included in the suffix window
+        // even when a backlog exceeds the default initial window count.
+        let windowWithUnread = MessageListScrollPolicy.windowCountIncludingMessage(
+            current: currentWindowCount,
+            messageID: unreadBoundary?.firstUnreadMessageID,
+            in: messages
+        )
 
         // While the reader is scrolled up, messages landing below the
         // window's first row widen the window in this same render instead of
         // pushing that row out of the top, which would shift what they are
         // reading (onTimelineChange then records the wider window).
         let renderedWindowCount = isAtBottom
-            ? currentWindowCount
+            ? windowWithUnread
             : MessageListScrollPolicy.windowCountKeepingFirstRow(
-                current: currentWindowCount,
+                current: windowWithUnread,
                 mark: contextMark(for: contextKey),
                 appendedCount: 0,
                 in: messages
@@ -270,182 +319,47 @@ private struct MessageListContentView: View {
         // Top edge of the rendered window (whitespace-only messages get no
         // row, so they could never report reaching it).
         let firstRowID = messageItems.first?.id
+        let bottomAnchorID = Self.bottomAnchorID(for: contextKey)
         let isEmptyPublic = messageItems.isEmpty && privatePeer == nil
 
         ScrollViewReader { proxy in
-            ScrollView {
-                Group {
-                    if isEmptyPublic {
-                        publicEmptyState(
-                            fillHeight: max(0, emptyStateViewportHeight - topContentInset - bottomContentInset)
-                        )
-                    } else {
-                        VStack(alignment: .leading, spacing: 0) {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(messageItems) { item in
-                                    let message = item.message
-                                    MessageRowView(
-                                        message: message,
-                                        deliveryStatus: message.deliveryStatus,
-                                        privatePeer: privatePeer,
-                                        reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
-                                        isHighlighted: activeHighlightID == message.id,
-                                        groupPosition: item.groupPosition,
-                                        showSidebar: $showSidebar,
-                                        onInsertMention: insertMention,
-                                        onReply: { target in
-                                            composerDraftModel?.setReplyTarget(target)
-                                            isTextFieldFocused.wrappedValue = true
-                                        },
-                                        onReact: { emoji in
-                                            let payload = MessageInteractionCodec.encodeReaction(
-                                                emoji: emoji,
-                                                toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
-                                            )
-                                            conversationUIModel.sendMessage(payload)
-                                        },
-                                        onTapQuote: { quotedSender, quotedSnippet in
-                                            jumpToQuotedMessage(
-                                                sender: quotedSender,
-                                                snippet: quotedSnippet,
-                                                beforeMessageID: message.id,
-                                                proxy: proxy
-                                            )
-                                        }
-                                    )
-                                    .equatable()
-                                    .onAppear {
-                                        // Callbacks lag a timeline switch: the new
-                                        // rows appear before the old ones disappear,
-                                        // each with its own render's view of which row
-                                        // was last. Only rows of the timeline the list
-                                        // has landed in may move its state, checked
-                                        // against live state rather than the render's.
-                                        guard isLandedRow(item.id) else { return }
-                                        if item.id == newestRowID(for: privatePeer) {
-                                            isAtBottom = true
-                                            unseenCount = 0
-                                            if bottomRowID != item.id {
-                                                bottomRowID = item.id
-                                            }
-                                            if bottomSettledContextKey != contextKey {
-                                                bottomSettledContextKey = contextKey
-                                            }
-                                            returnWindowToInitialSize(for: privatePeer, contextKey: contextKey, messages: messages)
-                                        }
-                                        if item.id == firstRowID, hasEarlierMessages {
-                                            expandWindow(
-                                                ifNeededFor: message,
-                                                allMessages: messages,
-                                                privatePeer: privatePeer,
-                                                proxy: proxy
-                                            )
-                                        }
-                                    }
-                                    .onDisappear {
-                                        // A row of the landed timeline shares this
-                                        // closure's peer, so newestRowID is live here.
-                                        guard isLandedRow(item.id) else { return }
-                                        if item.id == newestRowID(for: privatePeer) || item.id == bottomRowID {
-                                            isAtBottom = false
-                                            bottomRowID = nil
-                                            // Leaving the bottom drops a follow-scroll
-                                            // still waiting on the throttle: it would
-                                            // yank the reader back down.
-                                            cancelFollowScroll()
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.top, 8)
-                            .padding(.bottom, 2)
-
-                            // Only carried history on screen: the ambient layer (radar,
-                            // sightings, live hints) stays visible below it instead of
-                            // vanishing the moment echoes exist.
-                            if privatePeer == nil, showsAmbientFooter(messageItems: messageItems) {
-                                MeshEmptyStateView(compact: true)
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, 20)
-                                    .padding(.bottom, 8)
-                            }
-                        }
-                    }
-                }
-                #if os(iOS)
-                .background(ScrollViewOffsetClamper())
-                #endif
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .modifier(ScrollChromeInsetsModifier(top: topContentInset, bottom: bottomContentInset))
-            .background {
-                if isEmptyPublic {
-                    GeometryReader { geometry in
-                        Color.clear
-                            .onAppear {
-                                if emptyStateViewportHeight != geometry.size.height {
-                                    emptyStateViewportHeight = geometry.size.height
-                                }
-                            }
-                            .onChange(of: geometry.size.height) { _, newHeight in
-                                if emptyStateViewportHeight != newHeight {
-                                    emptyStateViewportHeight = newHeight
-                                }
-                            }
-                    }
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !isAtBottom && !messageItems.isEmpty {
-                    jumpToLatestPill(proxy: proxy)
-                        .padding(.bottom, bottomContentInset)
-                }
-            }
-            .onOpenURL { url in
-                // External geohash deep links only; in-app sender/geohash taps
-                // are handled directly by the list that drew them in `.openURL`.
-                if url.scheme == "bitchat", url.host == "geohash" {
-                    handleOpenURL(url)
-                }
-            }
-            .onTapGesture(count: 3) {
-                if actionsTargetThisList {
-                    showClearConfirmation = true
-                }
-            }
-            .alert(
-                String(localized: "content.clear.confirm_title"),
-                isPresented: $showClearConfirmation
-            ) {
-                Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
-                    conversationUIModel.clearCurrentConversation()
-                }
-                Button(String(localized: "common.cancel"), role: .cancel) {}
-            }
+            scrollViewport(
+                proxy: proxy,
+                messageItems: messageItems,
+                reactionSummary: reactionSummary,
+                activeHighlightID: activeHighlightID,
+                unreadBoundary: unreadBoundary,
+                firstRowID: firstRowID,
+                bottomAnchorID: bottomAnchorID,
+                hasEarlierMessages: hasEarlierMessages,
+                isEmptyPublic: isEmptyPublic
+            )
             .onAppear {
-                // Runs before the rows' onAppear: lands the list (and sets the
-                // mark the row callbacks are checked against) before any row
-                // reports in. `.id(contextKey)` rebuilds this subtree on a
-                // channel or DM switch, so a switch lands here too. Expansion
-                // waits until the scroll below has brought the newest row on
-                // screen.
+                handleListAppear(proxy: proxy)
+                scheduleReadReceiptsOnAppear()
+            }
+            .onGeometryChange(for: CGSize.self) { geo in
+                geo.size
+            } action: { newSize in
+                let oldSize = lastViewportSize
+                lastViewportSize = newSize
+                guard oldSize != .zero,
+                      newSize.width > 0, newSize.height > 0,
+                      abs(oldSize.width - newSize.width) > 0.5 || abs(oldSize.height - newSize.height) > 0.5 else {
+                    return
+                }
+                keepBottomPinnedAfterViewportResize(on: proxy, privatePeer: privatePeer)
+            }
+            .onChange(of: bottomContentInset) { oldInset, newInset in
+                guard abs(oldInset - newInset) > 0.5 else { return }
+                keepBottomPinnedAfterViewportResize(on: proxy, privatePeer: privatePeer)
+            }
+            .onChange(of: landingRequestToken) { _, _ in
                 land(on: proxy, privatePeer: privatePeer)
             }
-            .onGeometryChange(for: CGFloat.self) { geo in
-                geo.size.width
-            } action: { newWidth in
-                // Keep timeline pinned to the bottom across fold/unfold width
-                // changes using the live conversation key (never a stale peer).
-                guard newWidth > 0, isAtBottom else { return }
-                let expectedKey = liveContextKey(privatePeer)
-                DispatchQueue.main.async {
-                    guard liveContextKey(privatePeer) == expectedKey, isAtBottom else { return }
-                    scrollToBottom(on: proxy, privatePeer: privatePeer)
-                }
+            .onChange(of: scenePhase) { _, newPhase in
+                handleScenePhaseChange(newPhase, proxy: proxy)
             }
-            // The one change handler for a shown timeline. A channel or DM
-            // switch does not reach it: the rebuilt subtree's onChange starts
-            // from the new signature.
             .onChange(of: TimelineSignature(privatePeer: privatePeer, contextKey: contextKey, messages: messages)) { _, signature in
                 onTimelineChange(signature, proxy: proxy)
             }
@@ -460,72 +374,10 @@ private struct MessageListContentView: View {
                 }
             }
             .sheet(item: $selectedProfileTarget, onDismiss: handleProfileSheetDismiss) { target in
-                if let models = appEnvironmentModels.require("MessageListContentView.senderProfile") {
-                    let isCurrentOneToOneDM = privatePeer != nil && privatePeer?.isGroup == false
-                    ContactDetailSheet(
-                        peerID: target.peerID,
-                        conversationPeerID: isCurrentOneToOneDM ? privatePeer : nil,
-                        fallbackDisplayName: target.fallbackDisplayName,
-                        isInDirectChat: isCurrentOneToOneDM,
-                        actions: ContactDetailActions(
-                            onDirectMessage: isCurrentOneToOneDM ? nil : {
-                                pendingOpenConversationPeerID = target.peerID
-                            },
-                            onMention: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
-                                pendingMentionSender = name
-                            } : nil,
-                            onHug: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
-                                conversationUIModel.sendHug(to: name)
-                            } : nil,
-                            onSlap: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
-                                conversationUIModel.sendSlap(to: name)
-                            } : nil,
-                            onOpenConversation: { groupPeerID in
-                                pendingOpenConversationPeerID = groupPeerID
-                            },
-                            blockTarget: listConversationTarget
-                        )
-                    )
-                    .installAppEnvironment(models)
-                }
-            }
-            .onAppear {
-                // Also check when view appears; cancel pending retries if the
-                // user navigates away or backgrounds before they fire.
-                readReceiptRetryTask?.cancel()
-                readReceiptRetryTask = nil
-                if let peerID = privatePeer,
-                   let privateConversationModel = appEnvironmentModels.require("MessageListContentView.markMessagesAsRead")?.privateConversationModel {
-                    privateConversationModel.markMessagesAsRead(from: peerID)
-
-                    // Group chats have no wire read receipts; local unread was
-                    // already cleared synchronously above.
-                    if !peerID.isGroup {
-                        readReceiptRetryTask = Task { @MainActor in
-                            let shortNanos = UInt64(TransportConfig.uiReadReceiptRetryShortSeconds * 1_000_000_000)
-                            try? await Task.sleep(nanoseconds: shortNanos)
-                            guard !Task.isCancelled,
-                                  privateConversationModel.selectedPeerID == peerID else { return }
-                            privateConversationModel.markMessagesAsRead(from: peerID)
-
-                            let remainingSeconds = max(
-                                0,
-                                TransportConfig.uiReadReceiptRetryLongSeconds - TransportConfig.uiReadReceiptRetryShortSeconds
-                            )
-                            try? await Task.sleep(nanoseconds: UInt64(remainingSeconds * 1_000_000_000))
-                            guard !Task.isCancelled,
-                                  privateConversationModel.selectedPeerID == peerID else { return }
-                            privateConversationModel.markMessagesAsRead(from: peerID)
-                        }
-                    }
-                }
+                senderProfileSheet(for: target)
             }
             .onDisappear {
-                cancelFollowScroll()
-                quoteHighlightTask?.cancel()
-                quoteHighlightTask = nil
-                readReceiptRetryTask?.cancel()
-                readReceiptRetryTask = nil
+                handleListDisappear()
             }
         }
         // Reset UIScrollView state when switching channels or DMs so a deep
@@ -586,6 +438,291 @@ private struct MessageListContentView: View {
         } else if let mentionSender = pendingMentionSender {
             pendingMentionSender = nil
             insertMention(mentionSender)
+        }
+    }
+
+    private func scrollViewport(
+        proxy: ScrollViewProxy,
+        messageItems: [MessageDisplayItem],
+        reactionSummary: MessageInteractionCodec.ReactionSummary,
+        activeHighlightID: String?,
+        unreadBoundary: MessageListScrollPolicy.UnreadBoundary?,
+        firstRowID: String?,
+        bottomAnchorID: String,
+        hasEarlierMessages: Bool,
+        isEmptyPublic: Bool
+    ) -> some View {
+        ScrollView {
+            Group {
+                if isEmptyPublic {
+                    publicEmptyState(
+                        fillHeight: max(0, emptyStateViewportHeight - topContentInset - bottomContentInset)
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(messageItems) { item in
+                                let message = item.message
+                                VStack(alignment: .leading, spacing: 0) {
+                                    if let unreadBoundary, message.id == unreadBoundary.firstUnreadMessageID {
+                                        unreadMessagesDivider(count: unreadBoundary.unreadCount)
+                                            .onAppear {
+                                                isUnreadDividerVisible = true
+                                            }
+                                            .onDisappear {
+                                                isUnreadDividerVisible = false
+                                            }
+                                    }
+                                    MessageRowView(
+                                        message: message,
+                                        deliveryStatus: message.deliveryStatus,
+                                        privatePeer: privatePeer,
+                                        reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
+                                        isHighlighted: activeHighlightID == message.id,
+                                        groupPosition: item.groupPosition,
+                                        showSidebar: $showSidebar,
+                                        onInsertMention: insertMention,
+                                        onReply: { target in
+                                            composerDraftModel?.setReplyTarget(target)
+                                            isTextFieldFocused.wrappedValue = true
+                                        },
+                                        onReact: { emoji in
+                                            let payload = MessageInteractionCodec.encodeReaction(
+                                                emoji: emoji,
+                                                toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
+                                            )
+                                            conversationUIModel.sendMessage(payload)
+                                        },
+                                        onTapQuote: { quotedSender, quotedSnippet in
+                                            jumpToQuotedMessage(
+                                                sender: quotedSender,
+                                                snippet: quotedSnippet,
+                                                beforeMessageID: message.id,
+                                                proxy: proxy
+                                            )
+                                        }
+                                    )
+                                    .equatable()
+                                }
+                                .onAppear {
+                                    guard isLandedRow(item.id) else { return }
+                                    if item.id == newestRowID(for: privatePeer) {
+                                        if bottomRowID != item.id {
+                                            bottomRowID = item.id
+                                        }
+                                        if !isLandingInFlight {
+                                            isAtBottom = true
+                                            unseenCount = 0
+                                            if bottomSettledContextKey != contextKey {
+                                                bottomSettledContextKey = contextKey
+                                            }
+                                            returnWindowToInitialSize(for: privatePeer, contextKey: contextKey, messages: messages)
+                                        }
+                                    }
+                                    if item.id == firstRowID, hasEarlierMessages {
+                                        expandWindow(
+                                            ifNeededFor: message,
+                                            allMessages: messages,
+                                            privatePeer: privatePeer,
+                                            proxy: proxy
+                                        )
+                                    }
+                                }
+                                .onDisappear {
+                                    guard isLandedRow(item.id) else { return }
+                                    if item.id == newestRowID(for: privatePeer) || item.id == bottomRowID {
+                                        bottomRowID = nil
+                                        if !isLandingInFlight {
+                                            isAtBottom = false
+                                            cancelFollowScroll()
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !messageItems.isEmpty {
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id(bottomAnchorID)
+                                    .onAppear {
+                                        guard timelineMark?.contextKey == contextKey else { return }
+                                        isBottomSentinelVisible = true
+                                        if let newest = newestRowID(for: privatePeer), bottomRowID != newest {
+                                            bottomRowID = newest
+                                        }
+                                        if !isLandingInFlight {
+                                            isAtBottom = true
+                                            unseenCount = 0
+                                            if bottomSettledContextKey != contextKey {
+                                                bottomSettledContextKey = contextKey
+                                            }
+                                            returnWindowToInitialSize(for: privatePeer, contextKey: contextKey, messages: messages)
+                                        }
+                                    }
+                                    .onDisappear {
+                                        guard timelineMark?.contextKey == contextKey else { return }
+                                        isBottomSentinelVisible = false
+                                        if !isLandingInFlight {
+                                            isAtBottom = false
+                                            bottomRowID = nil
+                                            cancelFollowScroll()
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+
+                        if privatePeer == nil, showsAmbientFooter(messageItems: messageItems) {
+                            MeshEmptyStateView(compact: true)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 20)
+                                .padding(.bottom, 8)
+                        }
+                    }
+                }
+            }
+            #if os(iOS)
+            .background(ScrollViewOffsetClamper(monitor: viewportMonitor))
+            #endif
+        }
+        .modifier(ChatDefaultScrollAnchorModifier())
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(ScrollChromeInsetsModifier(top: topContentInset, bottom: bottomContentInset))
+        .background {
+            if isEmptyPublic {
+                GeometryReader { geometry in
+                    Color.clear
+                        .onAppear {
+                            if emptyStateViewportHeight != geometry.size.height {
+                                emptyStateViewportHeight = geometry.size.height
+                            }
+                        }
+                        .onChange(of: geometry.size.height) { _, newHeight in
+                            if emptyStateViewportHeight != newHeight {
+                                emptyStateViewportHeight = newHeight
+                            }
+                        }
+                }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !isAtBottom && !messageItems.isEmpty {
+                jumpToLatestPill(proxy: proxy)
+                    .padding(.bottom, bottomContentInset)
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme == "bitchat", url.host == "geohash" {
+                handleOpenURL(url)
+            }
+        }
+        .onTapGesture(count: 3) {
+            if actionsTargetThisList {
+                showClearConfirmation = true
+            }
+        }
+        .alert(
+            String(localized: "content.clear.confirm_title"),
+            isPresented: $showClearConfirmation
+        ) {
+            Button(String(localized: "content.clear.confirm_action"), role: .destructive) {
+                conversationUIModel.clearCurrentConversation()
+            }
+            Button(String(localized: "common.cancel"), role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private func senderProfileSheet(for target: MessageSenderProfileTarget) -> some View {
+        if let models = appEnvironmentModels.require("MessageListContentView.senderProfile") {
+            let isCurrentOneToOneDM = privatePeer != nil && privatePeer?.isGroup == false
+            ContactDetailSheet(
+                peerID: target.peerID,
+                conversationPeerID: isCurrentOneToOneDM ? privatePeer : nil,
+                fallbackDisplayName: target.fallbackDisplayName,
+                isInDirectChat: isCurrentOneToOneDM,
+                actions: ContactDetailActions(
+                    onDirectMessage: isCurrentOneToOneDM ? nil : {
+                        pendingOpenConversationPeerID = target.peerID
+                    },
+                    onMention: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                        pendingMentionSender = name
+                    } : nil,
+                    onHug: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                        conversationUIModel.sendHug(to: name)
+                    } : nil,
+                    onSlap: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                        conversationUIModel.sendSlap(to: name)
+                    } : nil,
+                    onOpenConversation: { groupPeerID in
+                        pendingOpenConversationPeerID = groupPeerID
+                    },
+                    blockTarget: listConversationTarget
+                )
+            )
+            .installAppEnvironment(models)
+        }
+    }
+
+    private func handleListAppear(proxy: ScrollViewProxy) {
+        #if os(iOS)
+        viewportMonitor.onUserInteraction = {
+            handleUserInterruptedLanding()
+        }
+        #endif
+        land(on: proxy, privatePeer: privatePeer)
+    }
+
+    private func handleListDisappear() {
+        cancelLanding()
+        cancelFollowScroll()
+        quoteHighlightTask?.cancel()
+        quoteHighlightTask = nil
+        readReceiptRetryTask?.cancel()
+        readReceiptRetryTask = nil
+        #if os(iOS)
+        viewportMonitor.onUserInteraction = nil
+        #endif
+    }
+
+    private func handleScenePhaseChange(_ newPhase: ScenePhase, proxy: ScrollViewProxy) {
+        guard newPhase == .active, didReceiveTimelineChangeWhileInactive else { return }
+        didReceiveTimelineChangeWhileInactive = false
+        let currentContextKey = liveContextKey(privatePeer)
+        let currentMessages = liveMessages(privatePeer)
+        if privatePeer != nil,
+           currentUnreadBoundary(for: privatePeer, contextKey: currentContextKey, messages: currentMessages) != nil {
+            land(on: proxy, privatePeer: privatePeer)
+        } else if isAtBottom {
+            scrollToBottom(on: proxy, privatePeer: privatePeer)
+        }
+    }
+
+    private func scheduleReadReceiptsOnAppear() {
+        readReceiptRetryTask?.cancel()
+        readReceiptRetryTask = nil
+        guard let peerID = privatePeer,
+              let privateConversationModel = appEnvironmentModels.require("MessageListContentView.markMessagesAsRead")?.privateConversationModel else {
+            return
+        }
+        privateConversationModel.markMessagesAsRead(from: peerID)
+        guard !peerID.isGroup else { return }
+        readReceiptRetryTask = Task { @MainActor in
+            let shortNanos = UInt64(TransportConfig.uiReadReceiptRetryShortSeconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: shortNanos)
+            guard !Task.isCancelled,
+                  privateConversationModel.selectedPeerID == peerID else { return }
+            privateConversationModel.markMessagesAsRead(from: peerID)
+
+            let remainingSeconds = max(
+                0,
+                TransportConfig.uiReadReceiptRetryLongSeconds - TransportConfig.uiReadReceiptRetryShortSeconds
+            )
+            try? await Task.sleep(nanoseconds: UInt64(remainingSeconds * 1_000_000_000))
+            guard !Task.isCancelled,
+                  privateConversationModel.selectedPeerID == peerID else { return }
+            privateConversationModel.markMessagesAsRead(from: peerID)
         }
     }
 }
@@ -721,6 +858,60 @@ private extension MessageListContentView {
         isTextFieldFocused.wrappedValue = true
     }
 
+    static func bottomAnchorID(for contextKey: String) -> String {
+        "\(contextKey)|__bottom__"
+    }
+
+    func unreadMessagesDivider(count: Int) -> some View {
+        let label = count == 1
+            ? String(
+                localized: "content.unread.divider_one",
+                defaultValue: "1 unread message",
+                comment: "Divider label above a single unread message when opening a private chat"
+            )
+            : String(
+                format: String(
+                    localized: "content.unread.divider_many",
+                    defaultValue: "%lld unread messages",
+                    comment: "Divider label above multiple unread messages when opening a private chat"
+                ),
+                locale: .current,
+                count
+            )
+
+        return HStack(spacing: 8) {
+            Rectangle()
+                .fill(palette.accent.opacity(0.35))
+                .frame(height: 1)
+
+            if theme.usesGlassChrome {
+                Text(verbatim: label)
+                    .bitchatFont(size: 11, weight: .semibold)
+                    .foregroundColor(palette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(palette.accent.opacity(0.12))
+                    .clipShape(Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Text(verbatim: label.lowercased())
+                    .bitchatFont(size: 11, weight: .semibold)
+                    .foregroundColor(palette.accent)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Rectangle()
+                .fill(palette.accent.opacity(0.35))
+                .frame(height: 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(.isHeader)
+    }
+
     func expandWindow(ifNeededFor message: BitchatMessage,
                       allMessages: [BitchatMessage],
                       privatePeer: PeerID?,
@@ -728,6 +919,7 @@ private extension MessageListContentView {
         let contextKey = liveContextKey(privatePeer)
         guard MessageListScrollPolicy.canExpandWindow(
             isRestoringExpansion: isRestoringExpansion,
+            isLandingInFlight: isLandingInFlight,
             bottomSettledContextKey: bottomSettledContextKey,
             contextKey: contextKey
         ) else { return }
@@ -780,38 +972,281 @@ private extension MessageListContentView {
         }
     }
 
-    func scrollToBottom(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
-        // A follow-scroll still pending (possibly for a timeline being left)
-        // has nothing left to do.
-        cancelFollowScroll()
-        isAtBottom = true
-        unseenCount = 0
-        timelineMark = MessageListScrollPolicy.TimelineMark(
-            contextKey: liveContextKey(privatePeer),
-            messages: liveMessages(privatePeer),
-            windowCount: liveWindowCount(privatePeer)
+    func currentUnreadBoundary(
+        for privatePeer: PeerID?,
+        contextKey: String,
+        messages: [BitchatMessage]
+    ) -> MessageListScrollPolicy.UnreadBoundary? {
+        guard privatePeer != nil else { return nil }
+        let consumed = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
+            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+        ).consumedControlMessageIDs
+        return MessageListScrollPolicy.resolvedUnreadBoundary(
+            preferredMessageID: liveUnreadAnchorMessageID(privatePeer),
+            in: messages,
+            consumedControlMessageIDs: consumed,
+            isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
-        if let target = newestRowID(for: privatePeer) {
-            proxy.scrollTo(target, anchor: .bottom)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            // Retry only a scroll that has not landed. Once the newest row is
-            // on screen the retry would be a no-op, and a no-op scrollTo stays
-            // queued until the next layout pass: the reader's next drag.
-            if let secondTarget = self.newestRowID(for: privatePeer),
-               MessageListScrollPolicy.needsScroll(toNewestRowID: secondTarget, bottomRowID: bottomRowID) {
-                proxy.scrollTo(secondTarget, anchor: .bottom)
-            }
+    }
+
+    func performLandingScroll(
+        target: MessageListScrollPolicy.LandingTarget,
+        contextKey: String,
+        privatePeer: PeerID?,
+        proxy: ScrollViewProxy
+    ) {
+        switch target {
+        case .bottom:
+            guard newestRowID(for: privatePeer) != nil else { return }
+            proxy.scrollTo(Self.bottomAnchorID(for: contextKey), anchor: .bottom)
+        case .unreadDivider(let anchorMessageID):
+            // Target the ForEach row's direct LazyVStack ID rather than a nested
+            // child ID: LazyVStack can only resolve unmaterialized scroll targets
+            // at its direct child level, and the unread divider sits at the top
+            // of this row's VStack so `.top` aligns directly to the divider.
+            proxy.scrollTo("\(contextKey)|\(anchorMessageID)", anchor: .top)
         }
     }
 
-    /// Lands the list at the newest message of a timeline it was not showing
-    /// (a channel or DM switch): nothing about the old timeline's bottom
-    /// carries over.
+    func cancelLanding() {
+        landingTask?.cancel()
+        landingTask = nil
+        isLandingInFlight = false
+    }
+
+    /// Releases the initial landing pass once the reader actively takes over
+    /// viewport control (drag or jump), marking the current context as settled
+    /// so upward scrolling can immediately expand older history.
+    func handleUserInterruptedLanding() {
+        let wasLandingInFlight = isLandingInFlight
+        if !userInterruptedLanding {
+            userInterruptedLanding = true
+        }
+        if wasLandingInFlight || landingTask != nil {
+            cancelLanding()
+        }
+        let currentContextKey = liveContextKey(privatePeer)
+        if bottomSettledContextKey != currentContextKey {
+            bottomSettledContextKey = currentContextKey
+        }
+        if wasLandingInFlight {
+            #if os(iOS)
+            if let atBottom = viewportMonitor.isAtBottom {
+                isAtBottom = atBottom
+            } else {
+                isAtBottom = isBottomSentinelVisible
+            }
+            #else
+            isAtBottom = isBottomSentinelVisible
+            #endif
+        }
+    }
+
+    func keepBottomPinnedAfterViewportResize(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
+        guard isAtBottom, !isLandingInFlight else { return }
+        #if os(iOS)
+        // Never nudge a non-scrollable short timeline when keyboard or chrome
+        // resizes; its offset is clamped directly under the top header.
+        guard viewportMonitor.hasScrollableOverflow == true else { return }
+        #endif
+        let expectedKey = liveContextKey(privatePeer)
+        nonisolated(unsafe) let scrollProxy = proxy
+        DispatchQueue.main.async {
+            guard liveContextKey(privatePeer) == expectedKey,
+                  isAtBottom,
+                  !isLandingInFlight else { return }
+            #if os(iOS)
+            guard viewportMonitor.hasScrollableOverflow == true,
+                  viewportMonitor.isAtBottom != true else { return }
+            #endif
+            scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
+        }
+    }
+
+    func scrollToBottom(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
+        // A follow-scroll or landing still pending has nothing left to do.
+        cancelFollowScroll()
+        cancelLanding()
+        userInterruptedLanding = false
+        let expectedContextKey = liveContextKey(privatePeer)
+        let currentMessages = liveMessages(privatePeer)
+        isAtBottom = true
+        unseenCount = 0
+        timelineMark = MessageListScrollPolicy.TimelineMark(
+            contextKey: expectedContextKey,
+            messages: currentMessages,
+            windowCount: liveWindowCount(privatePeer)
+        )
+        guard newestRowID(for: privatePeer) != nil else { return }
+        performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
+
+        isLandingInFlight = true
+        nonisolated(unsafe) let scrollProxy = proxy
+        landingTask = Task { @MainActor in
+            let checkpointsMs: [UInt64] = [60, 200]
+            var previousMs: UInt64 = 0
+            for checkpointMs in checkpointsMs {
+                let deltaMs = checkpointMs - previousMs
+                previousMs = checkpointMs
+                try? await Task.sleep(nanoseconds: deltaMs * 1_000_000)
+                guard !Task.isCancelled,
+                      !userInterruptedLanding,
+                      liveContextKey(privatePeer) == expectedContextKey else {
+                    isLandingInFlight = false
+                    return
+                }
+                let newest = newestRowID(for: privatePeer)
+                #if os(iOS)
+                let viewportAtBottom = viewportMonitor.isAtBottom
+                #else
+                let viewportAtBottom: Bool? = nil
+                #endif
+                if MessageListScrollPolicy.needsBottomLanding(
+                    newestRowID: newest,
+                    bottomRowID: bottomRowID,
+                    isBottomSentinelVisible: isBottomSentinelVisible,
+                    isViewportAtBottom: viewportAtBottom
+                ) {
+                    performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
+                }
+            }
+            guard !Task.isCancelled,
+                  liveContextKey(privatePeer) == expectedContextKey else {
+                isLandingInFlight = false
+                return
+            }
+            isLandingInFlight = false
+            bottomSettledContextKey = expectedContextKey
+        }
+    }
+
+    /// Lands the list on the first unread divider (for DMs/groups with unread
+    /// messages) or at the bottom (when all read or on public channels),
+    /// retrying across sheet presentation and `LazyVStack` measurement passes
+    /// until the target lands or the user interacts.
     func land(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
+        cancelFollowScroll()
+        cancelLanding()
+
+        let expectedContextKey = liveContextKey(privatePeer)
+        let currentMessages = liveMessages(privatePeer)
+        let unreadBoundary = currentUnreadBoundary(
+            for: privatePeer,
+            contextKey: expectedContextKey,
+            messages: currentMessages
+        )
+        let target = MessageListScrollPolicy.landingTarget(
+            isPrivate: privatePeer != nil,
+            unreadBoundary: unreadBoundary
+        )
+
+        if case .unreadDivider(let anchorMessageID) = target {
+            let currentWindow = liveWindowCount(privatePeer)
+            let neededWindow = MessageListScrollPolicy.windowCountIncludingMessage(
+                current: currentWindow,
+                messageID: anchorMessageID,
+                in: currentMessages
+            )
+            if neededWindow > currentWindow {
+                setWindowCount(neededWindow, privatePeer)
+            }
+        }
+
+        userInterruptedLanding = false
         bottomRowID = nil
+        isBottomSentinelVisible = false
+        isUnreadDividerVisible = false
         bottomSettledContextKey = nil
-        scrollToBottom(on: proxy, privatePeer: privatePeer)
+        isAtBottom = (target == .bottom)
+        unseenCount = 0
+        timelineMark = MessageListScrollPolicy.TimelineMark(
+            contextKey: expectedContextKey,
+            messages: currentMessages,
+            windowCount: liveWindowCount(privatePeer)
+        )
+
+        guard newestRowID(for: privatePeer) != nil else {
+            bottomSettledContextKey = expectedContextKey
+            return
+        }
+
+        isLandingInFlight = true
+        performLandingScroll(target: target, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
+
+        nonisolated(unsafe) let scrollProxy = proxy
+        landingTask = Task { @MainActor in
+            let checkpointsMs: [UInt64] = [60, 180, 380]
+            var previousMs: UInt64 = 0
+            for checkpointMs in checkpointsMs {
+                let deltaMs = checkpointMs - previousMs
+                previousMs = checkpointMs
+                try? await Task.sleep(nanoseconds: deltaMs * 1_000_000)
+                guard !Task.isCancelled,
+                      !userInterruptedLanding,
+                      liveContextKey(privatePeer) == expectedContextKey else {
+                    isLandingInFlight = false
+                    return
+                }
+
+                let liveMsgs = liveMessages(privatePeer)
+                let liveUnread = currentUnreadBoundary(
+                    for: privatePeer,
+                    contextKey: expectedContextKey,
+                    messages: liveMsgs
+                )
+                let liveTarget = MessageListScrollPolicy.landingTarget(
+                    isPrivate: privatePeer != nil,
+                    unreadBoundary: liveUnread
+                )
+
+                switch liveTarget {
+                case .bottom:
+                    let newest = newestRowID(for: privatePeer)
+                    #if os(iOS)
+                    let viewportAtBottom = viewportMonitor.isAtBottom
+                    #else
+                    let viewportAtBottom: Bool? = nil
+                    #endif
+                    if MessageListScrollPolicy.needsBottomLanding(
+                        newestRowID: newest,
+                        bottomRowID: bottomRowID,
+                        isBottomSentinelVisible: isBottomSentinelVisible,
+                        isViewportAtBottom: viewportAtBottom
+                    ) {
+                        performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
+                    }
+                case .unreadDivider:
+                    if !isUnreadDividerVisible {
+                        performLandingScroll(target: liveTarget, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
+                    }
+                }
+            }
+
+            guard !Task.isCancelled,
+                  !userInterruptedLanding,
+                  liveContextKey(privatePeer) == expectedContextKey else {
+                isLandingInFlight = false
+                return
+            }
+
+            isLandingInFlight = false
+            bottomSettledContextKey = expectedContextKey
+
+            #if os(iOS)
+            if let atBottom = viewportMonitor.isAtBottom {
+                isAtBottom = atBottom
+            } else {
+                isAtBottom = isBottomSentinelVisible
+            }
+            #else
+            isAtBottom = isBottomSentinelVisible
+            #endif
+            if isAtBottom, let newest = newestRowID(for: privatePeer) {
+                bottomRowID = newest
+            }
+        }
     }
 
     /// Row ID of the newest message that has a row (whitespace-only
@@ -850,10 +1285,14 @@ private extension MessageListContentView {
         let appended = mark.map { MessageListScrollPolicy.appended(since: $0, in: messages) }
             ?? MessageListScrollPolicy.Appended()
         let currentWindowCount = liveWindowCount(privatePeer)
+        let newestIsOwn = messages.last.map { conversationUIModel.isSentByCurrentUser($0) } ?? false
+        if scenePhase != .active {
+            didReceiveTimelineChangeWhileInactive = true
+        }
         let reaction = MessageListScrollPolicy.reaction(
             mark: mark,
             messages: messages,
-            newestIsOwn: messages.last.map { conversationUIModel.isSentByCurrentUser($0) } ?? false,
+            newestIsOwn: newestIsOwn,
             appendedCount: appended.total,
             windowCount: currentWindowCount,
             isAtBottom: isAtBottom
@@ -862,6 +1301,12 @@ private extension MessageListContentView {
         if reaction == .land {
             land(on: proxy, privatePeer: privatePeer)
             return
+        }
+
+        // Sending a new message in this DM means the user has caught up;
+        // clear the session unread divider and jump immediately to the bottom.
+        if newestIsOwn && appended.total > 0 {
+            onClearUnreadAnchor?(privatePeer)
         }
 
         // Record the window this render kept: for a scrolled-up reader,
@@ -889,7 +1334,12 @@ private extension MessageListContentView {
             // Ensure we consider ourselves at bottom for subsequent messages
             isAtBottom = true
             unseenCount = 0
-            followToBottom(privatePeer: privatePeer, proxy: proxy)
+            if newestIsOwn && appended.total > 0 {
+                cancelFollowScroll()
+                scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
+            } else {
+                followToBottom(privatePeer: privatePeer, proxy: proxy)
+            }
         case .hold:
             if messages.isEmpty {
                 // Timeline emptied (e.g. /clear): nothing below to jump to.
@@ -929,9 +1379,9 @@ private extension MessageListContentView {
 
     func scrollToNewestRow(privatePeer: PeerID?, proxy: ScrollViewProxy, at date: Date) {
         lastScrollTime = date
-        if let target = newestRowID(for: privatePeer) {
-            proxy.scrollTo(target, anchor: .bottom)
-        }
+        let currentContextKey = liveContextKey(privatePeer)
+        guard newestRowID(for: privatePeer) != nil else { return }
+        proxy.scrollTo(Self.bottomAnchorID(for: currentContextKey), anchor: .bottom)
     }
 
     /// Drops a follow-scroll still waiting on the throttle.
@@ -947,7 +1397,9 @@ private extension MessageListContentView {
         let neededCount = all.count - index + 5
         if neededCount > liveWindowCount(privatePeer) {
             setWindowCount(neededCount, privatePeer)
+            timelineMark = contextMark(for: liveContextKey(privatePeer))?.withWindowCount(neededCount, in: all)
         }
+        handleUserInterruptedLanding()
         cancelFollowScroll()
         let rowID = "\(liveContextKey(privatePeer))|\(targetID)"
         DispatchQueue.main.async {

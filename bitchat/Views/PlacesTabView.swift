@@ -259,6 +259,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
                     .padding(16)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
         }
 

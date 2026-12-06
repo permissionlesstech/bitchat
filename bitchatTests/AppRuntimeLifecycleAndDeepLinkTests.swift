@@ -777,6 +777,86 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded.filter { $0 == "resetAllNostrConnections" }.count == 1)
         #expect(recorded.contains("torEnsureRunningOnForeground"))
     }
+
+    @Test("Notification responses bump landing tokens and snapshot unread anchors even when the conversation is already open")
+    func notificationResponsesTriggerLandingAndUnreadAnchors() async {
+        let locationManager = makeLocationManager()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: locationManager)
+        )
+        let peerID = PeerID(str: "0102030405060708")
+        let convID = ConversationID.directPeer(peerID)
+
+        // Seed 2 read messages + 2 unread messages in the DM.
+        for i in 0..<4 {
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "dm-\(i)",
+                    sender: "Alice",
+                    content: "msg \(i)",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: convID
+            )
+        }
+        runtime.conversations.markUnread(convID, firstUnreadMessageID: "dm-2")
+
+        let initialPrivateToken = runtime.privateInboxModel.landingRequestToken
+        runtime.handleNotificationResponse(
+            identifier: "private-test-1",
+            userInfo: ["peerID": peerID.id]
+        )
+
+        #expect(runtime.privateInboxModel.selectedPeerID == peerID)
+        #expect(runtime.privateInboxModel.unreadAnchorMessageID(for: peerID) == "dm-2")
+        #expect(runtime.privateInboxModel.landingRequestToken == initialPrivateToken + 1)
+
+        // Tapping a second notification while the SAME DM is already open still bumps
+        // the landing token so an already-mounted sheet scrolls to the new message.
+        runtime.conversations.append(
+            BitchatMessage(
+                id: "dm-4",
+                sender: "Alice",
+                content: "arrived while backgrounded",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_010),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            ),
+            to: convID
+        )
+        runtime.conversations.clearSessionUnreadAnchor(for: convID)
+        runtime.conversations.markUnread(convID, firstUnreadMessageID: "dm-4")
+
+        runtime.handleNotificationResponse(
+            identifier: "private-test-2",
+            userInfo: ["peerID": peerID.id]
+        )
+        #expect(runtime.privateInboxModel.unreadAnchorMessageID(for: peerID) == "dm-4")
+        #expect(runtime.privateInboxModel.landingRequestToken == initialPrivateToken + 2)
+
+        // Nearby mesh notification bumps the public landing token.
+        let initialPublicToken = runtime.publicChatModel.landingRequestToken
+        runtime.handleNotificationResponse(
+            identifier: "mention-mesh-1",
+            userInfo: ["target": NotificationService.nearbyTargetValue]
+        )
+        #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 1)
+
+        // Geohash notification switches Place mode back to chat and bumps public landing.
+        let initialPlaceModeToken = runtime.appChromeModel.requestPlaceChatModeToken
+        runtime.handleNotificationResponse(
+            identifier: "geo-activity-u4pru",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"]
+        )
+        #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken + 1)
+        #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
+    }
 }
 
 private actor WakeAsyncGate {

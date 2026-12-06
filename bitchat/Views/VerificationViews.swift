@@ -550,6 +550,7 @@ struct VerificationSheetView: View {
                                 .padding(16)
                                 .frame(maxWidth: .infinity)
                         }
+                        .scrollDismissesKeyboard(.interactively)
                     }
                     .frame(height: flex.topHeight)
 
@@ -576,6 +577,7 @@ struct VerificationSheetView: View {
                         .frame(maxWidth: 460)
                         .frame(maxWidth: .infinity)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
         }
