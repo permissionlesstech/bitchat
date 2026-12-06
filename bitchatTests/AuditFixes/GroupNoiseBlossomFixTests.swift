@@ -78,7 +78,7 @@ struct GroupNoiseBlossomFixTests {
 
     // MARK: - H1 (#27-C-H1): GroupStatePayload TLV 0x08 & 1:1 Nostr Hijack Lockdown
 
-    @Test("H1: GroupStatePayload with TLV 0x08 (memberRouting) rejects missing or mismatched signatureV3")
+    @Test("H1: GroupStatePayload drops TLV 0x08 (memberRouting) without signatureV3 and rejects a mismatched one")
     func groupStatePayloadMemberRoutingRequiresValidSignatureV3() throws {
         let creator = MemberFixture(nickname: "creator")
         let alice = MemberFixture(nickname: "alice")
