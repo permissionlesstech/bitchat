@@ -126,7 +126,7 @@ the example team ID with your Apple Developer Team ID:
 cp Configs/Local.xcconfig.example Configs/Local.xcconfig
 ```
 
-`Local.xcconfig.example` configures `DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`, `APP_GROUP_ID`, and `PUSH_KEYCHAIN_GROUP` from that team ID. The entitlement files already reference these build settings (`$(APP_GROUP_ID)` and `$(PUSH_KEYCHAIN_GROUP)`), so tracked project or entitlement files do not need to be edited.
+`Local.xcconfig.example` configures `DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`, `APP_GROUP_ID`, `PUSH_KEYCHAIN_GROUP`, and `SHARE_KEYCHAIN_GROUP` from that team ID. The entitlement files already reference these build settings (`$(APP_GROUP_ID)`, `$(PUSH_KEYCHAIN_GROUP)`, and `$(SHARE_KEYCHAIN_GROUP)`), so tracked project or entitlement files do not need to be edited.
 
 Useful command-line checks from the repository root:
 
