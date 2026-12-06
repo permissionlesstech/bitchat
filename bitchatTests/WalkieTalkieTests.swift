@@ -381,9 +381,7 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: manager,
-            enableLiveVoiceIfNeeded: {
-                PTTSettings.setLiveVoiceEnabled(true, in: defaults)
-            }
+            defaults: defaults
         )
         #expect(!manager.isActive)
         #expect(manager.activeChannel == nil)
@@ -391,7 +389,7 @@ struct WalkieTalkieTests {
         #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
     }
 
-    @Test("Walkie-Talkie Lock-Screen PTT enables Live Voice only after join activates")
+    @Test("Walkie-Talkie Lock-Screen PTT enables Live Voice only after join activates and preserves mid-join edits")
     func test_walkieTalkieSystemPTTEnablesLiveVoiceOnlyAfterJoinActivates() {
         let suiteName = "bitchat.tests.walkie.pin-live.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -412,7 +410,7 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: throwingManager,
-            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+            defaults: defaults
         )
         #expect(throwingManager.status == .unavailable(reason: SystemPTTChannelManager.capabilityRequiredReason))
         #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
@@ -430,7 +428,7 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: asyncManager,
-            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+            defaults: defaults
         )
         #expect(asyncManager.status == .connecting)
         #expect(joinRequests.count == 1)
@@ -440,7 +438,7 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: asyncManager,
-            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+            defaults: defaults
         )
         #expect(joinRequests.count == 1)
 
@@ -452,7 +450,7 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: asyncManager,
-            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+            defaults: defaults
         )
         asyncManager.leaveCurrentChannel()
         asyncManager.handleDidJoin(channelUUID: info.channelUUID)
@@ -460,12 +458,14 @@ struct WalkieTalkieTests {
         #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
         asyncManager.handleDidLeave(channelUUID: info.channelUUID)
 
-        // 3. Confirmed `didJoin` activates the channel and enables Live Voice; tapping again unpins.
+        // 3. Unrelated PTT setting edits (cue tones / public autoplay) while `.connecting` do NOT cancel opt-in.
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: asyncManager,
-            enableLiveVoiceIfNeeded: { PTTSettings.setLiveVoiceEnabled(true, in: defaults) }
+            defaults: defaults
         )
+        PTTSettings.setToneCuesEnabled(false, in: defaults)
+        PTTSettings.setPublicAutoPlayEnabled(true, in: defaults)
         asyncManager.handleDidJoin(channelUUID: info.channelUUID)
         #expect(asyncManager.isActive)
         #expect(asyncManager.status == .active(channelName: info.displayName))
@@ -474,9 +474,39 @@ struct WalkieTalkieTests {
         WalkieTalkieSheetView.toggleSystemPTT(
             info: info,
             systemPTT: asyncManager,
-            enableLiveVoiceIfNeeded: {}
+            defaults: defaults
         )
         #expect(!asyncManager.isActive)
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 4. Starting with Live Voice already on and turning it OFF while `.connecting` preserves `false`.
+        #expect(PTTSettings.liveVoiceEnabled(in: defaults))
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        #expect(asyncManager.status == .connecting)
+        PTTSettings.setLiveVoiceEnabled(false, in: defaults)
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        asyncManager.leaveCurrentChannel()
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 5. Starting with Live Voice off and toggling `true -> false` while `.connecting` also preserves `false`.
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+        PTTSettings.setLiveVoiceEnabled(false, in: defaults)
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
     }
 
     @Test("SystemPTTChannelManager redacts Lock-Screen channel and speaker labels in Stealth Mode")

@@ -128,13 +128,26 @@ struct WalkieTalkieSheetView: View {
     static func toggleSystemPTT(
         info: SystemPTTChannelInfo,
         systemPTT: SystemPTTChannelManager,
-        enableLiveVoiceIfNeeded: @escaping @MainActor () -> Void
+        defaults: UserDefaults = .standard
     ) {
         guard systemPTT.status != .connecting else { return }
         if systemPTT.isActive {
             systemPTT.leaveCurrentChannel()
-        } else {
-            systemPTT.joinChannel(info, onActivated: enableLiveVoiceIfNeeded)
+            return
+        }
+        guard !PTTSettings.liveVoiceEnabled(in: defaults) else {
+            systemPTT.joinChannel(info)
+            return
+        }
+        let expectedRevision = PTTSettings.liveVoiceRevision(in: defaults)
+        systemPTT.joinChannel(info) {
+            guard PTTSettings.liveVoiceRevision(in: defaults) == expectedRevision,
+                  !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
+            if defaults === UserDefaults.standard {
+                PTTPreferences.shared.setLiveVoiceEnabled(true)
+            } else {
+                PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+            }
         }
     }
     #endif
@@ -1061,12 +1074,7 @@ struct WalkieTalkieSheetView: View {
                         displayName: currentChannelName,
                         target: currentTarget
                     ),
-                    systemPTT: systemPTT,
-                    enableLiveVoiceIfNeeded: {
-                        if !pttPreferences.liveVoiceEnabled {
-                            pttPreferences.setLiveVoiceEnabled(true)
-                        }
-                    }
+                    systemPTT: systemPTT
                 )
                 WalkieFeedback.detent()
             } label: {
