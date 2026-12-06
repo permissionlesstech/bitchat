@@ -46,40 +46,65 @@ final class ChatGroupCoordinator {
         let nextAttempt: Date?
     }
 
-    /// A roster or admin change that this device made. `before` and `after`
-    /// are the group around the original change. `epoch` and `key` belong to
-    /// the latest state this device signed for it.
+    /// The roster and admin changes that this device made in a row, each on
+    /// top of the one before it. `epoch` and `key` belong to the latest state
+    /// this device signed for them.
     private struct OwnGroupChange {
-        let before: BitchatGroup
-        let after: BitchatGroup
+        /// One change: the group it was made on and the group it made.
+        struct Step {
+            let before: BitchatGroup
+            let after: BitchatGroup
+        }
+
+        /// Oldest first.
+        let steps: [Step]
         let epoch: UInt32
         let key: Data
-        /// How many times the change was already sent again at a newer epoch.
+        /// How many times the changes were already sent again at a newer epoch.
         let resends: Int
+        /// True when another admin's state at `epoch` lost the tie-break to
+        /// this change and did not take away what it takes away.
+        var stateWithoutTakeawaysLost = false
 
-        /// The members and admins of `base` with this change made again: the
-        /// members it removed and the admins it demoted are taken out, and the
-        /// members it added and the admins it promoted are put in.
-        func applied(to base: BitchatGroup) -> (members: [GroupMember], admins: [String]) {
-            let beforeMembers = Set(before.members.map(\.fingerprint))
-            let removedMembers = beforeMembers.subtracting(after.members.map(\.fingerprint))
-            var members = base.members.filter { !removedMembers.contains($0.fingerprint) }
-            for member in after.members where !beforeMembers.contains(member.fingerprint)
+        var after: BitchatGroup? { steps.last?.after }
+
+        /// The members and admins of `base` with these changes made again. The
+        /// last step that changed a member or admin decides for them. Removals
+        /// and demotions are always made again. Additions and promotions are
+        /// made again only from the last step, and only when `takeawaysOnly` is
+        /// false: an admin who saw an earlier state of mine may have taken its
+        /// additions away on purpose, and making them again would give the key back.
+        func applied(to base: BitchatGroup, takeawaysOnly: Bool = false) -> (members: [GroupMember], admins: [String]) {
+            var memberAdded: [String: Bool] = [:]
+            var adminAdded: [String: Bool] = [:]
+            for step in steps {
+                let beforeMembers = Set(step.before.members.map(\.fingerprint))
+                let afterMembers = Set(step.after.members.map(\.fingerprint))
+                beforeMembers.subtracting(afterMembers).forEach { memberAdded[$0] = false }
+                afterMembers.subtracting(beforeMembers).forEach { memberAdded[$0] = true }
+                let beforeAdmins = Set(step.before.adminFingerprints)
+                let afterAdmins = Set(step.after.adminFingerprints)
+                beforeAdmins.subtracting(afterAdmins).forEach { adminAdded[$0] = false }
+                afterAdmins.subtracting(beforeAdmins).forEach { adminAdded[$0] = true }
+            }
+            var members = base.members.filter { memberAdded[$0.fingerprint] != false }
+            var admins = base.adminFingerprints.filter { adminAdded[$0] != false }
+            guard !takeawaysOnly, let last = steps.last else { return (members, admins) }
+            let lastBeforeMembers = Set(last.before.members.map(\.fingerprint))
+            for member in last.after.members where !lastBeforeMembers.contains(member.fingerprint)
                 && !members.contains(where: { $0.fingerprint == member.fingerprint }) {
                 members.append(member)
             }
-            let beforeAdmins = Set(before.adminFingerprints)
-            let demotedAdmins = beforeAdmins.subtracting(after.adminFingerprints)
-            var admins = base.adminFingerprints.filter { !demotedAdmins.contains($0) }
-            for admin in after.adminFingerprints where !beforeAdmins.contains(admin) && !admins.contains(admin) {
+            let lastBeforeAdmins = Set(last.before.adminFingerprints)
+            for admin in last.after.adminFingerprints where !lastBeforeAdmins.contains(admin) && !admins.contains(admin) {
                 admins.append(admin)
             }
             return (members, admins)
         }
 
-        /// True when `group` already has this change.
-        func isApplied(to group: BitchatGroup) -> Bool {
-            let (members, admins) = applied(to: group)
+        /// True when `group` already has these changes.
+        func isApplied(to group: BitchatGroup, takeawaysOnly: Bool = false) -> Bool {
+            let (members, admins) = applied(to: group, takeawaysOnly: takeawaysOnly)
             let memberFingerprints = Set(members.map(\.fingerprint))
             return memberFingerprints == Set(group.members.map(\.fingerprint))
                 && Set(admins.filter(memberFingerprints.contains)).union([group.creatorFingerprint])
@@ -1835,6 +1860,7 @@ private extension ChatGroupCoordinator {
                     "Dropping losing concurrent group rotation at epoch \(state.epoch) (deterministic tie-breaker)",
                     category: .security
                 )
+                rememberStateThatLostToOwnChange(state)
                 return
             }
         }
@@ -1918,8 +1944,12 @@ private extension ChatGroupCoordinator {
 
         drainMessagesAwaitingMembership()
         drainBufferedGroupMessages(forGroupID: state.groupID)
+        // The two checks need different epochs of my last change, so at most one sends.
         if replacedConcurrentKey {
             sendOwnChangeAgainIfItLost(groupID: state.groupID, epoch: state.epoch)
+        }
+        if let existing, replacedConcurrentKey || state.epoch > existing.epoch {
+            sendOwnChangeAgainIfNextStateSkippedIt(state)
         }
     }
 
@@ -1938,56 +1968,100 @@ private extension ChatGroupCoordinator {
     }
 
     func rememberOwnChange(before: BitchatGroup, after: BitchatGroup, key: Data) {
-        ownGroupChanges[after.groupID] = OwnGroupChange(before: before, after: after, epoch: after.epoch, key: key, resends: 0)
+        // A change made on top of my own last changes joins them, so a re-send
+        // makes them all again.
+        var steps = [OwnGroupChange.Step(before: before, after: after)]
+        if let last = ownGroupChanges[after.groupID], last.epoch == before.epoch, last.isApplied(to: before, takeawaysOnly: true) {
+            steps = last.steps + steps
+        }
+        ownGroupChanges[after.groupID] = OwnGroupChange(steps: steps, epoch: after.epoch, key: key, resends: 0)
     }
 
     /// Another admin's state at the epoch of my last change won the tie-break,
     /// so every member that sees both states drops my change. Make the change
     /// again on top of the winning state at the next epoch, unless the winner
-    /// already has it or no longer lists me as an admin.
+    /// already has it or no longer lists me as an admin. Only the first
+    /// re-send makes additions again: that winner was made without seeing any
+    /// state of mine, but a later one may have been made after it.
     func sendOwnChangeAgainIfItLost(groupID: Data, epoch: UInt32) {
-        guard let change = ownGroupChanges[groupID],
-              change.epoch == epoch,
+        guard let change = ownGroupChanges[groupID] else { return }
+        let takeawaysOnly = change.resends > 0
+        guard change.epoch == epoch,
               change.resends < Self.maxOwnChangeResends,
               let winner = context.groupStore.group(withID: groupID),
               winner.isAdmin(fingerprint: context.myNoiseFingerprint()),
-              !change.isApplied(to: winner) else { return }
-        sendOwnChangeAgain(change, onto: winner)
+              !change.isApplied(to: winner, takeawaysOnly: takeawaysOnly) else { return }
+        sendOwnChangeAgain(change, onto: winner, takeawaysOnly: takeawaysOnly)
+    }
+
+    /// Another admin's state at the epoch of my last change lost the
+    /// tie-break to it and does not take away what my change takes away.
+    func rememberStateThatLostToOwnChange(_ state: GroupStatePayload) {
+        guard var change = ownGroupChanges[state.groupID],
+              change.epoch == state.epoch,
+              context.groupStore.key(forGroupID: state.groupID) == change.key,
+              !change.isApplied(to: state.asGroup, takeawaysOnly: true) else { return }
+        change.stateWithoutTakeawaysLost = true
+        ownGroupChanges[state.groupID] = change
+    }
+
+    /// A state without my last change's takeaways lost to it, and now a state
+    /// at the next epoch gives back what my change took away. Most likely its
+    /// admin made it on top of a state that lost to mine, for example as a
+    /// re-send of their own lost change. Members accept it over mine because
+    /// its epoch is newer, so take those members and admins out again. The
+    /// admin may also have put them back on purpose, so additions are never
+    /// made again here: at worst a removal is repeated.
+    func sendOwnChangeAgainIfNextStateSkippedIt(_ state: GroupStatePayload) {
+        guard let change = ownGroupChanges[state.groupID],
+              state.epoch == change.epoch &+ 1,
+              change.stateWithoutTakeawaysLost,
+              change.resends < Self.maxOwnChangeResends,
+              let current = context.groupStore.group(withID: state.groupID),
+              current.epoch == state.epoch,
+              context.groupStore.key(forGroupID: state.groupID) == state.key,
+              current.isAdmin(fingerprint: context.myNoiseFingerprint()),
+              !change.isApplied(to: current, takeawaysOnly: true) else { return }
+        sendOwnChangeAgain(change, onto: current, takeawaysOnly: true)
     }
 
     /// My last change demoted or removed an admin, and a state that admin
     /// signed at the same epoch arrives. If its key sorts first, members that
     /// got it first keep it and drop mine in the tie-break, and members that
     /// got mine first reject it, so the group splits. Send my own state again
-    /// at the next epoch, which every member accepts. That admin's state is
-    /// never applied here, so none of its other changes spread under my signature.
+    /// at the next epoch, which every member accepts. If that admin rotates
+    /// again before it gets my state, this repeats up to the re-send limit.
+    /// That admin's state is never applied here, so none of its other changes
+    /// spread under my signature.
     func sendOwnChangeAgainIfDemotedAdminRaced(_ state: GroupStatePayload, from peerID: PeerID) {
+        let signerFingerprint = state.signerFingerprint
         guard let change = ownGroupChanges[state.groupID],
-              change.resends == 0,
+              change.resends < Self.maxOwnChangeResends,
               state.epoch == change.epoch,
               state.key.lexicographicallyPrecedes(change.key),
               let current = context.groupStore.group(withID: state.groupID),
               current.epoch == change.epoch,
               context.groupStore.key(forGroupID: state.groupID) == change.key,
-              change.before.isAdmin(fingerprint: state.signerFingerprint),
-              !change.after.isAdmin(fingerprint: state.signerFingerprint),
-              !context.isFingerprintBlocked(state.signerFingerprint),
-              authenticatedSenderFingerprint(for: peerID, amongAdminsOf: change.before) == state.signerFingerprint,
-              change.before.hasSameCreator(as: state.asGroup),
-              let signer = change.before.members.first(where: { $0.fingerprint == state.signerFingerprint }),
+              let before = change.steps.last?.before,
+              before.isAdmin(fingerprint: signerFingerprint),
+              change.after?.isAdmin(fingerprint: signerFingerprint) == false,
+              !context.isFingerprintBlocked(signerFingerprint),
+              authenticatedSenderFingerprint(for: peerID, amongAdminsOf: before) == signerFingerprint,
+              before.hasSameCreator(as: state.asGroup),
+              let signer = before.members.first(where: { $0.fingerprint == signerFingerprint }),
               state.verifyAuthorizedSignature(
-                  authorizedAdmins: Set(change.before.adminFingerprints).union([change.before.creatorFingerprint]),
+                  authorizedAdmins: Set(before.adminFingerprints).union([before.creatorFingerprint]),
                   pinnedSignerSigningKey: signer.signingKey
               ) else { return }
         sendOwnChangeAgain(change, onto: current)
     }
 
     /// Makes `change` again on top of `base` at the next epoch and sends the
-    /// new state: as an invite to the members the change added, as a key
-    /// update to the other members, and as a removal notice to members of
+    /// new state: as an invite to the members that `base` does not have, as a
+    /// key update to the other members, and as a removal notice to members of
     /// `base` that it takes out.
-    private func sendOwnChangeAgain(_ change: OwnGroupChange, onto base: BitchatGroup) {
-        let (members, admins) = change.applied(to: base)
+    private func sendOwnChangeAgain(_ change: OwnGroupChange, onto base: BitchatGroup, takeawaysOnly: Bool = false) {
+        let (members, admins) = change.applied(to: base, takeawaysOnly: takeawaysOnly)
         guard let (rotated, key) = context.groupStore.rotateKey(
             groupID: base.groupID,
             members: enrichedRoutingMembers(members, preserving: base.members, forGroupID: base.groupID),
@@ -1997,13 +2071,12 @@ private extension ChatGroupCoordinator {
             return
         }
         ownGroupChanges[base.groupID] = OwnGroupChange(
-            before: change.before,
-            after: change.after,
+            steps: change.steps,
             epoch: rotated.epoch,
             key: key,
             resends: change.resends + 1
         )
-        let added = Set(change.after.members.map(\.fingerprint)).subtracting(change.before.members.map(\.fingerprint))
+        let added = Set(rotated.members.map(\.fingerprint)).subtracting(base.members.map(\.fingerprint))
         for member in rotated.members where added.contains(member.fingerprint) {
             deliverState(
                 payload, group: rotated, to: member,

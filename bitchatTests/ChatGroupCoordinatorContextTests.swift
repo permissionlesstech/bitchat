@@ -1666,7 +1666,7 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
-    func demotedAdminRaceSendsOwnStateAgainOnceAndOnlyForAValidWinningState() throws {
+    func demotedAdminRaceSendsOwnStateAgainOnlyForAValidWinningStateAndAtMostThreeTimes() throws {
         let alice = TestIdentity(seed: 0xA1, nickname: "alice")
         let bob = TestIdentity(seed: 0xB2, nickname: "bob")
         let carol = TestIdentity(seed: 0xC3, nickname: "carol")
@@ -1715,11 +1715,26 @@ struct ChatGroupCoordinatorContextTests {
         #expect(Set(sent.map(\.to)) == [bob.peerID, carol.peerID])
         #expect(sent.allSatisfy { GroupStatePayload.decode($0.payload)?.epoch == 3 })
 
-        // The re-send does not open this path again, at the old or the new epoch.
+        // Bob's state at the old epoch does nothing now.
         deliver(bobsState, from: bob)
-        deliver(try raceState(race, epoch: 3, members: everyone, admins: everyone, key: lowKey, signer: bob), from: bob)
         #expect(try race.summary(of: alice) == resent)
         #expect(try race.takeSent(by: alice).isEmpty)
+
+        // Each time Bob rotates again at Alice's new epoch, she sends her state again,
+        // up to three re-sends in all.
+        for epoch: UInt32 in 3...5 {
+            deliver(try raceState(race, epoch: epoch, members: everyone, admins: everyone, key: lowKey, signer: bob), from: bob)
+            let summary = try race.summary(of: alice)
+            let sent = try race.takeSent(by: alice)
+            if epoch < 5 {
+                #expect(summary.epoch == epoch + 1)
+                #expect(summary.admins == demoted.admins)
+                #expect(Set(sent.map(\.to)) == [bob.peerID, carol.peerID])
+            } else {
+                #expect(summary.epoch == 5, "A fourth re-send went out")
+                #expect(sent.isEmpty, "A fourth re-send went out")
+            }
+        }
     }
 
     @Test
@@ -1794,6 +1809,19 @@ struct ChatGroupCoordinatorContextTests {
                 #expect(try race.summary(of: alice).epoch == 5)
             }
         }
+
+        // Alice's next change starts from Bob's state, so a re-send of it does not
+        // bring back the removal she gave up on.
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        _ = try race.takeSent(by: alice)
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 6, members: [alice, bob, carol, dave], admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+        let summary = try race.summary(of: alice)
+        #expect(summary.epoch == 7)
+        #expect(summary.admins.contains(carol.fingerprint))
+        #expect(summary.members.contains(dave.fingerprint), "The given-up removal came back")
     }
 
     @Test
@@ -1825,6 +1853,17 @@ struct ChatGroupCoordinatorContextTests {
         let sent = try race.takeSent(by: alice)
         #expect(sent.filter(\.isInvite).map(\.to) == [frank.peerID])
         #expect(Set(sent.filter { !$0.isInvite }.map(\.to)) == [bob.peerID, carol.peerID])
+
+        // Bob may have seen Alice's epoch-2 state and removed Frank on purpose: his
+        // epoch-3 state without Frank wins, and Alice does not add Frank a second time.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: [alice, bob, carol], admins: [alice, bob, carol], key: Data(count: 32), signer: bob)
+        )
+        let later = try race.summary(of: alice)
+        #expect(later.epoch == 3)
+        #expect(!later.members.contains(frank.fingerprint), "Alice gave the key back to Frank")
+        #expect(try race.takeSent(by: alice).isEmpty)
     }
 
     @Test
@@ -1880,6 +1919,433 @@ struct ChatGroupCoordinatorContextTests {
         #expect(!group.isMember(fingerprint: frank.fingerprint))
         #expect(context.meshInvites.isEmpty)
         #expect(context.meshKeyUpdates.isEmpty)
+    }
+
+    /// Puts a state that `identity` made into its own store, as if its coordinator had made it.
+    private func hold(_ payload: Data, at identity: TestIdentity, in race: CoAdminRace) throws {
+        let state = try #require(GroupStatePayload.decode(payload))
+        #expect(try race.node(identity).context.groupStore.upsert(state.asGroup, key: state.key))
+    }
+
+    @Test
+    func bothOfTwoOwnChangesInARowSurviveALostTieBreak() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+
+        let race = CoAdminRace(groupID: groupID, members: [alice, bob, carol, dave], admins: [alice, bob])
+        let node = try race.node(alice)
+        // Alice, out of reach, removes Dave (epoch 2) and then promotes Carol (epoch 3).
+        guard case .success = node.coordinator.removeMember(fingerprint: dave.fingerprint, from: race.base.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        #expect(try race.summary(of: alice).epoch == 3)
+        _ = try race.takeSent(by: alice)
+
+        // Bob, also out of reach, made two changes too. His epoch-3 state keeps Dave and has a key that sorts first.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: [alice, bob, carol, dave], admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+
+        let summary = try race.summary(of: alice)
+        #expect(summary.epoch == 4)
+        #expect(summary.admins.contains(carol.fingerprint), "Alice's second change, Carol's promotion, was lost")
+        #expect(!summary.members.contains(dave.fingerprint), "Alice's first change, Dave's removal, was lost")
+    }
+
+    @Test
+    func earlierOfMyChangesInARowOnlyTakeAwayWhenSentAgain() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+        let everyone = [alice, bob, carol, dave]
+
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob])
+        let node = try race.node(alice)
+        // Alice promotes Carol (epoch 2) and then removes Dave (epoch 3).
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        guard case .success = node.coordinator.removeMember(fingerprint: dave.fingerprint, from: race.base.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        _ = try race.takeSent(by: alice)
+
+        // Bob got Alice's epoch-2 state and demoted Carol on purpose at epoch 3, with a key that sorts first.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: everyone, admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+
+        let summary = try race.summary(of: alice)
+        #expect(summary.epoch == 4)
+        #expect(!summary.members.contains(dave.fingerprint), "Alice's last change, Dave's removal, was lost")
+        #expect(!summary.admins.contains(carol.fingerprint), "Alice's earlier promotion undid Bob's demotion")
+    }
+
+    @Test
+    func changeThatUndoesMyLastChangeIsSentAgainWhenItLoses() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let everyone = [alice, bob, carol]
+
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob])
+        let node = try race.node(alice)
+        // Alice promotes Carol (epoch 2) and then demotes her again (epoch 3).
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        #expect(node.coordinator.demoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        _ = try race.takeSent(by: alice)
+
+        // Bob's epoch-3 state, made on Alice's epoch-2 state, still lists Carol as an admin.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: everyone, admins: everyone, key: Data(count: 32), signer: bob)
+        )
+
+        let summary = try race.summary(of: alice)
+        #expect(summary.epoch == 4)
+        #expect(!summary.admins.contains(carol.fingerprint), "Carol's demotion was lost")
+    }
+
+    @Test
+    func reSentChangeAndMyNextChangeDoNotTakeInAnotherAdminsAddition() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+        let gina = TestIdentity(seed: 0x6A, nickname: "gina")
+
+        let race = CoAdminRace(groupID: groupID, members: [alice, bob, carol, dave], admins: [alice, bob])
+        let node = try race.node(alice)
+        // Alice removes Dave at epoch 2. Bob invites Gina at epoch 2 with a key that
+        // sorts first, so Alice removes Dave again at epoch 3, on top of Bob's state.
+        guard case .success = node.coordinator.removeMember(fingerprint: dave.fingerprint, from: race.base.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        _ = try race.takeSent(by: alice)
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 2, members: [alice, bob, carol, dave, gina], admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+        #expect(try race.summary(of: alice).members == Set([alice, bob, carol, gina].map(\.fingerprint)))
+
+        // Alice promotes Carol at epoch 4. Bob removes Gina at epoch 4 with a key that sorts first.
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        _ = try race.takeSent(by: alice)
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 4, members: [alice, bob, carol], admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+
+        let summary = try race.summary(of: alice)
+        #expect(summary.epoch == 5)
+        #expect(summary.admins.contains(carol.fingerprint), "Carol's promotion was lost")
+        #expect(!summary.members.contains(gina.fingerprint), "Alice put back the member Bob removed")
+        #expect(!summary.members.contains(dave.fingerprint))
+    }
+
+    @Test
+    func demotedAdminRaceOpensOnlyWhenMyLastChangeDemotedTheSigner() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let everyone = [alice, bob, carol]
+
+        // Alice demotes Bob (epoch 2) and then promotes Carol (epoch 3).
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob])
+        let node = try race.node(alice)
+        #expect(node.coordinator.demoteCoAdmin(fingerprint: bob.fingerprint, in: race.base.peerID))
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        let mine = try race.summary(of: alice)
+        _ = try race.takeSent(by: alice)
+
+        // Bob signs an epoch-3 state with a key that sorts first. Alice's last change did not
+        // demote him, so this does not make her rotate: else a demoted member could force
+        // rotations after each of her later changes.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: everyone, admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+        #expect(try race.summary(of: alice) == mine)
+        #expect(try race.takeSent(by: alice).isEmpty)
+    }
+
+    @Test
+    func droppedAdditionDoesNotEndMyChangesInARow() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+        let erin = TestIdentity(seed: 0xE5, nickname: "erin")
+        let everyone = [alice, bob, carol, dave, erin]
+
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob])
+        let node = try race.node(alice)
+        // Alice removes Dave (epoch 2) and promotes Carol (epoch 3).
+        guard case .success = node.coordinator.removeMember(fingerprint: dave.fingerprint, from: race.base.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: carol.fingerprint, in: race.base.peerID))
+        _ = try race.takeSent(by: alice)
+
+        // Bob's states keep Dave and win at epochs 3 and 4. The second re-send only takes
+        // away, so it drops Carol's promotion.
+        for epoch: UInt32 in 3...4 {
+            node.coordinator.handleGroupKeyUpdatePayload(
+                from: bob.peerID,
+                payload: try raceState(race, epoch: epoch, members: everyone, admins: [alice, bob], key: Data(count: 32), signer: bob)
+            )
+        }
+        var summary = try race.summary(of: alice)
+        #expect(summary.epoch == 5)
+        #expect(!summary.members.contains(dave.fingerprint))
+        #expect(!summary.admins.contains(carol.fingerprint))
+        _ = try race.takeSent(by: alice)
+
+        // Alice promotes Erin (epoch 6). Bob's epoch-6 state keeps Dave and wins, so
+        // Alice makes Dave's removal again together with Erin's promotion.
+        #expect(node.coordinator.promoteCoAdmin(fingerprint: erin.fingerprint, in: race.base.peerID))
+        _ = try race.takeSent(by: alice)
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 6, members: everyone, admins: [alice, bob], key: Data(count: 32), signer: bob)
+        )
+        summary = try race.summary(of: alice)
+        #expect(summary.epoch == 7)
+        #expect(!summary.members.contains(dave.fingerprint), "Alice forgot Dave's removal")
+        #expect(summary.admins.contains(erin.fingerprint))
+    }
+
+    @Test
+    func demotedAdminWhoRotatesAgainBeforeTheRepairLeavesOneGroupState() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+        let everyone = [alice, bob, carol, dave]
+
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob])
+        // Alice demotes Bob at epoch 2. Carol gets it.
+        #expect(try race.node(alice).coordinator.demoteCoAdmin(fingerprint: bob.fingerprint, in: race.base.peerID))
+        try race.deliver(try race.takeSent(by: alice), from: alice, to: carol)
+
+        // Bob, out of reach, promotes Carol at epoch 2 with a key that sorts first. Alice and Dave get it.
+        let bobEpoch2 = try raceState(race, epoch: 2, members: everyone, admins: [alice, bob, carol], key: Data(count: 32), signer: bob)
+        try hold(bobEpoch2, at: bob, in: race)
+        try race.node(alice).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch2)
+        try race.node(dave).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch2)
+        // Alice sends her own state again at epoch 3.
+        #expect(try race.summary(of: alice).epoch == 3)
+        let aliceEpoch3 = try race.takeSent(by: alice)
+
+        // Before that reaches him, Bob, still an admin in his own view, rotates again. Dave gets it.
+        let bobEpoch3 = try raceState(race, epoch: 3, members: everyone, admins: [alice, bob, carol], key: Data(count: 31) + [1], signer: bob)
+        try hold(bobEpoch3, at: bob, in: race)
+        try race.node(dave).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch3)
+
+        // Now every state reaches every device.
+        for recipient in [bob, carol, dave] {
+            try race.deliver(aliceEpoch3, from: alice, to: recipient)
+        }
+        for recipient in [alice, carol] {
+            try race.node(recipient).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch3)
+        }
+        try race.settle()
+
+        let summaries = try everyone.map { try race.summary(of: $0) }
+        #expect(Set(summaries).count == 1, "The members hold different group states: the group forked")
+        #expect(summaries.allSatisfy { !$0.admins.contains(bob.fingerprint) }, "Bob is still an admin on some device")
+    }
+
+    /// Three admins change the group at the same epoch, and the state with the
+    /// smallest key arrives last.
+    @Test
+    func smallestKeyChangeSurvivesWhenAnotherAdminSendsAgainOntoAMiddleKey() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let dave = TestIdentity(seed: 0xD4, nickname: "dave")
+        let erin = TestIdentity(seed: 0xE5, nickname: "erin")
+        let frank = TestIdentity(seed: 0xF6, nickname: "frank")
+        let everyone = [alice, bob, carol, dave, erin, frank]
+
+        // Alice removes Dave and Carol removes Erin, both at epoch 2. Repeat until Carol's random key sorts first.
+        var setup: (race: CoAdminRace, aliceKey: Data, carolKey: Data)?
+        for _ in 0..<64 where setup == nil {
+            let race = CoAdminRace(groupID: groupID, members: everyone, admins: [alice, bob, carol])
+            guard case .success = try race.node(alice).coordinator.removeMember(fingerprint: dave.fingerprint, from: race.base.peerID),
+                  case .success = try race.node(carol).coordinator.removeMember(fingerprint: erin.fingerprint, from: race.base.peerID) else {
+                Issue.record("Expected removeMember to succeed")
+                return
+            }
+            let aliceKey = try #require(race.summary(of: alice).key)
+            let carolKey = try #require(race.summary(of: carol).key)
+            if carolKey.lexicographicallyPrecedes(aliceKey) {
+                setup = (race, aliceKey, carolKey)
+            }
+        }
+        let (race, aliceKey, carolKey) = try #require(setup)
+
+        // Bob promotes Frank at epoch 2 too, with a key between Carol's and Alice's.
+        var bobKey = Data(carolKey)
+        for index in bobKey.indices.reversed() {
+            bobKey[index] &+= 1
+            if bobKey[index] != 0 { break }
+        }
+        #expect(bobKey.lexicographicallyPrecedes(aliceKey))
+        let bobEpoch2 = try raceState(race, epoch: 2, members: everyone, admins: [alice, bob, carol, frank], key: bobKey, signer: bob)
+        try hold(bobEpoch2, at: bob, in: race)
+        let fromAlice = try race.takeSent(by: alice)
+        let fromCarol = try race.takeSent(by: carol)
+
+        // Alice gets Bob's state first and sends her change again at epoch 3, on top of Bob's state.
+        try race.node(alice).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch2)
+        #expect(try race.summary(of: alice).epoch == 3)
+        // Alice's and Bob's epoch-2 states reach everyone, then Alice's epoch-3 state.
+        for recipient in [bob, carol, dave, erin, frank] {
+            try race.deliver(fromAlice, from: alice, to: recipient)
+        }
+        for recipient in [carol, dave, erin, frank] {
+            try race.node(recipient).coordinator.handleGroupKeyUpdatePayload(from: bob.peerID, payload: bobEpoch2)
+        }
+        try race.settle()
+        // Carol's epoch-2 state, with the smallest key, arrives last.
+        for recipient in [alice, bob, dave, erin, frank] {
+            try race.deliver(fromCarol, from: carol, to: recipient)
+        }
+        try race.settle()
+
+        let summaries = try [alice, bob, carol, frank].map { try race.summary(of: $0) }
+        #expect(Set(summaries).count == 1, "The remaining members hold different group states")
+        let current = try #require(summaries.first)
+        #expect(!current.members.contains(erin.fingerprint), "Carol's change, Erin's removal, was lost although her key sorts first")
+        #expect(!current.members.contains(dave.fingerprint), "Alice's change, Dave's removal, was lost")
+        #expect(current.admins.contains(frank.fingerprint), "Bob's change, Frank's promotion, was lost")
+    }
+
+    @Test
+    func removalIsMadeAgainOnlyWhenAStateWithoutItLostAndTheNextEpochSkipsIt() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let erin = TestIdentity(seed: 0xE5, nickname: "erin")
+        let everyone = [alice, bob, carol, erin]
+        let admins = [alice, bob, carol]
+
+        /// Carol removes Erin at epoch 2. Bob's epoch-2 state with `bobsLosingMembers`,
+        /// if any, loses the tie-break to hers. Then `signer` sends the next state.
+        func carolAfter(
+            bobsLosingMembers: [TestIdentity]?,
+            next signer: TestIdentity,
+            epoch: UInt32 = 3,
+            members: [TestIdentity]? = nil,
+            admins nextAdmins: [TestIdentity]? = nil
+        ) throws -> (summary: CoAdminRace.Summary, sent: [CoAdminRace.Sent]) {
+            let race = CoAdminRace(groupID: groupID, members: everyone, admins: admins)
+            let node = try race.node(carol)
+            guard case .success = node.coordinator.removeMember(fingerprint: erin.fingerprint, from: race.base.peerID) else {
+                Issue.record("Expected removeMember to succeed")
+                return (try race.summary(of: carol), [])
+            }
+            if let bobsLosingMembers {
+                node.coordinator.handleGroupKeyUpdatePayload(
+                    from: bob.peerID,
+                    payload: try raceState(race, epoch: 2, members: bobsLosingMembers, admins: admins, key: Data(repeating: 0xFF, count: 32), signer: bob)
+                )
+                #expect(try race.summary(of: carol).epoch == 2)
+            }
+            _ = try race.takeSent(by: carol)
+            node.coordinator.handleGroupKeyUpdatePayload(
+                from: signer.peerID,
+                payload: try raceState(race, epoch: epoch, members: members ?? everyone, admins: nextAdmins ?? admins, key: Data(repeating: 0x30, count: 32), signer: signer)
+            )
+            return (try race.summary(of: carol), try race.takeSent(by: carol))
+        }
+
+        // Bob's epoch-2 state lost to Carol's, and Bob's or Alice's epoch-3 state still
+        // has Erin: Carol removes Erin again at epoch 4. Alice may have made hers on top
+        // of Bob's state.
+        for signer in [bob, alice] {
+            let resent = try carolAfter(bobsLosingMembers: everyone, next: signer)
+            #expect(resent.summary.epoch == 4)
+            #expect(!resent.summary.members.contains(erin.fingerprint))
+            #expect(Set(resent.sent.map(\.to)) == [alice.peerID, bob.peerID, erin.peerID])
+        }
+
+        // Each of these leaves Carol on the epoch-3 state, with nothing sent.
+        let cases: [(String, (summary: CoAdminRace.Summary, sent: [CoAdminRace.Sent]))] = [
+            ("No state lost to Carol's", try carolAfter(bobsLosingMembers: nil, next: bob)),
+            ("Bob's losing state already had Carol's change", try carolAfter(bobsLosingMembers: [alice, bob, carol], next: bob)),
+            ("Bob's next state is two epochs newer", try carolAfter(bobsLosingMembers: everyone, next: bob, epoch: 4)),
+            ("Bob's next state already has Carol's change", try carolAfter(bobsLosingMembers: everyone, next: bob, members: [alice, bob, carol])),
+            ("Bob's next state demotes Carol", try carolAfter(bobsLosingMembers: everyone, next: bob, admins: [alice, bob]))
+        ]
+        for (reason, outcome) in cases {
+            #expect(outcome.sent.isEmpty, "\(reason)")
+            #expect(outcome.summary.key == Data(repeating: 0x30, count: 32), "\(reason)")
+        }
+
+        // Carol's change only adds, so no later state brings a re-send: Bob may have
+        // taken the addition away on purpose.
+        let promotion = CoAdminRace(groupID: groupID, members: everyone, admins: admins)
+        let promoter = try promotion.node(carol)
+        #expect(promoter.coordinator.promoteCoAdmin(fingerprint: erin.fingerprint, in: promotion.base.peerID))
+        _ = try promotion.takeSent(by: carol)
+        for (epoch, key) in [(UInt32(2), Data(repeating: 0xFF, count: 32)), (UInt32(3), Data(repeating: 0x30, count: 32))] {
+            promoter.coordinator.handleGroupKeyUpdatePayload(
+                from: bob.peerID,
+                payload: try raceState(promotion, epoch: epoch, members: everyone, admins: admins, key: key, signer: bob)
+            )
+        }
+        #expect(try promotion.summary(of: carol).key == Data(repeating: 0x30, count: 32))
+        #expect(try promotion.takeSent(by: carol).isEmpty)
+    }
+
+    @Test
+    func removalIsMadeAgainWhenTheNextEpochStateWithoutItWinsTheTieBreak() throws {
+        let alice = TestIdentity(seed: 0xA1, nickname: "alice")
+        let bob = TestIdentity(seed: 0xB2, nickname: "bob")
+        let carol = TestIdentity(seed: 0xC3, nickname: "carol")
+        let erin = TestIdentity(seed: 0xE5, nickname: "erin")
+        let everyone = [alice, bob, carol, erin]
+        let admins = [alice, bob, carol]
+
+        let race = CoAdminRace(groupID: groupID, members: everyone, admins: admins)
+        let node = try race.node(carol)
+        guard case .success = node.coordinator.removeMember(fingerprint: erin.fingerprint, from: race.base.peerID) else {
+            Issue.record("Expected removeMember to succeed")
+            return
+        }
+        _ = try race.takeSent(by: carol)
+        // Alice's epoch-2 state loses to Carol's.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: alice.peerID,
+            payload: try raceState(race, epoch: 2, members: everyone, admins: admins, key: Data(repeating: 0xFF, count: 32), signer: alice)
+        )
+        // Bob's epoch-3 state, made on Carol's, arrives first.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: bob.peerID,
+            payload: try raceState(race, epoch: 3, members: [alice, bob, carol], admins: admins, key: Data(repeating: 0x50, count: 32), signer: bob)
+        )
+        #expect(try race.summary(of: carol).key == Data(repeating: 0x50, count: 32))
+        #expect(try race.takeSent(by: carol).isEmpty)
+
+        // Alice's epoch-3 state still has Erin and wins the tie-break against Bob's.
+        node.coordinator.handleGroupKeyUpdatePayload(
+            from: alice.peerID,
+            payload: try raceState(race, epoch: 3, members: everyone, admins: admins, key: Data(repeating: 0x10, count: 32), signer: alice)
+        )
+        let summary = try race.summary(of: carol)
+        #expect(summary.epoch == 4)
+        #expect(!summary.members.contains(erin.fingerprint), "Carol's removal of Erin was lost")
+        #expect(Set(try race.takeSent(by: carol).map(\.to)) == [alice.peerID, bob.peerID, erin.peerID])
     }
 
     @Test
