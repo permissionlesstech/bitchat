@@ -1188,6 +1188,54 @@ struct ViewSmokeTests {
         }
     }
 
+    @Test("Duo vertical chrome rail mounts across all 4 tabs in Glass and Matrix themes")
+    func duoVerticalChromeRailAllTabsMount() throws {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let railLayout = try #require(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            containerWidth: 382
+        ))
+        let navItems: [SectionNavItem<AppRootTab>] = [
+            SectionNavItem(tab: .chats, title: "Chats", systemImage: "bubble.left.and.bubble.right.fill", showsAlertDot: true),
+            SectionNavItem(tab: .nearby, title: "Nearby", systemImage: "antenna.radiowaves.left.and.right"),
+            SectionNavItem(tab: .places, title: "Places", systemImage: "globe.americas.fill"),
+            SectionNavItem(tab: .settings, title: "Settings", systemImage: "gearshape.fill")
+        ]
+        let actions: [DuoRailActionItem] = [
+            DuoRailActionItem(id: "people", systemImage: "antenna.radiowaves.left.and.right", accessibilityLabel: "People", countLabel: 7, action: {}),
+            DuoRailActionItem(id: "walkie", systemImage: "radio", accessibilityLabel: "Walkie", isPulsing: true, action: {}),
+            DuoRailActionItem(id: "search", systemImage: "magnifyingglass", accessibilityLabel: "Search", isSelected: true, action: {}),
+            DuoRailActionItem(id: "notices", systemImage: "pin.fill", accessibilityLabel: "Notices", badgeCount: 2, action: {})
+        ]
+
+        for theme in [AppTheme.liquidGlass, .matrix] {
+            let rail = DuoVerticalRail(
+                layout: railLayout,
+                currentTab: .nearby,
+                navItems: navItems,
+                actions: actions,
+                onSelectTab: { _ in },
+                onTripleTapPanic: {}
+            )
+            .environment(\.appTheme, theme)
+            .frame(width: 84, height: 678)
+            _ = mount(rail)
+
+            for tab in [AppRootTab.chats, .nearby, .places, .settings] {
+                let compact = installSmokeEnvironment(
+                    ContentView(initialTab: tab)
+                        .environment(\.appTheme, theme)
+                        .environment(\.usesVerticalChromeRail, true)
+                        .frame(width: 382, height: 658),
+                    featureModels: featureModels
+                )
+                _ = mount(compact)
+            }
+        }
+    }
+
     @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")
     func duoFlexTabletopViewsMount() {
         let (viewModel, _, _) = makeSmokeViewModel()
