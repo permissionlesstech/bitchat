@@ -7,6 +7,7 @@ import Foundation
 /// message ID sent to two identities never shows that one person owns both.
 struct NostrInboundDMKey: Hashable {
     let messageID: String
+    // periphery:ignore - read only via the synthesized Hashable (set-key identity)
     let recipientPubkeyHex: String
 
     init(messageID: String, recipientPubkeyHex: String) {
