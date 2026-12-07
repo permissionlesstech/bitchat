@@ -97,9 +97,13 @@ final class ChatComposerCoordinator {
     /// 256 KiB payload of `@a @a ...` cannot trigger tens of thousands of
     /// `NSTextCheckingResult` / `String` allocations on `@MainActor`.
     private static let maxScannedMentionMatches = 64
-    /// Maximum UTF-8 byte length of a single candidate mention token (`1024`-byte
-    /// Nostr `"n"` tag ceiling; also covers `3×` NFD expansion of 255-byte BLE names).
-    private static let maxCandidateMentionUTF8Bytes = 1024
+    /// Maximum UTF-8 byte length of a candidate mention's nickname, excluding any
+    /// `#abcd` suffix (the inbound Nostr `"n"` tag ceiling; also covers `3×` NFD
+    /// expansion of 255-byte BLE names).
+    private static let maxCandidateMentionNameUTF8Bytes = TransportConfig.nostrMaxEventTagValueBytes
+    /// UTF-8 length of the `#abcd` discriminator that autocomplete appends to a
+    /// nickname; it does not count against the nickname ceiling.
+    private static let mentionSuffixUTF8Bytes = 5
     /// Cumulative non-ASCII UTF-8 bytes normalized via ICU NFC across one message,
     /// bounding worst-case UAX #15 combining-mark reordering to ~1–2 ms on `@MainActor`.
     private static let maxCumulativeNonASCIIMentionUTF8Bytes = 4096
@@ -171,7 +175,9 @@ final class ChatComposerCoordinator {
             guard let range = Range(match.range(at: 1), in: content) else { return }
             let slice = content[range]
             let utf8 = slice.utf8
-            guard utf8.count <= Self.maxCandidateMentionUTF8Bytes else { return }
+            // `#` can only appear in the optional suffix (see `Patterns.mention`).
+            let suffixBytes = utf8.contains(UInt8(ascii: "#")) ? Self.mentionSuffixUTF8Bytes : 0
+            guard utf8.count - suffixBytes <= Self.maxCandidateMentionNameUTF8Bytes else { return }
 
             let canonical: String
             if utf8.allSatisfy({ $0 < 0x80 }) {

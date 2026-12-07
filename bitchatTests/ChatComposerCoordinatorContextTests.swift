@@ -311,4 +311,29 @@ struct ChatComposerCoordinatorContextTests {
 
         #expect(Set(mentions.map { $0.lowercased() }) == ["me#\(mySuffix)", "bob#\(peerSuffix)"])
     }
+
+    @Test @MainActor
+    func parseMentions_acceptsMaxLengthNostrNicknameWithGeohashSuffix() {
+        let context = MockChatComposerContext()
+        let coordinator = ChatComposerCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        // Inbound Nostr admits `"n"` tag values up to this many bytes, and
+        // autocomplete appends a five-byte `#abcd` suffix on top of that.
+        let maxNick = String(repeating: "a", count: TransportConfig.nostrMaxEventTagValueBytes)
+        let overNick = String(repeating: "b", count: TransportConfig.nostrMaxEventTagValueBytes + 1)
+        let maxPubkey = String(repeating: "cd", count: 32)
+        let overPubkey = String(repeating: "ef", count: 32)
+        context.geoNicknames[maxPubkey] = maxNick
+        context.geoNicknames[overPubkey] = overNick
+
+        let maxToken = "\(maxNick)#\(maxPubkey.suffix(4))"
+        let overToken = "\(overNick)#\(overPubkey.suffix(4))"
+        let mentions = coordinator.parseMentions(
+            from: "hi @\(maxToken) and @\(maxNick) and @\(overToken) and @\(overNick)"
+        )
+
+        // The suffix does not count against the nickname ceiling, but a
+        // nickname over the ceiling is still skipped with or without one.
+        #expect(mentions == [maxToken, maxNick])
+    }
 }
