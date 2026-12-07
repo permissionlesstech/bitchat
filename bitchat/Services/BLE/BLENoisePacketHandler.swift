@@ -244,8 +244,21 @@ final class BLENoisePacketHandler {
                 return
             }
 
-            let ts = Date(timeIntervalSince1970: Double(packet.timestamp) / 1000)
-            env.deliverNoisePayload(peerID, noisePayloadType, Data(payloadData), ts)
+            // The outer packet timestamp stays the envelope time: ingress
+            // freshness checks it, and it caps every inner time below.
+            let envelopeTime = Date(timeIntervalSince1970: Double(packet.timestamp) / 1000)
+            let payloadBytes = Data(payloadData)
+            let displayTime: Date
+            if noisePayloadType == .privateMessage,
+               let message = PrivateMessagePacket.decode(from: payloadBytes) {
+                // Live mesh DMs only: show the sender's retained compose time,
+                // never later than the envelope. Courier and Nostr deliveries
+                // do not pass through here and keep their own times.
+                displayTime = message.displayTime(envelopeTime: envelopeTime)
+            } else {
+                displayTime = envelopeTime
+            }
+            env.deliverNoisePayload(peerID, noisePayloadType, payloadBytes, displayTime)
         } catch NoiseEncryptionError.transportGenerationNotReady {
             if isDeferredRetry {
                 SecureLogger.warning(

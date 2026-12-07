@@ -213,6 +213,21 @@ struct PacketsTests {
         #expect(decoded.content == "hi")
     }
 
+    @Test func privateMessageComposeTimeWireContract() throws {
+        let legacy = Data([0, 1, 0x61, 1, 1, 0x62]) // ID "a", content "b"
+        let date = Date(timeIntervalSince1970: 1.25)
+        let field = Data([2, 8, 0, 0, 0, 0, 0, 0, 0x04, 0xe2]) // 1250 ms
+        #expect(PrivateMessagePacket(messageID: "a", content: "b").encode() == legacy)
+        #expect(PrivateMessagePacket(messageID: "a", content: "b", composeTime: date).encode() == legacy + field)
+        let packet = try #require(PrivateMessagePacket.decode(from: legacy + field))
+        #expect(packet.composeTime == date)
+        #expect(packet.displayTime(envelopeTime: .distantFuture) == date)
+        #expect(packet.displayTime(envelopeTime: .distantPast) == .distantPast)
+        #expect(PrivateMessagePacket.decode(from: legacy + field + field) == nil)
+        #expect(PrivateMessagePacket.decode(from: legacy + Data([2, 1, 0])) == nil)
+        #expect(!PeerCapabilities.localSupported.contains(.privateMessageComposeTime)) // no public bit
+    }
+
     @Test
     func authenticatedPeerStateRejectsATrailingByte() throws {
         let packet = AuthenticatedPeerStatePacket(

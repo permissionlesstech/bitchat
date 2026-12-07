@@ -215,31 +215,79 @@ struct AuthenticatedPeerStatePacket: Equatable {
     }
 }
 
+/// Wire format: `[type][length][value]...` with one-byte lengths.
+/// - TLV `0x00`: message ID (UTF-8)
+/// - TLV `0x01`: content (UTF-8, at most 255 bytes)
+/// - TLV `0x02`: optional compose time, exactly 8 bytes, big-endian
+///   milliseconds since the Unix epoch
+///
+/// Decoders that predate `0x02` reject the whole packet on an unknown TLV, so
+/// an encoder must leave `composeTime` nil unless the peer proved
+/// `PeerCapabilities.privateMessageComposeTime` for the current session. With
+/// `composeTime == nil` the bytes are identical to the original two-field form.
+/// Nostr and courier encoders never set it.
 struct PrivateMessagePacket {
     /// Content TLV length is one byte. Longer private messages cannot be encoded.
     static let maxContentUTF8Bytes = 255
+    /// Compose-time value width. Any other length makes the packet invalid.
+    static let composeTimeFieldLength = MemoryLayout<UInt64>.size
 
     static func contentFitsOnWire(_ content: String) -> Bool {
         content.utf8.count <= maxContentUTF8Bytes
     }
 
+    /// Wire milliseconds for `date`, or nil when it is before the epoch,
+    /// not finite, or does not fit in 64 bits.
+    static func wireMilliseconds(for date: Date) -> UInt64? {
+        let milliseconds = (date.timeIntervalSince1970 * 1000).rounded(.down)
+        guard milliseconds.isFinite,
+              milliseconds >= 0,
+              milliseconds < Double(UInt64.max) else { return nil }
+        return UInt64(milliseconds)
+    }
+
     let messageID: String
     let content: String
+    /// When the sender composed the message. Nil on every legacy packet.
+    let composeTime: Date?
+
+    init(messageID: String, content: String, composeTime: Date? = nil) {
+        self.messageID = messageID
+        self.content = content
+        self.composeTime = composeTime
+    }
 
     private enum TLVType: UInt8 {
         case messageID = 0x00
         case content = 0x01
+        case composeTime = 0x02
     }
 
+    /// The time a live mesh receiver shows. The retained compose time is used
+    /// only when present, and never later than the time of the envelope that
+    /// carried it, so a sender cannot place a message in the future.
+    func displayTime(envelopeTime: Date) -> Date {
+        guard let composeTime else { return envelopeTime }
+        return min(composeTime, envelopeTime)
+    }
+
+    /// Encodes the packet. A `composeTime` that has no valid wire form (before
+    /// the epoch, not finite, or too large) is left out, because it is only a
+    /// hint and the message must still send.
     func encode() -> Data? {
         guard let messageIDData = messageID.data(using: .utf8), messageIDData.count <= 255,
               let contentData = content.data(using: .utf8), contentData.count <= Self.maxContentUTF8Bytes else { return nil }
+        let composeMilliseconds = composeTime.flatMap(Self.wireMilliseconds(for:))
         var writer = TLVWriter(
             lengthWidth: .oneByte,
             capacity: 2 + messageIDData.count + 2 + contentData.count
+                + (composeMilliseconds == nil ? 0 : 2 + Self.composeTimeFieldLength)
         )
         writer.append(TLVType.messageID.rawValue, messageIDData)
         writer.append(TLVType.content.rawValue, contentData)
+        if let composeMilliseconds {
+            writer.append(TLVType.composeTime.rawValue, bigEndian: composeMilliseconds)
+        }
         return writer.data
     }
 
@@ -247,6 +295,7 @@ struct PrivateMessagePacket {
         var reader = TLVReader(data, lengthWidth: .oneByte)
         var messageID: String?
         var content: String?
+        var composeTime: Date?
 
         loop: while true {
             switch reader.next(allowTrailingHeaderRemainder: true) {
@@ -261,11 +310,17 @@ struct PrivateMessagePacket {
                     messageID = String(data: value, encoding: .utf8)
                 case .content:
                     content = String(data: value, encoding: .utf8)
+                case .composeTime:
+                    // Strict: exactly 8 bytes, once. A bad field rejects the
+                    // packet, like an unknown TLV, instead of being guessed at.
+                    guard composeTime == nil,
+                          let milliseconds = value.readBigEndian(UInt64.self) else { return nil }
+                    composeTime = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
                 }
             }
         }
 
         guard let messageID, let content else { return nil }
-        return PrivateMessagePacket(messageID: messageID, content: content)
+        return PrivateMessagePacket(messageID: messageID, content: content, composeTime: composeTime)
     }
 }

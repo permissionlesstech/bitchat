@@ -29,6 +29,8 @@ struct PeerCapabilitiesTests {
 
         #expect(PeerCapabilities.uwbRanging.encoded() == Data([0x00, 0x08]))
         #expect(PeerCapabilities.loraBridge.encoded() == Data([0x00, 0x10]))
+        #expect(PeerCapabilities.privateMessageComposeTime.rawValue == 1 << 13)
+        #expect(PeerCapabilities.privateMessageComposeTime.encoded() == Data([0x00, 0x20]))
 
         let all: PeerCapabilities = [
             .prekeys,
@@ -42,9 +44,14 @@ struct PeerCapabilitiesTests {
             .privateMediaReceipts,
             .nonDestructiveNoiseReplacement,
             .uwbRanging,
-            .loraBridge
+            .loraBridge,
+            .privateMessageComposeTime
         ]
         #expect(PeerCapabilities(encoded: all.encoded()) == all)
+        #expect(
+            PeerCapabilities(encoded: PeerCapabilities.privateMessageComposeTime.encoded())
+                == .privateMessageComposeTime
+        )
         #expect(PeerCapabilities(encoded: PeerCapabilities.uwbRanging.encoded()) == .uwbRanging)
         #expect(PeerCapabilities(encoded: PeerCapabilities.loraBridge.encoded()) == .loraBridge)
         #expect(PeerCapabilities(encoded: PeerCapabilities([]).encoded()) == [])

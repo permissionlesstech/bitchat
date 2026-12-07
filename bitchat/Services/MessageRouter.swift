@@ -874,7 +874,7 @@ final class MessageRouter {
 
     private func transmit(_ message: QueuedMessage, for peerID: PeerID, using transport: Transport, to sendPeerID: PeerID) {
         guard let nostr = transport as? NostrTransport else {
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
+            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID, timestamp: message.timestamp)
             return
         }
         guard let retained = queuedMessage(message.messageID, for: peerID),
@@ -1169,7 +1169,7 @@ final class MessageRouter {
             }
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.insert(key)
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
+            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID, timestamp: message.timestamp)
             onMessageSent?(message.messageID, peerID)
             scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
@@ -1182,7 +1182,7 @@ final class MessageRouter {
             // subsequent authentication callback does not duplicate it.
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.remove(key)
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
+            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID, timestamp: message.timestamp)
             onMessageSent?(message.messageID, peerID)
             scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
