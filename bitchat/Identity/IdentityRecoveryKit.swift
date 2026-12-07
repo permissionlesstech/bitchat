@@ -349,6 +349,7 @@ enum IdentityRecoveryKit {
             favorites.clearAllFavorites()
             groupStore?.wipe()
             _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.linkedDevicesKey)
+            _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey)
             if providedFavorites == nil {
                 DeviceLinkingService.shared.resetForPanic()
             }

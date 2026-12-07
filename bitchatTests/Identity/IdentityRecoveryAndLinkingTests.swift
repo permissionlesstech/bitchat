@@ -154,6 +154,72 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(!primaryService.hasLinkedDevices)
     }
 
+    @Test @MainActor func removedLinkedDeviceIsNotSilentlyRelinkedBySelfCopy() throws {
+        let keychain = PreviewKeychainManager()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+
+        // A self-copy from a sibling with our keys records an implicit linked device.
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        let sibling = try #require(service.linkedDevices.first)
+
+        // After the user removes it, its next self-copy must not link it again.
+        service.removeLinkedDevice(id: sibling.id)
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+
+        // The block survives a relaunch; a panic wipe clears it.
+        let relaunched = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(!relaunched.recordImplicitLinkedDeviceIfNeeded())
+        relaunched.resetForPanic()
+        #expect(relaunched.recordImplicitLinkedDeviceIfNeeded())
+    }
+
+    @Test @MainActor func selfCopyAfterUnlinkDoesNotConfirmAPendingOffer() throws {
+        let keychain = PreviewKeychainManager()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+
+        // The user starts linking a new device. The next self-copy may still come from the removed one.
+        let offer = try service.createLinkOffer(payload: makeTestPayload(), sourceDeviceName: "Mac", sourcePlatform: "macOS")
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+        #expect(service.pendingOffers.map(\.id) == [offer.id])
+
+        // The user confirms the new link in the linking sheet, which lifts the block.
+        #expect(service.confirmLinkOffer(id: offer.id))
+        #expect(service.linkedDevices.map(\.id) == [offer.id])
+        #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
+    }
+
+    @Test @MainActor func unreadableUnlinkMarkerStillBlocksRelink() throws {
+        let keychain = MockKeychain()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+
+        // After a relaunch the marker cannot be read, for example because the device is locked.
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = [DeviceLinkingService.implicitRelinkBlockedKey]
+        let relaunched = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(!relaunched.recordImplicitLinkedDeviceIfNeeded())
+        #expect(relaunched.linkedDevices.isEmpty)
+    }
+
+    @Test @MainActor func failedUnlinkMarkerWriteStillBlocksRelink() throws {
+        let keychain = SelectiveFailingKeychain(wrapped: PreviewKeychainManager())
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+
+        // The Keychain refuses the marker, for example because storage is full.
+        keychain.failNextSaveKey = DeviceLinkingService.implicitRelinkBlockedKey
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+        #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
+
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+    }
+
     @Test @MainActor func failedRestoreRollsBackPreviousIdentityKeys() throws {
         let initial = try makeTestPayload()
         let replacement = try makeTestPayload()
