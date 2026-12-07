@@ -374,6 +374,7 @@ extension ChatViewModel {
         guard !isPanicResetting else { return }
         completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         markPrivateHistoryPersisted()
+        groupStore.flushPendingRemovalPersistence()
         encryptedHistoryStore.save(
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,
