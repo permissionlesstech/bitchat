@@ -253,22 +253,19 @@ struct ContentView: View {
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
-                voiceRecordingVM.sessionProvider = { [weak uiModel] in
-                    uiModel?.makeVoiceCaptureSession() ?? VoiceNoteCaptureSession()
+                voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
+                    uiModel?.makeVoiceCaptureSession(for: target) ?? VoiceNoteCaptureSession()
                 }
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
                 SystemPTTChannelManager.shared.warmUpIfNeeded()
-                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM, weak uiModel] target in
-                    guard let voiceRecordingVM, let uiModel else { return }
-                    if case .error = voiceRecordingVM.state {
-                        voiceRecordingVM.showAlert = false
-                    }
-                    voiceRecordingVM.start(
-                        shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
-                        target: target
+                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM] target in
+                    guard let voiceRecordingVM else { return }
+                    Self.handleSystemPTTTransmitBegan(
+                        target: target,
+                        voiceRecordingVM: voiceRecordingVM
                     )
                 }
                 SystemPTTChannelManager.shared.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
@@ -1591,6 +1588,20 @@ struct ContentView: View {
         DispatchQueue.main.async {
             uiModel.sendMessage(trimmed)
         }
+    }
+
+    @MainActor
+    static func handleSystemPTTTransmitBegan(
+        target: VoiceNoteTarget?,
+        voiceRecordingVM: VoiceRecordingViewModel
+    ) {
+        // Fail closed when no explicit Lock-Screen PTT target is bound so an
+        // unpinned/restored callback can never fall back to the open UI chat.
+        guard let target else { return }
+        if case .error = voiceRecordingVM.state {
+            voiceRecordingVM.showAlert = false
+        }
+        voiceRecordingVM.start(shouldShow: true, target: target)
     }
 
     @MainActor
