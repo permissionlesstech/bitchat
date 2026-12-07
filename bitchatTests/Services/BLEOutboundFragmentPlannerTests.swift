@@ -236,6 +236,127 @@ struct BLEOutboundFragmentPlannerTests {
         #expect(plan.fragmentPackets.allSatisfy { $0.route == route })
     }
 
+    @Test("encodeIfPrivateMediaV1Compatible matches compatibility check and produces identical fragment plan")
+    func encodeIfPrivateMediaV1CompatibleMatchesPlan() throws {
+        let directedPeer = PeerID(str: "8877665544332211")
+        let compatiblePacket = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(hexString: "0011223344556677") ?? Data(),
+            recipientID: Data(hexString: directedPeer.id),
+            timestamp: 0x0102030405,
+            payload: makePayload(count: 8 * 1024),
+            signature: nil,
+            ttl: 3,
+            version: 2
+        )
+        let fragmentID = Data(repeating: 0x5A, count: 8)
+
+        let preEncoded = try #require(BLEOutboundFragmentPlanner.encodeIfPrivateMediaV1Compatible(
+            packet: compatiblePacket,
+            pad: false,
+            maxChunk: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512
+        ))
+        #expect(BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
+            packet: compatiblePacket,
+            pad: false,
+            maxChunk: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512
+        ))
+
+        let request = BLEOutboundFragmentTransferRequest(
+            packet: compatiblePacket,
+            pad: false,
+            maxChunk: nil,
+            directedPeer: directedPeer,
+            transferId: "reuse-test",
+            preEncodedData: preEncoded
+        )
+        let planWithPreEncoded = try #require(BLEOutboundFragmentPlanner.makePlan(
+            for: request,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512,
+            fragmentID: fragmentID
+        ))
+        let planFromScratch = try #require(BLEOutboundFragmentPlanner.makePlan(
+            packet: compatiblePacket,
+            pad: false,
+            maxChunk: nil,
+            directedPeer: directedPeer,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512,
+            fragmentID: fragmentID
+        ))
+
+        #expect(planWithPreEncoded.totalFragments == planFromScratch.totalFragments)
+        #expect(planWithPreEncoded.fragmentVersion == planFromScratch.fragmentVersion)
+        #expect(planWithPreEncoded.chunkSize == planFromScratch.chunkSize)
+        #expect(planWithPreEncoded.spacingMs == planFromScratch.spacingMs)
+        #expect(planWithPreEncoded.fragmentPackets.map(\.payload) == planFromScratch.fragmentPackets.map(\.payload))
+
+        let oversizedPacket = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(hexString: "0011223344556677") ?? Data(),
+            recipientID: Data(hexString: directedPeer.id),
+            timestamp: 0x0102030405,
+            payload: makePayload(count: 160 * 1024),
+            signature: nil,
+            ttl: 3,
+            version: 2
+        )
+        #expect(BLEOutboundFragmentPlanner.encodeIfPrivateMediaV1Compatible(
+            packet: oversizedPacket,
+            pad: false,
+            maxChunk: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512
+        ) == nil)
+        #expect(!BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
+            packet: oversizedPacket,
+            pad: false,
+            maxChunk: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize,
+            bleMaxMTU: 512
+        ))
+    }
+
+    @Test("makePlan handles non-zero startIndex Data slices and rejects empty preEncodedData")
+    func makePlanHandlesSlicedPreEncodedDataAndRejectsEmpty() throws {
+        let packet = makePacket(payload: makePayload(count: 640))
+        let encoded = try #require(packet.toBinaryData(padding: false))
+        let wrapped = Data([0xAA, 0xBB, 0xCC, 0xDD]) + encoded + Data([0xEE])
+        let slice = wrapped[4..<(4 + encoded.count)]
+        #expect(slice.startIndex == 4)
+
+        let plan = try #require(BLEOutboundFragmentPlanner.makePlan(
+            packet: packet,
+            pad: false,
+            maxChunk: 128,
+            directedPeer: nil,
+            defaultChunkSize: 256,
+            bleMaxMTU: 512,
+            fragmentID: Data(repeating: 0x7E, count: 8),
+            preEncodedData: slice
+        ))
+        let headers = try plan.fragmentPackets.map { try #require(BLEFragmentHeader(packet: $0)) }
+        let reassembled = headers.reduce(into: Data()) { $0.append($1.fragmentData) }
+        let decoded = try #require(BinaryProtocol.decode(reassembled))
+        #expect(decoded.payload == packet.payload)
+
+        #expect(BLEOutboundFragmentPlanner.makePlan(
+            packet: packet,
+            pad: false,
+            maxChunk: 128,
+            directedPeer: nil,
+            defaultChunkSize: 256,
+            bleMaxMTU: 512,
+            fragmentID: Data(repeating: 0x7E, count: 8),
+            preEncodedData: Data()
+        ) == nil)
+    }
+
     private func makePacket(
         payload: Data,
         route: [Data]? = nil,
