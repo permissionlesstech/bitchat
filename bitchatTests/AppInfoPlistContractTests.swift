@@ -11,7 +11,7 @@ import XCTest
 @testable import bitchat
 
 final class AppInfoPlistContractTests: XCTestCase {
-    private func loadAppInfoPlist() throws -> [String: Any] {
+    static func loadAppInfoPlist() throws -> [String: Any] {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = testFileURL
             .deletingLastPathComponent()
@@ -23,7 +23,7 @@ final class AppInfoPlistContractTests: XCTestCase {
     }
 
     func test_infoPlistOmitsUIRequiresFullScreen() throws {
-        let plist = try loadAppInfoPlist()
+        let plist = try Self.loadAppInfoPlist()
         XCTAssertNil(
             plist["UIRequiresFullScreen"],
             "UIRequiresFullScreen letterboxes bitchat on iPhone Duo's inner display and must stay omitted."
@@ -31,13 +31,13 @@ final class AppInfoPlistContractTests: XCTestCase {
     }
 
     func test_infoPlistPinsSingleScene() throws {
-        let plist = try loadAppInfoPlist()
+        let plist = try Self.loadAppInfoPlist()
         let manifest = try XCTUnwrap(plist["UIApplicationSceneManifest"] as? [String: Any])
         XCTAssertEqual(manifest["UIApplicationSupportsMultipleScenes"] as? Bool, false)
     }
 
     func test_infoPlistKeepsPortraitOnlyOrientations() throws {
-        let plist = try loadAppInfoPlist()
+        let plist = try Self.loadAppInfoPlist()
         let orientations = try XCTUnwrap(plist["UISupportedInterfaceOrientations"] as? [String])
         XCTAssertEqual(orientations, ["UIInterfaceOrientationPortrait"])
     }

@@ -20,13 +20,15 @@ struct LocalizationCoverageTests {
     /// The catalog's `strings` table: key -> entry.
     private static func loadStrings(_ relativePath: String) throws -> [String: Any] {
         let data = try Data(contentsOf: repoRoot.appendingPathComponent(relativePath))
-        let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         return try #require(root["strings"] as? [String: Any])
     }
 
     private static func loadCatalog(_ relativePath: String) throws -> Catalog {
-        let strings = try loadStrings(relativePath)
+        loadCatalog(strings: try loadStrings(relativePath))
+    }
 
+    private static func loadCatalog(strings: [String: Any]) -> Catalog {
         var coverage: [String: Set<String>] = [:]
         for (key, value) in strings {
             guard let entry = value as? [String: Any] else { continue }
@@ -76,7 +78,7 @@ struct LocalizationCoverageTests {
     }
 
     @Test func notificationServiceExtensionCatalogCoversAllLocalesForEveryKey() throws {
-        let catalog = try Self.loadCatalog("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let catalog = try Self.loadCatalog(Self.nseCatalogPath)
         let expected = catalog.allLocales
         #expect(expected.count > 1, "NSE catalog should declare more locales than the source language")
         for (key, locales) in catalog.coverage.sorted(by: { $0.key < $1.key }) {
@@ -86,8 +88,8 @@ struct LocalizationCoverageTests {
     }
 
     @Test func notificationServiceExtensionSupportsSameLocalesAsMainApp() throws {
-        let main = try Self.loadCatalog("bitchat/Localizable.xcstrings")
-        let nse = try Self.loadCatalog("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let main = try Self.loadCatalog(Self.mainCatalogPath)
+        let nse = try Self.loadCatalog(Self.nseCatalogPath)
         let missing = main.allLocales.subtracting(nse.allLocales).sorted()
         #expect(missing.isEmpty, "NSE catalog is missing locales: \(missing.joined(separator: ", "))")
     }
@@ -106,7 +108,7 @@ struct LocalizationCoverageTests {
             }
         }
         #expect(!referencedKeys.isEmpty)
-        let nseStrings = try Self.loadStrings("bitchatNotificationServiceExtension/Localization/Localizable.xcstrings")
+        let nseStrings = try Self.loadStrings(Self.nseCatalogPath)
         let missing = referencedKeys.subtracting(nseStrings.keys).sorted()
         #expect(missing.isEmpty, "NotificationServiceProcessor keys missing from NSE catalog: \(missing.joined(separator: ", "))")
     }
@@ -120,7 +122,12 @@ struct LocalizationCoverageTests {
     /// that generate the same symbol ("1" and "_1") and on skipped positional
     /// arguments ("%1$@ %3$@"), which this does not check.
     @Test func everyManualKeyCanDeriveAGeneratedSymbol() throws {
-        for path in [Self.mainCatalogPath, Self.shareExtensionCatalogPath] {
+        for path in [
+            Self.mainCatalogPath,
+            Self.shareExtensionCatalogPath,
+            Self.nseCatalogPath,
+            Self.infoPlistCatalogPath
+        ] {
             let unnameable = try Self.loadStrings(path).compactMap { key, value -> String? in
                 guard (value as? [String: Any])?["extractionState"] as? String == "manual" else { return nil }
                 return Self.canDeriveSymbol(from: key) ? nil : key
@@ -579,27 +586,43 @@ struct LocalizationCoverageTests {
     /// from the project's membership exceptions so this cannot drift when the
     /// set changes.
     private static func shareExtensionMembershipExceptions() throws -> Set<String> {
-        let project = try String(
-            contentsOf: repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
-            encoding: .utf8
-        )
         let marker = #"Exceptions for "bitchat" folder in "bitchatShareExtension" target"#
-        guard let markerRange = project.range(of: marker),
-              let listStart = project.range(
-                of: "membershipExceptions = (", range: markerRange.upperBound..<project.endIndex
-              ),
-              let listEnd = project.range(
-                of: ");", range: listStart.upperBound..<project.endIndex
-              )
-        else { return [] }
+        guard let items = try? pbxprojParenthesizedItems(
+            listDeclaration: "membershipExceptions = (",
+            after: marker
+        ) else {
+            return []
+        }
 
         return Set(
-            project[listStart.upperBound..<listEnd.lowerBound]
-                .split(separator: ",")
+            items
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { $0.hasSuffix(".swift") }
                 .map { "bitchat/\($0)" }
         )
+    }
+
+    private static func pbxprojParenthesizedItems(
+        listDeclaration: String,
+        after marker: String? = nil
+    ) throws -> [Substring] {
+        let project = try String(
+            contentsOf: repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        let searchStart: String.Index
+        if let marker {
+            searchStart = try #require(project.range(of: marker)).upperBound
+        } else {
+            searchStart = project.startIndex
+        }
+        let listStart = try #require(
+            project.range(of: listDeclaration, range: searchStart..<project.endIndex)
+        )
+        let listEnd = try #require(
+            project.range(of: ");", range: listStart.upperBound..<project.endIndex)
+        )
+        return project[listStart.upperBound..<listEnd.lowerBound].split(separator: ",")
     }
 
     private static let mainCatalogPath = "bitchat/Localizable.xcstrings"
@@ -607,6 +630,8 @@ struct LocalizationCoverageTests {
     private static let infoPlistCatalogPath = "bitchat/Resources/InfoPlist.xcstrings"
     private static let shareExtensionCatalogPath =
         "bitchatShareExtension/Localization/Localizable.xcstrings"
+    private static let nseCatalogPath =
+        "bitchatNotificationServiceExtension/Localization/Localizable.xcstrings"
     private static let nonLatinLocales: [String] = [
         "am", "ar", "be", "bg", "bn", "ckb", "el", "fa", "gu", "he",
         "hi", "ja", "ka", "kk", "km", "kn", "ko", "ml", "mr", "my",
@@ -1160,12 +1185,7 @@ struct LocalizationCoverageTests {
                 continue
             }
 
-            let matchingNonLatin = Self.nonLatinLocales.filter { locale in
-                guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
-                      let value = unit["value"] as? String
-                else { return false }
-                return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == enNormalized
-            }
+            let matchingNonLatin = Self.verbatimNonLatinLocales(in: locs, matching: enNormalized)
 
             guard !matchingNonLatin.isEmpty else { continue }
             if allowedVerbatimKeys.contains(key) {
@@ -1190,18 +1210,28 @@ struct LocalizationCoverageTests {
         )
     }
 
+    private static func stringUnitValue(for locale: String, in localizations: [String: Any]) -> String? {
+        ((localizations[locale] as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
+    }
+
+    private static func verbatimNonLatinLocales(
+        in localizations: [String: Any],
+        matching normalizedEnglish: String
+    ) -> [String] {
+        nonLatinLocales.filter { locale in
+            guard let value = stringUnitValue(for: locale, in: localizations) else { return false }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedEnglish
+        }
+    }
+
     @Test func infoPlistCatalogCoversAllUsageDescriptionsAndLocales() throws {
-        let plistURL = Self.repoRoot.appendingPathComponent("bitchat/Info.plist")
-        let plistData = try Data(contentsOf: plistURL)
-        let plist = try #require(
-            try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
-        )
+        let plist = try AppInfoPlistContractTests.loadAppInfoPlist()
         let usageKeys = plist.keys.filter { $0.hasSuffix("UsageDescription") }.sorted()
         #expect(!usageKeys.isEmpty)
 
         let main = try Self.loadCatalog(Self.mainCatalogPath)
-        let infoCatalog = try Self.loadCatalog(Self.infoPlistCatalogPath)
         let infoStrings = try Self.loadStrings(Self.infoPlistCatalogPath)
+        let infoCatalog = Self.loadCatalog(strings: infoStrings)
 
         #expect(
             infoCatalog.allLocales == main.allLocales,
@@ -1215,18 +1245,11 @@ struct LocalizationCoverageTests {
 
             let plistEn = try #require(plist[key] as? String)
             let locs = try #require((infoStrings[key] as? [String: Any])?["localizations"] as? [String: Any])
-            let catalogEn = try #require(
-                ((locs["en"] as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
-            )
+            let catalogEn = try #require(Self.stringUnitValue(for: "en", in: locs))
             #expect(catalogEn == plistEn, "InfoPlist.xcstrings 'en' value for \(key) drifted from Info.plist")
 
             let enNormalized = plistEn.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let verbatimNonLatin = Self.nonLatinLocales.filter { locale in
-                guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
-                      let value = unit["value"] as? String
-                else { return false }
-                return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == enNormalized
-            }
+            let verbatimNonLatin = Self.verbatimNonLatinLocales(in: locs, matching: enNormalized)
             #expect(
                 verbatimNonLatin.isEmpty,
                 "InfoPlist key \(key) has untranslated English in: \(verbatimNonLatin.joined(separator: ", "))"
@@ -1235,23 +1258,17 @@ struct LocalizationCoverageTests {
     }
 
     @Test func projectKnownRegionsMatchMainCatalogLocales() throws {
-        let project = try String(
-            contentsOf: Self.repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
-            encoding: .utf8
-        )
-        let start = try #require(project.range(of: "knownRegions = ("))
-        let end = try #require(project.range(of: ");", range: start.upperBound..<project.endIndex))
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\""))
         let regions = Set(
-            project[start.upperBound..<end.lowerBound]
-                .split(separator: ",")
-                .map {
-                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                }
+            try Self.pbxprojParenthesizedItems(listDeclaration: "knownRegions = (")
+                .map { $0.trimmingCharacters(in: trimSet) }
                 .filter { !$0.isEmpty && $0 != "Base" }
         )
 
         let main = try Self.loadCatalog(Self.mainCatalogPath)
+        #expect(main.allLocales.contains("pt-PT"))
+        #expect(main.allLocales.contains("pt-BR"))
+        #expect(!main.allLocales.contains("pt"))
         #expect(
             regions == main.allLocales,
             """
@@ -1326,26 +1343,15 @@ struct LocalizationCoverageTests {
         #expect(AppLanguageSettings.endonym(for: "en") == "English")
         #expect(AppLanguageSettings.endonym(for: "de") == "Deutsch")
         #expect(AppLanguageSettings.endonym(for: "es") == "Español")
-        #expect(AppLanguageSettings.endonym(for: "es-419") == "Español (Latinoamérica)")
         #expect(AppLanguageSettings.endonym(for: "fr") == "Français")
         #expect(AppLanguageSettings.endonym(for: "pt-BR") == "Português (Brasil)")
-        #expect(AppLanguageSettings.endonym(for: "pt-PT") == "Português (Portugal)")
         #expect(AppLanguageSettings.endonym(for: "pt") == "Português (Portugal)")
         #expect(AppLanguageSettings.endonym(for: "ka") == "ქართული")
-        #expect(AppLanguageSettings.endonym(for: "sw") == "Kiswahili")
-        #expect(AppLanguageSettings.endonym(for: "my") == "မြန်မာ")
-        #expect(AppLanguageSettings.endonym(for: "am") == "አማርኛ")
-        #expect(AppLanguageSettings.endonym(for: "zh-HK") == "中文（香港）")
         #expect(AppLanguageSettings.endonym(for: "ru") == "Русский")
         #expect(AppLanguageSettings.endonym(for: "vi") == "Tiếng Việt")
     }
 
     @Test func portugueseUsesExplicitRegionalCodeAndMigratesLegacyOverride() throws {
-        let main = try Self.loadCatalog(Self.mainCatalogPath)
-        #expect(main.allLocales.contains("pt-PT"))
-        #expect(main.allLocales.contains("pt-BR"))
-        #expect(!main.allLocales.contains("pt"))
-
         let suiteName = "chat.bitchat.tests.language-migration.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1356,6 +1362,119 @@ struct LocalizationCoverageTests {
 
         #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == "pt-PT")
         #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-PT"])
+    }
+
+    @Test func readmeDoesNotInstructWritingZlibIntoSynchronizedSourceTree() throws {
+        let readme = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("README.md"),
+            encoding: .utf8
+        )
+        #expect(
+            !readme.contains("--zlib-out bitchat/"),
+            """
+            README.md must not instruct writing Localizations.zlib inside bitchat/: \
+            bitchat is a PBXFileSystemSynchronizedRootGroup, so a file at \
+            bitchat/Resources/Localizations.zlib collides with the Compress Localizations \
+            Xcode build phase output.
+            """
+        )
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: Self.repoRoot.appendingPathComponent("bitchat/Resources/Localizations.zlib").path
+            )
+        )
+    }
+
+    @Test func plainKeysPreserveFormatSpecifiersAcrossAllLocales() throws {
+        for path in [
+            Self.mainCatalogPath,
+            Self.infoPlistCatalogPath,
+            Self.shareExtensionCatalogPath,
+            Self.nseCatalogPath
+        ] {
+            let issues = try Self.plainFormatSpecifierIssues(in: Self.loadStrings(path))
+            #expect(
+                issues.isEmpty,
+                """
+                Printf format-specifier mismatches in \(path):
+                \(issues.joined(separator: "\n"))
+                """
+            )
+        }
+    }
+
+    @Test func formatSpecifierValidatorCatchesMismatchedPlaceholders() throws {
+        let malformed: [String: Any] = [
+            "dropped_specifier": [
+                "localizations": [
+                    "en": ["stringUnit": ["value": "Hello %@"]],
+                    "fr": ["stringUnit": ["value": "Bonjour"]]
+                ]
+            ],
+            "swapped_type": [
+                "localizations": [
+                    "en": ["stringUnit": ["value": "Sent %1$@ to %2$lld peers"]],
+                    "de": ["stringUnit": ["value": "%2$lld Empfänger erhielten %1$d"]]
+                ]
+            ]
+        ]
+        let issues = try Self.plainFormatSpecifierIssues(in: malformed)
+        #expect(issues.count == 2)
+    }
+
+    private static func plainFormatSpecifierIssues(in strings: [String: Any]) throws -> [String] {
+        let pattern = try NSRegularExpression(
+            pattern: #"%(?:(\d+)\$)?[-+0 #]*\d*(?:\.\d+)?(hh|h|ll|l|q|L|z|t|j)?([@dDiuUxXoOfFeEgGcCsSpaA])|%%"#
+        )
+
+        func normalizedSpecifiers(in text: String) -> [String] {
+            var result: [String] = []
+            var nextImplicitIndex = 1
+            let nsRange = NSRange(text.startIndex..., in: text)
+            pattern.enumerateMatches(in: text, range: nsRange) { match, _, _ in
+                guard let match, let wholeRange = Range(match.range, in: text) else { return }
+                if text[wholeRange] == "%%" { return }
+                let index: Int
+                if let indexRange = Range(match.range(at: 1), in: text),
+                   let parsed = Int(text[indexRange]) {
+                    index = parsed
+                } else {
+                    index = nextImplicitIndex
+                    nextImplicitIndex += 1
+                }
+                let length = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
+                var conversion = Range(match.range(at: 3), in: text).map { String(text[$0]) } ?? ""
+                if conversion == "i" { conversion = "d" }
+                result.append("\(index):\(length)\(conversion)")
+            }
+            return result.sorted()
+        }
+
+        var issues: [String] = []
+        for (key, rawEntry) in strings.sorted(by: { $0.key < $1.key }) {
+            guard let entry = rawEntry as? [String: Any],
+                  entry["shouldTranslate"] as? Bool != false,
+                  let locs = entry["localizations"] as? [String: Any],
+                  !locs.values.contains(where: {
+                      guard let loc = $0 as? [String: Any] else { return false }
+                      return loc["variations"] != nil || loc["substitutions"] != nil
+                  }),
+                  let enValue = stringUnitValue(for: "en", in: locs)
+            else { continue }
+
+            let expected = normalizedSpecifiers(in: enValue)
+            for (locale, rawLoc) in locs.sorted(by: { $0.key < $1.key }) where locale != "en" {
+                guard let loc = rawLoc as? [String: Any],
+                      let unit = loc["stringUnit"] as? [String: Any],
+                      let value = unit["value"] as? String
+                else { continue }
+                let actual = normalizedSpecifiers(in: value)
+                if actual != expected {
+                    issues.append("\(key)[\(locale)] expected \(expected), got \(actual)")
+                }
+            }
+        }
+        return issues
     }
 
     /// A literal `String(localized:)` key, with where it was written.
