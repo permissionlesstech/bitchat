@@ -848,7 +848,7 @@ struct AppInfoView: View {
                             } label: {
                                 menuItemLabel(
                                     AppLanguageSettings.endonym(for: code),
-                                    isSelected: AppLanguageSettings.canonicalCode(languageOverride) == code
+                                    isSelected: languageOverride == code
                                 )
                             }
                         }
@@ -1290,10 +1290,11 @@ struct AppInfoView: View {
     #endif
 
     private func selectLanguage(_ code: String?) {
-        let previous = languageOverride
-        AppLanguageSettings.setOverride(code)
-        languageOverride = code ?? ""
-        if languageOverride != previous {
+        let previous = AppLanguageSettings.canonicalCode(languageOverride)
+        let next = code.map(AppLanguageSettings.canonicalCode) ?? ""
+        AppLanguageSettings.setOverride(next.isEmpty ? nil : next)
+        languageOverride = next
+        if next != previous {
             showLanguageRestartNote = true
         }
     }

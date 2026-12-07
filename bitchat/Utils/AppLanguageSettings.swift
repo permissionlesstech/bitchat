@@ -11,12 +11,7 @@ enum AppLanguageSettings {
 
     /// Normalizes legacy locale identifiers persisted by older builds.
     static func canonicalCode(_ code: String) -> String {
-        switch code {
-        case "pt":
-            return "pt-PT"
-        default:
-            return code
-        }
+        code == "pt" ? "pt-PT" : code
     }
 
     /// Language codes the app ships translations for, straight from the
@@ -40,28 +35,82 @@ enum AppLanguageSettings {
         return String(first).capitalized(with: locale) + name.dropFirst()
     }
 
-    /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
-    /// so upgrading users keep their chosen language.
-    static func migrateLegacyOverrideIfNeeded(defaults: UserDefaults = .standard) {
-        guard let stored = defaults.string(forKey: overrideKey), !stored.isEmpty else {
-            return
+    /// Explicit language preferences persisted for this app (either via the
+    /// in-app picker or via iOS/macOS per-app system Settings), normalized so
+    /// first-launch lookup after an upgrade sees `pt-PT` even before the next
+    /// process start refreshes CoreFoundation's cached `AppleLanguages`.
+    static func preferredLookupLanguages(
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) -> [String]? {
+        if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
+            return [canonicalCode(stored)]
         }
-        let canonical = canonicalCode(stored)
-        if canonical != stored {
-            setOverride(canonical, defaults: defaults)
+        if let appLanguages = persistedAppLanguages(in: defaults, domainName: domainName),
+           !appLanguages.isEmpty {
+            return appLanguages.map(canonicalCode)
+        }
+        return nil
+    }
+
+    /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
+    /// across both the in-app override key and per-app `AppleLanguages` so
+    /// upgrading users keep European Portuguese instead of falling back to
+    /// `pt-BR`.
+    static func migrateLegacyOverrideIfNeeded(
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) {
+        if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
+            let canonical = canonicalCode(stored)
+            if canonical != stored {
+                setOverride(canonical, defaults: defaults)
+                return
+            }
+        }
+
+        if let appLanguages = persistedAppLanguages(in: defaults, domainName: domainName) {
+            let migrated = appLanguages.map(canonicalCode)
+            if migrated != appLanguages {
+                defaults.set(migrated, forKey: appleLanguagesKey)
+            }
         }
     }
 
-    /// Persists the override (nil clears it). AppleLanguages drives the
-    /// actual localization lookup on next launch.
+    /// Persists the override (nil clears an existing in-app override without
+    /// clobbering a system per-app `AppleLanguages` choice).
     static func setOverride(_ code: String?, defaults: UserDefaults = .standard) {
         if let code, !code.isEmpty {
             let canonical = canonicalCode(code)
             defaults.set(canonical, forKey: overrideKey)
             defaults.set([canonical], forKey: appleLanguagesKey)
-        } else {
+        } else if defaults.object(forKey: overrideKey) != nil {
             defaults.removeObject(forKey: overrideKey)
             defaults.removeObject(forKey: appleLanguagesKey)
         }
+    }
+
+    /// Reads `AppleLanguages` strictly from the app's (or test suite's) own
+    /// persistent domain so OS-wide `NSGlobalDomain` languages are never
+    /// mistaken for or pinned as a per-app override.
+    private static func persistedAppLanguages(
+        in defaults: UserDefaults,
+        domainName: String?
+    ) -> [String]? {
+        if let domainName {
+            return defaults.persistentDomain(forName: domainName)?[appleLanguagesKey] as? [String]
+        }
+        if defaults === UserDefaults.standard {
+            return CFPreferencesCopyAppValue(
+                appleLanguagesKey as CFString,
+                kCFPreferencesCurrentApplication
+            ) as? [String]
+        }
+        guard let languages = defaults.stringArray(forKey: appleLanguagesKey) else {
+            return nil
+        }
+        let globalLanguages = UserDefaults.standard
+            .persistentDomain(forName: UserDefaults.globalDomain)?[appleLanguagesKey] as? [String]
+        return languages == globalLanguages ? nil : languages
     }
 }
