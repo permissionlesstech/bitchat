@@ -389,9 +389,22 @@ final class PrivateConversationModel {
         let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
         if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
            previousPubkey != currentNostrPubkey {
+            chatViewModel.messageRouter.wipeOutbox()
+            chatViewModel.privateConversationCoordinator.resetForPanic()
+            chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             conversations.clearAll()
+            CrewRadarStore.shared.wipe()
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+            chatViewModel.clearNostrKeyMappingsForPanic()
+            NostrPeerInteropStore.shared.resetForPanic()
+            chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
+            NostrTransport.sharedAckPacer.resetForPanic()
+            NostrProtocol.clearCachedSharedKeys()
+            chatViewModel.clearReadReceiptsForPanic()
+            chatViewModel.clearGeoDeliveryAcksForPanic()
+            chatViewModel.deduplicationService.clearAll()
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
