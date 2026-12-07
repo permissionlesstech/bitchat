@@ -146,4 +146,178 @@ struct PrivateConversationModelTests {
         model.endConversation()
         #expect(model.selectedPeerID == nil)
     }
+
+    @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
+    func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+
+            let conversations = ConversationStore()
+            let transport = MockTransport()
+            let suite = "priv-conv-restore-replace-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            // Seed Persona A outboxes, Crew Radar state, key mappings, interop mode, receipts, and dedup state.
+            let offlinePeer = PeerID(str: "1122334455667788")
+            vm.messageRouter.sendPrivate("queued-for-persona-a", to: offlinePeer, recipientNickname: "Bob", messageID: "dm-a-1")
+
+            let groupID = Data(repeating: 0x42, count: 16)
+            _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+                groupID: groupID,
+                messageID: "grp-a-1",
+                payload: Data([0x01, 0x02]),
+                pendingMemberFingerprints: [String(repeating: "a", count: 64)],
+                hadMeshDeliveryAtSend: false,
+                createdAt: Date()
+            ))
+            #expect(vm.groupOutboxStore?.entries.isEmpty == false)
+
+            CrewRadarStore.shared.recordTelemetry(
+                groupID: groupID,
+                memberFingerprint: String(repeating: "b", count: 64),
+                nickname: "Scout",
+                location: CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, accuracyMeters: 10, ttlSeconds: 600),
+                checkIn: nil,
+                timestamp: Date()
+            )
+            CrewRadarStore.shared.setLocationSharing(true, for: groupID)
+            #expect(!CrewRadarStore.shared.pinsByGroupID.isEmpty)
+            #expect(CrewRadarStore.shared.isSharingLocation(for: groupID))
+
+            let peerHex = String(repeating: "c", count: 64)
+            let geoPeer = PeerID(nostr_: peerHex)
+            vm.registerNostrKeyMapping(peerHex, for: geoPeer)
+            vm.registerGeoDMGeohash("9q8yyk", for: geoPeer)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
+            vm.markReadReceiptSent("rr-sent-1")
+            vm.markReadReceiptWithheld("rr-withheld-1")
+            vm.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: identityA.publicKeyHex)
+            vm.deduplicationService.recordNostrEvent("ev-persona-a", persist: true)
+
+            let inboundGenBefore = vm.nostrCoordinator.inbound.wipeGeneration
+            let ackPacerGenBefore = NostrTransport.sharedAckPacer.currentGeneration()
+            let sharedKeyGenBefore = NostrProtocol.currentSharedKeyCacheGeneration()
+
+            // Replace with Persona B and reload.
+            _ = try idBridge.importNostrIdentity(identityB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            transport.connectedPeers.insert(offlinePeer)
+            vm.messageRouter.flushOutbox(for: offlinePeer)
+            #expect(transport.sentPrivateMessages.isEmpty)
+            #expect(CrewRadarStore.shared.pinsByGroupID.isEmpty)
+            #expect(!CrewRadarStore.shared.isSharingLocation(for: groupID))
+            #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(vm.geohashForGeoDM(geoPeer) == nil)
+            #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: peerHex) == nil)
+            #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackPacerGenBefore)
+            #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
+            #expect(!vm.hasSentReadReceipt("rr-sent-1"))
+            #expect(!vm.hasWithheldReadReceipt("rr-withheld-1"))
+            #expect(vm.sentGeoDeliveryAcks.isEmpty)
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-persona-a"))
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore preserves outboxes and session caches on same-identity re-import")
+    func reloadIdentityAfterRestorePreservesStateOnSameIdentityReimport() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+
+            let conversations = ConversationStore()
+            let transport = MockTransport()
+            let suite = "priv-conv-restore-same-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            let peer = PeerID(str: "8877665544332211")
+            _ = conversations.append(
+                BitchatMessage(id: "keep-msg", sender: "Alice", content: "hello", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
+                to: .directPeer(peer)
+            )
+            let groupID = Data(repeating: 0x24, count: 16)
+            _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+                groupID: groupID,
+                messageID: "grp-keep-1",
+                payload: Data([0x03, 0x04]),
+                pendingMemberFingerprints: [String(repeating: "d", count: 64)],
+                hadMeshDeliveryAtSend: false,
+                createdAt: Date()
+            ))
+            let peerHex = String(repeating: "e", count: 64)
+            let geoPeer = PeerID(nostr_: peerHex)
+            vm.registerNostrKeyMapping(peerHex, for: geoPeer)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
+            vm.markReadReceiptSent("rr-keep-1")
+            vm.markGeoDeliveryAckSent("geo-keep-1", fromIdentity: identityA.publicKeyHex)
+            vm.deduplicationService.recordNostrEvent("ev-keep-1", persist: true)
+
+            // Same-identity reload must preserve existing outboxes, chats, and caches.
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            #expect(conversations.conversationsByID[.directPeer(peer)]?.messages.count == 1)
+            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
+            #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: peerHex) == .standardNIP17Plaintext)
+            #expect(vm.hasSentReadReceipt("rr-keep-1"))
+            #expect(vm.hasSentGeoDeliveryAck("geo-keep-1", fromIdentity: identityA.publicKeyHex))
+            #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-keep-1"))
+        }
+    }
 }
