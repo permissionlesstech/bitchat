@@ -616,12 +616,19 @@ struct GossipSyncManagerTests {
 
     // MARK: - Fragment-ID filter (targeted resync)
 
-    private func makeFragmentPacket(sender: Data, fragmentID: Data, index: UInt16, timestamp: UInt64) -> BitchatPacket {
+    private func makeFragmentPacket(
+        sender: Data,
+        fragmentID: Data,
+        index: UInt16,
+        timestamp: UInt64,
+        originalType: UInt8 = MessageType.fileTransfer.rawValue,
+        ttl: UInt8 = 1
+    ) -> BitchatPacket {
         // Fragment payload: 8-byte stream ID + index + total + original type.
         var payload = fragmentID
         payload.append(contentsOf: withUnsafeBytes(of: index.bigEndian) { Data($0) })
         payload.append(contentsOf: withUnsafeBytes(of: UInt16(4).bigEndian) { Data($0) })
-        payload.append(MessageType.fileTransfer.rawValue)
+        payload.append(originalType)
         payload.append(Data([0xEE]))
         return BitchatPacket(
             type: MessageType.fragment.rawValue,
@@ -630,7 +637,7 @@ struct GossipSyncManagerTests {
             timestamp: timestamp,
             payload: payload,
             signature: nil,
-            ttl: 1
+            ttl: ttl
         )
     }
 
@@ -1302,32 +1309,24 @@ struct GossipSyncManagerTests {
         let delegate = RecordingDelegate()
         manager.delegate = delegate
 
-        var fragmentPayload = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
-        fragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x02])
-        fragmentPayload.append(MessageType.requestSync.rawValue)
-        fragmentPayload.append(contentsOf: [0xAA, 0xBB])
-        let requestSyncFragment = BitchatPacket(
-            type: MessageType.fragment.rawValue,
-            senderID: myPeerID.routingData ?? Data(),
-            recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-            payload: fragmentPayload,
-            signature: nil,
+        let senderData = try #require(myPeerID.routingData)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let requestSyncFragment = makeFragmentPacket(
+            sender: senderData,
+            fragmentID: Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+            index: 0,
+            timestamp: nowMs,
+            originalType: MessageType.requestSync.rawValue,
             ttl: 0
         )
         manager.onPublicPacketSeen(requestSyncFragment)
 
-        var nestedFragmentPayload = Data([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10])
-        nestedFragmentPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
-        nestedFragmentPayload.append(MessageType.fragment.rawValue)
-        nestedFragmentPayload.append(contentsOf: [0xCC, 0xDD])
-        let nestedFragment = BitchatPacket(
-            type: MessageType.fragment.rawValue,
-            senderID: myPeerID.routingData ?? Data(),
-            recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-            payload: nestedFragmentPayload,
-            signature: nil,
+        let nestedFragment = makeFragmentPacket(
+            sender: senderData,
+            fragmentID: Data([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10]),
+            index: 0,
+            timestamp: nowMs,
+            originalType: MessageType.fragment.rawValue,
             ttl: 0
         )
         manager.onPublicPacketSeen(nestedFragment)

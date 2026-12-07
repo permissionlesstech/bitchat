@@ -14,11 +14,33 @@ struct BLEFragmentHeader: Equatable {
     let fragmentData: Data
     let isBroadcastFragment: Bool
     let isRSR: Bool
-    let rsrResponder: PeerID?
     let rsrResponders: [PeerID]
+    let assemblyStartedAt: Date?
+
+    var rsrResponder: PeerID? {
+        rsrResponders.first
+    }
 
     var idLogString: String {
         String(format: "%016llx", key.id)
+    }
+
+    static func streamID(in payload: Data) -> UInt64? {
+        guard payload.count >= 13 else { return nil }
+        var id: UInt64 = 0
+        for byte in payload.prefix(8) {
+            id = (id << 8) | UInt64(byte)
+        }
+        return id
+    }
+
+    static func fragmentKey(for packet: BitchatPacket) -> BLEFragmentKey? {
+        guard let fragmentU64 = streamID(in: packet.payload) else { return nil }
+        var senderU64: UInt64 = 0
+        for byte in packet.senderID.prefix(8) {
+            senderU64 = (senderU64 << 8) | UInt64(byte)
+        }
+        return BLEFragmentKey(sender: senderU64, id: fragmentU64)
     }
 
     static func originalType(in payload: Data) -> UInt8? {
@@ -34,8 +56,8 @@ struct BLEFragmentHeader: Equatable {
         fragmentData: Data,
         isBroadcastFragment: Bool,
         isRSR: Bool = false,
-        rsrResponder: PeerID? = nil,
-        rsrResponders: [PeerID]? = nil
+        rsrResponders: [PeerID] = [],
+        assemblyStartedAt: Date? = nil
     ) {
         self.key = key
         self.index = index
@@ -44,34 +66,16 @@ struct BLEFragmentHeader: Equatable {
         self.fragmentData = fragmentData
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = isRSR
-        if isRSR {
-            if let rsrResponders {
-                self.rsrResponders = rsrResponders
-                self.rsrResponder = rsrResponders.first
-            } else {
-                self.rsrResponder = rsrResponder
-                self.rsrResponders = rsrResponder.map { [$0] } ?? []
-            }
-        } else {
-            self.rsrResponder = nil
-            self.rsrResponders = []
-        }
+        self.rsrResponders = isRSR ? rsrResponders : []
+        self.assemblyStartedAt = assemblyStartedAt
     }
 
     init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
         // Minimum header: 8 bytes ID + 2 index + 2 total + 1 type.
-        guard let originalType = Self.originalType(in: packet.payload) else { return nil }
-
-        var senderU64: UInt64 = 0
-        for byte in packet.senderID.prefix(8) {
-            senderU64 = (senderU64 << 8) | UInt64(byte)
-        }
+        guard let key = Self.fragmentKey(for: packet),
+              let originalType = Self.originalType(in: packet.payload) else { return nil }
 
         let start = packet.payload.startIndex
-        var fragmentU64: UInt64 = 0
-        for byte in packet.payload.prefix(8) {
-            fragmentU64 = (fragmentU64 << 8) | UInt64(byte)
-        }
 
         let index = Int((UInt16(packet.payload[start + 8]) << 8) | UInt16(packet.payload[start + 9]))
         let total = Int((UInt16(packet.payload[start + 10]) << 8) | UInt16(packet.payload[start + 11]))
@@ -92,7 +96,7 @@ struct BLEFragmentHeader: Equatable {
             return nil
         }
 
-        self.key = BLEFragmentKey(sender: senderU64, id: fragmentU64)
+        self.key = key
         self.index = index
         self.total = total
         self.originalType = originalType
@@ -100,8 +104,8 @@ struct BLEFragmentHeader: Equatable {
         self.isBroadcastFragment = isBroadcastFragment
         self.isRSR = packet.isRSR
         let boundResponder = packet.isRSR ? rsrResponder : nil
-        self.rsrResponder = boundResponder
         self.rsrResponders = boundResponder.map { [$0] } ?? []
+        self.assemblyStartedAt = nil
     }
 }
 
@@ -226,7 +230,7 @@ struct BLEFragmentAssemblyBuffer {
             }
             let canUpgradeRSR = header.isRSR && (
                 !existingChunk.isRSR
-                    || (existingChunk.rsrResponder == nil && header.rsrResponder != nil)
+                    || (header.rsrResponder != nil && existingChunk.rsrResponder != header.rsrResponder)
             )
             if canUpgradeRSR, existingChunk.data == header.fragmentData {
                 existingChunk.isRSR = true
@@ -297,7 +301,7 @@ struct BLEFragmentAssemblyBuffer {
                 allChunksRSR = false
                 allChunksBoundRSR = false
             } else if let responder = chunk.rsrResponder {
-                if seenBoundResponders.insert(responder).inserted {
+                if allChunksBoundRSR, seenBoundResponders.insert(responder).inserted {
                     boundRSRResponders.append(responder)
                 }
             } else {
@@ -305,7 +309,7 @@ struct BLEFragmentAssemblyBuffer {
             }
         }
 
-        let completedResponders = (allChunksRSR && allChunksBoundRSR) ? boundRSRResponders : []
+        let completedResponders = allChunksBoundRSR ? boundRSRResponders : []
         let completedHeader = BLEFragmentHeader(
             key: header.key,
             index: header.index,
@@ -314,8 +318,8 @@ struct BLEFragmentAssemblyBuffer {
             fragmentData: header.fragmentData,
             isBroadcastFragment: header.isBroadcastFragment,
             isRSR: allChunksRSR,
-            rsrResponder: completedResponders.first,
-            rsrResponders: completedResponders
+            rsrResponders: completedResponders,
+            assemblyStartedAt: assembly.timestamp
         )
 
         return .complete(header: completedHeader, reassembledData: reassembled, started: started)

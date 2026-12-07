@@ -32,13 +32,20 @@ struct BLEReceivePipelineTests {
             for: makePacket(type: .fragment, sender: remote),
             localPeerID: local
         )
+        var rsrSelfReplayPacket = makePacket(type: .message, sender: local, ttl: 0)
+        rsrSelfReplayPacket.isRSR = true
         let selfReplay = BLEReceivePipeline.context(
+            for: rsrSelfReplayPacket,
+            localPeerID: local
+        )
+        let nonRSRZeroTTLSelf = BLEReceivePipeline.context(
             for: makePacket(type: .message, sender: local, ttl: 0),
             localPeerID: local
         )
 
         #expect(!fragment.shouldDeduplicate)
         #expect(!selfReplay.shouldDeduplicate)
+        #expect(nonRSRZeroTTLSelf.shouldDeduplicate)
     }
 
     @Test("dense duplicate traffic cancels pending relays but sparse traffic does not")

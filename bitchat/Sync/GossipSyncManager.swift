@@ -934,6 +934,16 @@ final class GossipSyncManager: @unchecked Sendable {
         }
     }
 
+    /// Purges cached broadcast fragments belonging to `key` (`(sender, id)`) when completed
+    /// reassembly proves the buffered stream is corrupted or forged, preventing poisoned chunks
+    /// from being re-served or permanently suppressing GCS resync without affecting another
+    /// sender's stream sharing the same 64-bit stream ID.
+    func removeFragments(forKey key: BLEFragmentKey) {
+        queue.async { [weak self] in
+            self?.fragments.remove { BLEFragmentHeader.fragmentKey(for: $0) == key }
+        }
+    }
+
     private func expireStalePresence(for peerID: PeerID) {
         _ = latestAnnouncementByPeer.removeValue(forKey: peerID)
         fragments.remove { PeerID(hexData: $0.senderID) == peerID }

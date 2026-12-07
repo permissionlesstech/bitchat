@@ -391,10 +391,6 @@ extension BLEService {
         try makeEncryptedNoisePacket(typedPayload, to: peerID)
     }
 
-    func _test_registerSyncRequest(to peerID: PeerID) {
-        requestSyncManager.registerRequest(to: peerID)
-    }
-
     static func _test_shouldRediscoverBitChatService(
         invalidatedServiceUUIDs: [CBUUID],
         cachedServiceUUIDs: [CBUUID]?
