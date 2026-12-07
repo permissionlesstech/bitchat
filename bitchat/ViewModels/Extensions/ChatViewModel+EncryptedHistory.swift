@@ -78,6 +78,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         guard !isPanicResetting else { return }
+        groupStore.flushPendingRemovalPersistence()
         encryptedHistoryStore.save(
             from: conversations,
             nostrKeyMapping: nostrKeyMapping,

@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import CryptoKit
 import Foundation
 import Testing
 import BitFoundation
@@ -367,7 +368,74 @@ struct GroupStoreTests {
         #expect(!fresh.isRemoved(groupID: groupID, throughEpoch: 9, creator: otherCreator))
     }
 
-    @Test func removalBeforeInviteIsClearedByWipe() throws {
+    @Test func legacyReaderOnlySeesRemovalsFromHeldGroups() throws {
+        struct LegacyEnvelope: Decodable {
+            struct Floor: Decodable { let groupID: Data; let epoch: UInt32 }
+            let removedMemberships: [Floor]
+        }
+        let keychain = MockKeychain()
+        let file = tempFileURL()
+        let (defaults, suite, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: file, defaults: defaults, notificationCenter: center)
+        let creator = makeMember(seed: 42)
+        let held = try #require(store.createGroup(named: "held", creator: creator))
+        store.removeGroup(withID: held.groupID, throughEpoch: 2)
+        let scopedID = Data(repeating: 7, count: BitchatGroup.groupIDLength)
+        store.rememberRemovalBeforeInvite(groupID: scopedID, creator: creator, epoch: 5)
+        AppSupportFileStore.drainPendingWrites()
+
+        // Read a real sealed snapshot using the parent's two-field record definition.
+        let magic = Data("BCGS1\0".utf8)
+        let sealed = try Data(contentsOf: file)
+        let key = try #require(keychain.getIdentityKey(forKey: "groupStoreEncryptionKey"))
+        let box = try ChaChaPoly.SealedBox(combined: sealed.dropFirst(magic.count))
+        let plain = try ChaChaPoly.open(box, using: SymmetricKey(data: key), authenticating: magic)
+        let legacy = try JSONDecoder().decode(LegacyEnvelope.self, from: plain)
+        #expect(legacy.removedMemberships.map(\.groupID) == [held.groupID])
+        #expect(legacy.removedMemberships.first?.epoch == 2)
+        let restored = GroupStore(keychain: keychain, fileURL: file, defaults: defaults, notificationCenter: center)
+        #expect(restored.isRemoved(groupID: held.groupID, throughEpoch: 2))
+        #expect(restored.isRemoved(groupID: scopedID, throughEpoch: 5, creator: creator))
+        #expect(!restored.isRemoved(groupID: scopedID, throughEpoch: 5))
+    }
+
+    @Test func scopedRemovalWritesCoalesceAndFlushTheLatestState() async throws {
+        let keychain = MockKeychain()
+        let file = tempFileURL()
+        let (defaults, suite, center) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        func openStore() -> GroupStore {
+            GroupStore(keychain: keychain, fileURL: file, defaults: defaults, notificationCenter: center)
+        }
+        let store = openStore()
+        let creator = makeMember(seed: 42)
+        let id = Data(repeating: 7, count: BitchatGroup.groupIDLength)
+        store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: 1)
+        AppSupportFileStore.drainPendingWrites()
+        let first = try Data(contentsOf: file)
+        for epoch: UInt32 in 2...5 { store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: epoch) }
+        #expect(store.isRemoved(groupID: id, throughEpoch: 5, creator: creator))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(try Data(contentsOf: file) == first) // no intermediate seals or writes
+        let didSave = await TestHelpers.waitUntil({ (try? Data(contentsOf: file)).map { $0 != first } == true }, timeout: 5)
+        try #require(didSave)
+        #expect(openStore().isRemoved(groupID: id, throughEpoch: 5, creator: creator))
+
+        store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: 6)
+        store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: 7)
+        store.flushPendingRemovalPersistence()
+        #expect(openStore().isRemoved(groupID: id, throughEpoch: 7, creator: creator))
+    }
+
+    @Test(arguments: [false, true])
+    func pendingRemovalDoesNotRecreateFileAfterWipeOrStealth(enterStealth: Bool) async throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()
         let (defaults, suiteName, center) = makeIsolatedDefaults()
@@ -383,8 +451,16 @@ struct GroupStoreTests {
         AppSupportFileStore.drainPendingWrites()
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
-        store.wipe()
-        #expect(!store.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
+        store.rememberRemovalBeforeInvite(groupID: groupID, creator: creator, epoch: 6)
+        if enterStealth {
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        } else {
+            store.wipe()
+        }
+        store.flushPendingRemovalPersistence()
+        try await Task.sleep(for: .milliseconds(1200)) // let the previous save window elapse
+        AppSupportFileStore.drainPendingWrites()
+        #expect(store.isRemoved(groupID: groupID, throughEpoch: 6, creator: creator) == enterStealth)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
         let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
         #expect(!reloaded.isRemoved(groupID: groupID, throughEpoch: 5, creator: creator))
