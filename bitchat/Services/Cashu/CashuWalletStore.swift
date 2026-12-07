@@ -36,6 +36,9 @@ final class CashuWalletStore: ObservableObject {
     static let storeSubdir = "cashu"
     static let storeFilename = "wallet.sealed"
     static let maxTransactions = 250
+    /// The newest history entries. The wallet sheet always lists them, and the
+    /// history cap never drops them.
+    static let recentHistoryCount = 20
     static let maxClaimedInputProofIDs = 2000
     #if os(iOS)
     static let protectedDataAvailableNotificationName = UIApplication.protectedDataDidBecomeAvailableNotification
