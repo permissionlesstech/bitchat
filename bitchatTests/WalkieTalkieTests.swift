@@ -593,6 +593,7 @@ struct WalkieTalkieTests {
         final class NoopRelays: NetworkActivationRelayControlling {
             func connect() {}
             func disconnect() {}
+            func resetForPanicWipe() {}
             func resetForNetworkRecovery() {}
             func recoverFailedRelays() {}
         }
