@@ -60,6 +60,10 @@ jobs:
             echo "::error::Checked-in arti.xcframework does not match the manifest in $doc. If the binary change is intentional, rebuild per the doc and update the manifest in the same PR."
             exit 1
           fi
+          if ! cmp -s localPackages/Arti/Frameworks/include/arti.h localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/Headers/arti.h; then
+            echo "::error::localPackages/Arti/Frameworks/include/arti.h does not match arti.xcframework Headers/arti.h."
+            exit 1
+          fi
           echo "All $(wc -l < actual.txt) artifact hashes match the provenance manifest."
 
   require-provenance-evidence:
@@ -77,8 +81,12 @@ jobs:
 
       - name: Check changed files
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -n "$MERGE_GROUP_BASE_SHA" ]; then
@@ -93,6 +101,11 @@ jobs:
           if ! echo "$changed" | grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/'; then
             echo "No binary artifact changes; nothing to verify."
             exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$IS_FORK_PR" = "true" ] || [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; }; then
+            echo "::error::Fork pull requests must not modify localPackages/Arti/Frameworks/arti.xcframework. Submit Rust changes as source-only; a maintainer will rebuild arti.xcframework on an audited host."
+            exit 1
           fi
 
           if echo "$changed" | grep -Eq '^localPackages/Arti/(Cargo\.(toml|lock)|build-ios\.sh|arti-bitchat/)'; then
