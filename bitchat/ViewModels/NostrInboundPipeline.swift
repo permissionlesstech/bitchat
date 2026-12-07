@@ -285,7 +285,7 @@ extension ChatViewModel {
         content: String,
         senderPubkey: String,
         convKey: PeerID,
-        id _: NostrIdentity,
+        id: NostrIdentity,
         messageTimestamp: Date,
         isSelfCopy: Bool,
         giftWrapID: String? = nil
@@ -295,6 +295,7 @@ extension ChatViewModel {
             content: content,
             senderPubkey: senderPubkey,
             convKey: convKey,
+            recipientPubkeyHex: id.publicKeyHex,
             messageTimestamp: messageTimestamp,
             isSelfCopy: isSelfCopy,
             giftWrapID: giftWrapID
@@ -461,7 +462,11 @@ final class NostrInboundPipeline: @unchecked Sendable {
         outerSignatureAlreadyVerified: Bool = false
     ) {
         guard let context else { return }
-        guard !context.hasProcessedNostrEvent(giftWrap.id),
+        // A relay may send a wrap on a subscription it does not match. One
+        // that does not address this identity must not mark the event as
+        // processed: the identity it does address would then drop it.
+        guard NostrProtocol.isGiftWrapAddressed(giftWrap, to: id.publicKeyHex),
+              !context.hasProcessedNostrEvent(giftWrap.id),
               inFlightGiftWrapIDs.insert(giftWrap.id).inserted else { return }
 
         // Capture the wipe generation alongside the per-geohash identity on
@@ -490,7 +495,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
         guard let context else { return }
         guard !context.hasProcessedNostrEvent(giftWrap.id),
               inFlightGiftWrapIDs.insert(giftWrap.id).inserted else { return }
-        guard let recipientIdentity = context.currentNostrIdentity() else {
+        guard let recipientIdentity = context.currentNostrIdentity(),
+              NostrProtocol.isGiftWrapAddressed(giftWrap, to: recipientIdentity.publicKeyHex) else {
             inFlightGiftWrapIDs.remove(giftWrap.id)
             return
         }
@@ -524,7 +530,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
         let preDecrypt: (identity: NostrIdentity, wipeGeneration: UInt64, keyCacheGeneration: UInt64)? = await MainActor.run {
             guard !context.hasProcessedNostrEvent(giftWrap.id),
                   self.inFlightGiftWrapIDs.insert(giftWrap.id).inserted else { return nil }
-            guard let identity = context.currentNostrIdentity() else {
+            guard let identity = context.currentNostrIdentity(),
+                  NostrProtocol.isGiftWrapAddressed(giftWrap, to: identity.publicKeyHex) else {
                 self.inFlightGiftWrapIDs.remove(giftWrap.id)
                 return nil
             }

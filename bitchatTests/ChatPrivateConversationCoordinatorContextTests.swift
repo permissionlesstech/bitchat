@@ -21,7 +21,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     // Conversation state
     var privateChats: [PeerID: [BitchatMessage]] = [:]
     var sentReadReceipts: Set<String> = []
-    var sentGeoDeliveryAcks: Set<String> = []
+    var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
@@ -30,23 +30,44 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var activeChannel: ChannelID = .mesh
     var nostrKeyMapping: [PeerID: String] = [:]
 
-    @discardableResult
-    func markReadReceiptSent(_ messageID: String) -> Bool {
-        sentReadReceipts.insert(messageID).inserted
+    private(set) var withheldReadReceipts: Set<String> = []
+    // Mirrors `ChatViewModel`: each `nostr_` thread keeps its own records;
+    // mesh and Noise-key threads use the plain sets.
+    private(set) var scopedReadReceipts: Set<ScopedReadReceipt> = []
+    private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = []
+
+    private func readRecord(_ messageID: String, in peerID: PeerID) -> ScopedReadReceipt? {
+        ScopedReadReceipt.threadID(for: peerID).map { ScopedReadReceipt(threadID: $0, messageID: messageID) }
     }
 
-    private(set) var withheldReadReceipts: Set<String> = []
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else { return sentReadReceipts.contains(messageID) }
+        return scopedReadReceipts.contains(record)
+    }
 
     @discardableResult
-    func markReadReceiptWithheld(_ messageID: String) -> Bool {
-        guard sentReadReceipts.insert(messageID).inserted else { return false }
-        withheldReadReceipts.insert(messageID)
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else { return sentReadReceipts.insert(messageID).inserted }
+        return scopedReadReceipts.insert(record).inserted
+    }
+
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else {
+            guard sentReadReceipts.insert(messageID).inserted else { return false }
+            withheldReadReceipts.insert(messageID)
+            return true
+        }
+        guard scopedReadReceipts.insert(record).inserted else { return false }
+        scopedWithheldReadReceipts.insert(record)
         return true
     }
 
     @discardableResult
-    func markGeoDeliveryAckSent(_ messageID: String) -> Bool {
-        sentGeoDeliveryAcks.insert(messageID).inserted
+    func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool {
+        sentGeoDeliveryAcks.insert(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        ).inserted
     }
 
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID) {
@@ -121,12 +142,6 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         unreadPrivateMessages.remove(oldPeerID)
         if wasUnread {
             unreadPrivateMessages.insert(newPeerID)
-        }
-    }
-
-    func privateChatsContainMessage(withID messageID: String) -> Bool {
-        privateChats.values.contains { chat in
-            chat.contains { $0.id == messageID }
         }
     }
 
@@ -206,7 +221,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var meshReadReceipts: [(messageID: String, peerID: PeerID)] = []
     var routeReadReceiptResult = true
     private(set) var geoPrivateMessages: [(content: String, recipientHex: String, messageID: String)] = []
-    private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String)] = []
+    private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String, fromPubkeyHex: String)] = []
     private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
     var queuedMessageIDsByPeerID: [PeerID: Set<String>] = [:]
     private(set) var deliveryAckAttempts: [(messageID: String, peerIDs: [PeerID])] = []
@@ -256,7 +271,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
-        geoDeliveryAcks.append((messageID, recipientHex))
+        geoDeliveryAcks.append((messageID, recipientHex, identity.publicKeyHex))
     }
 
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
@@ -353,6 +368,23 @@ private func makeIncomingMessage(
     )
 }
 
+/// A fixed local Nostr identity. Nothing in these tests checks the keys.
+private func makeLocalIdentity(_ byte: UInt8, npub: String) -> NostrIdentity {
+    NostrIdentity(
+        privateKey: Data(repeating: byte, count: 32),
+        publicKey: Data(repeating: byte &+ 1, count: 32),
+        npub: npub,
+        createdAt: Date(timeIntervalSince1970: 0)
+    )
+}
+
+private func privateMessagePayload(id: String, content: String = "hi") throws -> NoisePayload {
+    NoisePayload(
+        type: .privateMessage,
+        data: try #require(PrivateMessagePacket(messageID: id, content: content).encode())
+    )
+}
+
 private func isDelivered(_ status: DeliveryStatus?, to expected: String) -> Bool {
     if case .delivered(let to, _) = status { return to == expected }
     return false
@@ -417,6 +449,53 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         #expect(coordinator.isDuplicateMessage("m1", targetPeerID: peerID))
         #expect(!coordinator.isDuplicateMessage("m3", targetPeerID: peerID))
+        // Another peer's thread may hold the same ID as a different message.
+        #expect(!coordinator.isDuplicateMessage("m1", targetPeerID: PeerID(str: "1112131415161718")))
+    }
+
+    /// A mesh resend of a message that first came over Nostr into a `nostr_`
+    /// account thread, before that sender key was bound to the peer, is not
+    /// shown twice. A location thread with the same key stays apart.
+    @Test @MainActor
+    func meshPrivateMessage_dedupsAgainstBoundAccountThreadButNotLocationThread() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xE2, count: 32)
+        let shortPeerID = PeerID(hexData: noiseKey).toShort()
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        let accountPubkey = String(repeating: "e2", count: 32)
+        let accountThread = PeerID(nostr_: accountPubkey)
+        context.nostrKeyMapping[accountThread] = accountPubkey
+        context.favoriteNoiseKeysByNostrKey[accountPubkey] = noiseKey
+        context.privateChats[accountThread] = [makeIncomingMessage(id: "over-nostr", senderPeerID: accountThread)]
+        #expect(coordinator.isDuplicateMessage("over-nostr", targetPeerID: shortPeerID))
+
+        // The same key's thread on a location identity is another identity's thread.
+        context.geohashesByGeoDM[accountThread] = "u4pruy"
+        #expect(!coordinator.isDuplicateMessage("over-nostr", targetPeerID: shortPeerID))
+    }
+
+    /// Dedup still spans one peer's own aliases: a mesh copy of a message that
+    /// already arrived on the peer's stable Noise-key thread is not shown twice,
+    /// while the same ID from another peer shows in that peer's thread.
+    @Test @MainActor
+    func meshPrivateMessage_dedupsAcrossOwnAliasesButNotAcrossPeers() async {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0xE1, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        context.privateChats[stablePeerID] = [makeIncomingMessage(id: "dup", senderPeerID: stablePeerID)]
+
+        // Over mesh from the same peer: a duplicate of its stable-thread copy.
+        #expect(coordinator.isDuplicateMessage("dup", targetPeerID: shortPeerID))
+
+        // From another mesh peer: its own message, shown in its own thread.
+        let otherPeerID = PeerID(str: "2122232425262728")
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "dup", sender: "bob", senderPeerID: otherPeerID))
+        #expect(context.privateChats[otherPeerID]?.map(\.id) == ["dup"])
+        #expect(context.privateChats[stablePeerID]?.map(\.id) == ["dup"])
     }
 
     @Test @MainActor
@@ -534,7 +613,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["geo-1"])
         #expect(context.geoDeliveryAcks.first?.recipientHex == senderPubkey)
-        #expect(context.sentGeoDeliveryAcks == ["geo-1"])
+        #expect(context.sentGeoDeliveryAcks == [
+            NostrInboundDMKey(
+                messageID: "geo-1",
+                recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex
+            )
+        ])
         #expect(context.privateChats[convKey]?.map(\.id) == ["geo-1"])
         #expect(context.privateChats[convKey]?.first?.sender == "bob#5678")
         #expect(context.unreadPrivateMessages == [convKey])
@@ -594,6 +678,105 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["geo-blocked"])
         #expect(context.geoReadReceipts.map(\.messageID) == ["geo-blocked"])
         #expect(context.privateChats[convKey]?.map(\.id) == ["geo-blocked"])
+    }
+
+    /// One message ID sent to a location identity and then to the account
+    /// identity must get a DELIVERED ack from each. A missing second ack
+    /// would show the sender that both identities are on one device.
+    @Test @MainActor
+    func nostrPrivateMessage_sameIDToTwoLocalIdentities_acksFromEachIdentity() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let locationIdentity = makeLocalIdentity(0x31, npub: "npub1location")
+        let accountIdentity = makeLocalIdentity(0x41, npub: "npub1account")
+        let senderLocationPubkey = String(repeating: "a1", count: 32)
+        let senderAccountPubkey = String(repeating: "c3", count: 32)
+        let payload = try privateMessagePayload(id: "same-id")
+
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: senderLocationPubkey,
+            convKey: PeerID(nostr_: senderLocationPubkey),
+            id: locationIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: senderAccountPubkey,
+            convKey: PeerID(nostr_: senderAccountPubkey),
+            id: accountIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["same-id", "same-id"])
+        #expect(context.geoDeliveryAcks.map(\.fromPubkeyHex) == [
+            locationIdentity.publicKeyHex, accountIdentity.publicKeyHex
+        ])
+        #expect(context.geoDeliveryAcks.map(\.recipientHex) == [senderLocationPubkey, senderAccountPubkey])
+        // Each copy shows in its own thread, so each can get its own READ.
+        #expect(context.privateChats[PeerID(nostr_: senderLocationPubkey)]?.map(\.id) == ["same-id"])
+        #expect(context.privateChats[PeerID(nostr_: senderAccountPubkey)]?.map(\.id) == ["same-id"])
+        #expect(context.privateMessageNotifications.count == 2)
+
+        // An outbox retry to the same identity is still deduplicated.
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: senderAccountPubkey,
+            convKey: PeerID(nostr_: senderAccountPubkey),
+            id: accountIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.count == 2)
+    }
+
+    /// A plaintext NIP-17 DM to the account must not use up the message ID
+    /// for a location identity: the location copy still gets its ack.
+    @Test @MainActor
+    func standardNIP17ThenPrivateMessage_sameIDToOtherIdentity_stillAcks() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let locationIdentity = makeLocalIdentity(0x31, npub: "npub1location")
+        let accountIdentity = makeLocalIdentity(0x41, npub: "npub1account")
+        let senderAccountPubkey = String(repeating: "c3", count: 32)
+        let senderLocationPubkey = String(repeating: "a1", count: 32)
+        let accountThread = PeerID(nostr_: senderAccountPubkey)
+
+        coordinator.handleStandardNIP17Message(
+            messageID: "rumor-x",
+            content: "hello",
+            senderPubkey: senderAccountPubkey,
+            convKey: accountThread,
+            recipientPubkeyHex: accountIdentity.publicKeyHex,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "rumor-x"),
+            senderPubkey: senderLocationPubkey,
+            convKey: PeerID(nostr_: senderLocationPubkey),
+            id: locationIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+
+        #expect(context.geoDeliveryAcks.map(\.fromPubkeyHex) == [locationIdentity.publicKeyHex])
+        #expect(context.geoDeliveryAcks.map(\.recipientHex) == [senderLocationPubkey])
+
+        // A relay replay of the NIP-17 DM to the same identity is still dropped.
+        coordinator.handleStandardNIP17Message(
+            messageID: "rumor-x",
+            content: "hello",
+            senderPubkey: senderAccountPubkey,
+            convKey: accountThread,
+            recipientPubkeyHex: accountIdentity.publicKeyHex.uppercased(),
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+        #expect(context.privateChats[accountThread]?.map(\.id) == ["rumor-x"])
+        #expect(context.privateMessageNotifications.count == 2)
     }
 
     @Test @MainActor
@@ -1363,8 +1546,48 @@ struct ChatPrivateConversationCoordinatorContextTests {
             messageTimestamp: Date()
         )
         #expect(context.geoReadReceipts.isEmpty)
-        #expect(context.withheldReadReceipts.contains("geo-muted-rr"))
+        // A `nostr_` thread keeps its own read records.
+        #expect(context.scopedWithheldReadReceipts == [
+            ScopedReadReceipt(threadID: geoConvKey.id, messageID: "geo-muted-rr")
+        ])
+        #expect(context.withheldReadReceipts.isEmpty)
         #expect(!context.unreadPrivateMessages.contains(geoConvKey))
+    }
+
+    /// While a location thread is open, a READ goes out for its copy even
+    /// when the same ID was already read in the account thread, and the
+    /// copy is not shown as read before the user sees it.
+    @Test @MainActor
+    func nostrPrivateMessage_viewingLocationThread_readIsSeparateFromAccountThread() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let locationIdentity = makeLocalIdentity(0x31, npub: "npub1location")
+        let accountIdentity = makeLocalIdentity(0x41, npub: "npub1account")
+        let senderAccountPubkey = String(repeating: "e5", count: 32)
+        let senderLocationPubkey = String(repeating: "a1", count: 32)
+        let accountThread = PeerID(nostr_: senderAccountPubkey)
+        let locationThread = PeerID(nostr_: senderLocationPubkey)
+        context.geohashesByGeoDM[locationThread] = "u4pruy"
+        let payload = try privateMessagePayload(id: "same-id")
+
+        // The account thread is open: its copy is read at once.
+        context.selectedPrivateChatPeer = accountThread
+        coordinator.handlePrivateMessage(
+            payload, senderPubkey: senderAccountPubkey, convKey: accountThread,
+            id: accountIdentity, messageTimestamp: Date(), isGeohashDM: false
+        )
+        #expect(context.geoReadReceipts.map(\.recipientHex) == [senderAccountPubkey])
+
+        // The location copy lands unread while another thread is open.
+        coordinator.handlePrivateMessage(
+            payload, senderPubkey: senderLocationPubkey, convKey: locationThread,
+            id: locationIdentity, messageTimestamp: Date(), isGeohashDM: true
+        )
+        #expect(context.unreadPrivateMessages.contains(locationThread))
+        #expect(context.privateMessageNotifications.map(\.peerID) == [locationThread])
+        #expect(context.hasHandledRead("same-id", in: accountThread))
+        #expect(!context.hasHandledRead("same-id", in: locationThread))
+        #expect(context.scopedReadReceipts == [ScopedReadReceipt(threadID: accountThread.id, messageID: "same-id")])
     }
 
     @Test @MainActor
@@ -2111,6 +2334,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "* 🫂 jack hugs you *",
             senderPubkey: nostrPubkey,
             convKey: nostrConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: Date(),
             isSelfCopy: false
         )
@@ -2161,6 +2385,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "[voice] \(UUID().uuidString)_voice_8899aabbccddeeff.m4a",
             senderPubkey: nostrPubkey,
             convKey: nostrConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: Date(),
             isSelfCopy: false
         )
