@@ -274,7 +274,7 @@ extension ChatViewModel: ChatGroupContext {
 
     func isNostrDMRelayConnected() -> Bool {
         networkActivationAllowed
-            && NetworkActivationService.shared.activationAllowed
+            && isNostrActivationAllowed()
             && (messageRouter.nostrTransport?.hasConnectedDMRelay ?? NostrRelayManager.shared.isDMRelayConnected)
     }
 
