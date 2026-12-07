@@ -261,7 +261,11 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
                 )
             }
         } else if manager.state == .unauthorized || manager.state == .unsupported {
-            onConnectionStateChanged?(.unavailable(reason: "Bluetooth unavailable for LoRa radio."))
+            onConnectionStateChanged?(.unavailable(reason: String(
+                localized: "tri_band.lora.error.bluetooth_unavailable",
+                defaultValue: "Bluetooth unavailable for LoRa radio.",
+                comment: "Error status when Bluetooth is unavailable for the LoRa bridge"
+            )))
         } else {
             pendingScanAfterPowerOn = true
             onConnectionStateChanged?(.scanning)
@@ -467,11 +471,23 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
                 }
             case .poweredOff:
                 self.disconnect()
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth is powered off."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_off",
+                    defaultValue: "Bluetooth is powered off.",
+                    comment: "Error status when Bluetooth is powered off while scanning for LoRa radios"
+                )))
             case .unauthorized:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth permission denied."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_denied",
+                    defaultValue: "Bluetooth permission denied.",
+                    comment: "Error status when Bluetooth permission is denied for LoRa radio scanning"
+                )))
             case .unsupported:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth LE unsupported."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_unsupported",
+                    defaultValue: "Bluetooth LE unsupported.",
+                    comment: "Error status when Bluetooth LE is unsupported on the device"
+                )))
             default:
                 break
             }

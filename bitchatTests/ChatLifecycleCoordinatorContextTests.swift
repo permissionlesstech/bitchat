@@ -68,17 +68,36 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
         unreadPrivateMessages.remove(peerID)
     }
 
-    @discardableResult
-    func markReadReceiptSent(_ messageID: String) -> Bool {
-        sentReadReceipts.insert(messageID).inserted
+    private(set) var withheldReadReceipts: Set<String> = []
+    // Mirrors `ChatViewModel`: each `nostr_` thread keeps its own records;
+    // mesh and Noise-key threads use the plain sets.
+    private(set) var scopedReadReceipts: Set<ScopedReadReceipt> = []
+    private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = []
+
+    private func readRecord(_ messageID: String, in peerID: PeerID) -> ScopedReadReceipt? {
+        ScopedReadReceipt.threadID(for: peerID).map { ScopedReadReceipt(threadID: $0, messageID: messageID) }
     }
 
-    private(set) var withheldReadReceipts: Set<String> = []
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else { return sentReadReceipts.contains(messageID) }
+        return scopedReadReceipts.contains(record)
+    }
 
     @discardableResult
-    func markReadReceiptWithheld(_ messageID: String) -> Bool {
-        guard sentReadReceipts.insert(messageID).inserted else { return false }
-        withheldReadReceipts.insert(messageID)
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else { return sentReadReceipts.insert(messageID).inserted }
+        return scopedReadReceipts.insert(record).inserted
+    }
+
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool {
+        guard let record = readRecord(messageID, in: peerID) else {
+            guard sentReadReceipts.insert(messageID).inserted else { return false }
+            withheldReadReceipts.insert(messageID)
+            return true
+        }
+        guard scopedReadReceipts.insert(record).inserted else { return false }
+        scopedWithheldReadReceipts.insert(record)
         return true
     }
 
@@ -225,7 +244,7 @@ struct ChatLifecycleCoordinatorContextTests {
         let recipientHex = "feedface00112233"
         context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
         context.nostrKeyMapping[convKey] = recipientHex
-        context.sentReadReceipts = ["already-acked"]
+        context.markReadReceiptSent("already-acked", in: convKey)
         context.privateChats[convKey] = [
             makePrivateMessage(id: "m1", senderPeerID: convKey),
             makePrivateMessage(id: "already-acked", senderPeerID: convKey),
@@ -239,7 +258,10 @@ struct ChatLifecycleCoordinatorContextTests {
         // Only the peer's own un-acked, non-relay message gets a READ.
         #expect(context.geoReadReceipts.map(\.messageID) == ["m1"])
         #expect(context.geoReadReceipts.first?.recipientHex == recipientHex)
-        #expect(context.sentReadReceipts.contains("m1"))
+        #expect(context.hasHandledRead("m1", in: convKey))
+        // A `nostr_` thread keeps its own read records.
+        #expect(context.scopedReadReceipts.contains(ScopedReadReceipt(threadID: convKey.id, messageID: "m1")))
+        #expect(context.sentReadReceipts.isEmpty)
 
         // Second pass: nothing new to send.
         coordinator.markPrivateMessagesAsRead(from: convKey)
@@ -465,6 +487,7 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(context.routedReadReceipts.isEmpty)
         #expect(context.geoReadReceipts.isEmpty)
         #expect(context.sentReadReceipts.isEmpty)
+        #expect(context.scopedReadReceipts.isEmpty)
 
         // Bound geohash succeeds even while activeChannel is .mesh, unless
         // network activation disallows sending.
@@ -472,13 +495,77 @@ struct ChatLifecycleCoordinatorContextTests {
         context.canSendGeohashReadReceipt = false
         coordinator.markPrivateMessagesAsRead(from: convKey)
         #expect(context.geoReadReceipts.isEmpty)
-        #expect(context.sentReadReceipts.isEmpty)
+        #expect(context.scopedReadReceipts.isEmpty)
 
         context.canSendGeohashReadReceipt = true
         coordinator.markPrivateMessagesAsRead(from: convKey)
         #expect(context.geoReadReceipts.map(\.messageID) == ["geo-1"])
         #expect(context.routedReadReceipts.isEmpty)
-        #expect(context.sentReadReceipts == ["geo-1"])
+        // The READ is recorded for this thread only.
+        #expect(context.scopedReadReceipts == [ScopedReadReceipt(threadID: convKey.id, messageID: "geo-1")])
+        #expect(context.sentReadReceipts.isEmpty)
+    }
+
+    /// A thread's read records do not depend on its current mode: after an
+    /// account thread later gets a geohash, a message read before is still
+    /// read, so no second READ goes out for it from another key.
+    @Test @MainActor
+    func markPrivateMessagesAsRead_threadKeepsReadRecordsWhenItGetsAGeohash() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let senderHex = String(repeating: "c7", count: 32)
+        let thread = PeerID(nostr_: senderHex)
+        context.nostrKeyMapping[thread] = senderHex
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: senderHex)
+        context.privateChats[thread] = [makePrivateMessage(id: "m1", senderPeerID: thread)]
+
+        coordinator.markPrivateMessagesAsRead(from: thread)
+        #expect(context.routedReadReceipts.map(\.messageID) == ["m1"])
+
+        context.geoDMGeohashByPeerID[thread] = "u4pruy"
+        context.privateChats[thread]?.append(makePrivateMessage(id: "m2", senderPeerID: thread))
+        coordinator.markPrivateMessagesAsRead(from: thread)
+        #expect(context.geoReadReceipts.map(\.messageID) == ["m2"])
+        #expect(context.routedReadReceipts.count == 1)
+    }
+
+    /// The same message ID in two location threads (two location keys) and
+    /// in an account Nostr thread is three separate reads: reading one
+    /// thread must not use up the READ of the others.
+    @Test @MainActor
+    func markPrivateMessagesAsRead_sameIDInOtherIdentityThreads_sendsEachRead() {
+        let context = MockChatLifecycleContext()
+        let coordinator = ChatLifecycleCoordinator(context: context)
+        let firstLocationHex = String(repeating: "a1", count: 32)
+        let secondLocationHex = String(repeating: "b2", count: 32)
+        let accountHex = String(repeating: "d4", count: 32)
+        let firstLocation = PeerID(nostr_: firstLocationHex)
+        let secondLocation = PeerID(nostr_: secondLocationHex)
+        let account = PeerID(nostr_: accountHex)
+        context.nostrKeyMapping = [firstLocation: firstLocationHex, secondLocation: secondLocationHex, account: accountHex]
+        context.geoDMGeohashByPeerID = [firstLocation: "u4pruy", secondLocation: "9q8yy"]
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: accountHex)
+        for thread in [firstLocation, secondLocation, account] {
+            context.privateChats[thread] = [makePrivateMessage(id: "same-id", senderPeerID: thread)]
+        }
+
+        coordinator.markPrivateMessagesAsRead(from: firstLocation)
+        coordinator.markPrivateMessagesAsRead(from: secondLocation)
+        coordinator.markPrivateMessagesAsRead(from: account)
+
+        #expect(context.geoReadReceipts.map(\.recipientHex) == [firstLocationHex, secondLocationHex])
+        #expect(context.routedReadReceipts.map(\.peerID) == [account])
+        #expect(context.scopedReadReceipts == [
+            ScopedReadReceipt(threadID: firstLocation.id, messageID: "same-id"),
+            ScopedReadReceipt(threadID: secondLocation.id, messageID: "same-id"),
+            ScopedReadReceipt(threadID: account.id, messageID: "same-id")
+        ])
+
+        // Reading again sends nothing new.
+        coordinator.markPrivateMessagesAsRead(from: firstLocation)
+        coordinator.markPrivateMessagesAsRead(from: account)
+        #expect(context.geoReadReceipts.count == 2)
+        #expect(context.routedReadReceipts.count == 1)
     }
 
     @Test @MainActor
@@ -494,8 +581,10 @@ struct ChatLifecycleCoordinatorContextTests {
         context.sendReadReceiptsEnabled = false
         coordinator.markPrivateMessagesAsRead(from: convKey)
         #expect(context.geoReadReceipts.isEmpty)
-        #expect(context.sentReadReceipts == ["geo-1"])
-        #expect(context.withheldReadReceipts == ["geo-1"])
+        let record = ScopedReadReceipt(threadID: convKey.id, messageID: "geo-1")
+        #expect(context.scopedReadReceipts == [record])
+        #expect(context.scopedWithheldReadReceipts == [record])
+        #expect(context.sentReadReceipts.isEmpty)
 
         // Re-enabled: the withheld read stays silent; only a new read emits.
         context.sendReadReceiptsEnabled = true
@@ -569,7 +658,10 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(!context.unreadPrivateMessages.contains(nostrAlias))
         #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
         #expect(context.routedReadReceipts.map(\.messageID) == ["nostr-msg-1"])
-        #expect(context.sentReadReceipts.contains("nostr-msg-1"))
+        // A row of the not yet folded Nostr alias keeps that thread's READ scope.
+        #expect(context.hasHandledRead("nostr-msg-1", in: nostrAlias))
+        #expect(!context.hasHandledRead("nostr-msg-1", in: stablePeerID))
+        #expect(!context.sentReadReceipts.contains("nostr-msg-1"))
 
         // Offline 16-hex short ID (no unifiedPeer) still clears 64-hex and nostr_ unread and reads messages.
         context.peerAliasesByPeerID[shortPeerID] = (stablePeerID, nostrAlias)

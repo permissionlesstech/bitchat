@@ -128,7 +128,15 @@ final class BlossomMediaService {
     nonisolated static let maxUploadDimension: CGFloat = 1_024
     nonisolated static let maxUploadBytes = 512 * 1024
     nonisolated static let maxDownloadBytes = 4 * 1024 * 1024
+    nonisolated static let hostFailureCooldownSeconds: TimeInterval = 5 * 60
     private static let authExpirySeconds: TimeInterval = 5 * 60
+
+    private struct HostCooldownKey: Hashable {
+        // periphery:ignore - read only via the synthesized Hashable
+        let host: String
+        // periphery:ignore - read only via the synthesized Hashable
+        let contentType: String
+    }
 
     private final class VerifiedImageCache: @unchecked Sendable {
         private let lock = NSLock()
@@ -249,6 +257,8 @@ final class BlossomMediaService {
 
     private let cache = VerifiedImageCache()
     private var panicGeneration: UInt64 = 0
+    private var failedHostCooldownUntil: [HostCooldownKey: Date] = [:]
+    private var lastCooldownObservationAt: Date?
     private let defaults: UserDefaults
     private let dependencies: BlossomMediaDependencies
 
@@ -338,21 +348,49 @@ final class BlossomMediaService {
         return mutable as Data
     }
 
-    private func uploadCandidateBaseURLs(forEncryptedBlob: Bool) throws -> [URL] {
-        if let configured = defaults.string(forKey: Self.serverURLKey)?.trimmedOrNilIfEmpty {
-            guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(configured) else {
+    private func resolveUploadTarget(
+        defaultServerURLStrings: [String]
+    ) throws -> (urls: [URL], isCustomServer: Bool) {
+        if let rawValue = defaults.object(forKey: Self.serverURLKey) {
+            let rawString: String?
+            if let stringValue = rawValue as? String {
+                rawString = stringValue
+            } else if let urlValue = rawValue as? URL {
+                rawString = urlValue.absoluteString
+            } else {
                 throw BlossomMediaError.invalidServerURL
             }
-            return [baseURL]
+            if let configured = rawString?.trimmedOrNilIfEmpty {
+                guard let baseURL = NostrProtocol.validatedRemoteHTTPSURL(configured) else {
+                    throw BlossomMediaError.invalidServerURL
+                }
+                return ([baseURL], true)
+            }
         }
-        let defaultsList = forEncryptedBlob
-            ? Self.defaultEncryptedBlobServerURLStrings
-            : Self.defaultPublicMediaServerURLStrings
-        let candidates = defaultsList.compactMap { NostrProtocol.validatedRemoteHTTPSURL($0) }
+        let candidates = defaultServerURLStrings.compactMap { NostrProtocol.validatedRemoteHTTPSURL($0) }
         guard !candidates.isEmpty else {
             throw BlossomMediaError.invalidServerURL
         }
-        return candidates
+        return (candidates, false)
+    }
+
+    private func observeCooldownClock(_ now: Date) {
+        if let lastObserved = lastCooldownObservationAt, now < lastObserved {
+            failedHostCooldownUntil.removeAll(keepingCapacity: true)
+        }
+        lastCooldownObservationAt = now
+    }
+
+    private func isHostCooledDown(_ baseURL: URL, contentType: String, now: Date) -> Bool {
+        guard let host = baseURL.host?.lowercased() else { return false }
+        let key = HostCooldownKey(host: host, contentType: contentType)
+        guard let until = failedHostCooldownUntil[key] else { return false }
+        let remaining = until.timeIntervalSince(now)
+        if remaining <= 0 || remaining > Self.hostFailureCooldownSeconds {
+            failedHostCooldownUntil.removeValue(forKey: key)
+            return false
+        }
+        return true
     }
 
     private func performBlossomUpload(
@@ -360,18 +398,42 @@ final class BlossomMediaService {
         sha256Hex: String,
         contentType: String,
         timeoutInterval: TimeInterval,
-        authHeader: String,
+        makeSenderIdentity: () throws -> NostrIdentity,
         candidateBaseURLs: [URL],
+        isCustomServer: Bool,
         expectedPanicGeneration generation: UInt64
     ) async throws -> URL {
-        var lastError: Error = BlossomMediaError.invalidServerURL
-        for (index, baseURL) in candidateBaseURLs.enumerated() {
+        var remainingCandidates = candidateBaseURLs
+        var lastError: Error?
+        while !remainingCandidates.isEmpty {
             guard panicGeneration == generation, !Task.isCancelled else {
                 throw CancellationError()
             }
             guard dependencies.isNetworkActivationAllowed() else {
                 throw BlossomMediaError.networkDisabled
             }
+
+            let attemptNow = dependencies.now()
+            observeCooldownClock(attemptNow)
+            let nextIndex: Int
+            if isCustomServer || remainingCandidates.count == 1 {
+                nextIndex = 0
+            } else {
+                nextIndex = remainingCandidates.firstIndex(where: {
+                    !isHostCooledDown($0, contentType: contentType, now: attemptNow)
+                }) ?? 0
+            }
+            let baseURL = remainingCandidates.remove(at: nextIndex)
+
+            let attemptIdentity = try makeSenderIdentity()
+            let authEvent = try NostrProtocol.createBlossomUploadAuthEvent(
+                sha256Hex: sha256Hex,
+                expiration: attemptNow.addingTimeInterval(Self.authExpirySeconds),
+                senderIdentity: attemptIdentity,
+                createdAt: attemptNow
+            )
+            let authJSON = try authEvent.jsonString()
+            let authHeader = "Nostr " + Data(authJSON.utf8).base64EncodedString()
 
             let uploadURL = baseURL.appendingPathComponent("upload")
             var request = URLRequest(url: uploadURL)
@@ -383,8 +445,11 @@ final class BlossomMediaService {
 
             do {
                 let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
-                guard panicGeneration == generation else {
+                guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
+                }
+                guard dependencies.isNetworkActivationAllowed() else {
+                    throw BlossomMediaError.networkDisabled
                 }
                 guard (200...299).contains(statusCode) else {
                     throw BlossomMediaError.uploadFailed(statusCode)
@@ -398,17 +463,33 @@ final class BlossomMediaService {
                 guard returnedHash == sha256Hex else {
                     throw BlossomMediaError.hashMismatch
                 }
+                if !isCustomServer, let host = baseURL.host?.lowercased() {
+                    failedHostCooldownUntil.removeValue(
+                        forKey: HostCooldownKey(host: host, contentType: contentType)
+                    )
+                }
                 return returnedURL
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError where urlError.code == .cancelled {
                 throw CancellationError()
+            } catch BlossomMediaError.networkDisabled {
+                throw BlossomMediaError.networkDisabled
             } catch {
                 guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
                 }
+                guard dependencies.isNetworkActivationAllowed() else {
+                    throw BlossomMediaError.networkDisabled
+                }
+                if !isCustomServer, let host = baseURL.host?.lowercased() {
+                    let failureNow = dependencies.now()
+                    observeCooldownClock(failureNow)
+                    failedHostCooldownUntil[HostCooldownKey(host: host, contentType: contentType)] =
+                        failureNow.addingTimeInterval(Self.hostFailureCooldownSeconds)
+                }
                 lastError = error
-                if index + 1 < candidateBaseURLs.count {
+                if !remainingCandidates.isEmpty {
                     SecureLogger.warning(
                         "Blossom upload failed on \(baseURL.host ?? "server") (\(error.localizedDescription)); trying fallback server",
                         category: .media
@@ -416,7 +497,7 @@ final class BlossomMediaService {
                 }
             }
         }
-        throw lastError
+        throw lastError ?? BlossomMediaError.invalidServerURL
     }
 
     /// Uploads EXIF-stripped JPEG bytes to the configured Blossom server using
@@ -438,7 +519,9 @@ final class BlossomMediaService {
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
-        let candidateBaseURLs = try uploadCandidateBaseURLs(forEncryptedBlob: false)
+        _ = try resolveUploadTarget(
+            defaultServerURLStrings: Self.defaultPublicMediaServerURLStrings
+        )
         guard let processed = await Task.detached(priority: .userInitiated, operation: {
             Self.stripMetadataAndCompressJPEG(from: rawData)
         }).value else {
@@ -450,25 +533,19 @@ final class BlossomMediaService {
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
+        let target = try resolveUploadTarget(
+            defaultServerURLStrings: Self.defaultPublicMediaServerURLStrings
+        )
 
         let sha256Hex = processed.jpegData.sha256Fingerprint()
-        let now = dependencies.now()
-        let authEvent = try NostrProtocol.createBlossomUploadAuthEvent(
-            sha256Hex: sha256Hex,
-            expiration: now.addingTimeInterval(Self.authExpirySeconds),
-            senderIdentity: senderIdentity,
-            createdAt: now
-        )
-        let authJSON = try authEvent.jsonString()
-        let authHeader = "Nostr " + Data(authJSON.utf8).base64EncodedString()
-
         let returnedURL = try await performBlossomUpload(
             body: processed.jpegData,
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
-            authHeader: authHeader,
-            candidateBaseURLs: candidateBaseURLs,
+            makeSenderIdentity: { senderIdentity },
+            candidateBaseURLs: target.urls,
+            isCustomServer: target.isCustomServer,
             expectedPanicGeneration: generation
         )
         return NostrProtocol.MediaAttachment(
@@ -568,6 +645,8 @@ final class BlossomMediaService {
     /// Blossom server preference.
     func resetForPanic() {
         panicGeneration &+= 1
+        failedHostCooldownUntil.removeAll(keepingCapacity: false)
+        lastCooldownObservationAt = nil
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
         invalidateAndClearEncryptedRemoteMediaCache()
@@ -970,7 +1049,10 @@ final class BlossomMediaService {
     }
 
     /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
-    /// ciphertext blob to the configured Blossom server.
+    /// ciphertext blob to Blossom. Default public BUD-02 servers receive a
+    /// per-attempt throwaway Nostr auth key so encrypted DM/group uploads never
+    /// expose the sender's persistent primary Nostr identity; explicit custom
+    /// `serverURLKey` overrides retain `senderIdentity`.
     func uploadEncryptedBlob(
         plaintext: Data,
         mimeType: String,
@@ -993,7 +1075,9 @@ final class BlossomMediaService {
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
-        let candidateBaseURLs = try uploadCandidateBaseURLs(forEncryptedBlob: true)
+        _ = try resolveUploadTarget(
+            defaultServerURLStrings: Self.defaultEncryptedBlobServerURLStrings
+        )
 
         let sealed = try await Task.detached(priority: .userInitiated) {
             try EncryptedRemoteMedia.seal(plaintext: plaintext)
@@ -1004,24 +1088,20 @@ final class BlossomMediaService {
         guard dependencies.isNetworkActivationAllowed() else {
             throw BlossomMediaError.networkDisabled
         }
-
-        let now = dependencies.now()
-        let authEvent = try NostrProtocol.createBlossomUploadAuthEvent(
-            sha256Hex: sealed.cipherSha256Hex,
-            expiration: now.addingTimeInterval(Self.authExpirySeconds),
-            senderIdentity: senderIdentity,
-            createdAt: now
+        let target = try resolveUploadTarget(
+            defaultServerURLStrings: Self.defaultEncryptedBlobServerURLStrings
         )
-        let authJSON = try authEvent.jsonString()
-        let authHeader = "Nostr " + Data(authJSON.utf8).base64EncodedString()
 
         let returnedURL = try await performBlossomUpload(
             body: sealed.ciphertext,
             sha256Hex: sealed.cipherSha256Hex,
             contentType: "application/octet-stream",
             timeoutInterval: 45,
-            authHeader: authHeader,
-            candidateBaseURLs: candidateBaseURLs,
+            makeSenderIdentity: {
+                target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
+            },
+            candidateBaseURLs: target.urls,
+            isCustomServer: target.isCustomServer,
             expectedPanicGeneration: generation
         )
 

@@ -969,6 +969,146 @@ struct TorManagerDiagnosticsTests {
         #expect(!FileManager.default.fileExists(atPath: tempDir.path))
     }
 
+    @Test("Superseded start does not remove the state directory while a panic wipe removes it")
+    @MainActor
+    func supersededStartDirectoryRemovalWaitsForPanicTransaction() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-panic-supersede-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        let startGate = AsyncGate()
+        let executorStopGate = AsyncGate()
+        let checkInsidePanicTransaction = OSAllocatedUnfairLock(initialState: false)
+        let removedInsidePanicTransaction = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        mock.onStart = { _, _, state in
+            startGate.pauseOnBackgroundThread()
+            try? Data("lock".utf8).write(to: tempDir.appendingPathComponent("state.lock"))
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: {
+                let result = mock.recordStop()
+                // Only the lifecycle executor stops Arti off the main thread:
+                // here, the superseded start. Hold it before its own removal.
+                if !Thread.isMainThread {
+                    executorStopGate.pauseOnBackgroundThread()
+                }
+                return result
+            },
+            isRunning: {
+                let shouldCheck = Thread.isMainThread && checkInsidePanicTransaction.withLock { armed in
+                    defer { armed = false }
+                    return armed
+                }
+                if shouldCheck {
+                    // The panic wipe polls here inside its transaction, before
+                    // it removes the directory. Let the superseded start go on,
+                    // then check that its removal does not run now.
+                    executorStopGate.release()
+                    let deadline = Date().addingTimeInterval(TestConstants.negativeWaitWindow)
+                    var removed = false
+                    while Date() < deadline {
+                        if !FileManager.default.fileExists(atPath: tempDir.path) {
+                            removed = true
+                            break
+                        }
+                        usleep(5_000)
+                    }
+                    removedInsidePanicTransaction.withLock { $0 = removed }
+                }
+                return mock.snapshot().running ? 1 : 0
+            },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in false },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        let startTask = manager.activeStartTask
+
+        // Supersede the in-flight start without a panic, so its start
+        // transaction finishes and it reaches its own stop.
+        await startGate.waitUntilEntered()
+        manager.goDormantOnBackground()
+        startGate.release()
+        await executorStopGate.waitUntilEntered()
+        #expect(FileManager.default.fileExists(atPath: tempDir.path))
+
+        checkInsidePanicTransaction.withLock { $0 = true }
+        let wiped = manager.wipeStateDirectoryForPanic()
+
+        #expect(wiped)
+        #expect(removedInsidePanicTransaction.withLock { $0 } == false)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+
+        await startTask?.value
+        #expect(mock.snapshot().startCalls == 1)
+        #expect(!mock.snapshot().running)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+    }
+
+    @Test("Superseded start without a panic wipe keeps the state directory")
+    @MainActor
+    func supersededStartWithoutPanicKeepsStateDirectory() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-supersede-keep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        let startGate = AsyncGate()
+        let marker = tempDir.appendingPathComponent("state.lock")
+        mock.onStart = { _, _, state in
+            startGate.pauseOnBackgroundThread()
+            try? Data("lock".utf8).write(to: marker)
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in false },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        let startTask = manager.activeStartTask
+
+        await startGate.waitUntilEntered()
+        manager.goDormantOnBackground()
+        startGate.release()
+        await startTask?.value
+
+        // Dormancy supersedes the start, so it stops Arti. Only a panic wipe
+        // removes the guard and consensus state.
+        #expect(mock.snapshot().startCalls == 1)
+        #expect(mock.snapshot().stopCalls == 1)
+        #expect(!mock.snapshot().running)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @Test("startIfNeeded while restart pending with didStart false never wedges restarting")
     @MainActor
     func startIfNeededWhileRestartPendingWithDidStartFalseDoesNotWedgeRestarting() async throws {

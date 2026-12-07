@@ -1,6 +1,6 @@
 # bitchat Privacy Policy
 
-*Last updated: November 2026*
+*Last updated: December 2026*
 
 ## Our Commitment
 
@@ -65,9 +65,16 @@ bitchat is designed for private, account-free communication. This policy describ
 10. **Optional Cashu ecash wallet**
     - If you use the optional Cashu ecash wallet, bearer ecash proofs, cached mint keyset info, and transaction history are stored locally in protected app storage / keychain. Panic wipe erases the wallet store.
 
+11. **Optional Tri-Band Radio Fabric state (Ultra Wideband, P2P Wi-Fi, and LoRa bridge)**
+    - Only your local radio toggles and LoRa region preset (`TriBandRadioSettings`) are stored in local preferences.
+    - Ultra Wideband (`NearbyInteraction`) ranging samples for indoor Crew Radar and Point-to-Verify are kept in RAM only and expire automatically after 10 seconds.
+    - Direct P2P Wi-Fi bulk transfer keys and single-use Bonjour service tokens are ephemeral, held in RAM only for the duration of a single transfer, and never written to disk.
+    - BLE-attached LoRa bridge queues, deduplication windows, and fragment reassembly buffers are kept in RAM only.
+    - Panic wipe synchronously tears down active UWB sessions, cancels ephemeral P2P Wi-Fi listeners/transfers, disconnects any paired LoRa radio, clears all RAM buffers, and resets Tri-Band Radio preferences.
+
 ## Temporary Session Data
 
-While running, bitchat maintains active connections, routing state, deduplication state, in-memory Offline Crew Mode pins, and bounded in-memory conversation timelines. Closing the app clears active connections, in-memory Crew pins, and public in-memory timelines; in Stealth Mode (or when local history is turned off), private timelines are also cleared when the app closes. Closing the app does not erase the persistent stores listed above.
+While running, bitchat maintains active connections, routing state, deduplication state, in-memory Offline Crew Mode pins, in-memory UWB ranging samples (10-second expiry), ephemeral P2P Wi-Fi transfer sessions, LoRa bridge queues/reassembly buffers, and bounded in-memory conversation timelines. Closing the app clears active connections, in-memory Crew pins, Tri-Band Radio runtime state, and public in-memory timelines; in Stealth Mode (or when local history is turned off), private timelines are also cleared when the app closes. Closing the app does not erase the persistent stores listed above.
 
 ## What Is Shared
 
@@ -82,6 +89,12 @@ Depending on the feature you use, nearby peers can receive:
 - Radio metadata available to the receiver, such as approximate Bluetooth signal strength.
 
 Noise identity keys can persist across sessions; do not treat them as anonymous identifiers. Panic wipe rotates local identity state.
+
+### Over Optional Tri-Band Radio Layers (Ultra Wideband, P2P Wi-Fi, and LoRa)
+
+- **Ultra Wideband (`NearbyInteraction`, opt-in, off by default):** When enabled in Everyday Mode, bitchat exchanges `NIDiscoveryToken` data strictly inside an established Noise XX session (never in cleartext Bluetooth announcements) so nearby peers can measure centimeter-accurate distance and relative direction for indoor GPS-free Crew Radar or speed-of-light **Point-to-Verify** (confirmed with a Noise-bound 6-digit Short Authentication String). UWB ranging is hard-disabled in Stealth Mode.
+- **Direct Peer-to-Peer Wi-Fi (`WiFiAware` / AWDL, Everyday Mode):** When enabled in Everyday Mode and sending private encrypted media ≥ 16 KiB to a Noise-authenticated peer that advertises the capability, sender and receiver negotiate a fresh 256-bit ChaCha20-Poly1305 transfer key and a single-use random 128-bit Bonjour service token (`_bitchat-bulk._tcp`) inside Noise. The receiver proves possession of the key via HMAC-SHA256 before ciphertext streams directly over local peer-to-peer Wi-Fi without internet; the ephemeral Bonjour advertisement stops as soon as the peer connects (no persistent device identifier is advertised) and falls back automatically to Bluetooth LE on decline or timeout. P2P Wi-Fi bursts are hard-disabled in Stealth Mode.
+- **BLE-Attached LoRa Bridge (Meshtastic / RNode KISS, opt-in, off by default):** When you enable the LoRa bridge and pair an external Bluetooth LE Meshtastic or RNode radio, bitchat relays admitted compact packets (encrypted group SOS/Crew pins, Noise-sealed courier envelopes, compact encrypted DMs, and compact public mesh messages/notices) over your paired LoRa radio under a rolling 60-second airtime budget. Private traffic remains end-to-end encrypted; public mesh traffic remains public to anyone listening on the LoRa channel.
 
 ### With Private Group Members (Including Offline Crew Mode)
 
@@ -132,7 +145,7 @@ You can add custom `wss://` relays yourself in settings. Added relays are stored
 bitchat offers two privacy postures that you can choose during setup or switch anytime in Settings:
 
 - **Everyday Mode** (default on fresh 2.x installs): Routes internet traffic (Nostr relays, Blossom media, Cashu mints, and push gateway registration) over **Tor by default**, stores encrypted private chat history on your device, allows opt-in Background Notifications and Offline Crew Mode, and sends private-message read receipts unless turned off in Settings. You can explicitly disable Tor in Connectivity settings if you prefer lower latency; while Tor is off, every relay, Blossom server, Cashu mint, or push gateway you connect to can see your IP address.
-- **Stealth Mode**: Enforces fail-closed Tor routing for all internet traffic, disables Background Notifications and Offline Crew Mode GPS sharing, keeps chat timelines in RAM only, enforces hidden lock-screen previews and the app-switcher privacy cover, suppresses unsolicited nearby-peer lock-screen alerts, unpins any active Lock-Screen Push-to-Talk channel on activation and redacts Lock-Screen Push-to-Talk channel and speaker labels, disables outbound read receipts, requires tap-to-load for remote feed images and encrypted chat media, and arms the triple-tap panic wipe gesture on the header bar.
+- **Stealth Mode**: Enforces fail-closed Tor routing for all internet traffic, disables Background Notifications, Offline Crew Mode GPS sharing, Ultra Wideband ranging, and P2P Wi-Fi bursts, keeps chat timelines in RAM only, enforces hidden lock-screen previews and the app-switcher privacy cover, suppresses unsolicited nearby-peer lock-screen alerts, unpins any active Lock-Screen Push-to-Talk channel on activation and redacts Lock-Screen Push-to-Talk channel and speaker labels, disables outbound read receipts, requires tap-to-load for remote feed images and encrypted chat media, and arms the triple-tap panic wipe gesture on the header bar.
 - **Upgrades from 1.x**: Existing installs preserve their prior Tor setting and RAM-only history until you explicitly choose a mode.
 
 Tor routing can also be toggled independently in Everyday Mode's Connectivity settings at any time.
@@ -148,11 +161,14 @@ Location permission is optional and requested as when-in-use access. It is used 
 - When Background Notifications are enabled, Apple's Push Notification service (APNs) delivers push wake-ups under Apple's privacy terms.
 - Revoking location permission stops live location sampling. Saved bookmarks remain until you remove them, panic-wipe the app, or remove the app.
 
-## Microphone, Camera, and Media Permissions
+## Device Hardware, Microphone, Camera, and Media Permissions
 
-- Microphone access is used only while you record a voice note or actively hold live push-to-talk. The resulting audio is sent to the mesh conversation you selected; public-conversation audio is public to that mesh, while private-conversation audio uses the private transport protections described below.
+- **Bluetooth:** Used to run the peer-to-peer mesh network and, if you opt in, to connect to a nearby Meshtastic or RNode LoRa bridge radio.
+- **Nearby Interaction (Ultra Wideband, optional):** Requested only when you opt in to UWB ranging in Everyday Mode; used for indoor centimeter-accurate Crew Radar direction/distance and Point-to-Verify proximity checks with Noise-authenticated peers.
+- **Local Network (optional):** Used only for direct peer-to-peer Wi-Fi (`_bitchat-bulk._tcp`) to accelerate Noise-authenticated encrypted photo and file transfers with nearby peers without internet. bitchat does not scan your LAN for unrelated devices or transmit persistent identifiers over Bonjour.
+- **Microphone:** Used only while you record a voice note or actively hold live push-to-talk. The resulting audio is sent to the mesh conversation you selected; public-conversation audio is public to that mesh, while private-conversation audio uses the private transport protections described below.
 - Voice-note and live-audio files can remain in Application Support under the media retention rules above.
-- Camera access is used to scan peer-verification and friend-invite QR codes and when you take a photo to share in a chat (device-linking codes and Crew invites are shared as copy/paste encrypted strings and links rather than camera QR scanning). Photo-library access is used when you choose an image to send.
+- **Camera and Photo Library:** Camera access is used to scan peer-verification and friend-invite QR codes and when you take a photo to share in a chat (device-linking codes and Crew invites are shared as copy/paste encrypted strings and links rather than camera QR scanning). Photo-library access is used when you choose an image to send.
 - These permissions can be revoked in system settings. bitchat does not record microphone or camera input while the related capture UI is inactive.
 
 ## Cryptography
@@ -169,7 +185,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 ## Data Retention Summary
 
-- **In-memory public timelines, active connections, and Offline Crew Mode pins:** until the app closes, state is cleared, or (for Crew pins) the beacon's TTL expires (default 30 minutes).
+- **In-memory public timelines, active connections, Offline Crew Mode pins, and Tri-Band Radio runtime state:** until the app closes, state is cleared, or (for Crew GPS pins) the beacon's TTL expires (default 30 minutes) or (for UWB samples) 10 seconds elapse.
 - **Encrypted private chat history (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
 - **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
@@ -183,12 +199,12 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 ## Your Controls
 
-- **Panic wipe:** Trigger Panic Wipe in Settings (or triple-tap the top header bar in Stealth Mode) to synchronously cancel in-flight media work, clear local keys, encrypted private history, sessions, preferences, groups, Crew pins, queues, carried mail, public archives, board data, Cashu wallet data, linked-device records, shared notification extension data, and media managed by the app, unregister APNs locally, and send a best-effort push gateway revocation.
+- **Panic wipe:** Trigger Panic Wipe in Settings (or triple-tap the top header bar in Stealth Mode) to synchronously cancel in-flight media work, tear down Tri-Band Radio state (UWB sessions, P2P Wi-Fi transfers, paired LoRa radio and queues), clear local keys, encrypted private history, sessions, preferences, groups, Crew pins, queues, carried mail, public archives, board data, Cashu wallet data, linked-device records, shared notification extension data, and media managed by the app, unregister APNs locally, and send a best-effort push gateway revocation.
 - **Notification previews:** Hidden by default, so lock-screen alerts do not show message text, sender names, or geohashes. Full previews can be turned on in settings.
 - **App-switcher privacy cover (iOS):** On by default. You can turn it off for standard persisted chats in Everyday Mode when private history is enabled; it is always active in Stealth Mode, whenever private history is RAM-only (globally or for an active per-conversation RAM-only chat), and while Crew Radar or Backup & Linked Devices is open.
 - **Clearing a conversation:** Clearing the mesh timeline also deletes the recent public gossip this device had stored on disk.
-- **Feature controls:** Background Notifications, Offline Crew Mode location sharing, Tor routing, location channels, mesh bridge, internet gateway, and related internet behaviors can be disabled in the app. Some already-published relay data cannot be recalled.
-- **System permissions:** Bluetooth, location, microphone, camera, photo-library, and notification permissions can be revoked in system settings.
+- **Feature controls:** Background Notifications, Offline Crew Mode location sharing, Tri-Band Radio layers (UWB, P2P Wi-Fi bursts, LoRa bridge), Tor routing, location channels, mesh bridge, internet gateway, and related internet behaviors can be disabled in the app. Some already-published relay data cannot be recalled.
+- **System permissions:** Bluetooth, Nearby Interaction (Ultra Wideband), Local Network, location, microphone, camera, photo-library, and notification permissions can be revoked in system settings.
 - **No account:** Permissionless Tech operates no user account database. If you opted in to Background Notifications and want your push registration removed immediately, turn off Background Notifications in Settings (or trigger Panic Wipe) while online, or let it expire automatically after 30 days of inactivity.
 
 ## What Permissionless Tech Does Not Do

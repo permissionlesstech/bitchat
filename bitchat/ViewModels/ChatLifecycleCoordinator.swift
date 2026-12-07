@@ -16,7 +16,6 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
     var sendReadReceiptsEnabled: Bool { get }
-    var sentReadReceipts: Set<String> { get }
     var nostrKeyMapping: [PeerID: String] { get }
     /// Originating geohash bound to a GeoDM conversation, if recorded.
     func geohashForGeoDM(_ peerID: PeerID) -> String?
@@ -25,14 +24,18 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?)
     /// Whether Nostr network activation permits sending a GeoDM read receipt now.
     var canSendGeohashReadReceipt: Bool { get }
-    /// Records that a read receipt is being sent for `messageID`.
+    /// Whether the read of `messageID` in `peerID`'s thread is handled (READ
+    /// sent or withheld). Location and account Nostr threads keep their own
+    /// records, so the same ID in another identity's thread is a separate read.
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records that a READ for `messageID` in `peerID`'s thread is being sent.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
-    func markReadReceiptSent(_ messageID: String) -> Bool
-    /// Records the read of `messageID` as handled without a READ (receipts off).
-    /// Returns `false` when the read was already recorded.
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records the read of `messageID` in `peerID`'s thread as handled without
+    /// a READ (receipts off). Returns `false` when the read was already recorded.
     @discardableResult
-    func markReadReceiptWithheld(_ messageID: String) -> Bool
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
@@ -70,9 +73,9 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
 
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
-    // `selectedPrivateChatPeer`, `sentReadReceipts`, `nickname`, `myPeerID`,
-    // `activeChannel`, `nostrKeyMapping`, `markReadReceiptSent(_:)`,
-    // `markReadReceiptWithheld(_:)`, `markPrivateMessagesAsRead(from:)`,
+    // `selectedPrivateChatPeer`, `nickname`, `myPeerID`, `activeChannel`,
+    // `nostrKeyMapping`, `hasHandledRead(_:in:)`, `markReadReceiptSent(_:in:)`,
+    // `markReadReceiptWithheld(_:in:)`, `markPrivateMessagesAsRead(from:)`,
     // `appendPrivateMessage(_:to:)`, `markPrivateChatRead(_:)`,
     // `peerNickname(for:)`, `unifiedPeer(for:)`, `noiseSessionState(for:)`,
     // the routing/ack members, and
@@ -96,9 +99,7 @@ extension ChatViewModel: ChatLifecycleContext {
         // evicted or pre-termination receipts would be permanently lost.
         // ChatViewModelBootstrapper re-scans the open chat when
         // `$isDMRelayConnected` or `$activationAllowed` becomes true.
-        networkActivationAllowed
-            && NetworkActivationService.shared.activationAllowed
-            && NostrRelayManager.shared.isDMRelayConnected
+        isNostrDMRelayConnected()
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
@@ -232,7 +233,7 @@ final class ChatLifecycleCoordinator {
                 // READ for it after the fact.
                 for message in context.privateMessages(for: peerID)
                 where message.senderPeerID == peerID && !message.isRelay {
-                    context.markReadReceiptWithheld(message.id)
+                    context.markReadReceiptWithheld(message.id, in: peerID)
                 }
                 return
             }
@@ -254,7 +255,7 @@ final class ChatLifecycleCoordinator {
 
             let messages = context.privateMessages(for: peerID)
             for message in messages where message.senderPeerID == peerID && !message.isRelay {
-                guard !context.sentReadReceipts.contains(message.id) else { continue }
+                guard !context.hasHandledRead(message.id, in: peerID) else { continue }
 
                 SecureLogger.debug(
                     "GeoDM: sending READ for mid=\(message.id.prefix(8))… to=\(recipientHex.prefix(8))…",
@@ -265,7 +266,7 @@ final class ChatLifecycleCoordinator {
                     toRecipientHex: recipientHex,
                     from: identity
                 )
-                context.markReadReceiptSent(message.id)
+                context.markReadReceiptSent(message.id, in: peerID)
             }
             return
         }
@@ -297,9 +298,12 @@ final class ChatLifecycleCoordinator {
                 continue
             }
 
-            guard !context.sentReadReceipts.contains(message.id) else { continue }
+            // A row from a not yet folded account Nostr alias keeps that
+            // thread's READ scope.
+            let readThread = senderPeerID == nostrAlias ? senderPeerID : peerID
+            guard !context.hasHandledRead(message.id, in: readThread) else { continue }
             guard sendsReadReceipts else {
-                context.markReadReceiptWithheld(message.id)
+                context.markReadReceiptWithheld(message.id, in: readThread)
                 continue
             }
 
@@ -316,7 +320,7 @@ final class ChatLifecycleCoordinator {
             // reachable transport; a dropped receipt stays unmarked so the
             // next read scan retries it instead of burning it forever.
             if context.routeReadReceipt(receipt, to: recipientPeerID) {
-                context.markReadReceiptSent(message.id)
+                context.markReadReceiptSent(message.id, in: readThread)
             }
         }
     }

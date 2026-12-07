@@ -1943,6 +1943,7 @@ private final class MockPushActivationRelayController: NetworkActivationRelayCon
     private(set) var disconnectCount = 0
     func connect() { connectCount += 1 }
     func disconnect() { disconnectCount += 1 }
+    func resetForPanicWipe() {}
     func resetForNetworkRecovery() { connectCount += 1 }
     func recoverFailedRelays() {}
 }

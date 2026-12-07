@@ -18,7 +18,8 @@ struct ChatViewModelServiceBundle {
         idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol,
         meshService: Transport,
-        outboxStore: MessageOutboxStore? = nil
+        outboxStore: MessageOutboxStore? = nil,
+        nostrTransport: NostrTransport? = nil
     ) {
         let commandProcessor = CommandProcessor(identityManager: identityManager)
         let privateChatManager = PrivateChatManager(meshService: meshService)
@@ -30,7 +31,7 @@ struct ChatViewModelServiceBundle {
             weak var value: Transport?
         }
         let meshBox = WeakTransportBox(value: meshService)
-        let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        let nostrTransport = nostrTransport ?? NostrTransport(keychain: keychain, idBridge: idBridge)
         nostrTransport.senderPeerIDProvider = {
             meshBox.value?.myPeerID ?? PeerID(str: "")
         }
@@ -169,6 +170,9 @@ private extension ChatViewModelBootstrapper {
             viewModel.encryptedHistoryStore.migrateTimer(from: sourcePeerID, to: targetPeerID)
             viewModel.pruneExpiredPrivateMessages(for: targetPeerID)
             viewModel.scheduleNextExpirationSweep()
+        }
+        viewModel.privateChatManager.carryReadRecords = { [weak viewModel] sourcePeerID, targetPeerID in
+            viewModel?.carryReadRecords(from: sourcePeerID, to: targetPeerID)
         }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
@@ -855,7 +859,9 @@ private extension ChatViewModelBootstrapper {
         }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()
         viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-        if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
+        if viewModel.networkActivationAllowed,
+           viewModel.isAppActive,
+           let selectedPeer = viewModel.selectedPrivateChatPeer {
             viewModel.markPrivateMessagesAsRead(from: selectedPeer)
         }
     }

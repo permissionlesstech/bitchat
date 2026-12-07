@@ -857,6 +857,451 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken + 1)
         #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
     }
+
+    #if os(macOS)
+    @Test("handleMacDidBecomeActiveNotification prunes expired private messages before marking visible messages as read and guards on networkActivationAllowed")
+    func macActivationPrunesExpiredPrivateMessagesBeforeMarkingRead() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let locationManager = makeLocationManager()
+            let suiteName = "runtime-mac-active-prune-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: locationManager),
+                transport: transport,
+                userDefaults: defaults
+            )
+
+            let peer = PeerID(str: "0123456789abcdef")
+            transport.connectedPeers.insert(peer)
+            let convID = ConversationID.directPeer(peer)
+            let now = Date()
+            let expiredMsg = BitchatMessage(
+                id: "mac-active-expired-1",
+                sender: "Alice",
+                content: "expired before focus",
+                timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            )
+            let freshMsg = BitchatMessage(
+                id: "mac-active-fresh-1",
+                sender: "Alice",
+                content: "still active",
+                timestamp: now.addingTimeInterval(-30),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            )
+            _ = runtime.conversations.append(expiredMsg, to: convID)
+            _ = runtime.conversations.append(freshMsg, to: convID)
+            runtime.chatViewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+            runtime.chatViewModel.selectedPrivateChatPeer = peer
+            runtime.chatViewModel.setAppActive(false)
+
+            // Blocked panic-recovery state still marks app active but must not prune or emit read receipts.
+            runtime.chatViewModel.setPanicRecoveryBlocked(true)
+            runtime.handleMacDidBecomeActiveNotification()
+            #expect(runtime.chatViewModel.isAppActive)
+            #expect(runtime.conversations.conversationsByID[convID]?.messages.map(\.id) == [
+                "mac-active-expired-1",
+                "mac-active-fresh-1"
+            ])
+            #expect(transport.sentReadReceipts.isEmpty)
+
+            // Unblocked activation prunes expired messages before marking remaining visible messages read.
+            runtime.chatViewModel.setPanicRecoveryBlocked(false)
+            runtime.chatViewModel.setAppActive(false)
+            runtime.handleMacDidBecomeActiveNotification()
+            #expect(runtime.chatViewModel.isAppActive)
+            #expect(runtime.conversations.conversationsByID[convID]?.messages.map(\.id) == ["mac-active-fresh-1"])
+            let receiptedMessageIDs = transport.sentReadReceipts.map(\.receipt.originalMessageID)
+            #expect(receiptedMessageIDs == ["mac-active-fresh-1"])
+        }
+    }
+
+    @Test("handleMacSystemWake prunes expired private messages even when Nostr activation is disabled and guards on networkActivationAllowed")
+    func macSystemWakePrunesExpiredPrivateMessagesOfflineAndOnline() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let offlineLoc = makeLocationManager()
+            let offlineSuite = "runtime-mac-wake-offline-\(UUID().uuidString)"
+            let offlineDefaults = UserDefaults(suiteName: offlineSuite)!
+            defer { offlineDefaults.removePersistentDomain(forName: offlineSuite) }
+
+            var offlineDeps = makeDeps(
+                locationManager: offlineLoc,
+                torEnforced: false,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            )
+            offlineDeps.activationAllowed = { false }
+            let offlineRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: offlineDeps,
+                transport: MockTransport(),
+                userDefaults: offlineDefaults
+            )
+
+            let peer = PeerID(str: "fedcba9876543210")
+            let convID = ConversationID.directPeer(peer)
+            let now = Date()
+            _ = offlineRuntime.conversations.append(
+                BitchatMessage(
+                    id: "wake-expired-offline",
+                    sender: "Bob",
+                    content: "old mesh secret",
+                    timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: convID
+            )
+            _ = offlineRuntime.conversations.append(
+                BitchatMessage(
+                    id: "wake-fresh-offline",
+                    sender: "Bob",
+                    content: "recent mesh message",
+                    timestamp: now.addingTimeInterval(-30),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: convID
+            )
+            offlineRuntime.chatViewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+            offlineRuntime.chatViewModel.setPanicRecoveryBlocked(true)
+            offlineRuntime.handleMacSystemWake()
+            #expect(offlineRuntime.conversations.conversationsByID[convID]?.messages.map(\.id) == [
+                "wake-expired-offline",
+                "wake-fresh-offline"
+            ])
+
+            offlineRuntime.chatViewModel.setPanicRecoveryBlocked(false)
+            offlineRuntime.handleMacSystemWake()
+            #expect(offlineRuntime.conversations.conversationsByID[convID]?.messages.map(\.id) == [
+                "wake-fresh-offline"
+            ])
+
+            // Online wake also prunes expired private messages alongside Nostr reconnect.
+            let onlineLoc = makeLocationManager()
+            let onlineSuite = "runtime-mac-wake-online-\(UUID().uuidString)"
+            let onlineDefaults = UserDefaults(suiteName: onlineSuite)!
+            defer { onlineDefaults.removePersistentDomain(forName: onlineSuite) }
+
+            var resetCount = 0
+            var onlineDeps = makeDeps(
+                locationManager: onlineLoc,
+                torEnforced: false,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            )
+            onlineDeps.activationAllowed = { true }
+            onlineDeps.resetAllNostrConnections = { resetCount += 1 }
+            let onlineRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: onlineDeps,
+                transport: MockTransport(),
+                userDefaults: onlineDefaults
+            )
+
+            _ = onlineRuntime.conversations.append(
+                BitchatMessage(
+                    id: "wake-expired-online",
+                    sender: "Carol",
+                    content: "old online secret",
+                    timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: convID
+            )
+            onlineRuntime.chatViewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+            onlineRuntime.handleMacSystemWake()
+            #expect(onlineRuntime.conversations.conversationsByID[convID]?.messages.isEmpty == true)
+            #expect(resetCount == 1)
+        }
+    }
+
+    @Test("handleMacDidBecomeActiveNotification flushes unconfirmed Nostr PMs, pending group Nostr deliveries, and pending GeoDMs")
+    func macActivationFlushesPendingNostrDeliveries() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let locationManager = makeLocationManager()
+            let suiteName = "runtime-mac-active-flush-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let senderIdentity = try NostrIdentity.generate()
+            let remotePMIdentity = try NostrIdentity.generate()
+            let remoteGroupIdentity = try NostrIdentity.generate()
+            let remoteGeoIdentity = try NostrIdentity.generate()
+
+            let relayAccepts = Box<Bool>(false)
+            let expectingSends = Box<Bool>(true)
+            let blockedSendViolations = Box<Int>(0)
+            let dmSends = Box<Int>(0)
+            let geoSends = Box<Int>(0)
+
+            let dmNostrTransport = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { senderIdentity },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { _, completion in
+                        if !expectingSends.withLock({ $0 }) {
+                            blockedSendViolations.withLock { $0 += 1 }
+                        }
+                        dmSends.withLock { $0 += 1 }
+                        completion(relayAccepts.withLock { $0 })
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+            let geoNostrTransport = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { senderIdentity },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { _, completion in
+                        if !expectingSends.withLock({ $0 }) {
+                            blockedSendViolations.withLock { $0 += 1 }
+                        }
+                        geoSends.withLock { $0 += 1 }
+                        completion(relayAccepts.withLock { $0 })
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore(),
+                    geohashForIdentity: { _ in "u4pru" }
+                )
+            )
+
+            let allowNostr = Box<Bool>(true)
+            var deps = makeDeps(locationManager: locationManager)
+            deps.activationAllowed = { allowNostr.withLock { $0 } }
+
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                transport: transport,
+                nostrTransport: dmNostrTransport,
+                userDefaults: defaults
+            )
+            defer { runtime.chatViewModel.groupStore.wipe() }
+            runtime.chatViewModel.geohashNostrTransportStorage = geoNostrTransport
+
+            // Drain the initial NostrTransport relayConnectivity startup hop before seeding pending work.
+            await Task.yield()
+
+            // Seed peer route & group membership before queuing deliveries so Combine
+            // route sync runs before the unconfirmed messages are sent.
+            let dmNoiseKey = Data(repeating: 0x31, count: 32)
+            let dmPeerID = PeerID(hexData: dmNoiseKey)
+            let dmMessageID = "mac-flush-dm-1"
+            _ = runtime.chatViewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: dmNoiseKey,
+                nostrPubkey: remotePMIdentity.publicKeyHex,
+                nickname: "Alice"
+            )
+
+            let myFingerprint = transport.noiseIdentityFingerprint()
+            let myMember = GroupMember(
+                fingerprint: myFingerprint,
+                signingKey: transport.noiseSigningPublicKeyData(),
+                nickname: "Me",
+                nostrPubkeyHex: senderIdentity.publicKeyHex
+            )
+            let remoteFingerprint = Data(repeating: 0x42, count: 32).sha256Fingerprint()
+            let remoteMember = GroupMember(
+                fingerprint: remoteFingerprint,
+                signingKey: Data(repeating: 0x43, count: 32),
+                nickname: "Bob",
+                nostrPubkeyHex: remoteGroupIdentity.publicKeyHex
+            )
+            let groupID = Data(repeating: 0x55, count: 16)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "Crew",
+                epoch: 1,
+                members: [myMember, remoteMember],
+                creatorFingerprint: myFingerprint
+            )
+            let groupKey = Data(repeating: 0x66, count: 32)
+            #expect(runtime.chatViewModel.groupStore.upsert(group, key: groupKey))
+            let groupPeerID = group.peerID
+
+            let routeReady = await TestHelpers.waitUntil(
+                { dmNostrTransport.isPeerReachable(dmPeerID) },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(routeReady)
+
+            // 1. Seed an unconfirmed 1:1 Nostr PM in MessageRouter.
+            _ = runtime.conversations.append(
+                BitchatMessage(
+                    id: dmMessageID,
+                    sender: "Me",
+                    content: "pending dm",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "Alice",
+                    senderPeerID: transport.myPeerID,
+                    deliveryStatus: .sending
+                ),
+                to: .directPeer(dmPeerID)
+            )
+            runtime.chatViewModel.messageRouter.sendPrivate(
+                "pending dm",
+                to: dmPeerID,
+                recipientNickname: "Alice",
+                messageID: dmMessageID
+            )
+
+            // 2. Seed a pending hybrid group Nostr delivery in GroupOutboxStore.
+            runtime.chatViewModel.groupCoordinator.sendGroupMessage("pending group", to: groupPeerID)
+
+            // 3. Seed a pending GeoDM in ChatPrivateConversationCoordinator.
+            let geoPeerID = PeerID(nostr_: remoteGeoIdentity.publicKeyHex)
+            runtime.chatViewModel.registerGeoDMGeohash("u4pru", for: geoPeerID)
+            runtime.chatViewModel.registerNostrKeyMapping(remoteGeoIdentity.publicKeyHex, for: geoPeerID)
+            runtime.chatViewModel.privateConversationCoordinator.sendGeohashDM("pending geo", to: geoPeerID)
+
+            let initialAttemptsDone = await TestHelpers.waitUntil(
+                { dmSends.withLock { $0 } == 2 && geoSends.withLock { $0 } == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(initialAttemptsDone)
+
+            let groupMessage = try #require(
+                runtime.conversations.conversationsByID[.directPeer(groupPeerID)]?.messages.first
+            )
+            let geoMessage = try #require(
+                runtime.conversations.conversationsByID[.directPeer(geoPeerID)]?.messages.first
+            )
+            #expect(runtime.conversations.deliveryStatus(forMessageID: dmMessageID) == .sending)
+            #expect(groupMessage.deliveryStatus == .sending)
+            #expect(geoMessage.deliveryStatus == .sending)
+
+            // Activation while panic-recovery blocked must NOT flush or send Nostr receipts.
+            expectingSends.withLock { $0 = false }
+            runtime.chatViewModel.setPanicRecoveryBlocked(true)
+            #expect(!runtime.chatViewModel.messageRouter.sendReadReceipt(
+                ReadReceipt(originalMessageID: "rr-panic-blocked", readerID: transport.myPeerID, readerNickname: "Me"),
+                to: dmPeerID
+            ))
+            runtime.handleMacDidBecomeActiveNotification()
+            await Task.yield()
+            await Task.yield()
+            #expect(blockedSendViolations.withLock { $0 } == 0)
+            #expect(dmSends.withLock { $0 } == 2)
+            #expect(geoSends.withLock { $0 } == 1)
+
+            // Disabling Nostr activation while `networkActivationAllowed` is true also blocks all three queues and 1:1 Nostr READ receipts.
+            runtime.chatViewModel.setPanicRecoveryBlocked(false)
+            allowNostr.withLock { $0 = false }
+            #expect(!runtime.chatViewModel.canSendGeohashReadReceipt)
+            #expect(!runtime.chatViewModel.messageRouter.sendReadReceipt(
+                ReadReceipt(originalMessageID: "rr-nostr-disabled", readerID: transport.myPeerID, readerNickname: "Me"),
+                to: dmPeerID
+            ))
+            runtime.handleMacDidBecomeActiveNotification()
+            await Task.yield()
+            await Task.yield()
+            #expect(blockedSendViolations.withLock { $0 } == 0)
+            #expect(dmSends.withLock { $0 } == 2)
+            #expect(geoSends.withLock { $0 } == 1)
+            #expect(runtime.conversations.deliveryStatus(forMessageID: dmMessageID) == .sending)
+            #expect(runtime.conversations.deliveryStatus(forMessageID: groupMessage.id) == .sending)
+            #expect(runtime.conversations.deliveryStatus(forMessageID: geoMessage.id) == .sending)
+
+            // Relays recover and Nostr activation reopens; macOS activation flushes all three queues cleanly.
+            relayAccepts.withLock { $0 = true }
+            expectingSends.withLock { $0 = true }
+            allowNostr.withLock { $0 = true }
+            #expect(runtime.chatViewModel.canSendGeohashReadReceipt)
+            runtime.handleMacDidBecomeActiveNotification()
+
+            let flushed = await TestHelpers.waitUntil(
+                {
+                    dmSends.withLock { $0 } == 4
+                        && geoSends.withLock { $0 } == 2
+                        && runtime.conversations.deliveryStatus(forMessageID: dmMessageID) == .sent
+                        && runtime.conversations.deliveryStatus(forMessageID: groupMessage.id) == .sent
+                        && runtime.conversations.deliveryStatus(forMessageID: geoMessage.id) == .sent
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(flushed)
+            #expect(blockedSendViolations.withLock { $0 } == 0)
+            #expect(dmSends.withLock { $0 } == 4)
+            #expect(geoSends.withLock { $0 } == 2)
+        }
+    }
+
+    @Test("AppRuntime preserves injected nostrTransport and activationAllowed when transport is omitted")
+    func macAppRuntimeDefaultTransportForwardsNostrDependencies() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let locationManager = makeLocationManager()
+            let allowNostr = Box<Bool>(false)
+            var deps = makeDeps(locationManager: locationManager)
+            deps.activationAllowed = { allowNostr.withLock { $0 } }
+
+            let injectedNostr = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { nil },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { _, completion in completion(false) },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(false).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                nostrTransport: injectedNostr
+            )
+            #expect(runtime.chatViewModel.messageRouter.nostrTransport === injectedNostr)
+            #expect(!runtime.chatViewModel.isNostrActivationAllowed())
+            allowNostr.withLock { $0 = true }
+            #expect(runtime.chatViewModel.isNostrActivationAllowed())
+        }
+    }
+    #endif
 }
 
 private actor WakeAsyncGate {

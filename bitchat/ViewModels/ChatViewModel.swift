@@ -350,6 +350,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let keychain: KeychainManagerProtocol
     let panicRecoveryOperations: PanicRecoveryOperations
     let panicNetworkLifecycle: PanicNetworkLifecycle
+    let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
@@ -503,6 +504,24 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    // Handled reads in `nostr_` threads, kept per thread (see
+    // `ScopedReadReceipt`). Persisted next to `sentReadReceipts` in the
+    // sealed history snapshot.
+    private(set) var scopedReadReceipts: Set<ScopedReadReceipt> = [] {
+        didSet {
+            guard !isRestoringPersistedHistory, oldValue != scopedReadReceipts else { return }
+            schedulePersistPrivateHistory()
+        }
+    }
+
+    // The subset of `scopedReadReceipts` whose READ was withheld, never sent.
+    private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [] {
+        didSet {
+            guard !isRestoringPersistedHistory, oldValue != scopedWithheldReadReceipts else { return }
+            schedulePersistPrivateHistory()
+        }
+    }
+
     /// Whether outbound read receipts are currently enabled for this app's privacy posture.
     var sendReadReceiptsEnabled: Bool {
         PrivacyModeSettings.shouldSendReadReceipts(in: readReceiptsDefaults)
@@ -518,9 +537,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         flushPersistedPrivateHistorySynchronously()
     }
 
-    // Track which GeoDM messages we've already sent a delivery ACK for (by messageID)
-    // Single-writer: mutate only via `markGeoDeliveryAckSent(_:)` below.
-    private(set) var sentGeoDeliveryAcks: Set<String> = []
+    // Nostr DMs we already sent a DELIVERED ack for, per receiving identity.
+    // Single-writer: mutate only via `markGeoDeliveryAckSent(_:fromIdentity:)` below.
+    private(set) var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
 
     // Track app startup phase to prevent marking old messages as unread
     var isStartupPhase = true
@@ -648,41 +667,145 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         withheldReadReceipts.formUnion(ids)
     }
 
+    /// Restores the scoped read records from the sealed history snapshot.
+    @MainActor
+    func restoreScopedReadReceipts(_ records: [ScopedReadReceipt], withheld: [ScopedReadReceipt]) {
+        scopedReadReceipts.formUnion(records)
+        scopedReadReceipts.formUnion(withheld)
+        scopedWithheldReadReceipts.formUnion(withheld)
+    }
+
     /// Clears all read tracking (panic wipe).
     @MainActor
     func clearReadReceiptsForPanic() {
         sentReadReceipts.removeAll()
         withheldReadReceipts.removeAll()
+        scopedReadReceipts.removeAll()
+        scopedWithheldReadReceipts.removeAll()
     }
 
-    /// Records that a GeoDM delivery ACK is being sent for `messageID`.
-    /// Returns `false` when one was already recorded — the caller must skip sending.
+    // MARK: Read records per thread
+
+    /// Whether the read of `messageID` in `peerID`'s thread is handled: its
+    /// READ was sent, or withheld because receipts were off. A `nostr_`
+    /// thread keeps its own records; other threads share the plain set.
+    @MainActor
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool {
+        isReadHandled(messageID, threadID: ScopedReadReceipt.threadID(for: peerID))
+    }
+
+    /// Records that a READ for `messageID` in `peerID`'s thread is being sent.
+    /// Returns `false` when that thread already recorded the read.
     @MainActor
     @discardableResult
-    func markGeoDeliveryAckSent(_ messageID: String) -> Bool {
-        sentGeoDeliveryAcks.insert(messageID).inserted
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool {
+        recordHandledRead(messageID, threadID: ScopedReadReceipt.threadID(for: peerID), withheld: false)
+    }
+
+    /// Records the read of `messageID` in `peerID`'s thread as handled without
+    /// a READ (receipts off). Returns `false` when the read was already recorded.
+    @MainActor
+    @discardableResult
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool {
+        recordHandledRead(messageID, threadID: ScopedReadReceipt.threadID(for: peerID), withheld: true)
+    }
+
+    /// Keeps handled reads handled when a `nostr_` account alias folds into
+    /// its Noise-key thread, so no READ goes out twice for one message.
+    @MainActor
+    func carryReadRecords(from source: PeerID, to destination: PeerID) {
+        let sourceThreadID = ScopedReadReceipt.threadID(for: source)
+        let destinationThreadID = ScopedReadReceipt.threadID(for: destination)
+        guard sourceThreadID != destinationThreadID else { return }
+        let messageIDs = Set((privateMessages(for: source) + privateMessages(for: destination)).map(\.id))
+        for messageID in messageIDs where isReadHandled(messageID, threadID: sourceThreadID) {
+            recordHandledRead(
+                messageID,
+                threadID: destinationThreadID,
+                withheld: isReadWithheld(messageID, threadID: sourceThreadID)
+            )
+        }
+    }
+
+    @MainActor
+    private func isReadHandled(_ messageID: String, threadID: String?) -> Bool {
+        guard let threadID else { return sentReadReceipts.contains(messageID) }
+        return scopedReadReceipts.contains(ScopedReadReceipt(threadID: threadID, messageID: messageID))
+    }
+
+    @MainActor
+    private func isReadWithheld(_ messageID: String, threadID: String?) -> Bool {
+        guard let threadID else { return withheldReadReceipts.contains(messageID) }
+        return scopedWithheldReadReceipts.contains(ScopedReadReceipt(threadID: threadID, messageID: messageID))
+    }
+
+    @MainActor
+    @discardableResult
+    private func recordHandledRead(_ messageID: String, threadID: String?, withheld: Bool) -> Bool {
+        guard let threadID else {
+            return withheld ? markReadReceiptWithheld(messageID) : markReadReceiptSent(messageID)
+        }
+        let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+        guard scopedReadReceipts.insert(record).inserted else { return false }
+        if withheld {
+            scopedWithheldReadReceipts.insert(record)
+        }
+        return true
+    }
+
+    /// Drops the `nostr_` thread records whose thread no longer holds the
+    /// message. Returns the number of records removed.
+    @MainActor
+    func pruneStaleThreadReadRecords() -> Int {
+        let before = scopedReadReceipts.count
+        scopedReadReceipts = scopedReadReceipts.filter { record in
+            conversations.conversationsByID[.directPeer(PeerID(str: record.threadID))]?
+                .containsMessage(withID: record.messageID) == true
+        }
+        scopedWithheldReadReceipts.formIntersection(scopedReadReceipts)
+        return before - scopedReadReceipts.count
+    }
+
+    /// Records that the identity `identityPubkeyHex` is sending a Nostr
+    /// DELIVERED ack for `messageID`. Returns `false` when that identity
+    /// already recorded one — the caller must skip sending.
+    @MainActor
+    @discardableResult
+    func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool {
+        sentGeoDeliveryAcks.insert(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        ).inserted
+    }
+
+    /// Whether the identity `identityPubkeyHex` sent a DELIVERED ack for `messageID`.
+    @MainActor
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool {
+        sentGeoDeliveryAcks.contains(NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex))
     }
 
     /// Forgets that read receipts were sent for `ids` so READ acks can be
     /// re-sent after the peer reconnects. Withheld IDs stay recorded: no
-    /// READ was sent for them, so there is nothing to re-send.
+    /// READ was sent for them, so there is nothing to re-send. Both callers
+    /// are mesh events, so `nostr_` thread records are never touched here.
     @MainActor
     func unmarkReadReceiptsSent(_ ids: [String]) {
         sentReadReceipts.subtract(ids.filter { !withheldReadReceipts.contains($0) })
     }
 
-    /// Drops every recorded read receipt whose message ID is no longer valid.
-    /// Returns the number of receipts removed.
+    /// Drops every recorded read receipt whose message ID is no longer valid,
+    /// and every `nostr_` thread record whose thread no longer holds its
+    /// message. Returns the number of records removed.
     @MainActor
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int {
-        guard !sentReadReceipts.isEmpty else { return 0 }
+        let threadRecordsRemoved = pruneStaleThreadReadRecords()
+        guard !sentReadReceipts.isEmpty else { return threadRecordsRemoved }
         let kept = sentReadReceipts.intersection(validMessageIDs)
         let removed = sentReadReceipts.count - kept.count
         if removed > 0 {
             sentReadReceipts = kept
             withheldReadReceipts.formIntersection(kept)
         }
-        return removed
+        return removed + threadRecordsRemoved
     }
 
     /// Drops `ids` from both read sets (stale-receipt pruning).
@@ -747,7 +870,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         conversations: ConversationStore? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
-        locationManager: LocationChannelManager = .shared
+        locationManager: LocationChannelManager = .shared,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
         let startSuspendedForRecovery: Bool
@@ -787,6 +912,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
             outboxStore: MessageOutboxStore(keychain: keychain),
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: nostrActivationAllowed,
             panicRecoveryOperations: panicRecoveryOperations,
             panicNetworkLifecycle: .live
         )
@@ -808,6 +935,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -820,7 +949,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
-            outboxStore: outboxStore
+            outboxStore: outboxStore,
+            nostrTransport: nostrTransport
         )
 
         self.keychain = keychain
@@ -828,8 +958,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
+        self.isNostrActivationAllowed = nostrActivationAllowed
         self.groupStore = GroupStore(
             keychain: keychain,
+            persistsToDisk: !TestEnvironment.isRunningTests,
             loadSynchronously: TestEnvironment.isRunningTests
         )
         self.groupOutboxStore = GroupOutboxStore(
@@ -868,6 +1000,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let readReceiptsDefaults = readReceiptsDefaults ?? Self.defaultReadReceiptsDefaults()
         self.readReceiptsDefaults = readReceiptsDefaults
         self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
+
+        self.messageRouter.isNostrDeliveryAllowed = { [weak self] in
+            guard let self else { return false }
+            return self.networkActivationAllowed && self.isNostrActivationAllowed()
+        }
 
         // Changes touching the ACTIVE public conversation invalidate the
         // derived `messages` cache before readers re-read it.
