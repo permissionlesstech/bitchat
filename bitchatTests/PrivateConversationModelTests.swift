@@ -219,7 +219,7 @@ struct PrivateConversationModelTests {
             NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
             vm.markReadReceiptSent("rr-sent-1")
             vm.markReadReceiptWithheld("rr-withheld-1")
-            vm.markGeoDeliveryAckSent("geo-ack-1")
+            vm.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: identityA.publicKeyHex)
             vm.deduplicationService.recordNostrEvent("ev-persona-a", persist: true)
 
             let inboundGenBefore = vm.nostrCoordinator.inbound.wipeGeneration
@@ -305,7 +305,7 @@ struct PrivateConversationModelTests {
             vm.registerNostrKeyMapping(peerHex, for: geoPeer)
             NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
             vm.markReadReceiptSent("rr-keep-1")
-            vm.markGeoDeliveryAckSent("geo-keep-1")
+            vm.markGeoDeliveryAckSent("geo-keep-1", fromIdentity: identityA.publicKeyHex)
             vm.deduplicationService.recordNostrEvent("ev-keep-1", persist: true)
 
             // Same-identity reload must preserve existing outboxes, chats, and caches.
@@ -316,7 +316,7 @@ struct PrivateConversationModelTests {
             #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
             #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: peerHex) == .standardNIP17Plaintext)
             #expect(vm.hasSentReadReceipt("rr-keep-1"))
-            #expect(vm.sentGeoDeliveryAcks.contains("geo-keep-1"))
+            #expect(vm.hasSentGeoDeliveryAck("geo-keep-1", fromIdentity: identityA.publicKeyHex))
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-keep-1"))
         }
     }
