@@ -148,6 +148,55 @@ struct BLEServiceCoreTests {
         #expect(ble.currentPeerSnapshots().isEmpty)
     }
 
+    /// Real path: an announce replaying a known peer's Noise identity with
+    /// another signing key is refused, and the refusal leaves the service as
+    /// a transport event carrying the refused key.
+    @Test @MainActor
+    func refusedSigningKeyReachesTheEventDelegate() async throws {
+        let ble = makeService()
+        let delegate = RefusedSigningKeyCaptureDelegate()
+        ble.eventDelegate = delegate
+        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let mallory = NoiseEncryptionService(keychain: MockKeychain())
+        let aliceNoiseKey = alice.getStaticPublicKeyData()
+        let alicePeerID = PeerID(publicKey: aliceNoiseKey)
+        ble._test_seedConnectedPeer(alicePeerID, nickname: "alice", noisePublicKey: aliceNoiseKey)
+
+        // Alice's Noise identity, Mallory's signing key, validly self-signed.
+        let announcement = AnnouncementPacket(
+            nickname: "alice",
+            noisePublicKey: aliceNoiseKey,
+            signingPublicKey: mallory.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let packet = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: Data(hexString: alicePeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: try #require(announcement.encode(), "Failed to encode announcement"),
+            signature: nil,
+            ttl: 7
+        )
+        let signed = try #require(mallory.signPacket(packet), "Failed to sign announce packet")
+
+        // Pins Alice's real signing key on the seeded entry before handling.
+        ble._test_handlePacket(signed, fromPeerID: alicePeerID, signingPublicKey: alice.getSigningPublicKeyData())
+
+        let reported = await TestHelpers.waitUntil(
+            { !delegate.refusalsSnapshot().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(reported)
+        let refusals = delegate.refusalsSnapshot()
+        #expect(refusals.count == 1)
+        let refusal = try #require(refusals.first)
+        #expect(refusal.peerID == alicePeerID)
+        #expect(refusal.noisePublicKey == aliceNoiseKey)
+        #expect(refusal.signingPublicKey == mallory.getSigningPublicKeyData())
+        #expect(refusal.reason == .pinnedKey)
+    }
+
     @Test
     func unsignedAndBadSignatureLeaveDoNotEvictOrRelayClaimedPeer() async throws {
         // A relay waits 10-220 ms on the engine clock, and the drain does not
@@ -1818,5 +1867,22 @@ private final class ReadReceiptEvictionCaptureDelegate: TransportEventDelegate, 
 
     func evictedMessageIDsSnapshot() -> [String] {
         lock.withLock { evictedMessageIDs }
+    }
+}
+
+private final class RefusedSigningKeyCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
+    typealias Refusal = (peerID: PeerID, noisePublicKey: Data, signingPublicKey: Data, reason: SigningKeyRefusalReason)
+
+    private let lock = NSLock()
+    private var refusals: [Refusal] = []
+
+    @MainActor
+    func didReceiveTransportEvent(_ event: TransportEvent) {
+        guard case let .signingKeyRefused(peerID, noisePublicKey, signingPublicKey, reason) = event else { return }
+        lock.withLock { refusals.append((peerID, noisePublicKey, signingPublicKey, reason)) }
+    }
+
+    func refusalsSnapshot() -> [Refusal] {
+        lock.withLock { refusals }
     }
 }
