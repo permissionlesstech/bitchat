@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import BitFoundation
 @testable import bitchat
@@ -534,6 +535,326 @@ struct CommandProcessorTests {
         #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
     }
 
+    @MainActor
+    @Test(arguments: [true, false])
+    func blockClearsMutualAndIncomingFavoriteRelationshipInFallbackContext(mutual: Bool) async throws {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let transport = MockTransport()
+        let context = MockCommandContextProvider()
+        let processor = CommandProcessor(
+            contextProvider: context,
+            meshService: transport,
+            identityManager: identityManager
+        )
+
+        let noiseKey = Data(repeating: mutual ? 0x6E : 0x6F, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let nostrIdentity = try NostrIdentity.generate()
+        let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+        let name = mutual ? "mutualPeer" : "incomingFavPeer"
+
+        context.nicknameToPeerID[name] = peerID
+        transport.peerFingerprints[peerID] = fingerprint
+
+        await withSelectedChannel(.mesh, context: context) {
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+            if mutual {
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: nostrIdentity.npub,
+                    peerNickname: name
+                )
+            } else {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+                    peerNoisePublicKey: noiseKey,
+                    favorited: true,
+                    peerNickname: name,
+                    peerNostrPublicKey: nostrIdentity.npub
+                )
+            }
+
+            let blockResult = processor.process("/block @\(name)")
+            if case .success(let msg) = blockResult {
+                #expect(msg?.contains("blocked \(name)") == true)
+            } else {
+                Issue.record("Expected /block success for \(name)")
+            }
+
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(!FavoritesPersistenceService.shared.isFavorite(noiseKey))
+            #expect(!FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+            #expect(!FavoritesPersistenceService.shared.mutualFavorites.contains(noiseKey))
+            #expect(FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrIdentity.npub) == nil)
+            #expect(identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+            let unblockNotifications = OSAllocatedUnfairLock(initialState: 0)
+            let token = NotificationCenter.default.addObserver(
+                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                unblockNotifications.withLock { $0 += 1 }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            _ = processor.process("/unblock \(name)")
+            #expect(!identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+            #expect(unblockNotifications.withLock { $0 } == 1)
+
+            // Re-favoriting after unblock must not resurrect stale theyFavoritedUs / mutual state.
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: name
+            )
+            let refav = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+            #expect(refav?.isFavorite == true)
+            #expect(refav?.theyFavoritedUs == false)
+            #expect(!FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+        }
+    }
+
+    @MainActor
+    @Test func blockCleansStaleFavoriteRelationshipWhenPeerIsAlreadyBlocked() async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makeIsolatedViewModel()
+            defer { env.cleanup() }
+
+            let noiseKey = Data(repeating: 0x70, count: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let nostrIdentity = try NostrIdentity.generate()
+            let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+            FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+                peerNoisePublicKey: noiseKey,
+                favorited: true,
+                peerNickname: "alreadyBlocked",
+                peerNostrPublicKey: nostrIdentity.npub
+            )
+            env.identityManager.setBlocked(fingerprint, isBlocked: true)
+
+            let result = env.viewModel.commandProcessor.process("/block @alreadyBlocked")
+            if case .success(let message) = result {
+                #expect(message == "alreadyBlocked is already blocked")
+            } else {
+                Issue.record("Expected already-blocked reply, got \(result)")
+            }
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(env.identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+            let unblockResult = env.viewModel.commandProcessor.process("/unblock @alreadyBlocked")
+            if case .success(let message) = unblockResult {
+                #expect(message == "unblocked alreadyBlocked")
+            } else {
+                Issue.record("Expected /unblock to succeed in same session, got \(unblockResult)")
+            }
+            #expect(!env.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!env.identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [
+        (isOnline: true, isMutual: true),
+        (isOnline: false, isMutual: true),
+        (isOnline: false, isMutual: false)
+    ])
+    func blockClearsMutualAndIncomingFavoriteRelationshipViaChatViewModel(
+        isOnline: Bool,
+        isMutual: Bool
+    ) async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makeIsolatedViewModel()
+            defer { env.cleanup() }
+            let viewModel = env.viewModel
+            let transport = env.transport
+            let identityManager = env.identityManager
+
+            let noiseKey = Data((0..<32).map { UInt8(($0 + (isOnline ? 10 : 40) + (isMutual ? 1 : 2)) & 0xFF) })
+            let shortID = PeerID(publicKey: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let nostrIdentity = try NostrIdentity.generate()
+            let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+            let nickname = "vmPeer_\(isOnline ? "mesh" : "off")_\(isMutual ? "mut" : "inc")"
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+
+            if isMutual {
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: nostrIdentity.npub,
+                    peerNickname: nickname
+                )
+            } else {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+                    peerNoisePublicKey: noiseKey,
+                    favorited: true,
+                    peerNickname: nickname,
+                    peerNostrPublicKey: nostrIdentity.npub
+                )
+            }
+
+            if isOnline {
+                transport.peerNicknames[shortID] = nickname
+                transport.peerFingerprints[shortID] = fingerprint
+                transport.connectedPeers.insert(shortID)
+                let snapshots = [TransportPeerSnapshot(
+                    peerID: shortID,
+                    nickname: nickname,
+                    isConnected: true,
+                    noisePublicKey: noiseKey,
+                    lastSeen: Date()
+                )]
+                transport.updatePeerSnapshots(snapshots)
+                viewModel.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+            } else if isMutual {
+                viewModel.nostrPeerRouteStore.upsert(
+                    noisePublicKey: noiseKey,
+                    nostrPubkey: nostrIdentity.npub,
+                    nickname: nickname
+                )
+                viewModel.syncDirectNostrRoutes()
+                viewModel.unifiedPeerService.refreshPeers()
+            } else {
+                viewModel.unifiedPeerService.refreshPeers()
+            }
+
+            let result = viewModel.commandProcessor.process("/block @\(nickname)")
+            if case .success(let msg) = result {
+                #expect(msg?.contains("blocked \(nickname)") == true)
+            } else {
+                Issue.record("Expected /block success via ChatViewModel for \(nickname), got \(result)")
+            }
+
+            #expect(identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(!FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+            #expect(!FavoritesPersistenceService.shared.mutualFavorites.contains(noiseKey))
+            #expect(viewModel.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+            #expect(!viewModel.unifiedPeerService.favorites.contains(where: { $0.noisePublicKey == noiseKey }))
+            if isOnline {
+                let meshPeer = viewModel.unifiedPeerService.getPeer(by: shortID)
+                #expect(meshPeer?.theyFavoritedUs != true)
+                #expect(meshPeer?.isMutualFavorite != true)
+                #expect(meshPeer?.favoriteStatus == nil)
+            }
+
+            let unblockNotifications = OSAllocatedUnfairLock(initialState: 0)
+            let token = NotificationCenter.default.addObserver(
+                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                unblockNotifications.withLock { $0 += 1 }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            let unblockResult = viewModel.commandProcessor.process("/unblock @\(nickname)")
+            if case .success(let msg) = unblockResult {
+                #expect(msg == "unblocked \(nickname)")
+            } else {
+                Issue.record("Expected /unblock success via ChatViewModel for \(nickname), got \(unblockResult)")
+            }
+            #expect(!identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+            #expect(unblockNotifications.withLock { $0 } == 1)
+
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: nickname
+            )
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.theyFavoritedUs == false)
+            #expect(!FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+        }
+    }
+
+    @MainActor
+    @Test func geohashBlockDoesNotMutateUnblockedNoiseFavorites() async throws {
+        let identityManager = MockIdentityManager(MockKeychain())
+        let context = MockCommandContextProvider()
+        let processor = CommandProcessor(
+            contextProvider: context,
+            meshService: MockTransport(),
+            identityManager: identityManager
+        )
+
+        let noiseKey = Data(repeating: 0x7A, count: 32)
+        let nostrIdentity = try NostrIdentity.generate()
+        let geoPubHex = String(repeating: "c", count: 64)
+        context.displayNameToNostrPubkey["geoOnly"] = geoPubHex
+
+        await withSelectedChannel(.mesh, context: context) {
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: "meshFriend"
+            )
+
+            let result = processor.process("/block geoOnly")
+            if case .success(let message) = result {
+                #expect(message == "blocked geoOnly in geohash chats")
+            } else {
+                Issue.record("Expected geohash block success, got \(result)")
+            }
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: geoPubHex))
+            #expect(context.geohashBlockListChangeCount == 1)
+            #expect(FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+        }
+    }
+
+    @MainActor
+    @Test func clearFavoriteRelationshipReplaysCleanlyAfterLockedBoot() throws {
+        let keychain = MockKeychain()
+        let noiseKey = Data(repeating: 0x8B, count: 32)
+        let npub = try NostrIdentity.generate().npub
+        let seeded = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: npub,
+            peerNickname: "LockedMutual",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let encoded = try JSONEncoder().encode([seeded])
+        keychain.save(key: "chat.bitchat.favorites", data: encoded, service: "chat.bitchat.favorites", accessible: nil)
+
+        keychain.simulatedGenericReadError = .deviceLocked
+        let service = FavoritesPersistenceService(keychain: keychain)
+        #expect(service.favorites.isEmpty)
+
+        service.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+
+        keychain.simulatedGenericReadError = nil
+        service.retryDeferredLoad()
+
+        #expect(service.getFavoriteStatus(for: noiseKey) == nil)
+        #expect(!service.isMutualFavorite(noiseKey))
+        let reloaded = FavoritesPersistenceService(keychain: keychain)
+        #expect(reloaded.getFavoriteStatus(for: noiseKey) == nil)
+
+        var emissions = 0
+        let cancellable = reloaded.$favorites.dropFirst().sink { _ in emissions += 1 }
+        reloaded.clearFavoriteRelationship(peerNoisePublicKey: Data(repeating: 0x8C, count: 32))
+        cancellable.cancel()
+        #expect(emissions == 0)
+    }
+
     // MARK: - /pay
 
     @MainActor
@@ -804,6 +1125,48 @@ struct CommandProcessorTests {
             contextProvider: context,
             meshService: MockTransport(),
             identityManager: MockIdentityManager(MockKeychain())
+        )
+    }
+
+    @MainActor
+    private func makeIsolatedViewModel() throws -> (
+        viewModel: ChatViewModel,
+        transport: MockTransport,
+        identityManager: MockIdentityManager,
+        cleanup: () -> Void
+    ) {
+        let suiteName = "CommandProcessorTests.vm.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let locSuiteName = "CommandProcessorTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuiteName))
+        let keychain = MockKeychain()
+        let identityManager = MockIdentityManager(keychain)
+        let transport = MockTransport()
+        let historyStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: false,
+            persistenceEnabledProvider: { false },
+            notificationCenter: NotificationCenter()
+        )
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: historyStore,
+            panicMediaWipe: {}
+        )
+        return (
+            viewModel: viewModel,
+            transport: transport,
+            identityManager: identityManager,
+            cleanup: {
+                defaults.removePersistentDomain(forName: suiteName)
+                locDefaults.removePersistentDomain(forName: locSuiteName)
+            }
         )
     }
 

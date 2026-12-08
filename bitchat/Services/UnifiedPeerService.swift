@@ -30,7 +30,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     private let meshService: Transport
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
-    private let favoritesService = FavoritesPersistenceService.shared
+    private let favoritesService: FavoritesPersistenceService
     private weak var nostrPeerRouteStore: NostrPeerRouteStore?
     private var routeCancellable: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
@@ -39,10 +39,12 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     
     init(
         meshService: Transport,
-        identityManager: SecureIdentityStateManagerProtocol
+        identityManager: SecureIdentityStateManagerProtocol,
+        favoritesService: FavoritesPersistenceService = .shared
     ) {
         self.meshService = meshService
         self.identityManager = identityManager
+        self.favoritesService = favoritesService
         
         // Subscribe to changes from both services
         setupSubscriptions()
@@ -511,32 +513,51 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             )
             return nil
         }
+        let blockedNostrBefore = blocked ? nil : identityManager.getBlockedNostrPubkeys()
         identityManager.setBlocked(fingerprint, isBlocked: blocked)
+        let didClearAssociatedNostrOnSetBlocked = !blocked
+            && blockedNostrBefore != nil
+            && identityManager.getBlockedNostrPubkeys() != blockedNostrBefore
 
         // Keep favorites and Nostr blocks aligned with Noise identity blocks.
         // Never send a network [UNFAVORITED] signal on block (no liveness leak).
         // Record the fingerprint->Nostr link in `identityManager` before
-        // removing the favorite so unblocking a one-sided favorite (whose
-        // favorites entry is deleted) still clears the Nostr block cleanly.
+        // removing the favorite so unblocking a previously favorited peer
+        // still clears the Nostr block cleanly.
         let matchingFavorite = resolveFavoriteRelationship(for: peerID, fingerprint: fingerprint)
-        if let rel = matchingFavorite {
-            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
-                if blocked {
-                    identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
-                } else {
-                    identityManager.setNostrBlocked(nostrHex, isBlocked: false)
-                }
+        let verifiedPeer = getPeer(by: peerID).flatMap { peer in
+            peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
+                && cachedFingerprint(forNoiseKey: peer.noisePublicKey) == fingerprint
+                ? peer
+                : nil
+        }
+        let candidateNostrKey = matchingFavorite?.peerNostrPublicKey
+            ?? nostrPeerRouteStore?.route(forFingerprint: fingerprint)?.nostrPubkeyHex
+            ?? verifiedPeer?.nostrPublicKey
+        if let candidateNostrKey,
+           let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidateNostrKey) {
+            if blocked {
+                identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+            } else {
+                identityManager.setNostrBlocked(nostrHex, isBlocked: false)
             }
-            if blocked && rel.isFavorite {
-                favoritesService.removeFavorite(peerNoisePublicKey: rel.peerNoisePublicKey)
-            }
+        }
+        if didClearAssociatedNostrOnSetBlocked {
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil
+            )
         }
 
         if blocked {
-            messageRouter?.cancelPendingFavoriteNotification(for: peerID)
-            if let rel = matchingFavorite {
-                messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: rel.peerNoisePublicKey))
+            let noiseKeyToClear = matchingFavorite?.peerNoisePublicKey
+                ?? fallbackNoiseKey(for: peerID, fingerprint: fingerprint, verifiedPeer: verifiedPeer)
+            if let noiseKeyToClear {
+                favoritesService.clearFavoriteRelationship(peerNoisePublicKey: noiseKeyToClear)
+                messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKeyToClear))
+                messageRouter?.cancelPendingFavoriteNotification(for: PeerID(publicKey: noiseKeyToClear))
             }
+            messageRouter?.cancelPendingFavoriteNotification(for: peerID)
             // Purge while the fingerprint↔peerID mapping is still known: the
             // archived-echo seed filter can't resolve offline strangers, so
             // scrub their carried messages now rather than at relaunch.
@@ -544,6 +565,31 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         updatePeers()
         return fingerprint
+    }
+
+    private func fallbackNoiseKey(
+        for peerID: PeerID,
+        fingerprint: String,
+        verifiedPeer: BitchatPeer?
+    ) -> Data? {
+        if let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           cachedFingerprint(forNoiseKey: noiseKey) == fingerprint {
+            return noiseKey
+        }
+        if let verifiedPeer {
+            return verifiedPeer.noisePublicKey
+        }
+        if let route = nostrPeerRouteStore?.route(forFingerprint: fingerprint),
+           route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           cachedFingerprint(forNoiseKey: route.peerNoisePublicKey) == fingerprint {
+            return route.peerNoisePublicKey
+        }
+        return identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).first { identity in
+            identity.fingerprint == fingerprint
+                && identity.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
+                && cachedFingerprint(forNoiseKey: identity.publicKey) == fingerprint
+        }?.publicKey
     }
 
     private func resolveFavoriteRelationship(

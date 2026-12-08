@@ -42,6 +42,7 @@ final class FavoritesPersistenceService: ObservableObject {
         case addFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String, at: Date)
         case establishMutualFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String, at: Date)
         case removeFavorite(noiseKey: Data, at: Date)
+        case clearRelationship(noiseKey: Data)
         case updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String?, nostrPublicKey: String?, at: Date)
     }
 
@@ -319,6 +320,27 @@ final class FavoritesPersistenceService: ObservableObject {
             userInfo: ["peerPublicKey": peerNoisePublicKey]
         )
     }
+
+    /// Clears the entire favorite relationship for a peer (both `isFavorite`
+    /// and `theyFavoritedUs`), removing any persisted entry on block.
+    func clearFavoriteRelationship(peerNoisePublicKey: Data) {
+        guard peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { return }
+
+        if loadUnavailable {
+            deferredMutations.append(.clearRelationship(noiseKey: peerNoisePublicKey))
+        }
+
+        guard let existing = favorites[peerNoisePublicKey] else { return }
+        favorites.removeValue(forKey: peerNoisePublicKey)
+        SecureLogger.info("⭐️ Clearing favorite relationship: \(existing.peerNickname) (\(peerNoisePublicKey.hexEncodedString()))", category: .session)
+        saveFavorites()
+
+        NotificationCenter.default.post(
+            name: .favoriteStatusChanged,
+            object: nil,
+            userInfo: ["peerPublicKey": peerNoisePublicKey]
+        )
+    }
     
     /// Update when we learn a peer favorited/unfavorited us
     func updatePeerFavoritedUs(
@@ -560,6 +582,8 @@ final class FavoritesPersistenceService: ObservableObject {
                 )
             case .removeFavorite(let noiseKey, let at):
                 Self.applyRemoveFavorite(to: &merged, peerNoisePublicKey: noiseKey, at: at)
+            case .clearRelationship(let noiseKey):
+                merged.removeValue(forKey: noiseKey)
             case .updatePeerFavoritedUs(let noiseKey, let favorited, let nickname, let nostrPublicKey, let at):
                 Self.applyUpdatePeerFavoritedUs(
                     to: &merged,
