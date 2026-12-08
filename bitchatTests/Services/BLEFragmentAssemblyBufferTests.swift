@@ -957,9 +957,10 @@ struct BLEFragmentAssemblyBufferTests {
         _ = buffer.append(initialChunk0, maxInFlightAssemblies: 8, now: t0)
         // Conflicting bytes from a second bound responder must never overwrite first-wins bytes or responder.
         _ = buffer.append(conflictingChunk0, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(5))
-        // Byte-identical redelivery from the new responder refreshes chunk 0's responder so departedResponder's
-        // expired sync window cannot veto completion when activeResponder re-serves the full stream.
-        _ = buffer.append(reservedChunk0, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(30))
+        // Byte-identical redelivery from the new responder refreshes chunk 0's responder and `lastFragmentAt`
+        // so periodic 30s cleanup (`cutoff = t1 - 30 = t0 + 15`) does not evict the assembly before chunk 1 arrives.
+        _ = buffer.append(reservedChunk0, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(25))
+        #expect(buffer.removeExpired(before: t1.addingTimeInterval(-30)) == 0)
         let result = buffer.append(chunk1, maxInFlightAssemblies: 8, now: t1)
 
         if case let .complete(header, reassembled, _) = result {
@@ -968,7 +969,24 @@ struct BLEFragmentAssemblyBufferTests {
             #expect(header.rsrResponders == [activeResponder])
             #expect(header.assemblyStartedAt == t0)
         } else {
-            Issue.record("Expected byte-matching bound RSR redelivery to refresh responder")
+            Issue.record("Expected byte-matching bound RSR redelivery to refresh responder and survive 30s cleanup")
         }
+
+        // Negative control: non-upgrading duplicates (conflicting bytes, non-RSR duplicate, or repeat from the
+        // same bound responder) must NOT advance `lastFragmentAt` or pin an incomplete assembly past 30s.
+        var nonPinningBuffer = BLEFragmentAssemblyBuffer()
+        let nonRSRDuplicate = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+            fragmentID: fragmentID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.message.rawValue,
+            fragmentData: Data([0x01, 0x02])
+        )))
+        _ = nonPinningBuffer.append(reservedChunk0, maxInFlightAssemblies: 8, now: t0)
+        _ = nonPinningBuffer.append(conflictingChunk0, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(20))
+        _ = nonPinningBuffer.append(nonRSRDuplicate, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(22))
+        _ = nonPinningBuffer.append(reservedChunk0, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(25))
+        #expect(nonPinningBuffer.removeExpired(before: t0.addingTimeInterval(15)) == 1)
+        #expect(nonPinningBuffer.isEmpty)
     }
 }

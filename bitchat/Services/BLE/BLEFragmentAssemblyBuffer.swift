@@ -238,6 +238,9 @@ struct BLEFragmentAssemblyBuffer {
                     existingChunk.rsrResponder = responder
                 }
                 assembly.chunks[header.index] = existingChunk
+                if now > assembly.lastFragmentAt {
+                    assembly.lastFragmentAt = now
+                }
             }
             assembliesByKey[header.key] = assembly
             totalBufferedBytes += assembly.totalBytes
