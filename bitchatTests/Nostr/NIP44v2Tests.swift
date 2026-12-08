@@ -6,6 +6,7 @@
 //
 
 import BitSecp256k1
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -210,5 +211,135 @@ struct NIP44v2Tests {
             recipientIdentity: own
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
+    }
+
+    @Test func paddingLengthMatchesReferenceFormulaAcrossBuckets() throws {
+        func referenceCalcPaddedLength(_ unpaddedLength: Int) -> Int {
+            if unpaddedLength <= 32 { return 32 }
+            let nextPower = 1 << (Int(floor(log2(Double(unpaddedLength - 1)))) + 1)
+            let chunk = nextPower <= 256 ? 32 : nextPower / 8
+            return chunk * (((unpaddedLength - 1) / chunk) + 1)
+        }
+
+        for length in 1...1025 {
+            #expect(try NIP44v2.calcPaddedLength(length) == referenceCalcPaddedLength(length))
+        }
+        for boundary in [2047, 2048, 2049, 4096, 4097, 8192, 16384, 32768, 65534, 65535] {
+            #expect(try NIP44v2.calcPaddedLength(boundary) == referenceCalcPaddedLength(boundary))
+        }
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.calcPaddedLength(0)
+        }
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.calcPaddedLength(NIP44v2.maxPlaintextSize + 1)
+        }
+    }
+
+    @Test func encryptDecryptRoundTripsAcrossSizesAndBoundaryErrors() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        let payloads = [
+            "x",
+            String(repeating: "a", count: 32),
+            String(repeating: "b", count: 33),
+            String(repeating: "c", count: 256),
+            String(repeating: "d", count: 257),
+            String(repeating: "🚀", count: 500),
+            String(repeating: "z", count: NIP44v2.maxPlaintextSize)
+        ]
+
+        for plaintext in payloads {
+            let encrypted = try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
+            let decrypted = try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey)
+            #expect(decrypted == plaintext)
+        }
+
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.encrypt(plaintext: "", conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidPlaintextLength) {
+            _ = try NIP44v2.encrypt(plaintext: String(repeating: "a", count: NIP44v2.maxPlaintextSize + 1), conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidNonceLength) {
+            _ = try NIP44v2.encrypt(plaintext: "hi", conversationKey: convKey, nonce: Data(repeating: 0, count: 31))
+        }
+        #expect(throws: NIP44v2.Error.invalidKeyLength) {
+            _ = try NIP44v2.encrypt(plaintext: "hi", conversationKey: Data(repeating: 0, count: 31))
+        }
+        #expect(throws: NIP44v2.Error.invalidPayload) {
+            _ = try NIP44v2.decrypt(payload: "#unsupported", conversationKey: convKey)
+        }
+    }
+
+    @Test func padUnpadValidatesSlicesAndTrailingZeros() throws {
+        let input = Data("hello-nip44-slice".utf8)
+        let padded = try NIP44v2.pad(input)
+        // Verify slice with non-zero startIndex decodes cleanly.
+        let prefixed = Data([0xFF, 0xEE]) + padded
+        let slice = prefixed.dropFirst(2)
+        #expect(try NIP44v2.unpad(slice) == input)
+
+        // Corrupt a trailing zero padding byte and verify rejection.
+        var nonZeroPad = padded
+        nonZeroPad[nonZeroPad.count - 1] = 0x01
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.unpad(nonZeroPad)
+        }
+
+        // Corrupt declared length beyond buffer size.
+        var badLen = padded
+        badLen[0] = 0x01
+        badLen[1] = 0x00
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.unpad(badLen)
+        }
+    }
+
+    @Test func decryptRejectsInvalidUTF8Plaintext() throws {
+        let convKey = Data(repeating: 0x11, count: 32)
+        let nonce = Data(repeating: 0x22, count: 32)
+        let keys = try NIP44v2.messageKeys(conversationKey: convKey, nonce: nonce)
+
+        // Valid NIP-44 padding over invalid UTF-8 bytes (0xFF, 0xFE).
+        let invalidUTF8 = Data([0xFF, 0xFE])
+        let padded = try NIP44v2.pad(invalidUTF8)
+        let ciphertext = NIP44v2.chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce)
+
+        let macInput = nonce + ciphertext
+        var hmac = HMAC<SHA256>(key: SymmetricKey(data: keys.hmacKey))
+        hmac.update(data: macInput)
+        let tag = Data(hmac.finalize())
+
+        var payload = Data([NIP44v2.version])
+        payload.append(nonce)
+        payload.append(ciphertext)
+        payload.append(tag)
+
+        #expect(throws: NIP44v2.Error.invalidUTF8) {
+            _ = try NIP44v2.decrypt(payload: payload.base64EncodedString(), conversationKey: convKey)
+        }
+    }
+
+    @Test func hkdfExpandMatchesCryptoKitAcrossLengths() {
+        let prk = Data((0..<32).map { UInt8($0) })
+        let infos = [Data(), Data("nip44-v2".utf8), Data((0..<40).map { UInt8($0 &* 3) })]
+        for info in infos {
+            #expect(NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 0).isEmpty)
+            for count in [1, 16, 32, 33, 76, 128] {
+                let actual = NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: count)
+                let expectedKey = HKDF<SHA256>.expand(
+                    pseudoRandomKey: SymmetricKey(data: prk),
+                    info: info,
+                    outputByteCount: count
+                )
+                let expected = expectedKey.withUnsafeBytes { Data($0) }
+                #expect(actual == expected)
+            }
+        }
     }
 }
