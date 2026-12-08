@@ -99,6 +99,39 @@ struct CompressedLocalizationsRuntimeTests {
         #expect(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] == nil)
     }
 
+    @Test func systemLanguageChangeSupersedesSavedPickerChoice() throws {
+        let suite = "chat.bitchat.tests.lang-settings.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        AppLanguageSettings.setOverride("pt-PT", defaults: defaults)
+        defaults.set(["pt-BR", "en"], forKey: "AppleLanguages")
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults, domainName: suite)
+        #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == nil)
+        #expect(AppLanguageSettings.preferredLookupLanguages(defaults: defaults, domainName: suite) == ["pt-BR", "en"])
+        AppLanguageSettings.setOverride(nil, defaults: defaults)
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-BR", "en"])
+    }
+
+    @Test func removingPerAppLanguageDoesNotPinInheritedPortuguese() throws {
+        let suite = "chat.bitchat.tests.lang-inherited.\(UUID().uuidString)"
+        let inherited = suite + ".inherited"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.setPersistentDomain(["AppleLanguages": ["pt"]], forName: inherited)
+        defaults.addSuite(named: inherited)
+        defer {
+            defaults.removeSuite(named: inherited)
+            defaults.removePersistentDomain(forName: inherited)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        AppLanguageSettings.setOverride("fr", defaults: defaults)
+        defaults.removeObject(forKey: "AppleLanguages")
+        #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt"])
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults, domainName: suite)
+        #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == nil)
+        #expect(defaults.persistentDomain(forName: suite)?["AppleLanguages"] == nil)
+        #expect(AppLanguageSettings.preferredLookupLanguages(defaults: defaults, domainName: suite) == nil)
+    }
+
     private static func makeTemporaryBundleWithBL10Container() throws -> URL {
         let bundleURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bitchat-l10n-\(UUID().uuidString).bundle", isDirectory: true)

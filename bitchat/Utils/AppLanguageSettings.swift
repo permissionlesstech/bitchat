@@ -43,14 +43,9 @@ enum AppLanguageSettings {
         defaults: UserDefaults = .standard,
         domainName: String? = nil
     ) -> [String]? {
-        if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
-            return [canonicalCode(stored)]
-        }
-        if let appLanguages = persistedAppLanguages(in: defaults, domainName: domainName),
-           !appLanguages.isEmpty {
-            return appLanguages.map(canonicalCode)
-        }
-        return nil
+        guard let languages = persistedAppLanguages(in: defaults, domainName: domainName),
+              !languages.isEmpty else { return nil }
+        return languages.map(canonicalCode)
     }
 
     /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
@@ -61,19 +56,20 @@ enum AppLanguageSettings {
         defaults: UserDefaults = .standard,
         domainName: String? = nil
     ) {
-        if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
-            let canonical = canonicalCode(stored)
-            if canonical != stored {
-                setOverride(canonical, defaults: defaults)
-                return
-            }
+        let languages = persistedAppLanguages(in: defaults, domainName: domainName) ?? []
+        let canonical = languages.map(canonicalCode)
+        if languages != canonical {
+            defaults.set(canonical, forKey: appleLanguagesKey)
         }
-
-        if let appLanguages = persistedAppLanguages(in: defaults, domainName: domainName) {
-            let migrated = appLanguages.map(canonicalCode)
-            if migrated != appLanguages {
-                defaults.set(migrated, forKey: appleLanguagesKey)
-            }
+        guard let stored = defaults.string(forKey: overrideKey), !stored.isEmpty else { return }
+        // Both keys are written by our picker. If Settings changed or removed
+        // AppleLanguages afterwards, follow that choice rather than restoring ours.
+        guard canonicalCode(stored) == canonical.first else {
+            defaults.removeObject(forKey: overrideKey)
+            return
+        }
+        if stored != canonical.first {
+            defaults.set(canonicalCode(stored), forKey: overrideKey)
         }
     }
 
@@ -84,7 +80,7 @@ enum AppLanguageSettings {
             let canonical = canonicalCode(code)
             defaults.set(canonical, forKey: overrideKey)
             defaults.set([canonical], forKey: appleLanguagesKey)
-        } else if defaults.object(forKey: overrideKey) != nil {
+        } else if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
             defaults.removeObject(forKey: overrideKey)
             defaults.removeObject(forKey: appleLanguagesKey)
         }
@@ -97,20 +93,7 @@ enum AppLanguageSettings {
         in defaults: UserDefaults,
         domainName: String?
     ) -> [String]? {
-        if let domainName {
-            return defaults.persistentDomain(forName: domainName)?[appleLanguagesKey] as? [String]
-        }
-        if defaults === UserDefaults.standard {
-            return CFPreferencesCopyAppValue(
-                appleLanguagesKey as CFString,
-                kCFPreferencesCurrentApplication
-            ) as? [String]
-        }
-        guard let languages = defaults.stringArray(forKey: appleLanguagesKey) else {
-            return nil
-        }
-        let globalLanguages = UserDefaults.standard
-            .persistentDomain(forName: UserDefaults.globalDomain)?[appleLanguagesKey] as? [String]
-        return languages == globalLanguages ? nil : languages
+        guard let domain = domainName ?? Bundle.main.bundleIdentifier else { return nil }
+        return defaults.persistentDomain(forName: domain)?[appleLanguagesKey] as? [String]
     }
 }
