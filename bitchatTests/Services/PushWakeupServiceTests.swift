@@ -887,43 +887,12 @@ struct PushWakeupServiceTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let keychain = PreviewKeychainManager()
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
 
-        var deps = AppRuntimeDependencies.live()
-        deps.attachNotificationDelegate = { _ in }
-        deps.prefetchGeoRelays = {}
-        deps.configureVerification = { _ in }
-        deps.startNetworkActivation = {}
-        deps.startGeohashPresence = {}
-        deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
-        deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
-        deps.performMediaMaintenance = {}
-        deps.registerNotificationCategories = {}
-        deps.requestNotificationAuthorization = {}
-        deps.shouldRequestNotificationsAtStart = { false }
-        deps.clearDeliveredNotifications = { _ in }
-        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
-                id: id,
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                in: defaults
-            )
-        }
-        deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                in: defaults
-            )
-        }
-
-        let runtime = AppRuntime(
-            keychain: keychain,
-            idBridge: idBridge,
-            dependencies: deps
+        let runtime = makeIsolatedPushRuntime(
+            defaults: defaults,
+            idBridge: idBridge
         )
         runtime.start()
 
@@ -1901,7 +1870,7 @@ struct PushWakeupServiceTests {
         #expect(requestBox.all.isEmpty)
     }
 
-    @Test func consumeAllAuthenticatedHandoffsDrainsMatchingRecipientAndPrunesExpired() throws {
+    @Test func drainAuthenticatedHandoffContentsStripsPlaintextWhilePreservingDurableRoutes() throws {
         let identityA = try NostrIdentity.generate()
         let identityB = try NostrIdentity.generate()
         let sender = try NostrIdentity.generate()
@@ -1954,6 +1923,20 @@ struct PushWakeupServiceTests {
             isLegacyV2: false,
             isGroupMessage: false
         )
+        let metadataOnly = PushAuthenticatedHandoff(
+            id: "meta-only-3",
+            recipientPubkeyHex: identityA.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "r-3",
+            rumorTimestamp: nowSec,
+            decryptedContent: nil,
+            storedAt: nowSec,
+            embeddedMessageID: "m-3",
+            isBitChatEmbedded: true,
+            isLegacyV2: true,
+            isGroupMessage: false
+        )
         let wrongRecipientEntry = PushAuthenticatedHandoff(
             id: "other-recipient",
             recipientPubkeyHex: identityB.publicKeyHex,
@@ -1966,29 +1949,60 @@ struct PushWakeupServiceTests {
         )
         let sealed = try #require(
             PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
-                [expired, fresh1, fresh2, wrongRecipientEntry],
+                [expired, fresh1, fresh2, metadataOnly, wrongRecipientEntry],
                 nostrPrivateKey: identityA.privateKey
             )
         )
         defaults.set(sealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
 
-        let drained = PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
+        // First drain returns only content-bearing entries for identityA.
+        let drained = PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
             nostrPrivateKey: identityA.privateKey,
             now: now,
             in: defaults
         )
         #expect(drained.map(\.id) == ["fresh-1", "fresh-2"])
+        #expect(drained.map(\.decryptedContent) == ["first", "second"])
 
-        // Second drain returns empty because A's entries were consumed and only B's entry remains.
-        let secondDrain = PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
+        // Second drain returns empty because plaintext was stripped from every drained entry.
+        let secondDrain = PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
             expectedRecipientPubkeyHex: identityA.publicKeyHex,
             nostrPrivateKey: identityA.privateKey,
             now: now,
             in: defaults
         )
         #expect(secondDrain.isEmpty)
-        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) != nil)
+
+        // Expired entry was pruned, while drained and metadata-only routes remain consumable on tap.
+        #expect(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "expired-1",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        ) == nil)
+        let route1 = try #require(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "fresh-1",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        ))
+        #expect(route1.decryptedContent == nil)
+        #expect(route1.senderPubkeyHex == sender.publicKeyHex)
+        #expect(route1.embeddedMessageID == "m-1")
+        #expect(route1.isBitChatEmbedded == true)
+
+        let routeMeta = try #require(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: "meta-only-3",
+            expectedRecipientPubkeyHex: identityA.publicKeyHex,
+            nostrPrivateKey: identityA.privateKey,
+            now: now,
+            in: defaults
+        ))
+        #expect(routeMeta.decryptedContent == nil)
+        #expect(routeMeta.embeddedMessageID == "m-3")
     }
 
     @Test @MainActor func tappingBitChatPushImmediatelyShowsBurstPreservesWireModeAndDeduplicatesRelayReplay() throws {
@@ -1999,7 +2013,6 @@ struct PushWakeupServiceTests {
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let keychain = PreviewKeychainManager()
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
 
@@ -2070,38 +2083,7 @@ struct PushWakeupServiceTests {
             at: otherTime
         )
 
-        var deps = AppRuntimeDependencies.live()
-        deps.attachNotificationDelegate = { _ in }
-        deps.prefetchGeoRelays = {}
-        deps.configureVerification = { _ in }
-        deps.startNetworkActivation = {}
-        deps.startGeohashPresence = {}
-        deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
-        deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
-        deps.performMediaMaintenance = {}
-        deps.registerNotificationCategories = {}
-        deps.requestNotificationAuthorization = {}
-        deps.shouldRequestNotificationsAtStart = { false }
-        deps.clearDeliveredNotifications = { _ in }
-        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
-                id: id,
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
-            )
-        }
-        deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
-            )
-        }
-
-        let runtime = AppRuntime(keychain: keychain, idBridge: idBridge, dependencies: deps)
+        let runtime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
         runtime.chatViewModel.setAppActive(true)
         let landingTokenBefore = runtime.conversations.privateLandingRequestToken
 
@@ -2153,12 +2135,12 @@ struct PushWakeupServiceTests {
 
     @Test @MainActor func coldLaunchDrainBeforeNotificationResponseStillRoutesToTappedChat() throws {
         let sender = try NostrIdentity.generate()
+        let otherSender = try NostrIdentity.generate()
         let suiteName = "push-cold-race-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let keychain = PreviewKeychainManager()
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
 
@@ -2166,74 +2148,51 @@ struct PushWakeupServiceTests {
         defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
         defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
 
-        let embedded = try #require(
-            NostrEmbeddedBitChat.encodePMForNostr(
-                content: "Cold launch message",
-                messageID: "cold-msg-1",
-                recipientPeerID: PeerID(str: "0102030405060708"),
-                senderPeerID: PeerID(str: "0807060504030201"),
-                timestamp: now
+        func sealPush(from fromIdentity: NostrIdentity, messageID: String, text: String) throws -> String {
+            let embedded = try #require(
+                NostrEmbeddedBitChat.encodePMForNostr(
+                    content: text,
+                    messageID: messageID,
+                    recipientPeerID: PeerID(str: "0102030405060708"),
+                    senderPeerID: PeerID(str: "0807060504030201"),
+                    timestamp: now
+                )
             )
-        )
-        let wrap = try NostrProtocol.createPrivateMessage(
-            content: embedded,
-            recipientPubkey: localIdentity.publicKeyHex,
-            senderIdentity: sender,
-            rumorCreatedAt: now
-        )
-        let notifContent = UNMutableNotificationContent()
-        notifContent.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
-        _ = try #require(
-            NotificationServiceProcessor.process(
-                content: notifContent,
-                sharedDefaults: defaults,
-                recipientPrivateKey: localIdentity.privateKey,
-                now: now
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: embedded,
+                recipientPubkey: localIdentity.publicKeyHex,
+                senderIdentity: fromIdentity,
+                rumorCreatedAt: now
             )
-        )
-        let handoffID = try #require(notifContent.userInfo["bitchat_handoff_id"] as? String)
-
-        var deps = AppRuntimeDependencies.live()
-        deps.attachNotificationDelegate = { _ in }
-        deps.prefetchGeoRelays = {}
-        deps.configureVerification = { _ in }
-        deps.startNetworkActivation = {}
-        deps.startGeohashPresence = {}
-        deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
-        deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
-        deps.performMediaMaintenance = {}
-        deps.registerNotificationCategories = {}
-        deps.requestNotificationAuthorization = {}
-        deps.shouldRequestNotificationsAtStart = { false }
-        deps.clearDeliveredNotifications = { _ in }
-        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
-                id: id,
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
+            let notifContent = UNMutableNotificationContent()
+            notifContent.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = try #require(
+                NotificationServiceProcessor.process(
+                    content: notifContent,
+                    sharedDefaults: defaults,
+                    recipientPrivateKey: localIdentity.privateKey,
+                    now: now
+                )
             )
-        }
-        deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
-            )
+            return try #require(notifContent.userInfo["bitchat_handoff_id"] as? String)
         }
 
-        let runtime = AppRuntime(keychain: keychain, idBridge: idBridge, dependencies: deps)
-        // Cold launch: start() runs and drains App Group handoffs BEFORE iOS calls didReceive.
+        let handoffID = try sealPush(from: sender, messageID: "cold-msg-1", text: "Cold launch message")
+        let laterRestartHandoffID = try sealPush(from: otherSender, messageID: "later-msg-2", text: "Unread across restart")
+
+        let runtime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
+        // 1. Cold launch: start() drains App Group handoff contents BEFORE iOS calls didReceive.
         runtime.start()
 
         let expectedPeerID = PeerID(nostr_: sender.publicKeyHex)
+        let otherPeerID = PeerID(nostr_: otherSender.publicKeyHex)
         #expect(runtime.chatViewModel.privateMessages(for: expectedPeerID).map(\.id) == ["cold-msg-1"])
+        #expect(runtime.chatViewModel.privateMessages(for: otherPeerID).map(\.id) == ["later-msg-2"])
         #expect(runtime.conversations.unreadConversations.contains(.directPeer(expectedPeerID)))
+        #expect(runtime.conversations.unreadConversations.contains(.directPeer(otherPeerID)))
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
 
-        // Now iOS delivers the tapped notification response; the drained route cache opens the chat.
+        // Same-launch notification tap consumes the preserved metadata-only route and opens sender.
         let landingTokenBefore = runtime.conversations.privateLandingRequestToken
         runtime.handleNotificationResponse(
             identifier: UUID().uuidString,
@@ -2243,12 +2202,29 @@ struct PushWakeupServiceTests {
             ],
             isRemote: true
         )
-
         #expect(runtime.appChromeModel.requestedRootTab == .chats)
         #expect(runtime.conversations.selectedPrivatePeerID == expectedPeerID)
         #expect(runtime.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == "cold-msg-1")
         #expect(!runtime.conversations.unreadConversations.contains(.directPeer(expectedPeerID)))
         #expect(runtime.conversations.privateLandingRequestToken > landingTokenBefore)
+
+        // 2. Simulate iOS terminating the app while otherSender's notification stays unread
+        //    in Notification Center: a brand-new AppRuntime (zero in-memory state) still
+        //    resolves otherSender's durable sealed metadata-only route on tap.
+        let restartedRuntime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
+        let restartedLandingBefore = restartedRuntime.conversations.privateLandingRequestToken
+        restartedRuntime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": laterRestartHandoffID
+            ],
+            isRemote: true
+        )
+
+        #expect(restartedRuntime.appChromeModel.requestedRootTab == .chats)
+        #expect(restartedRuntime.conversations.selectedPrivatePeerID == otherPeerID)
+        #expect(restartedRuntime.conversations.privateLandingRequestToken > restartedLandingBefore)
     }
 
     @Test @MainActor func tappingGroupPushRoutesToChatsTabWithoutOpeningDirectDM() throws {
@@ -2258,7 +2234,6 @@ struct PushWakeupServiceTests {
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let keychain = PreviewKeychainManager()
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
 
@@ -2285,38 +2260,7 @@ struct PushWakeupServiceTests {
         )
         defaults.set(sealed, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
 
-        var deps = AppRuntimeDependencies.live()
-        deps.attachNotificationDelegate = { _ in }
-        deps.prefetchGeoRelays = {}
-        deps.configureVerification = { _ in }
-        deps.startNetworkActivation = {}
-        deps.startGeohashPresence = {}
-        deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
-        deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
-        deps.performMediaMaintenance = {}
-        deps.registerNotificationCategories = {}
-        deps.requestNotificationAuthorization = {}
-        deps.shouldRequestNotificationsAtStart = { false }
-        deps.clearDeliveredNotifications = { _ in }
-        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
-                id: id,
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
-            )
-        }
-        deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
-            PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
-                expectedRecipientPubkeyHex: expectedRecipient,
-                nostrPrivateKey: nostrPrivateKey,
-                now: now,
-                in: defaults
-            )
-        }
-
-        let runtime = AppRuntime(keychain: keychain, idBridge: idBridge, dependencies: deps)
+        let runtime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
         runtime.handleNotificationResponse(
             identifier: UUID().uuidString,
             userInfo: [
@@ -2328,6 +2272,74 @@ struct PushWakeupServiceTests {
 
         #expect(runtime.appChromeModel.requestedRootTab == .chats)
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
+    }
+
+    @MainActor
+    private func makeIsolatedPushRuntime(
+        defaults: UserDefaults,
+        idBridge: NostrIdentityBridge,
+        now: Date? = nil
+    ) -> AppRuntime {
+        let locationManager = LocationChannelManager(storage: defaults)
+        var deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Just(false).eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            clearDeliveredNotifications: { _ in },
+            activationAllowed: { true },
+            userTorEnabled: { false },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            configurePushExtensionSyncProviders: { _, _, _ in },
+            refreshPushRegistrationIfNeeded: {},
+            addCrewInviteFavorite: { _, _, _ in },
+            hasLinkedDevices: { false },
+            syncPendingCashuWithMints: {},
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in true }
+        )
+        deps.torIsReady = { false }
+        deps.notificationCenter = NotificationCenter()
+        deps.shouldRequestNotificationsAtStart = { false }
+        deps.registerNotificationCategories = {}
+        deps.requestNotificationAuthorization = {}
+        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: id,
+                expectedRecipientPubkeyHex: expectedRecipient,
+                nostrPrivateKey: nostrPrivateKey,
+                now: now ?? Date(),
+                in: defaults
+            )
+        }
+        deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
+            PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+                expectedRecipientPubkeyHex: expectedRecipient,
+                nostrPrivateKey: nostrPrivateKey,
+                now: now ?? Date(),
+                in: defaults
+            )
+        }
+        return AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: idBridge,
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
     }
 }
 

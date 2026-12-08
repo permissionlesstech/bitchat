@@ -47,7 +47,7 @@ struct AppRuntimeDependencies {
         )
     }
     var drainPushAuthenticatedHandoffs: (_ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> [PushAuthenticatedHandoff] = { expectedRecipient, nostrPrivateKey in
-        PushNotificationExtensionBridge.consumeAllAuthenticatedHandoffs(
+        PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
             expectedRecipientPubkeyHex: expectedRecipient,
             nostrPrivateKey: nostrPrivateKey
         )
@@ -188,48 +188,8 @@ final class AppRuntime {
     private var backgroundWakeLeaseCount = 0
     private var backgroundWakeOwnsTorForeground = false
     private var hasRebuiltTorSessionForBackgroundWake = false
-    private struct DrainedPushHandoffRoute {
-        let recipientPubkeyHex: String
-        let senderPubkeyHex: String
-        let peerID: String?
-        let messageID: String?
-        let isGroupMessage: Bool
-    }
-
     private var foregroundTorReconnectTask: Task<Void, Never>?
-    @MainActor
-    private final class DrainedPushHandoffCache {
-        private var routesByID: [String: DrainedPushHandoffRoute] = [:]
-        private var order: [String] = []
-
-        func record(id: String, route: DrainedPushHandoffRoute) {
-            routesByID[id] = route
-            order.removeAll { $0 == id }
-            order.append(id)
-            if order.count > 32 {
-                let evicted = order.removeFirst()
-                routesByID.removeValue(forKey: evicted)
-            }
-        }
-
-        func take(id: String, expectedRecipientPubkeyHex: String) -> DrainedPushHandoffRoute? {
-            guard let route = routesByID.removeValue(forKey: id) else { return nil }
-            order.removeAll { $0 == id }
-            guard route.recipientPubkeyHex == expectedRecipientPubkeyHex else { return nil }
-            return route
-        }
-
-        func clear() {
-            routesByID.removeAll()
-            order.removeAll()
-        }
-    }
-
     private var foregroundTorReconnectGeneration: UInt64 = 0
-    /// Metadata-only routing cache (never holds plaintext) for handoffs drained
-    /// by `start()` / `didBecomeActive` just before iOS delivers the tapped
-    /// `UNNotificationResponse` on cold launch or warm resume.
-    private let drainedPushHandoffCache = DrainedPushHandoffCache()
 
     private func cancelForegroundTorReconnectTask() {
         foregroundTorReconnectGeneration &+= 1
@@ -350,14 +310,10 @@ final class AppRuntime {
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
         self.sharedContentImportModel = sharedContentImportModel
-        let drainedPushHandoffCache = self.drainedPushHandoffCache
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,
-            onPanicWipe: {
-                sharedContentImportModel.discardAll()
-                drainedPushHandoffCache.clear()
-            }
+            onPanicWipe: { sharedContentImportModel.discardAll() }
         )
         let chatViewModel = self.chatViewModel
         self.boardAlertsModel = BoardAlertsModel(
@@ -877,50 +833,31 @@ final class AppRuntime {
                 let expectedRecipient = currentIdentity.publicKeyHex.lowercased()
                 var openedPeerID: PeerID?
 
-                if let handoffID = userInfo["bitchat_handoff_id"] as? String {
-                    if let drainedRoute = drainedPushHandoffCache.take(
-                        id: handoffID,
-                        expectedRecipientPubkeyHex: expectedRecipient
-                    ) {
-                        if !drainedRoute.isGroupMessage {
-                            let targetPeerID = chatViewModel.accountDMConversationKey(
-                                for: drainedRoute.senderPubkeyHex,
-                                fallback: PeerID(str: drainedRoute.peerID)
-                            )
-                            chatViewModel.registerNostrKeyMapping(drainedRoute.senderPubkeyHex, for: targetPeerID)
-                            chatViewModel.startPrivateChat(with: targetPeerID)
-                            if let msgID = drainedRoute.messageID,
-                               !chatViewModel.hasHandledRead(msgID, in: targetPeerID) {
-                                conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(targetPeerID))
-                            }
-                            chatViewModel.markPrivateChatRead(targetPeerID)
-                            openedPeerID = targetPeerID
+                if let handoffID = userInfo["bitchat_handoff_id"] as? String,
+                   let handoff = dependencies.consumePushAuthenticatedHandoff(
+                       handoffID,
+                       expectedRecipient,
+                       currentIdentity.privateKey
+                   ) {
+                    if handoff.isGroupMessage != true {
+                        let senderHex = handoff.senderPubkeyHex.lowercased()
+                        let targetPeerID = chatViewModel.accountDMConversationKey(
+                            for: senderHex, fallback: PeerID(str: handoff.peerID)
+                        )
+                        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+                        let resolvedPeerID = ingestPushAuthenticatedHandoff(
+                            handoff,
+                            currentIdentity: currentIdentity,
+                            preferredPeerID: targetPeerID,
+                            markAsRead: false
+                        ) ?? targetPeerID
+                        chatViewModel.startPrivateChat(with: resolvedPeerID)
+                        if let msgID = handoff.embeddedMessageID ?? handoff.rumorID,
+                           !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
+                            conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
                         }
-                    } else if let handoff = dependencies.consumePushAuthenticatedHandoff(
-                        handoffID,
-                        expectedRecipient,
-                        currentIdentity.privateKey
-                    ) {
-                        if handoff.isGroupMessage != true {
-                            let senderHex = handoff.senderPubkeyHex.lowercased()
-                            let targetPeerID = chatViewModel.accountDMConversationKey(
-                                for: senderHex, fallback: PeerID(str: handoff.peerID)
-                            )
-                            chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
-                            let resolvedPeerID = ingestPushAuthenticatedHandoff(
-                                handoff,
-                                currentIdentity: currentIdentity,
-                                preferredPeerID: targetPeerID,
-                                markAsRead: false
-                            ) ?? targetPeerID
-                            chatViewModel.startPrivateChat(with: resolvedPeerID)
-                            if let msgID = handoff.embeddedMessageID ?? handoff.rumorID,
-                               !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
-                                conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
-                            }
-                            chatViewModel.markPrivateChatRead(resolvedPeerID)
-                            openedPeerID = resolvedPeerID
-                        }
+                        chatViewModel.markPrivateChatRead(resolvedPeerID)
+                        openedPeerID = resolvedPeerID
                     }
                 }
 
@@ -1095,20 +1032,6 @@ final class AppRuntime {
         }
     }
 
-    private func recordDrainedPushHandoffRoute(
-        _ handoff: PushAuthenticatedHandoff,
-        resolvedPeerID: PeerID? = nil
-    ) {
-        let route = DrainedPushHandoffRoute(
-            recipientPubkeyHex: handoff.recipientPubkeyHex.lowercased(),
-            senderPubkeyHex: handoff.senderPubkeyHex.lowercased(),
-            peerID: resolvedPeerID?.id ?? handoff.peerID,
-            messageID: handoff.embeddedMessageID ?? handoff.rumorID,
-            isGroupMessage: handoff.isGroupMessage == true
-        )
-        drainedPushHandoffCache.record(id: handoff.id, route: route)
-    }
-
     private func drainPendingPushAuthenticatedHandoffs(
         activeIdentity: NostrIdentity? = nil,
         explicitOpenPeerID: PeerID? = nil
@@ -1124,10 +1047,7 @@ final class AppRuntime {
         let openPeerID = explicitOpenPeerID ?? (chatViewModel.isAppActive ? conversations.selectedPrivatePeerID : nil)
         var landedOpenPeer = false
         for handoff in pending {
-            guard handoff.isGroupMessage != true else {
-                recordDrainedPushHandoffRoute(handoff)
-                continue
-            }
+            guard handoff.isGroupMessage != true else { continue }
             let senderHex = handoff.senderPubkeyHex.lowercased()
             let targetPeerID = chatViewModel.accountDMConversationKey(
                 for: senderHex, fallback: PeerID(str: handoff.peerID)
@@ -1140,13 +1060,12 @@ final class AppRuntime {
                 }
                 return false
             }()
-            let resolvedPeerID = ingestPushAuthenticatedHandoff(
+            _ = ingestPushAuthenticatedHandoff(
                 handoff,
                 currentIdentity: identity,
                 preferredPeerID: targetPeerID,
                 markAsRead: isViewingTarget
-            ) ?? targetPeerID
-            recordDrainedPushHandoffRoute(handoff, resolvedPeerID: resolvedPeerID)
+            )
             if isViewingTarget {
                 landedOpenPeer = true
             }
