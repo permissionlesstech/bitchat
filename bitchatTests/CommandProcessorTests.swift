@@ -855,6 +855,311 @@ struct CommandProcessorTests {
         #expect(emissions == 0)
     }
 
+    @MainActor
+    @Test(arguments: [true, false])
+    func offlineFavoriteWithNoDMThreadSupportsUnblockByNicknameImmediatelyAndAfterRelaunch(
+        viaUIBlock: Bool
+    ) async throws {
+        try await withSelectedChannel(.mesh) {
+            let keychain = MockKeychain()
+            let noiseKey = Data((0..<32).map { UInt8(($0 + (viaUIBlock ? 70 : 90)) & 0xFF) })
+            let fullPeerID = PeerID(hexData: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let favNostr = try NostrIdentity.generate()
+            let routeNostr = try NostrIdentity.generate()
+            let favHex = favNostr.publicKeyHex.lowercased()
+            let routeHex = routeNostr.publicKeyHex.lowercased()
+            let nickname = viaUIBlock ? "OfflineUIFav" : "OfflineCmdFav"
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+
+            let env1 = try makePersistentIdentityViewModel(keychain: keychain)
+            defer { env1.cleanup() }
+            let vm1 = env1.viewModel
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: favNostr.npub,
+                peerNickname: nickname
+            )
+            vm1.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: routeNostr.npub,
+                nickname: nickname
+            )
+            vm1.syncDirectNostrRoutes()
+            vm1.unifiedPeerService.refreshPeers()
+
+            if viaUIBlock {
+                vm1.blockMeshPeer(peerID: fullPeerID, displayName: nickname)
+            } else {
+                let blockResult = vm1.commandProcessor.process("/block @\(nickname)")
+                if case .success(let msg) = blockResult {
+                    #expect(msg?.contains("blocked \(nickname)") == true)
+                } else {
+                    Issue.record("Expected /block success for \(nickname), got \(blockResult)")
+                }
+            }
+
+            #expect(env1.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(env1.identityManager.isNostrBlocked(pubkeyHexLowercased: favHex))
+            #expect(env1.identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex))
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(vm1.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+
+            // Same-session `/block` listing and `/unblock <nickname>` work even when blocked via UI with no DM thread.
+            if viaUIBlock {
+                if case .success(let listMsg) = vm1.commandProcessor.process("/block") {
+                    #expect(listMsg?.contains(nickname) == true)
+                } else {
+                    Issue.record("Expected /block list success")
+                }
+            }
+
+            // Simulate cold relaunch with a fresh ChatViewModel + SecureIdentityStateManager reading the same Keychain.
+            let env2 = try makePersistentIdentityViewModel(keychain: keychain)
+            defer { env2.cleanup() }
+            let vm2 = env2.viewModel
+
+            #expect(env2.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(env2.identityManager.isNostrBlocked(pubkeyHexLowercased: favHex))
+            #expect(env2.identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex))
+
+            if case .success(let listMsg) = vm2.commandProcessor.process("/block") {
+                #expect(listMsg?.contains(nickname) == true)
+            } else {
+                Issue.record("Expected /block list success after relaunch")
+            }
+
+            let unblockResult = vm2.commandProcessor.process("/unblock @\(nickname)")
+            if case .success(let msg) = unblockResult {
+                #expect(msg == "unblocked \(nickname)")
+            } else {
+                Issue.record("Expected /unblock success after relaunch for \(nickname), got \(unblockResult)")
+            }
+
+            #expect(!env2.identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!env2.identityManager.isNostrBlocked(pubkeyHexLowercased: favHex))
+            #expect(!env2.identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex))
+        }
+    }
+
+    @MainActor
+    @Test func blockingAndUnblockingPeerWithDifferingFavoriteAndRouteNostrKeysClearsBothKeys() async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makeIsolatedViewModel()
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let identityManager = env.identityManager
+
+            let noiseKey = Data(repeating: 0x9E, count: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let favNostr = try NostrIdentity.generate()
+            let routeNostr = try NostrIdentity.generate()
+            let favHex = favNostr.publicKeyHex.lowercased()
+            let routeHex = routeNostr.publicKeyHex.lowercased()
+            let nickname = "DualNostrPeer"
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: favNostr.npub,
+                peerNickname: nickname
+            )
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: routeNostr.npub,
+                nickname: nickname
+            )
+            vm.syncDirectNostrRoutes()
+            vm.unifiedPeerService.refreshPeers()
+
+            let blockResult = vm.commandProcessor.process("/block @\(nickname)")
+            if case .success(let msg) = blockResult {
+                #expect(msg?.contains("blocked \(nickname)") == true)
+            } else {
+                Issue.record("Expected /block success, got \(blockResult)")
+            }
+            #expect(identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: favHex))
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex))
+
+            let unblockResult = vm.commandProcessor.process("/unblock @\(nickname)")
+            if case .success(let msg) = unblockResult {
+                #expect(msg == "unblocked \(nickname)")
+            } else {
+                Issue.record("Expected /unblock success, got \(unblockResult)")
+            }
+            #expect(!identityManager.isBlocked(fingerprint: fingerprint))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: favHex))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex))
+        }
+    }
+
+    @MainActor
+    @Test func unblockResolvesDisambiguatedBlockedOfflinePeerAndIgnoresUnknownPlaceholder() async throws {
+        try await withSelectedChannel(.mesh) {
+            let keychain = MockKeychain()
+            let env = try makePersistentIdentityViewModel(keychain: keychain)
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let identityManager = env.identityManager
+
+            // 1. Unnamed blocked identity ("Unknown", no petname) must not match /unblock Unknown.
+            let unknownKey = Data(repeating: 0xAA, count: 32)
+            let unknownFP = unknownKey.sha256Fingerprint()
+            identityManager.setBlocked(unknownFP, isBlocked: true)
+            if case .error = vm.commandProcessor.process("/unblock Unknown") {
+                // Expected: placeholder "Unknown" is not matched.
+            } else {
+                Issue.record("Expected /unblock Unknown to fail for unnamed blocked peer")
+            }
+            #expect(identityManager.isBlocked(fingerprint: unknownFP))
+
+            // 2. Blocked offline peer sharing a nickname with a live unblocked peer still resolves via #xxxx.
+            let offlineKey = Data(repeating: 0xAB, count: 32)
+            let offlinePeerID = PeerID(hexData: offlineKey)
+            let offlineFP = offlineKey.sha256Fingerprint()
+            let liveKey = Data(repeating: 0xAC, count: 32)
+            let livePeerID = PeerID(publicKey: liveKey)
+            let liveFP = liveKey.sha256Fingerprint()
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: offlineKey)
+            }
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: offlineKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "alice"
+            )
+            vm.blockMeshPeer(peerID: offlinePeerID, displayName: "alice")
+            #expect(identityManager.isBlocked(fingerprint: offlineFP))
+
+            let snapshots = [TransportPeerSnapshot(
+                peerID: livePeerID,
+                nickname: "alice",
+                isConnected: true,
+                noisePublicKey: liveKey,
+                lastSeen: Date()
+            )]
+            let vmTransport = vm.meshService as? MockTransport
+            vmTransport?.peerFingerprints[livePeerID] = liveFP
+            vmTransport?.peerNicknames[livePeerID] = "alice"
+            vmTransport?.connectedPeers.insert(livePeerID)
+            vmTransport?.updatePeerSnapshots(snapshots)
+            vm.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+
+            // Ambiguous /unblock alice must not falsely claim "alice is not blocked".
+            if case .error = vm.commandProcessor.process("/unblock alice") {
+                // Expected: ambiguous between offline blocked alice and live unblocked alice.
+            } else {
+                Issue.record("Expected ambiguous /unblock alice not to misresolve to live unblocked peer")
+            }
+            #expect(identityManager.isBlocked(fingerprint: offlineFP))
+
+            let disambiguated = "/unblock alice#\(String(offlinePeerID.id.prefix(4)))"
+            if case .success(let msg) = vm.commandProcessor.process(disambiguated) {
+                #expect(msg?.contains("unblocked") == true)
+            } else {
+                Issue.record("Expected disambiguated unblock to succeed for \(disambiguated)")
+            }
+            #expect(!identityManager.isBlocked(fingerprint: offlineFP))
+            #expect(!identityManager.isBlocked(fingerprint: liveFP))
+        }
+    }
+
+    @MainActor
+    @Test func blockPrefersUnblockedPeerOverOfflineBlockedSameNameAndUnblockWorksAfterOutgoingOnlyDM() async throws {
+        try await withSelectedChannel(.mesh) {
+            let keychain = MockKeychain()
+            let env = try makePersistentIdentityViewModel(keychain: keychain)
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let identityManager = env.identityManager
+
+            // 1. Offline blocked peer A ("alice") + live unblocked peer B ("alice"):
+            //    `/block alice` must resolve and block unblocked peer B instead of failing.
+            let blockedKey = Data(repeating: 0xB1, count: 32)
+            let blockedPeerID = PeerID(hexData: blockedKey)
+            let blockedFP = blockedKey.sha256Fingerprint()
+            let liveKey = Data(repeating: 0xB2, count: 32)
+            let livePeerID = PeerID(publicKey: liveKey)
+            let liveFP = liveKey.sha256Fingerprint()
+
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: blockedKey)
+            }
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: blockedKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "alice"
+            )
+            vm.blockMeshPeer(peerID: blockedPeerID, displayName: "alice")
+            #expect(identityManager.isBlocked(fingerprint: blockedFP))
+
+            let vmTransport = vm.meshService as? MockTransport
+            vmTransport?.peerFingerprints[livePeerID] = liveFP
+            vmTransport?.peerNicknames[livePeerID] = "alice"
+            vmTransport?.connectedPeers.insert(livePeerID)
+            let snapshots = [TransportPeerSnapshot(
+                peerID: livePeerID,
+                nickname: "alice",
+                isConnected: true,
+                noisePublicKey: liveKey,
+                lastSeen: Date()
+            )]
+            vmTransport?.updatePeerSnapshots(snapshots)
+            vm.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+
+            if case .success(let msg) = vm.commandProcessor.process("/block alice") {
+                #expect(msg?.contains("blocked alice") == true)
+            } else {
+                Issue.record("Expected /block alice to target unblocked live peer")
+            }
+            #expect(identityManager.isBlocked(fingerprint: liveFP))
+
+            // 2. Outgoing-only DM thread with an offline blocked favorite ("OutboundOnly")
+            //    must not be shadowed by "anon" during `/unblock OutboundOnly`.
+            let dmKey = Data(repeating: 0xB3, count: 32)
+            let dmPeerID = PeerID(hexData: dmKey)
+            let dmFP = dmKey.sha256Fingerprint()
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: dmKey)
+            }
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: dmKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "OutboundOnly"
+            )
+            vm.conversations.append(
+                BitchatMessage(
+                    id: "outgoing-only-1",
+                    sender: vm.nickname,
+                    content: "hello",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: vm.myPeerID
+                ),
+                to: .directPeer(dmPeerID)
+            )
+            vm.blockMeshPeer(peerID: dmPeerID, displayName: "OutboundOnly")
+            #expect(identityManager.isBlocked(fingerprint: dmFP))
+
+            if case .success(let msg) = vm.commandProcessor.process("/unblock OutboundOnly") {
+                #expect(msg == "unblocked OutboundOnly")
+            } else {
+                Issue.record("Expected /unblock OutboundOnly to succeed despite outgoing-only DM thread")
+            }
+            #expect(!identityManager.isBlocked(fingerprint: dmFP))
+        }
+    }
+
     // MARK: - /pay
 
     @MainActor
@@ -1162,6 +1467,44 @@ struct CommandProcessorTests {
         return (
             viewModel: viewModel,
             transport: transport,
+            identityManager: identityManager,
+            cleanup: {
+                defaults.removePersistentDomain(forName: suiteName)
+                locDefaults.removePersistentDomain(forName: locSuiteName)
+            }
+        )
+    }
+
+    @MainActor
+    private func makePersistentIdentityViewModel(keychain: MockKeychain) throws -> (
+        viewModel: ChatViewModel,
+        identityManager: SecureIdentityStateManager,
+        cleanup: () -> Void
+    ) {
+        let suiteName = "CommandProcessorTests.persist.vm.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let locSuiteName = "CommandProcessorTests.persist.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuiteName))
+        let identityManager = SecureIdentityStateManager(keychain)
+        let historyStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: false,
+            persistenceEnabledProvider: { false },
+            notificationCenter: NotificationCenter()
+        )
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: historyStore,
+            panicMediaWipe: {}
+        )
+        return (
+            viewModel: viewModel,
             identityManager: identityManager,
             cleanup: {
                 defaults.removePersistentDomain(forName: suiteName)

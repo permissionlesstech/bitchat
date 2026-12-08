@@ -54,6 +54,7 @@ protocol CommandContextProvider: AnyObject {
     /// hidden; the roster re-filters instead of waiting for its timer.
     func geohashBlockListDidChange()
     func resolvePeerFingerprint(for peerID: PeerID) -> String?
+    var usesUnifiedBlockTargetResolution: Bool { get }
     func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)?
     func blockedPeerNicknames() -> [String]
     @discardableResult
@@ -154,6 +155,8 @@ extension CommandContextProvider {
         guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup else { return nil }
         return peerID.noiseKey?.sha256Fingerprint()
     }
+
+    var usesUnifiedBlockTargetResolution: Bool { false }
 
     func resolvePeerForBlockCommand(nickname _: String, includeBlocked _: Bool) -> (peerID: PeerID, fingerprint: String)? {
         nil
@@ -423,7 +426,8 @@ final class CommandProcessor {
         if let resolved = contextProvider?.resolvePeerForBlockCommand(nickname: nickname, includeBlocked: includeBlocked) {
             return resolved
         }
-        if let peerID = contextProvider?.getPeerIDForNickname(nickname),
+        if contextProvider?.usesUnifiedBlockTargetResolution != true,
+           let peerID = contextProvider?.getPeerIDForNickname(nickname),
            !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
            let fingerprint = contextProvider?.resolvePeerFingerprint(for: peerID)
             ?? meshService?.getFingerprint(for: peerID)
@@ -474,7 +478,8 @@ final class CommandProcessor {
 
         let nickname = targetName.hasPrefix("@") ? String(targetName.dropFirst()) : targetName
 
-        if let (peerID, fingerprint) = resolveBlockTarget(nickname: nickname, includeBlocked: true) {
+        if let (peerID, fingerprint) = resolveBlockTarget(nickname: nickname, includeBlocked: false)
+            ?? resolveBlockTarget(nickname: nickname, includeBlocked: true) {
             recentlyBlockedPeersByNickname[nickname.normalizedNickname.lowercased()] = (peerID, fingerprint)
             if identityManager.isBlocked(fingerprint: fingerprint) {
                 let fallbackNoiseKey = Self.fallbackNoiseKey(
@@ -819,7 +824,7 @@ final class CommandProcessor {
         beforeClearingFavorite: ((Data) -> Void)? = nil
     ) {
         if var identity = identityManager.getSocialIdentity(for: fingerprint) {
-            if identity.claimedNickname == "Unknown" && !nickname.isEmpty {
+            if (identity.claimedNickname.trimmedOrNilIfEmpty == nil || identity.claimedNickname == "Unknown") && !nickname.isEmpty {
                 identity.claimedNickname = nickname
             }
             identity.isBlocked = true
@@ -836,6 +841,17 @@ final class CommandProcessor {
                 notes: nil
             )
             identityManager.updateSocialIdentity(blockedIdentity)
+        }
+        if let fallbackNoiseKey,
+           fallbackNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           fallbackNoiseKey.sha256Fingerprint() == fingerprint,
+           !identityManager.getCryptoIdentitiesByPeerIDPrefix(PeerID(publicKey: fallbackNoiseKey)).contains(where: { $0.fingerprint == fingerprint }) {
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: fallbackNoiseKey,
+                signingPublicKey: nil,
+                claimedNickname: nil
+            )
         }
         clearFavorites(
             forFingerprint: fingerprint,
@@ -1037,15 +1053,11 @@ extension ChatViewModel {
             ?? peerID.noiseKey?.sha256Fingerprint()
     }
 
-    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
-        if let peerID = getPeerIDForNickname(nickname),
-           !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
-           let fingerprint = resolvePeerFingerprint(for: peerID) {
-            return (peerID, fingerprint)
-        }
+    var usesUnifiedBlockTargetResolution: Bool { true }
 
-        // Include offline one-sided favorites, Nostr route contacts, and Noise-keyed
-        // direct conversations (even after block removed them from unifiedPeerService.peers).
+    func resolvePeerForBlockCommand(nickname: String, includeBlocked: Bool) -> (peerID: PeerID, fingerprint: String)? {
+        // Include live peers, offline favorites, Nostr route contacts, Noise-keyed
+        // direct conversations, and persisted blocked social identities.
         var candidatesByFingerprint: [String: (peerID: PeerID, nickname: String, displayName: String)] = [:]
 
         func recordCandidate(peerID: PeerID, fingerprint: String, rawNickname: String) {
@@ -1098,10 +1110,26 @@ extension ChatViewModel {
             let peerID = handle.routingPeerID
             guard !peerID.isGeoDM, !peerID.isGeoChat, !peerID.isGroup,
                   let fp = resolvePeerFingerprint(for: peerID) else { continue }
-            let senderNick = conversation.messages.last(where: {
+            let rawSender = conversation.messages.last(where: {
                 $0.senderPeerID != myPeerID && $0.sender != "system"
-            })?.sender ?? nicknameForPeer(peerID)
-            recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: senderNick)
+            })?.sender.trimmedOrNilIfEmpty
+                ?? unifiedPeerService.getPeer(by: peerID)?.nickname.trimmedOrNilIfEmpty
+                ?? meshService.peerNickname(peerID: peerID)?.trimmedOrNilIfEmpty
+            let candidateNick = (rawSender == "Unknown") ? "" : (rawSender ?? "")
+            recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: candidateNick)
+        }
+        if includeBlocked {
+            for social in identityManager.getBlockedSocialIdentities() where social.isBlocked {
+                let fp = social.fingerprint
+                guard !fp.isEmpty else { continue }
+                let shortPeerID = PeerID(str: String(fp.prefix(16)))
+                let cryptoNoiseKey = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+                    .first(where: { $0.fingerprint == fp })?.publicKey
+                let peerID = cryptoNoiseKey.flatMap {
+                    $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? PeerID(hexData: $0) : nil
+                } ?? shortPeerID
+                recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: "")
+            }
         }
 
         let lookupRows: [(id: String, nickname: String, displayName: String)] = candidatesByFingerprint.map { _, entry in
@@ -1135,6 +1163,13 @@ extension ChatViewModel {
                 names.insert(route.peerNickname)
             }
         }
+        for social in identityManager.getBlockedSocialIdentities() where social.isBlocked {
+            let petname = social.localPetname?.trimmedOrNilIfEmpty
+            let claimed = social.claimedNickname.trimmedOrNilIfEmpty
+            if let display = petname ?? (claimed != "Unknown" ? claimed : nil) {
+                names.insert(display)
+            }
+        }
         return Array(names)
     }
 
@@ -1146,21 +1181,35 @@ extension ChatViewModel {
         if shortPeerID != peerID {
             messageRouter.cancelPendingFavoriteNotification(for: shortPeerID)
         }
-        let unifiedNoiseKey = unifiedPeerService.getPeer(by: peerID).flatMap { peer in
+        let unifiedPeer = unifiedPeerService.getPeer(by: peerID)
+        let unifiedNoiseKey = unifiedPeer.flatMap { peer in
             peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
                 ? peer.noisePublicKey
                 : nil
         }
+        let matchingFavorite = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)
+        let matchingRoute = nostrPeerRouteStore.route(forFingerprint: fingerprint)
         let fallbackNoiseKey = CommandProcessor.fallbackNoiseKey(
             for: peerID,
             fingerprint: fingerprint,
             identityManager: identityManager
         )
             ?? unifiedNoiseKey
-            ?? nostrPeerRouteStore.route(forFingerprint: fingerprint)?.peerNoisePublicKey
+            ?? matchingFavorite?.noiseKey
+            ?? matchingRoute?.peerNoisePublicKey
+        let resolvedNickname = [
+            unifiedPeer?.nickname,
+            matchingFavorite?.relationship.peerNickname,
+            matchingRoute?.peerNickname
+        ].compactMap { candidate -> String? in
+            guard let trimmed = candidate?.trimmedOrNilIfEmpty, trimmed != "Unknown" else {
+                return nil
+            }
+            return trimmed
+        }.first ?? nickname
         CommandProcessor.markIdentityBlockedAndClearFavorites(
             fingerprint: fingerprint,
-            nickname: nickname,
+            nickname: resolvedNickname,
             fallbackNoiseKey: fallbackNoiseKey,
             identityManager: identityManager
         ) { [messageRouter] noiseKey in

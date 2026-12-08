@@ -63,6 +63,10 @@ final class FavoritesPersistenceService: ObservableObject {
         didSet { rebuildNostrKeyIndex() }
     }
     @Published private(set) var mutualFavorites: Set<Data> = []
+    /// Emits each durable relationship removed by a deferred `.clearRelationship`
+    /// replay immediately before Keychain persistence so block state preserves its
+    /// recovered Nostr key and nickname.
+    let deferredRelationshipCleared = PassthroughSubject<FavoriteRelationship, Never>()
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
     private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
@@ -562,6 +566,7 @@ final class FavoritesPersistenceService: ObservableObject {
 
         let pendingMutations = deferredMutations
         var merged = durable
+        var clearedRelationships: [FavoriteRelationship] = []
         for mutation in pendingMutations {
             switch mutation {
             case .addFavorite(let noiseKey, let nostrPublicKey, let nickname, let at):
@@ -583,7 +588,9 @@ final class FavoritesPersistenceService: ObservableObject {
             case .removeFavorite(let noiseKey, let at):
                 Self.applyRemoveFavorite(to: &merged, peerNoisePublicKey: noiseKey, at: at)
             case .clearRelationship(let noiseKey):
-                merged.removeValue(forKey: noiseKey)
+                if let removed = merged.removeValue(forKey: noiseKey) {
+                    clearedRelationships.append(removed)
+                }
             case .updatePeerFavoritedUs(let noiseKey, let favorited, let nickname, let nostrPublicKey, let at):
                 Self.applyUpdatePeerFavoritedUs(
                     to: &merged,
@@ -594,6 +601,12 @@ final class FavoritesPersistenceService: ObservableObject {
                     at: at
                 )
             }
+        }
+
+        // Notify subscribers before persisting the deletion so any recovered
+        // Nostr block and identity metadata are recorded first.
+        for relationship in clearedRelationships {
+            deferredRelationshipCleared.send(relationship)
         }
 
         loadUnavailable = false

@@ -75,6 +75,12 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 self?.updatePeers()
             }
             .store(in: &cancellables)
+
+        favoritesService.deferredRelationshipCleared
+            .sink { [weak self] relationship in
+                self?.handleDeferredRelationshipCleared(relationship)
+            }
+            .store(in: &cancellables)
     }
 
     func configureNostrPeerRouteStore(_ store: NostrPeerRouteStore) {
@@ -506,13 +512,34 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     /// - Returns: the resolved fingerprint, or `nil` if the identity is unknown.
     @discardableResult
     func setBlocked(_ peerID: PeerID, blocked: Bool) -> String? {
-        guard let fingerprint = getFingerprint(for: peerID) else {
+        guard let fingerprint = resolveFingerprintForBlockAction(for: peerID) else {
             SecureLogger.warning(
                 "⚠️ Cannot \(blocked ? "block" : "unblock") - unknown identity for peer: \(peerID)",
                 category: .session
             )
             return nil
         }
+        let matchingFavorite = resolveFavoriteRelationship(for: peerID, fingerprint: fingerprint)
+        let matchingRoute = nostrPeerRouteStore?.route(forFingerprint: fingerprint)
+        let verifiedPeer = getPeer(by: peerID).flatMap { peer in
+            peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
+                && cachedFingerprint(forNoiseKey: peer.noisePublicKey) == fingerprint
+                ? peer
+                : nil
+        }
+        let noiseKeyToClear = matchingFavorite?.peerNoisePublicKey
+            ?? fallbackNoiseKey(for: peerID, fingerprint: fingerprint, verifiedPeer: verifiedPeer)
+        let resolvedNickname = [
+            matchingFavorite?.peerNickname,
+            matchingRoute?.peerNickname,
+            verifiedPeer?.nickname
+        ].compactMap { candidate -> String? in
+            guard let trimmed = candidate?.trimmedOrNilIfEmpty, trimmed != "Unknown" else {
+                return nil
+            }
+            return trimmed
+        }.first
+
         let blockedNostrBefore = blocked ? nil : identityManager.getBlockedNostrPubkeys()
         identityManager.setBlocked(fingerprint, isBlocked: blocked)
         let didClearAssociatedNostrOnSetBlocked = !blocked
@@ -521,21 +548,31 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
 
         // Keep favorites and Nostr blocks aligned with Noise identity blocks.
         // Never send a network [UNFAVORITED] signal on block (no liveness leak).
-        // Record the fingerprint->Nostr link in `identityManager` before
-        // removing the favorite so unblocking a previously favorited peer
-        // still clears the Nostr block cleanly.
-        let matchingFavorite = resolveFavoriteRelationship(for: peerID, fingerprint: fingerprint)
-        let verifiedPeer = getPeer(by: peerID).flatMap { peer in
-            peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
-                && cachedFingerprint(forNoiseKey: peer.noisePublicKey) == fingerprint
-                ? peer
-                : nil
+        // Record the fingerprint->Nostr link and durable lookup metadata in
+        // `identityManager` before removing the favorite so unblocking a
+        // previously favorited peer still resolves its nickname and clears
+        // every linked Nostr block cleanly.
+        if blocked {
+            persistDurableBlockLookup(
+                fingerprint: fingerprint,
+                noiseKey: noiseKeyToClear,
+                nickname: resolvedNickname
+            )
         }
-        let candidateNostrKey = matchingFavorite?.peerNostrPublicKey
-            ?? nostrPeerRouteStore?.route(forFingerprint: fingerprint)?.nostrPubkeyHex
-            ?? verifiedPeer?.nostrPublicKey
-        if let candidateNostrKey,
-           let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidateNostrKey) {
+
+        let candidateNostrKeys: [String?] = [
+            matchingFavorite?.peerNostrPublicKey,
+            matchingRoute?.nostrPubkeyHex,
+            verifiedPeer?.nostrPublicKey
+        ]
+        var associatedNostrHexes: [String] = []
+        for candidate in candidateNostrKeys {
+            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidate),
+               !associatedNostrHexes.contains(nostrHex) {
+                associatedNostrHexes.append(nostrHex)
+            }
+        }
+        for nostrHex in associatedNostrHexes {
             if blocked {
                 identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
             } else {
@@ -550,8 +587,6 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
 
         if blocked {
-            let noiseKeyToClear = matchingFavorite?.peerNoisePublicKey
-                ?? fallbackNoiseKey(for: peerID, fingerprint: fingerprint, verifiedPeer: verifiedPeer)
             if let noiseKeyToClear {
                 favoritesService.clearFavoriteRelationship(peerNoisePublicKey: noiseKeyToClear)
                 messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKeyToClear))
@@ -565,6 +600,57 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         updatePeers()
         return fingerprint
+    }
+
+    private func handleDeferredRelationshipCleared(_ relationship: FavoritesPersistenceService.FavoriteRelationship) {
+        let noiseKey = relationship.peerNoisePublicKey
+        guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else { return }
+        let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
+        guard identityManager.isBlocked(fingerprint: fingerprint) else { return }
+
+        persistDurableBlockLookup(
+            fingerprint: fingerprint,
+            noiseKey: noiseKey,
+            nickname: relationship.peerNickname
+        )
+
+        if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: relationship.peerNostrPublicKey) {
+            let blockedNostrBefore = identityManager.getBlockedNostrPubkeys()
+            identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+            if identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
+                NotificationCenter.default.post(
+                    name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                    object: nil
+                )
+            }
+        }
+    }
+
+    private func persistDurableBlockLookup(
+        fingerprint: String,
+        noiseKey: Data?,
+        nickname: String?
+    ) {
+        if let noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           cachedFingerprint(forNoiseKey: noiseKey) == fingerprint {
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            if !identityManager.getCryptoIdentitiesByPeerIDPrefix(shortPeerID).contains(where: { $0.fingerprint == fingerprint }) {
+                identityManager.upsertCryptographicIdentity(
+                    fingerprint: fingerprint,
+                    noisePublicKey: noiseKey,
+                    signingPublicKey: nil,
+                    claimedNickname: nil
+                )
+            }
+        }
+        if let validNickname = nickname?.trimmedOrNilIfEmpty,
+           validNickname != "Unknown",
+           var social = identityManager.getSocialIdentity(for: fingerprint),
+           social.claimedNickname.trimmedOrNilIfEmpty == nil || social.claimedNickname == "Unknown" {
+            social.claimedNickname = validNickname
+            identityManager.updateSocialIdentity(social)
+        }
     }
 
     private func fallbackNoiseKey(
@@ -699,6 +785,23 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             return fingerprint
         }
         
+        return nil
+    }
+
+    private func resolveFingerprintForBlockAction(for peerID: PeerID) -> String? {
+        if let fingerprint = getFingerprint(for: peerID) {
+            return fingerprint
+        }
+        if let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return cachedFingerprint(forNoiseKey: noiseKey)
+        }
+        if peerID.isShort {
+            let matches = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
+            if matches.count == 1 {
+                return matches.first?.fingerprint
+            }
+        }
         return nil
     }
     
