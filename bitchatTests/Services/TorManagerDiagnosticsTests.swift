@@ -1754,4 +1754,332 @@ struct TorManagerDiagnosticsTests {
         #expect(stopCount == 1)
         #expect(await waitForCondition { mock.snapshot().stopCalls == 1 })
     }
+
+    @Test("wipeStateDirectoryForPanic fails closed when reaper outlasts poll and re-wipes before fresh start")
+    @MainActor
+    func wipeStateDirectoryForPanicFailsClosedAndRewipesWhenReaperOutlastsPoll() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-panic-reaper-outlast-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class SlowReapPanicBox: @unchecked Sendable {
+            private let lock = NSLock()
+            let dir: URL
+            var running = false
+            var reaping = false
+            var progress: Int32 = 0
+            var startCalls = 0
+            var stopCalls = 0
+            var prePanicResiduePresentAtSecondStart = false
+
+            init(dir: URL) { self.dir = dir }
+
+            func start() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                if running || reaping { return -1 }
+                startCalls += 1
+                if startCalls == 1 {
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try? Data("pre-panic-guard".utf8).write(to: dir.appendingPathComponent("guards.json"))
+                } else {
+                    prePanicResiduePresentAtSecondStart = FileManager.default.fileExists(
+                        atPath: dir.appendingPathComponent("late-reaper-flush.sqlite").path
+                    )
+                }
+                running = true
+                progress = 100
+                return 0
+            }
+
+            func stop() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                stopCalls += 1
+                if running {
+                    running = false
+                    reaping = true
+                    progress = 0
+                    return 1
+                }
+                return reaping ? 1 : -1
+            }
+
+            func finishReaperAfterLateFlush() {
+                lock.lock()
+                defer { lock.unlock() }
+                // Simulate an un-aborted blocking job recreating a file right
+                // before the background reaper exits.
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? Data("late-pre-panic-write".utf8).write(
+                    to: dir.appendingPathComponent("late-reaper-flush.sqlite")
+                )
+                reaping = false
+            }
+
+            func isRunning() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                if running { return 1 }
+                if reaping { return 1 } // Matches pinned binary (1 while IS_REAPING)
+                return 0
+            }
+
+            func snapshot() -> (running: Bool, reaping: Bool, progress: Int32, startCalls: Int, stopCalls: Int, residueAtSecondStart: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running, reaping, progress, startCalls, stopCalls, prePanicResiduePresentAtSecondStart)
+            }
+        }
+
+        let box = SlowReapPanicBox(dir: tempDir)
+        let runtime = ArtiRuntime(
+            start: { _, _ in box.start() },
+            stop: { box.stop() },
+            isRunning: { box.isRunning() },
+            bootstrapProgress: { box.snapshot().progress },
+            bootstrapSummary: { box.snapshot().progress >= 100 ? "Ready" : "" },
+            probeSocks: { _ in box.snapshot().running && box.snapshot().progress >= 100 },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 5.0,
+            socksProbeTimeout: 5.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000,
+            panicStopPollMicroseconds: 50
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        // Reaper outlasts `wipeStateDirectoryForPanic()`'s bounded poll: must return
+        // `false` so durable panic-recovery markers stay pending.
+        let wiped = manager.wipeStateDirectoryForPanic()
+        #expect(!wiped)
+
+        // Post-panic restart (e.g. #2197 temporary Tor hold) arrives while reaper is
+        // still unwinding: must NOT misclassify `isRunning() == 1` as `.alreadyRunning`
+        // and must NOT lose the deferred panic wipe before the fresh run starts.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            box.finishReaperAfterLateFlush()
+        }
+        manager.startIfNeeded()
+
+        #expect(await waitForCondition {
+            box.snapshot().startCalls == 2 && manager.isReady
+        })
+        #expect(!box.snapshot().residueAtSecondStart)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("late-reaper-flush.sqlite").path))
+    }
+
+    @Test("Failed start drains awaitReady waiters immediately and preserves reaper wait for subsequent start")
+    @MainActor
+    func failedStartDrainsReadyWaitersImmediatelyAndPreservesReaperWaitOnRetry() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-failed-start-reaper-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class LongReapBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var running = false
+            var reaping = false
+            var progress: Int32 = 0
+            var startCalls = 0
+
+            func start() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                startCalls += 1
+                if reaping { return -1 }
+                running = true
+                progress = 100
+                return 0
+            }
+
+            func stop() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                running = false
+                reaping = true
+                progress = 0
+                return 1
+            }
+
+            func clearReap() {
+                lock.lock()
+                defer { lock.unlock() }
+                reaping = false
+            }
+
+            func isRunning() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running || reaping) ? 1 : 0
+            }
+
+            func snapshot() -> (running: Bool, progress: Int32, startCalls: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running, progress, startCalls)
+            }
+        }
+
+        let box = LongReapBox()
+        let runtime = ArtiRuntime(
+            start: { _, _ in box.start() },
+            stop: { box.stop() },
+            isRunning: { box.isRunning() },
+            bootstrapProgress: { box.snapshot().progress },
+            bootstrapSummary: { box.snapshot().progress >= 100 ? "Ready" : "" },
+            probeSocks: { _ in box.snapshot().running && box.snapshot().progress >= 100 },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 30.0,
+            socksProbeTimeout: 30.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 1_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        // Restart while reaper stays wedged past both stop (40) and start (60) polls -> start #2 fails (-1).
+        manager.ensureRunningOnForeground(forceRestart: true)
+        let startedWait = Date()
+        let firstWaitResult = await manager.awaitReady(timeout: 30.0)
+        let elapsed = Date().timeIntervalSince(startedWait)
+        #expect(!firstWaitResult)
+        #expect(elapsed < 3.0)
+        #expect(box.snapshot().startCalls == 2)
+
+        // Next `awaitReady()` arrives while reaper is STILL unwinding (`isRunning() == 1`),
+        // then reaper finishes 20 ms later: must wait and invoke `start()` (#3), NOT return `.alreadyRunning`.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            box.clearReap()
+        }
+        let recovered = await manager.awaitReady(timeout: 5.0)
+        #expect(recovered)
+        #expect(box.snapshot().startCalls == 3)
+        #expect(manager.isReady)
+    }
+
+    @Test("Same-turn shutdownCompletely followed by wipeStateDirectoryForPanic does not double-stop")
+    @MainActor
+    func sameTurnShutdownAndPanicWipeDoNotDoubleStop() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-same-turn-panic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 5.0,
+            socksProbeTimeout: 5.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000,
+            panicStopPollMicroseconds: 50
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && mock.snapshot().startCalls == 1 })
+
+        try Data("guard".utf8).write(to: tempDir.appendingPathComponent("guards.json"))
+
+        // Exact `ChatViewModel.panicClearAllData()` synchronous `@MainActor` sequence:
+        manager.shutdownCompletely()
+        let wiped = manager.wipeStateDirectoryForPanic()
+        #expect(wiped)
+        #expect(mock.snapshot().stopCalls == 1)
+
+        // Let queued tasks drain: superseded `shutdownCompletely()` must not issue
+        // a redundant second `runtime.stop()` after synchronous panic wipe succeeded.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        #expect(mock.snapshot().stopCalls == 1)
+    }
+
+    @Test("Three-state isRunning == 2 (stopping) triggers immediate early-exit detection and never classifies as alreadyRunning")
+    @MainActor
+    func stoppingStatusTwoTriggersImmediateEarlyExitAndWaitsBeforeStart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-three-state-stopping-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let status = OSAllocatedUnfairLock(initialState: Int32(2))
+        let startCalls = OSAllocatedUnfairLock(initialState: 0)
+        let summary = OSAllocatedUnfairLock(initialState: "Stopping (awaiting runtime teardown)...")
+
+        let runtime = ArtiRuntime(
+            start: { _, _ in
+                let call = startCalls.withLock {
+                    $0 += 1
+                    return $0
+                }
+                if call == 1 {
+                    // Simulate early exit whose background reaper is still unwinding (`2`).
+                    status.withLock { $0 = 2 }
+                    summary.withLock { $0 = "Error [SocksBind]: Address already in use" }
+                    return 0
+                }
+                status.withLock { $0 = 1 }
+                summary.withLock { $0 = "Ready" }
+                return 0
+            },
+            stop: {
+                status.withLock { $0 = 0 }
+                return 0
+            },
+            isRunning: { status.withLock { $0 } },
+            bootstrapProgress: { status.withLock { $0 == 1 ? 100 : 0 } },
+            bootstrapSummary: { summary.withLock { $0 } },
+            probeSocks: { _ in status.withLock { $0 == 1 } },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 30.0,
+            socksProbeTimeout: 30.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+
+        // Initially `status == 2` (prior runtime still stopping) even on a fresh manager
+        // where `awaitingFreshStartAfterStop == false`: must wait for `0` rather than
+        // returning `.alreadyRunning`, then call `start()` (#1) and detect early exit
+        // immediately (`status == 2 != 1`) without waiting for the 30s bootstrap deadline.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            status.withLock { $0 = 0 }
+        }
+        let t0 = Date()
+        manager.startIfNeeded()
+        #expect(await waitForCondition(timeout: 3.0) {
+            startCalls.withLock { $0 == 1 } && manager.bootstrapDidStall && !manager.isStarting
+        })
+        #expect(Date().timeIntervalSince(t0) < 3.0)
+        #expect(manager.bootstrapSummary.contains("[SocksBind]"))
+    }
 }
