@@ -27,7 +27,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: appChromeModel.requestedRootTab) { _, _ in
+            .onChange(of: appChromeModel.requestedRootTab, initial: true) { _, _ in
                 guard let target = appChromeModel.consumeRequestedRootTab() else { return }
                 selectedTab = target
             }

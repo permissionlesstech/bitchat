@@ -430,8 +430,8 @@ private extension ChatLifecycleCoordinator {
         case .notSentYet: return 0
         case .failed: return 1
         case .sending: return 2
-        case .sent: return 3
-        case .carried: return 4
+        case .carried: return 3
+        case .sent: return 4
         case .partiallyDelivered: return 5
         case .delivered: return 6
         case .read: return 7

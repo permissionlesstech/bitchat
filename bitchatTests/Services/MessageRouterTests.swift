@@ -753,7 +753,7 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
-    func bridgeDepositCarriesOnlyAfterConfirmedSendAndRetriesFailure() async {
+    func bridgeDepositMarksSentOnlyAfterConfirmedSendAndRetriesFailure() async {
         let recipient = PeerID(str: "00000000000000ba")
         let recipientKey = Data(repeating: 0xBA, count: 32)
         let transport = MockTransport()
@@ -766,11 +766,14 @@ struct MessageRouterTests {
             completions.append(completion)
         }
         var carried: [String] = []
+        var sent: [String] = []
         router.onMessageCarried = { messageID, _ in carried.append(messageID) }
+        router.onMessageSent = { messageID, _ in sent.append(messageID) }
 
         router.sendPrivate("Hello", to: recipient, recipientNickname: "Peer", messageID: "bridge-ack")
         #expect(completions.count == 1)
         #expect(carried.isEmpty)
+        #expect(sent.isEmpty)
 
         // Sweeps while the WebSocket write is pending must not duplicate it.
         router.retryBridgeCourierDeposits()
@@ -778,12 +781,15 @@ struct MessageRouterTests {
 
         completions.removeFirst()(false)
         #expect(carried.isEmpty)
+        #expect(sent.isEmpty)
 
         // A failed socket write releases the in-flight slot for a real retry.
+        // Confirmed relay acceptance marks `.sent` (never physical-friend `.carried`).
         router.retryBridgeCourierDeposits()
         #expect(completions.count == 1)
         completions.removeFirst()(true)
-        #expect(carried == ["bridge-ack"])
+        #expect(sent == ["bridge-ack"])
+        #expect(carried.isEmpty)
     }
 
     @Test @MainActor
@@ -810,7 +816,9 @@ struct MessageRouterTests {
             completions.append(completion)
         }
         var carriedPeers: [PeerID] = []
+        var sentPeers: [PeerID] = []
         router.onMessageCarried = { _, peerID in carriedPeers.append(peerID) }
+        router.onMessageSent = { _, peerID in sentPeers.append(peerID) }
 
         router.sendPrivate(
             "First",
@@ -829,7 +837,8 @@ struct MessageRouterTests {
         #expect(Set(requestedKeys) == [firstKey, secondKey])
 
         completions.forEach { $0(true) }
-        #expect(Set(carriedPeers) == [firstRecipient, secondRecipient])
+        #expect(Set(sentPeers) == [firstRecipient, secondRecipient])
+        #expect(carriedPeers.isEmpty)
     }
 
     // MARK: - Outbox persistence
@@ -2597,6 +2606,110 @@ struct MessageRouterTests {
 
         try await Task.sleep(nanoseconds: 120_000_000)
         #expect(nostr.sentPrivateMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func nostrAcceptedMessageNeverFallsBackToCouriersOrBridgeDropsOnRelayFlap() async throws {
+        let recipientKey = Data(repeating: 0xE1, count: 32)
+        let recipientID = PeerID(hexData: recipientKey)
+        let courierKey = Data(repeating: 0xE2, count: 32)
+        let courierID = PeerID(publicKey: courierKey)
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        var nostrSends = 0
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    nostrSends += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([recipientID: peerIdentity.publicKeyHex])
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(courierID)
+        ble.updatePeerSnapshots([Self.snapshot(courierID, key: courierKey, verified: true)])
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
+        )
+        var bridgeDeposits = 0
+        router.bridgeCourierDeposit = { _, _, _, completion in
+            bridgeDeposits += 1
+            completion(true)
+        }
+        var carried: [String] = []
+        var sent: [String] = []
+        router.onMessageCarried = { id, _ in carried.append(id) }
+        router.onMessageSent = { id, _ in sent.append(id) }
+
+        // 1. Send while Nostr relays are connected -> relay OK marks acceptedNostrRecipientNpub.
+        router.sendPrivate("still", to: recipientID, recipientNickname: "lulu", messageID: "nostr-ok-1")
+        #expect(await TestHelpers.waitUntil({ nostrSends == 1 && sent == ["nostr-ok-1"] }, timeout: TestConstants.settleTimeout))
+        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(bridgeDeposits == 0)
+        #expect(carried.isEmpty)
+
+        // 2. While Nostr is still live, a nearby BLE peer connecting must NOT pick up the DM.
+        router.courierBecameAvailable(courierID)
+        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(carried.isEmpty)
+
+        // 3. Relays later disconnect (e.g. phone waking up -> "Queued for Nostr relay"):
+        //    neither the bridge/courier sweep nor a BLE peer connect may hand an already
+        //    relay-accepted DM to couriers or flip its status to `.carried`.
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        router.retryBridgeCourierDeposits()
+        router.courierBecameAvailable(courierID)
+        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(bridgeDeposits == 0)
+        #expect(carried.isEmpty)
+    }
+
+    @Test @MainActor
+    func courierBecameAvailable_skipsMessagesWithLivePromptRoute() async {
+        let recipientKey = Data(repeating: 0xE3, count: 32)
+        let recipientID = PeerID(publicKey: recipientKey)
+        let courierKey = Data(repeating: 0xE4, count: 32)
+        let courierID = PeerID(publicKey: courierKey)
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(courierID)
+        ble.updatePeerSnapshots([Self.snapshot(courierID, key: courierKey, verified: true)])
+
+        let nostr = MockTransport()
+        nostr.reachablePeers.insert(recipientID)
+        nostr.promptDelivery = true
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
+        )
+        var carried: [String] = []
+        router.onMessageCarried = { id, _ in carried.append(id) }
+
+        router.sendPrivate("hello", to: recipientID, recipientNickname: "lulu", messageID: "live-route-1")
+        router.courierBecameAvailable(courierID)
+
+        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(carried.isEmpty)
     }
 }
 

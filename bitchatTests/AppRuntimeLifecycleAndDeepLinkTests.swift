@@ -1302,6 +1302,36 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
     }
     #endif
+
+    @Test("Nostr relay connect transition retries push registration")
+    func nostrRelayConnectRetriesPushRegistration() async {
+        let locationManager = makeLocationManager()
+        let refreshPushCalls = Box<Int>(0)
+        let nostrConnected = CurrentValueSubject<Bool, Never>(false)
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(
+                locationManager: locationManager,
+                nostrConnected: nostrConnected.eraseToAnyPublisher(),
+                refreshPushCalls: refreshPushCalls
+            )
+        )
+        runtime.start()
+        let initialSettled = await TestHelpers.waitUntil(
+            { refreshPushCalls.withLock { $0 >= 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(initialSettled)
+        let baseline = refreshPushCalls.withLock { $0 }
+
+        nostrConnected.send(true)
+        let retriedOnConnect = await TestHelpers.waitUntil(
+            { refreshPushCalls.withLock { $0 >= baseline + 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(retriedOnConnect)
+    }
 }
 
 private actor WakeAsyncGate {

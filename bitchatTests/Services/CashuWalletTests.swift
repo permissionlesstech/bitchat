@@ -889,12 +889,12 @@ struct CashuWalletTests {
                 amount: 3,
                 unit: "sat",
                 allowOnlineSplit: true,
-                maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+                maxEncodedUTF8Bytes: PrivateMessagePacket.legacyContentMaxUTF8Bytes
             )
             Issue.record("Expected tokenExceedsMessageLimit for 2-proof online split")
         } catch let error as CashuWalletError {
             if case .tokenExceedsMessageLimit(_, let limit) = error {
-                #expect(limit == PrivateMessagePacket.maxContentUTF8Bytes)
+                #expect(limit == PrivateMessagePacket.legacyContentMaxUTF8Bytes)
             } else {
                 Issue.record("Unexpected CashuWalletError: \(error)")
             }
@@ -907,8 +907,9 @@ struct CashuWalletTests {
             amount: 8,
             unit: "sat",
             allowOnlineSplit: false,
-            maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+            maxEncodedUTF8Bytes: PrivateMessagePacket.legacyContentMaxUTF8Bytes
         )
+        #expect(compactToken.utf8.count <= PrivateMessagePacket.legacyContentMaxUTF8Bytes)
         #expect(PrivateMessagePacket.contentFitsOnWire(compactToken))
         let decodedCompact = try #require(try CashuProtocol.decodeTokens(from: compactToken).first)
         #expect(decodedCompact.totalAmount == 8)
@@ -930,12 +931,12 @@ struct CashuWalletTests {
                 amount: 3,
                 unit: "sat",
                 allowOnlineSplit: false,
-                maxEncodedUTF8Bytes: PrivateMessagePacket.maxContentUTF8Bytes
+                maxEncodedUTF8Bytes: PrivateMessagePacket.legacyContentMaxUTF8Bytes
             )
             Issue.record("Expected tokenExceedsMessageLimit for 2-proof offline exact send")
         } catch let error as CashuWalletError {
             if case .tokenExceedsMessageLimit(_, let limit) = error {
-                #expect(limit == PrivateMessagePacket.maxContentUTF8Bytes)
+                #expect(limit == PrivateMessagePacket.legacyContentMaxUTF8Bytes)
             } else {
                 Issue.record("Unexpected CashuWalletError: \(error)")
             }

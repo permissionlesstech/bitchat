@@ -126,6 +126,38 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
     let rumorTimestamp: Int?
     let decryptedContent: String?
     let storedAt: Int
+    let embeddedMessageID: String?
+    let isBitChatEmbedded: Bool?
+    let isLegacyV2: Bool?
+    let isGroupMessage: Bool?
+
+    init(
+        id: String,
+        recipientPubkeyHex: String,
+        senderPubkeyHex: String,
+        peerID: String?,
+        rumorID: String?,
+        rumorTimestamp: Int?,
+        decryptedContent: String?,
+        storedAt: Int,
+        embeddedMessageID: String? = nil,
+        isBitChatEmbedded: Bool? = nil,
+        isLegacyV2: Bool? = nil,
+        isGroupMessage: Bool? = nil
+    ) {
+        self.id = id
+        self.recipientPubkeyHex = recipientPubkeyHex
+        self.senderPubkeyHex = senderPubkeyHex
+        self.peerID = peerID
+        self.rumorID = rumorID
+        self.rumorTimestamp = rumorTimestamp
+        self.decryptedContent = decryptedContent
+        self.storedAt = storedAt
+        self.embeddedMessageID = embeddedMessageID
+        self.isBitChatEmbedded = isBitChatEmbedded
+        self.isLegacyV2 = isLegacyV2
+        self.isGroupMessage = isGroupMessage
+    }
 }
 
 /// Bridges minimal decryption material and display preferences between the main app
@@ -481,6 +513,79 @@ enum PushNotificationExtensionBridge {
         }
         guard case .acquired(let matched) = result else {
             return nil
+        }
+        return matched
+    }
+
+    /// Consumes and returns all non-expired authenticated push handoffs stored
+    /// for `expectedRecipientPubkeyHex` so opening the app or tapping one
+    /// notification immediately surfaces every push-decrypted DM without
+    /// waiting for Tor/Nostr relays to reconnect and replay.
+    static func consumeAllAuthenticatedHandoffs(
+        expectedRecipientPubkeyHex: String,
+        nostrPrivateKey: Data,
+        now: Date = Date(),
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) -> [PushAuthenticatedHandoff] {
+        let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
+        guard normalizedRecipient.count == 64,
+              nostrPrivateKey.count == 32 else {
+            return []
+        }
+
+        let store = defaults ?? sharedDefaults
+        guard let store else { return [] }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        let result = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ -> [PushAuthenticatedHandoff] in
+            _ = store.synchronize()
+            guard let raw = store.data(forKey: pendingHandoffsKey) else {
+                return []
+            }
+
+            let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
+                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
+                return []
+            }
+            defer { zeroize(&plaintext) }
+            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+                return []
+            }
+
+            let nowSeconds = Int(now.timeIntervalSince1970)
+            let originalCount = handoffs.count
+            handoffs.removeAll { entry in
+                let age = nowSeconds - entry.storedAt
+                return age > handoffTTLSeconds || age < -900
+            }
+
+            var matched: [PushAuthenticatedHandoff] = []
+            var remaining: [PushAuthenticatedHandoff] = []
+            for entry in handoffs {
+                if entry.recipientPubkeyHex.lowercased() == normalizedRecipient,
+                   entry.senderPubkeyHex.count == 64 {
+                    matched.append(entry)
+                } else {
+                    remaining.append(entry)
+                }
+            }
+
+            if !matched.isEmpty || remaining.count != originalCount {
+                if remaining.isEmpty {
+                    store.removeObject(forKey: pendingHandoffsKey)
+                } else if let sealed = sealAuthenticatedHandoffs(remaining, nostrPrivateKey: nostrPrivateKey) {
+                    store.set(sealed, forKey: pendingHandoffsKey)
+                }
+                _ = store.synchronize()
+            }
+            return matched
+        }
+        guard case .acquired(let matched) = result else {
+            return []
         }
         return matched
     }

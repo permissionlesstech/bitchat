@@ -216,8 +216,18 @@ struct AuthenticatedPeerStatePacket: Equatable {
 }
 
 struct PrivateMessagePacket {
-    /// Content TLV length is one byte. Longer private messages cannot be encoded.
-    static let maxContentUTF8Bytes = 255
+    /// Legacy 1-byte content TLV limit (`TLVType.content = 0x01`). Messages up to
+    /// this size always encode with `0x01` for full backward compatibility with
+    /// older BitChat iOS and Android builds.
+    static let legacyContentMaxUTF8Bytes = 255
+
+    /// Maximum UTF-8 byte length supported by `PrivateMessagePacket`. Payloads
+    /// exceeding `legacyContentMaxUTF8Bytes` (including `[bitchat-media:v1:...]`
+    /// encrypted remote media markers and longer 1:1 DMs) encode with the 2-byte
+    /// big-endian `TLVType.extendedContent` (`0x02`) tag. Sized to fit inside
+    /// `CourierEnvelope.maxCiphertextBytes` (16 KiB after Noise X overhead) and
+    /// `NotificationServiceProcessor.maxPlaintextBytes`.
+    static let maxContentUTF8Bytes = 16_000
 
     static func contentFitsOnWire(_ content: String) -> Bool {
         content.utf8.count <= maxContentUTF8Bytes
@@ -229,39 +239,77 @@ struct PrivateMessagePacket {
     private enum TLVType: UInt8 {
         case messageID = 0x00
         case content = 0x01
+        case extendedContent = 0x02
     }
 
     func encode() -> Data? {
-        guard let messageIDData = messageID.data(using: .utf8), messageIDData.count <= 255,
-              let contentData = content.data(using: .utf8), contentData.count <= Self.maxContentUTF8Bytes else { return nil }
-        var writer = TLVWriter(
-            lengthWidth: .oneByte,
-            capacity: 2 + messageIDData.count + 2 + contentData.count
-        )
-        writer.append(TLVType.messageID.rawValue, messageIDData)
-        writer.append(TLVType.content.rawValue, contentData)
-        return writer.data
+        guard let messageIDData = messageID.data(using: .utf8),
+              messageIDData.count <= Self.legacyContentMaxUTF8Bytes,
+              let contentData = content.data(using: .utf8),
+              contentData.count <= Self.maxContentUTF8Bytes else {
+            return nil
+        }
+        let usesExtendedContent = contentData.count > Self.legacyContentMaxUTF8Bytes
+        let contentHeaderBytes = usesExtendedContent ? 3 : 2
+        var data = Data()
+        data.reserveCapacity(2 + messageIDData.count + contentHeaderBytes + contentData.count)
+        data.append(TLVType.messageID.rawValue)
+        data.append(UInt8(messageIDData.count))
+        data.append(messageIDData)
+        if usesExtendedContent {
+            data.append(TLVType.extendedContent.rawValue)
+            data.appendBigEndian(UInt16(contentData.count))
+        } else {
+            data.append(TLVType.content.rawValue)
+            data.append(UInt8(contentData.count))
+        }
+        data.append(contentData)
+        return data
     }
 
     static func decode(from data: Data) -> PrivateMessagePacket? {
-        var reader = TLVReader(data, lengthWidth: .oneByte)
+        var cursor = data.startIndex
         var messageID: String?
         var content: String?
 
-        loop: while true {
-            switch reader.next(allowTrailingHeaderRemainder: true) {
-            case .end:
-                break loop
-            case .malformed:
-                return nil
-            case .entry(let typeRaw, let value):
-                guard let type = TLVType(rawValue: typeRaw) else { return nil }
-                switch type {
-                case .messageID:
-                    messageID = String(data: value, encoding: .utf8)
-                case .content:
-                    content = String(data: value, encoding: .utf8)
-                }
+        while cursor < data.endIndex {
+            let remaining = data.distance(from: cursor, to: data.endIndex)
+            // Preserve legacy behavior: a lone trailing byte after the last TLV
+            // is shorter than a TLV header and terminates iteration cleanly.
+            guard remaining >= 2 else { break }
+
+            let typeRaw = data[cursor]
+            cursor = data.index(after: cursor)
+            guard let type = TLVType(rawValue: typeRaw) else { return nil }
+
+            let length: Int
+            switch type {
+            case .messageID, .content:
+                length = Int(data[cursor])
+                cursor = data.index(after: cursor)
+            case .extendedContent:
+                guard data.distance(from: cursor, to: data.endIndex) >= 2 else { return nil }
+                let hi = Int(data[cursor])
+                let lo = Int(data[data.index(after: cursor)])
+                length = (hi << 8) | lo
+                cursor = data.index(cursor, offsetBy: 2)
+                guard length <= Self.maxContentUTF8Bytes else { return nil }
+            }
+
+            guard data.distance(from: cursor, to: data.endIndex) >= length else { return nil }
+            let valueEnd = data.index(cursor, offsetBy: length)
+            let value = data[cursor..<valueEnd]
+            cursor = valueEnd
+
+            switch type {
+            case .messageID:
+                guard messageID == nil,
+                      let decoded = String(data: value, encoding: .utf8) else { return nil }
+                messageID = decoded
+            case .content, .extendedContent:
+                guard content == nil,
+                      let decoded = String(data: value, encoding: .utf8) else { return nil }
+                content = decoded
             }
         }
 

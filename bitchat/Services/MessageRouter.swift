@@ -65,9 +65,9 @@ final class MessageRouter {
     var onMessageCarried: ((_ messageID: String, _ peerID: PeerID) -> Void)?
 
     /// Invoked when a previously queued or failed-over private message is
-    /// handed to a live transport during a flush or disconnect failover, so
-    /// the UI can advance `.sending` → `.sent` without ever downgrading
-    /// stronger states (`.carried`/`.delivered`/`.read`).
+    /// handed to a live transport (or accepted by a bridge drop relay), so the
+    /// UI can advance `.sending`/`.carried` → `.sent` without ever downgrading
+    /// confirmed receipts (`.delivered`/`.read`).
     var onMessageSent: ((_ messageID: String, _ peerID: PeerID) -> Void)?
 
     /// Parallel deposit into the internet bridge: park a sealed copy on
@@ -75,8 +75,8 @@ final class MessageRouter {
     /// courier encounter. No-op unless the bridge is enabled. Runs alongside
     /// (not instead of) mesh couriers; receivers dedup by message ID.
     /// Completion is true only after at least one default relay explicitly
-    /// accepts the event, so a socket write followed by rejection cannot
-    /// falsely show the sender's message as "carried".
+    /// accepts the event; the router then advances `.sending`/`.carried` → `.sent`
+    /// rather than falsely claiming a physical friend is carrying it.
     var bridgeCourierDeposit: ((
         _ content: String,
         _ messageID: String,
@@ -84,12 +84,29 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
+    private func hasPromptDeliveryRoute(for peerID: PeerID) -> Bool {
+        transports.contains {
+            isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
+        }
+    }
+
+    private func isAcceptedByCurrentNostrRoute(_ message: QueuedMessage, for peerID: PeerID) -> Bool {
+        guard let acceptedNpub = message.acceptedNostrRecipientNpub else { return false }
+        if let currentNpub = nostrTransport?.resolveRecipientNpub(for: peerID) {
+            return currentNpub == acceptedNpub
+        }
+        return true
+    }
+
     /// Re-attempts courier deposits (both internet bridge drops and already-connected
     /// physical BLE couriers) for retained messages whose recipient no transport can
     /// promptly reach anymore. Covers sends that raced the BLE reachability
     /// retention window: a peer stays "reachable" for a minute after its radio
     /// disappears, so the original send trusted the mesh and skipped courier
     /// deposits — and an already-connected courier never fires a new connect event.
+    /// Messages already accepted by the recipient's current Nostr relay route are
+    /// skipped so transient relay disconnects never fall back to couriers or flip
+    /// their UI back to "carried".
     /// Safe to call often: both bridge drops and `depositedCourierKeys` dedup.
     func retryBridgeCourierDeposits() {
         let hasCourierTransports = transports.contains { $0 is MeshCourierTransporting }
@@ -97,11 +114,10 @@ final class MessageRouter {
         let currentDate = now()
         for (peerID, queue) in outbox {
             guard courierDirectory.noiseKey(peerID) != nil else { continue }
-            let promptlyDeliverable = transports.contains {
-                isTransportAllowed($0) && $0.isPeerReachable(peerID) && $0.canDeliverPromptly(to: peerID)
-            }
-            guard !promptlyDeliverable else { continue }
-            for message in queue where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds {
+            guard !hasPromptDeliveryRoute(for: peerID) else { continue }
+            for message in queue
+            where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds
+                && !isAcceptedByCurrentNostrRoute(message, for: peerID) {
                 attemptCourierDeposit(messageID: message.messageID, for: peerID)
             }
         }
@@ -389,12 +405,16 @@ final class MessageRouter {
             let currentDate = now()
             var depositedAny = false
             for (recipient, queue) in outbox {
-                // Mail *to* this peer flushes directly on connect.
+                // Mail *to* this peer flushes directly on connect, and mail
+                // whose recipient already has a prompt route (e.g. live Nostr
+                // relays or reachable mesh) does not need physical couriers.
                 guard recipient != peerID,
+                      !hasPromptDeliveryRoute(for: recipient),
                       let recipientKey = courierDirectory.noiseKey(recipient),
                       recipientKey != courierKey else { continue }
                 for message in queue {
-                    guard message.depositedCourierKeys.count < Self.maxCouriersPerMessage,
+                    guard !isAcceptedByCurrentNostrRoute(message, for: recipient),
+                          message.depositedCourierKeys.count < Self.maxCouriersPerMessage,
                           !message.depositedCourierKeys.contains(courierKey),
                           currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds else { continue }
                     if courierTransport.sendCourierMessage(message.content, messageID: message.messageID, recipientNoiseKey: recipientKey, via: [peerID]) {
@@ -455,9 +475,11 @@ final class MessageRouter {
             guard let self else { return }
             self.bridgeDepositsInFlight.remove(inFlightKey)
             // A direct delivery may have cleared the outbox while the relay
-            // relay confirmation was in flight; do not regress its UI state.
+            // confirmation was in flight; do not regress its UI state.
+            // A relay-accepted drop traveled over the internet, not with a
+            // physical friend, so promote `.sending`/`.carried` → `.sent`.
             guard succeeded, self.queuedMessage(message.messageID, for: peerID) != nil else { return }
-            self.onMessageCarried?(message.messageID, peerID)
+            self.onMessageSent?(message.messageID, peerID)
         }
     }
 
