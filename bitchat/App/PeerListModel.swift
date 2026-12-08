@@ -444,7 +444,7 @@ final class PeerListModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.groupInviteCandidateRevision &+= 1
-                self?.setNeedsRefresh([.mesh, .inbox])
+                self?.setNeedsRefresh([.mesh, .recent, .inbox])
             }
             .store(in: &cancellables)
 
@@ -473,7 +473,7 @@ final class PeerListModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.groupInviteCandidateRevision &+= 1
-                self?.setNeedsRefresh([.mesh, .inbox])
+                self?.setNeedsRefresh([.mesh, .recent, .inbox])
             }
             .store(in: &cancellables)
 

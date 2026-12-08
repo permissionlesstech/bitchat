@@ -1035,6 +1035,101 @@ struct PeerListModelTests {
         }
     }
 
+    @Test func lateRouteOrFavoriteAssociationToBlockedNostrKeyHidesRecentChatRow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let now = Date()
+
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routePeerID = PeerID(hexData: routeNoiseKey)
+            let routeBlockedNostr = try NostrIdentity.generate()
+
+            let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let favPeerID = PeerID(hexData: favNoiseKey)
+            let favBlockedNostr = try NostrIdentity.generate()
+
+            // Block both Nostr pubkeys BEFORE either offline Noise conversation acquires an association.
+            identityManager.setNostrBlocked(routeBlockedNostr.publicKeyHex, isBlocked: true)
+            identityManager.setNostrBlocked(favBlockedNostr.publicKeyHex, isBlocked: true)
+
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "late-route-dm",
+                    sender: "LateRoutePeer",
+                    content: "offline dm before route",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: routePeerID
+                ),
+                to: .directPeer(routePeerID)
+            )
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "late-fav-dm",
+                    sender: "LateFavPeer",
+                    content: "offline dm before favorite",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: favPeerID
+                ),
+                to: .directPeer(favPeerID)
+            )
+
+            var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { favorites }
+            )
+            model.refreshNow()
+
+            #expect(model.recentChatRows.contains(where: { $0.peerID == routePeerID }))
+            #expect(model.recentChatRows.contains(where: { $0.peerID == favPeerID }))
+
+            // 1. Late route association to an already-blocked Nostr key invalidates `.recent`.
+            _ = viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeBlockedNostr.publicKeyHex,
+                nickname: "LateRoutePeer"
+            )
+            let routeHidden = await TestHelpers.waitUntil({
+                !model.recentChatRows.contains { $0.peerID == routePeerID }
+            }, timeout: TestConstants.settleTimeout)
+            #expect(routeHidden)
+
+            // 2. Late favorite association to an already-blocked Nostr key invalidates `.recent`.
+            favorites[favNoiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favBlockedNostr.npub,
+                peerNickname: "LateFavPeer",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+            NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+            let favHidden = await TestHelpers.waitUntil({
+                !model.recentChatRows.contains { $0.peerID == favPeerID }
+            }, timeout: TestConstants.settleTimeout)
+            #expect(favHidden)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
