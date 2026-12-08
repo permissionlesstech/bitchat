@@ -871,6 +871,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        userDefaults: UserDefaults = .standard,
+        readReceiptsDefaults: UserDefaults? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
@@ -911,6 +913,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             peerIdentityStore: peerIdentityStore ?? PeerIdentityStore(),
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
+            userDefaults: userDefaults,
+            readReceiptsDefaults: readReceiptsDefaults,
             outboxStore: MessageOutboxStore(keychain: keychain),
             nostrTransport: nostrTransport,
             nostrActivationAllowed: nostrActivationAllowed,
@@ -981,7 +985,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                     PrivacyScreen.clearCachedSnapshots()
                 }
                 #endif
-            }
+            },
+            persistenceEnabledProvider: { PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) }
         )
         self.idBridge = idBridge
         self.identityManager = identityManager
