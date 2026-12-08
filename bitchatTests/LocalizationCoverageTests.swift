@@ -1378,11 +1378,13 @@ struct LocalizationCoverageTests {
             Xcode build phase output.
             """
         )
-        #expect(
-            !FileManager.default.fileExists(
-                atPath: Self.repoRoot.appendingPathComponent("bitchat/Resources/Localizations.zlib").path
-            )
-        )
+        for target in ["bitchat_iOS", "bitchat_macOS"] {
+            let exceptions = try Self.pbxprojParenthesizedItems(
+                listDeclaration: "membershipExceptions = (",
+                after: #"Exceptions for "bitchat" folder in "\#(target)" target"#
+            ).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            #expect(exceptions.contains("Resources/Localizations.zlib"), "Stale source artifact would be bundled by \(target)")
+        }
     }
 
     @Test func plainKeysPreserveFormatSpecifiersAcrossAllLocales() throws {

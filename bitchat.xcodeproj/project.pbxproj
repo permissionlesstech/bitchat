@@ -90,6 +90,7 @@
 			membershipExceptions = (
 				Info.plist,
 				Localizable.xcstrings,
+				Resources/Localizations.zlib,
 				ViewModels/Extensions/README.md,
 			);
 			target = AF077EA0474EDEDE2C72716C /* bitchat_iOS */;
@@ -100,6 +101,7 @@
 				Info.plist,
 				LaunchScreen.storyboard,
 				Localizable.xcstrings,
+				Resources/Localizations.zlib,
 				ViewModels/Extensions/README.md,
 			);
 			target = 0576A29205865664C0937536 /* bitchat_macOS */;
