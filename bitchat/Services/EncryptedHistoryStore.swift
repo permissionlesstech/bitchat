@@ -522,10 +522,6 @@ final class EncryptedHistoryStore: ObservableObject {
             return nil
         }
         AppSupportFileStore.drainPendingWrites()
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return nil
-        }
 
         let sealedBytes: Data
         do {
@@ -684,10 +680,6 @@ final class EncryptedHistoryStore: ObservableObject {
         }
         if let customReadData {
             AppSupportFileStore.performOffMain {
-                guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                    handleReadResult(.success(nil))
-                    return
-                }
                 do {
                     handleReadResult(.success(try customReadData(fileURL)))
                 } catch {

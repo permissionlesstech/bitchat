@@ -1039,6 +1039,123 @@ struct ChatViewModelEncryptedHistoryTests {
             }
         }
     }
+
+    @Test("Permission-denied history parent directory returns unavailable and preserves Blossom cache while true ENOENT prunes orphans")
+    func permissionDeniedHistoryDirectoryPreservesBlossomCacheWhileMissingFilePrunes() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-eacces-cache-\(UUID().uuidString)", isDirectory: true)
+            let historyDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-eacces-hist-\(UUID().uuidString)", isDirectory: true)
+            let historyURL = historyDir.appendingPathComponent("history.enc")
+            try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: historyDir.path)
+                try? FileManager.default.removeItem(at: historyDir)
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            let cacheSuite = "cvm-eacces-defaults-\(UUID().uuidString)"
+            let cacheDefaults = try #require(UserDefaults(suiteName: cacheSuite))
+            defer { cacheDefaults.removePersistentDomain(forName: cacheSuite) }
+
+            let keychain = MockKeychain()
+            let (desc, plaintext) = try makeRemoteDescriptor(filename: "sealed-attachment.jpg")
+            let peer = PeerID(str: "7788990011223344")
+            let marker = try EncryptedRemoteMedia.encodeMarker(desc)
+            let conversations = ConversationStore()
+            _ = conversations.append(
+                BitchatMessage(
+                    id: "sealed-media-msg",
+                    sender: "Alice",
+                    content: marker,
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            let writerStore = EncryptedHistoryStore(
+                keychain: keychain,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+            writerStore.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                _ = try #require(
+                    BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: desc,
+                        defaults: cacheDefaults
+                    )
+                )
+
+                // Deny directory traversal (EACCES) while cache remains accessible.
+                try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: historyDir.path)
+
+                let directStore = EncryptedHistoryStore(
+                    keychain: keychain,
+                    fileURL: historyURL,
+                    persistenceEnabledProvider: { true }
+                )
+                let (directSnapshot, directShouldPrune) = await withCheckedContinuation { continuation in
+                    directStore.loadAsyncWithOutcome { snapshot, shouldPrune in
+                        continuation.resume(returning: (snapshot, shouldPrune))
+                    }
+                }
+                #expect(directSnapshot == nil)
+                #expect(!directShouldPrune)
+                #expect(directStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) != nil)
+
+                let (vmDenied, _, _, dDenied, sDenied) = makeViewModel(
+                    keychain: keychain,
+                    historyURL: historyURL
+                )
+                defer { dDenied.removePersistentDomain(forName: sDenied) }
+                let settledDenied = await TestHelpers.waitUntil(
+                    { !vmDenied.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledDenied)
+                #expect(vmDenied.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) != nil)
+
+                // Restore traversal and remove the history file so the store sees true ENOENT.
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: historyDir.path)
+                try FileManager.default.removeItem(at: historyURL)
+
+                let missingStore = EncryptedHistoryStore(
+                    keychain: keychain,
+                    fileURL: historyURL,
+                    persistenceEnabledProvider: { true }
+                )
+                let (missingSnapshot, missingShouldPrune) = await withCheckedContinuation { continuation in
+                    missingStore.loadAsyncWithOutcome { snapshot, shouldPrune in
+                        continuation.resume(returning: (snapshot, shouldPrune))
+                    }
+                }
+                #expect(missingSnapshot == nil)
+                #expect(missingShouldPrune)
+                #expect(!missingStore.isLoadUnavailable)
+
+                let (vmMissing, _, _, dMissing, sMissing) = makeViewModel(
+                    keychain: keychain,
+                    historyURL: historyURL
+                )
+                defer { dMissing.removePersistentDomain(forName: sMissing) }
+                let settledMissing = await TestHelpers.waitUntil(
+                    { !vmMissing.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledMissing)
+                #expect(!vmMissing.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) == nil)
+            }
+        }
+    }
 }
 
 private actor AsyncSignalGate {
