@@ -49,7 +49,7 @@ struct ChannelShareTests {
             #expect(links.contains("bitchat://geohash/u4pru"), "\(locale): deep link not intact in \(links)")
             #expect(links.contains(ChannelShare.appStoreURL), "\(locale): store link not intact in \(links)")
             #expect(
-                Self.hasStandaloneHashtag("#u4pru", in: text),
+                Self.allHashtagsAreStandalone("#u4pru", in: text),
                 "\(locale): #u4pru is glued to a non-whitespace prefix in '\(text)'"
             )
         }
@@ -153,22 +153,16 @@ struct ChannelShareTests {
         #expect(ChannelShare.shouldWarn(forGeohash: "u4pruyzd"))
     }
 
-    private static func hasStandaloneHashtag(_ hashtag: String, in content: String) -> Bool {
+    private static func allHashtagsAreStandalone(_ hashtag: String, in content: String) -> Bool {
         var searchStart = content.startIndex
+        var found = false
         while let range = content.range(of: hashtag, range: searchStart..<content.endIndex) {
-            let isStandaloneStart: Bool
-            if range.lowerBound == content.startIndex {
-                isStandaloneStart = true
-            } else {
-                let previous = content[content.index(before: range.lowerBound)]
-                isStandaloneStart = previous.isWhitespace || previous.isNewline
-            }
-            if isStandaloneStart {
-                return true
-            }
+            if range.lowerBound != content.startIndex,
+               !content[content.index(before: range.lowerBound)].isWhitespace { return false }
+            found = true
             searchStart = range.upperBound
         }
-        return false
+        return found
     }
 
     private static func loadStrings(relativePath: String) throws -> [String: Any] {
