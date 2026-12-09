@@ -617,6 +617,81 @@ import Testing
         #expect(h.send("आज बाज़ार कितने बजे बंद होगा?", sender: "c") == .allowed)
         #expect(h.send("क्या किसी के पास छाता है जो मैं ले सकूँ?", sender: "d") == .allowed)
     }
+
+    @Test func asciiNormalizationMatchesUnicodeRulesAcrossControlWhitespaceAndBounds() {
+        // Every ASCII scalar (0x00...0x7F) must normalize identically to Unicode rules:
+        // tabs/newlines/CR/VT/FF/space collapse to 0x20, other controls drop, A-Z fold to a-z.
+        let allASCII = String((0...127).map { Character(Unicode.Scalar($0)) })
+        let expectedScalars: [Int] = {
+            var out: [Int] = []
+            var pendingSpace = false
+            for byte in 0...127 {
+                if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+                    pendingSpace = !out.isEmpty
+                } else if byte < 0x20 || byte == 0x7F {
+                    continue
+                } else {
+                    if pendingSpace { out.append(0x20) }
+                    pendingSpace = false
+                    out.append((byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte)
+                }
+            }
+            return out
+        }()
+        #expect(RepetitionDetector.normalize(allASCII, maxLength: 1000) == expectedScalars)
+        #expect(RepetitionDetector.normalize("hello", maxLength: 0).isEmpty)
+        #expect(RepetitionDetector.normalize(" a b", maxLength: 1) == [Int(Character("a").asciiValue!)])
+        #expect(RepetitionDetector.normalize("a b", maxLength: 2) == [
+            Int(Character("a").asciiValue!),
+            Int(Character("b").asciiValue!)
+        ])
+
+        // Non-ASCII bytes after the 4*maxLength prefix must not alter the ASCII prefix,
+        // while non-ASCII inside the prefix triggers full NFKD decomposition.
+        let longASCIIWithTrailingEmoji = String(repeating: "A ", count: 25) + "😀"
+        #expect(RepetitionDetector.normalize(longASCIIWithTrailingEmoji, maxLength: 10) == Array("a a a a aa".utf8).map(Int.init))
+        #expect(RepetitionDetector.normalize("café au lait", maxLength: 50) == Array("cafe au lait".utf8).map(Int.init))
+    }
+
+    @Test func linkCounterFastPrecheckPreservesSchemeAndDomainCounting() {
+        #expect(LinkCounter.count("") == 0)
+        #expect(LinkCounter.count("meet at the north gate at 12:30 sharp") == 0)
+        #expect(LinkCounter.count("http://localhost:8080/status") == 1)
+        #expect(LinkCounter.count("time 12:30 check example.com/news") == 1)
+        #expect(LinkCounter.count("https://a.example/x and http://localhost") == 2)
+    }
+
+    @Test func crossUserRingEvictsAndCompactsAcrossMultipleGenerations() {
+        var config = SpamFilterConfig()
+        config.repetition.crossUserHistorySize = 4
+        config.repetition.crossUserAllowedRepeats = 1
+        let h = Harness()
+        h.filter.config = config
+
+        let target = "meet near the old stone bridge by nine"
+        let fillerA = "alpha bravo charlie delta echo foxtrot"
+        let fillerB = "golf hotel india juliet kilo lima mike"
+        let fillerC = "november oscar papa quebec romeo sierra"
+        let fillerD = "tango uniform victor whiskey xray yankee"
+
+        // Seed `target` twice (allowed = 1 repeat), then push 12 distinct messages through
+        // so the 4-slot ring and its trigram postings lists compact multiple times.
+        #expect(h.send(target, sender: "s0") == .allowed)
+        #expect(h.send(target, sender: "s1") == .allowed)
+        #expect(h.send(target, sender: "s2") == .repeatedAcrossUsers)
+
+        let fillers = [fillerA, fillerB, fillerC, fillerD]
+        for i in 0..<12 {
+            // Alternate shared words in fillers so trigram postings grow beyond 1 entry and compact.
+            let msg = "\(fillers[i % fillers.count]) round \(i) near bridge"
+            #expect(h.send(msg, sender: "filler-\(i)") == .allowed)
+        }
+
+        // `target` was evicted from the 4-entry ring, so new senders can post it again.
+        #expect(h.send(target, sender: "fresh-1") == .allowed)
+        #expect(h.send(target, sender: "fresh-2") == .allowed)
+        #expect(h.send(target, sender: "fresh-3") == .repeatedAcrossUsers)
+    }
 }
 
 @Suite struct SpamFilterSettingsTests {
