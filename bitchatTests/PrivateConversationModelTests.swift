@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -318,6 +319,430 @@ struct PrivateConversationModelTests {
             #expect(vm.hasSentReadReceipt("rr-keep-1"))
             #expect(vm.hasSentGeoDeliveryAck("geo-keep-1", fromIdentity: identityA.publicKeyHex))
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-keep-1"))
+
+            // Transient Keychain lock errors when reading the current Nostr identity must not trigger a destructive wipe.
+            let uncachedBridge = NostrIdentityBridge(keychain: keychain)
+            let lockedModel = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: uncachedBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            keychain.simulatedGenericReadError = .deviceLocked
+            defer { keychain.simulatedGenericReadError = nil }
+            lockedModel.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            #expect(conversations.conversationsByID[.directPeer(peer)]?.messages.count == 1)
+            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore clears Nostr shared keys, ack pacer, and in-flight decrypts without previousNostrIdentity or on device-seed rotation")
+    func reloadIdentityAfterRestoreClearsTransientNostrStateWithoutPreviousIdentity() async throws {
+        final class AckFlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var first = false
+            private var second = false
+
+            func markFirst() {
+                lock.withLock { first = true }
+            }
+
+            func markSecond() {
+                lock.withLock { second = true }
+            }
+
+            var hasFirst: Bool { lock.withLock { first } }
+            var hasSecond: Bool { lock.withLock { second } }
+        }
+
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                BridgeCourierService.shared.wipe()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let peer = try NostrIdentity.generate()
+            let seedA = Data(repeating: 0x11, count: 32)
+            let seedB = Data(repeating: 0x22, count: 32)
+            _ = try idBridge.importNostrIdentity(identityA, deviceSeed: seedA)
+
+            let conversations = ConversationStore()
+            let suite = "priv-conv-restore-transient-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            // Warm shared key cache + keep a detached gift-wrap decrypt in flight.
+            let warmupWrap = try NostrProtocol.createPrivateMessage(
+                content: "warmup",
+                recipientPubkey: identityA.publicKeyHex,
+                senderIdentity: peer,
+                peerWireMode: .bitchatNIP44v2
+            )
+            _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: warmupWrap,
+                recipientIdentity: identityA
+            )
+            let inboundGenBefore = vm.nostrCoordinator.inbound.wipeGeneration
+            let ackPacerGenBefore = NostrTransport.sharedAckPacer.currentGeneration()
+            let sharedKeyGenBefore = NostrProtocol.currentSharedKeyCacheGeneration()
+
+            // Prepare encrypted gift wrap and rotated seed outside sharedAckPacer's 350ms pacing window.
+            let embedded = try #require(
+                NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                    content: "pre-restore-secret",
+                    messageID: "gm-pre-restore-1"
+                )
+            )
+            let inFlightWrap = try NostrProtocol.createPrivateMessage(
+                content: embedded,
+                recipientPubkey: identityA.publicKeyHex,
+                senderIdentity: peer
+            )
+            _ = try idBridge.importNostrIdentity(identityA, deviceSeed: seedB)
+
+            // Queue two ACK closures, spawn the detached decrypt, and reload in one synchronous
+            // @MainActor turn so resetForPanic() flushes item #1 before item #2's 350ms timer
+            // and before the detached decrypt's delivery hop can run.
+            let ackFlags = AckFlagBox()
+            let lane = "restore-test-\(UUID().uuidString)"
+            NostrTransport.sharedAckPacer.enqueue(lane: lane) {
+                ackFlags.markFirst()
+            }
+            NostrTransport.sharedAckPacer.enqueue(lane: lane) {
+                ackFlags.markSecond()
+            }
+            vm.nostrCoordinator.inbound.handleGiftWrap(inFlightWrap, id: identityA, geohash: "9q8yyk")
+            model.reloadIdentityAfterRestore(previousNostrIdentity: nil)
+
+            #expect(ackFlags.hasFirst)
+            #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackPacerGenBefore)
+            #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
+
+            // Allow time for both the paced timer and detached decrypt task to complete if unguarded.
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            await Task.yield()
+
+            #expect(!ackFlags.hasSecond)
+            #expect(conversations.conversationsByID[.directPeer(PeerID(nostr_: peer.publicKeyHex))] == nil)
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent(inFlightWrap.id))
+
+            // Also verify same-pubkey device-seed rotation with non-nil previousNostrIdentity
+            // clears transient Nostr caches while keeping existing conversation history intact.
+            let existingPeer = PeerID(str: "1234567890abcdef")
+            _ = conversations.append(
+                BitchatMessage(id: "seed-keep-msg", sender: "Alice", content: "keep", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: existingPeer),
+                to: .directPeer(existingPeer)
+            )
+            let inboundGen2 = vm.nostrCoordinator.inbound.wipeGeneration
+            let ackGen2 = NostrTransport.sharedAckPacer.currentGeneration()
+            let sharedGen2 = NostrProtocol.currentSharedKeyCacheGeneration()
+
+            _ = try idBridge.importNostrIdentity(identityA, deviceSeed: Data(repeating: 0x33, count: 32))
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedGen2)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGen2)
+            #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGen2)
+            #expect(conversations.conversationsByID[.directPeer(existingPeer)]?.messages.count == 1)
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore detects Noise static and Ed25519 signing key changes even when Nostr identity is unchanged")
+    func reloadIdentityAfterRestoreDetectsNoiseAndSigningKeyChanges() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                BridgeCourierService.shared.wipe()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = PreviewKeychainManager()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+            ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+
+            let identityA = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+            _ = try #require(keychain.getIdentityKey(forKey: "noiseStaticKey"))
+            let initialSigningKey = try #require(keychain.getIdentityKey(forKey: "ed25519SigningKey"))
+
+            let conversations = ConversationStore()
+            let suite = "priv-conv-restore-noise-sign-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: ble,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicNetworkLifecycle: .noop
+            )
+            let verificationService = VerificationService()
+            verificationService.configure(with: ble)
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                verificationService: verificationService,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            @MainActor
+            func seedPersonaState(messageID: String, eventID: String) {
+                let peer = PeerID(str: "1122334455667788")
+                _ = conversations.append(
+                    BitchatMessage(id: messageID, sender: "Peer", content: "secret", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
+                    to: .directPeer(peer)
+                )
+                let groupID = Data(repeating: 0x51, count: 16)
+                _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+                    groupID: groupID,
+                    messageID: "grp-\(messageID)",
+                    payload: Data([0x01]),
+                    pendingMemberFingerprints: [String(repeating: "a", count: 64)],
+                    hadMeshDeliveryAtSend: false,
+                    createdAt: Date()
+                ))
+                let peerHex = String(repeating: "b", count: 64)
+                let geoPeer = PeerID(nostr_: peerHex)
+                vm.registerNostrKeyMapping(peerHex, for: geoPeer)
+                NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
+                vm.markReadReceiptSent("rr-\(messageID)")
+                vm.markGeoDeliveryAckSent("geo-\(messageID)", fromIdentity: identityA.publicKeyHex)
+                vm.deduplicationService.recordNostrEvent(eventID, persist: true)
+            }
+
+            // 1. Replace ONLY the Noise static key while keeping the same Nostr and Ed25519 keys.
+            let bridgeCourier = BridgeCourierService.shared
+            let savedBridgeEnabled = bridgeCourier.bridgeEnabled
+            let savedRelaysConnected = bridgeCourier.relaysConnected
+            let savedPublishEvent = bridgeCourier.publishEvent
+            let savedOpenSubscription = bridgeCourier.openSubscription
+            let savedCloseSubscription = bridgeCourier.closeSubscription
+            let savedMyNoiseKey = bridgeCourier.myNoiseKey
+            let savedSealEnvelope = bridgeCourier.sealEnvelope
+            let savedScheduleTimer = bridgeCourier.scheduleTimer
+            defer {
+                bridgeCourier.bridgeEnabled = savedBridgeEnabled
+                bridgeCourier.relaysConnected = savedRelaysConnected
+                bridgeCourier.publishEvent = savedPublishEvent
+                bridgeCourier.openSubscription = savedOpenSubscription
+                bridgeCourier.closeSubscription = savedCloseSubscription
+                bridgeCourier.myNoiseKey = savedMyNoiseKey
+                bridgeCourier.sealEnvelope = savedSealEnvelope
+                bridgeCourier.scheduleTimer = savedScheduleTimer
+                bridgeCourier.wipe()
+            }
+
+            var relaysAreConnected = false
+            var publishedDropEventIDs: [String] = []
+            bridgeCourier.bridgeEnabled = { true }
+            bridgeCourier.relaysConnected = { relaysAreConnected }
+            bridgeCourier.publishEvent = { event, completion in
+                publishedDropEventIDs.append(event.id)
+                completion(true)
+            }
+            bridgeCourier.openSubscription = { _ in }
+            bridgeCourier.closeSubscription = {}
+            bridgeCourier.myNoiseKey = { ble.noiseStaticPublicKeyData() }
+            bridgeCourier.sealEnvelope = { _, _, recipientKey in
+                CourierEnvelope(
+                    recipientTag: CourierEnvelope.recipientTag(
+                        noiseStaticKey: recipientKey,
+                        epochDay: CourierEnvelope.epochDay(for: Date())
+                    ),
+                    expiry: UInt64((Date().timeIntervalSince1970 + 3600) * 1000),
+                    ciphertext: Data(repeating: 0xAB, count: 48),
+                    copies: 1
+                )
+            }
+            bridgeCourier.scheduleTimer = { _, _ in }
+
+            seedPersonaState(messageID: "noise-swap", eventID: "ev-noise-swap")
+            let openBLEPeerNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let openBLEPeerID = PeerID(hexData: openBLEPeerNoiseKey)
+            let openBLEPeerShort = openBLEPeerID.toShort()
+            vm.startPrivateChat(with: openBLEPeerID)
+            #expect(vm.selectedPrivateChatFingerprint == openBLEPeerNoiseKey.sha256Fingerprint())
+            vm.peerIdentityStore.setEncryptionStatus(.noiseSecured, for: openBLEPeerShort)
+            vm.peerIdentityStore.setCachedEncryptionStatus(.noiseSecured, for: openBLEPeerShort)
+            #expect(vm.getEncryptionStatus(for: openBLEPeerShort) == .noiseSecured)
+
+            var noiseSwapDropCompletions: [Bool] = []
+            bridgeCourier.depositDrop(
+                content: "pre-restore-drop",
+                messageID: "drop-noise-swap",
+                recipientNoiseKey: openBLEPeerNoiseKey
+            ) { noiseSwapDropCompletions.append($0) }
+            #expect(bridgeCourier.pendingDrops.count == 1)
+            relaysAreConnected = true
+
+            let preSwapQR = try #require(verificationService.buildMyQRString(nickname: "alice", npub: identityA.npub))
+            let noiseB = Curve25519.KeyAgreement.PrivateKey()
+            let previousAfterNoiseSwap = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-b",
+                    noiseStaticPrivateKey: noiseB.rawRepresentation,
+                    ed25519SigningPrivateKey: initialSigningKey,
+                    nostrPrivateKey: identityA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousAfterNoiseSwap)
+
+            let postNoiseSwapQRString = try #require(verificationService.buildMyQRString(nickname: "alice", npub: identityA.npub))
+            let postNoiseSwapQR = try #require(verificationService.verifyScannedQR(postNoiseSwapQRString))
+            #expect(postNoiseSwapQRString != preSwapQR)
+            #expect(postNoiseSwapQR.noiseKeyHex.lowercased() == noiseB.publicKey.rawRepresentation.hexEncodedString().lowercased())
+            #expect(ble.noiseStaticPublicKeyData() == noiseB.publicKey.rawRepresentation)
+            #expect(bridgeCourier.pendingDrops.isEmpty)
+            #expect(publishedDropEventIDs.isEmpty)
+            #expect(noiseSwapDropCompletions == [false])
+            #expect(vm.selectedPrivateChatPeer == nil)
+            #expect(vm.selectedPrivateChatFingerprint == nil)
+            vm.updatePrivateChatPeerIfNeeded()
+            #expect(vm.selectedPrivateChatPeer == nil)
+            #expect(vm.peerIdentityStore.encryptionStatuses[openBLEPeerShort] == nil)
+            #expect(vm.peerIdentityStore.cachedEncryptionStatus(for: openBLEPeerShort) == nil)
+            #expect(vm.getEncryptionStatus(for: openBLEPeerShort) == .noHandshake)
+            #expect(conversations.conversationsByID.isEmpty)
+            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: String(repeating: "b", count: 64)) == nil)
+            #expect(!vm.hasSentReadReceipt("rr-noise-swap"))
+            #expect(vm.sentGeoDeliveryAcks.isEmpty)
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-noise-swap"))
+
+            // 2. Replace ONLY the Ed25519 signing key while keeping the same Noise and Nostr keys.
+            seedPersonaState(messageID: "sign-swap", eventID: "ev-sign-swap")
+            let signingC = Curve25519.Signing.PrivateKey()
+            let previousAfterSignSwap = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-c",
+                    noiseStaticPrivateKey: noiseB.rawRepresentation,
+                    ed25519SigningPrivateKey: signingC.rawRepresentation,
+                    nostrPrivateKey: identityA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousAfterSignSwap)
+
+            let postSignSwapQRString = try #require(verificationService.buildMyQRString(nickname: "alice", npub: identityA.npub))
+            let postSignSwapQR = try #require(verificationService.verifyScannedQR(postSignSwapQRString))
+            #expect(postSignSwapQRString != postNoiseSwapQRString)
+            #expect(postSignSwapQR.signKeyHex.lowercased() == signingC.publicKey.rawRepresentation.hexEncodedString().lowercased())
+            #expect(ble.noiseSigningPublicKeyData() == signingC.publicKey.rawRepresentation)
+            #expect(conversations.conversationsByID.isEmpty)
+            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(!vm.hasSentReadReceipt("rr-sign-swap"))
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-sign-swap"))
+
+            // 3. Replace Noise static key when previousNostrIdentity is nil: must still wipe persona state.
+            seedPersonaState(messageID: "nil-prev-noise", eventID: "ev-nil-prev-noise")
+            let noiseD = Curve25519.KeyAgreement.PrivateKey()
+            _ = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-d",
+                    noiseStaticPrivateKey: noiseD.rawRepresentation,
+                    ed25519SigningPrivateKey: signingC.rawRepresentation,
+                    nostrPrivateKey: identityA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: nil)
+
+            #expect(ble.noiseStaticPublicKeyData() == noiseD.publicKey.rawRepresentation)
+            #expect(conversations.conversationsByID.isEmpty)
+            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(!vm.hasSentReadReceipt("rr-nil-prev-noise"))
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-nil-prev-noise"))
+
+            // 4. Re-import the exact same Noise, Ed25519, and Nostr keys with BLEService: must preserve persona state and flush queued drops.
+            seedPersonaState(messageID: "same-ble", eventID: "ev-same-ble")
+            relaysAreConnected = false
+            var sameIdentityDropCompletions: [Bool] = []
+            bridgeCourier.depositDrop(
+                content: "same-identity-drop",
+                messageID: "drop-same-ble",
+                recipientNoiseKey: openBLEPeerNoiseKey
+            ) { sameIdentityDropCompletions.append($0) }
+            #expect(bridgeCourier.pendingDrops.count == 1)
+            relaysAreConnected = true
+
+            let previousAfterSame = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-d",
+                    noiseStaticPrivateKey: noiseD.rawRepresentation,
+                    ed25519SigningPrivateKey: signingC.rawRepresentation,
+                    nostrPrivateKey: identityA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousAfterSame)
+
+            #expect(bridgeCourier.pendingDrops.isEmpty)
+            #expect(publishedDropEventIDs.count == 1)
+            #expect(sameIdentityDropCompletions == [true])
+            #expect(conversations.conversationsByID[.directPeer(PeerID(str: "1122334455667788"))]?.messages.count == 1)
+            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(!vm.nostrKeyMapping.isEmpty)
+            #expect(vm.hasSentReadReceipt("rr-same-ble"))
+            #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-same-ble"))
         }
     }
 }
