@@ -452,10 +452,215 @@ struct UnifiedPeerServiceTests {
             withExtendedLifetime((service, router, nostr)) {}
         }
     }
+
+    @Test @MainActor
+    func isBlocked_resolvesUncachedNoiseKeyAndShortPeerID() async {
+        let transport = MockTransport()
+        let identity = TestIdentityManager()
+        let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+
+        // Full 64-hex Noise key (both unprefixed and noise:-prefixed) resolves
+        // even when absent from fingerprintCache, meshService, and peerIndex.
+        let noiseKey = Data(repeating: 0x6A, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let prefixedPeerID = PeerID(str: "noise:" + noiseKey.hexEncodedString())
+        let fingerprint = noiseKey.sha256Fingerprint()
+
+        #expect(!service.isBlocked(fullPeerID))
+        identity.setBlocked(fingerprint, isBlocked: true)
+        #expect(service.getFingerprint(for: fullPeerID) == nil)
+        #expect(service.isBlocked(fullPeerID))
+        #expect(service.isBlocked(prefixedPeerID))
+
+        identity.setBlocked(fingerprint, isBlocked: false)
+        #expect(!service.isBlocked(fullPeerID))
+
+        // 16-hex short peer ID resolves through persisted cryptographic identities
+        // when not in fingerprintCache or live mesh snapshots.
+        let shortKey = Data(repeating: 0x6B, count: 32)
+        let shortPeerID = PeerID(publicKey: shortKey)
+        let shortFP = shortKey.sha256Fingerprint()
+        identity.upsertCryptographicIdentity(
+            fingerprint: shortFP,
+            noisePublicKey: shortKey,
+            signingPublicKey: nil,
+            claimedNickname: "blocked-short"
+        )
+        #expect(!service.isBlocked(shortPeerID))
+        identity.setBlocked(shortFP, isBlocked: true)
+        #expect(service.getFingerprint(for: shortPeerID) == nil)
+        #expect(service.isBlocked(shortPeerID))
+    }
+
+    @Test @MainActor
+    func updatePeers_filtersNostrBlockedAndFingerprintBlockedFavoritesAndRoutes() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+            let routeStore = NostrPeerRouteStore(keychain: MockKeychain(), persistsToDisk: false)
+            service.configureNostrPeerRouteStore(routeStore)
+
+            // 1. Mutual favorite whose favorite Nostr pubkey (Bech32 npub) is Nostr-blocked.
+            let favBlockedKey = TestHelpers.generateRandomData(length: 32)
+            let favBlockedNostr = try NostrIdentity.generate()
+            favoritesService.establishMutualFavorite(
+                peerNoisePublicKey: favBlockedKey,
+                peerNostrPublicKey: favBlockedNostr.npub,
+                peerNickname: "nostr-blocked-fav"
+            )
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: favBlockedKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: favBlockedKey)
+            }
+            identity.setNostrBlocked(favBlockedNostr.publicKeyHex, isBlocked: true)
+
+            // 2. Mutual favorite whose own npub is unblocked, but whose learned route pubkey is Nostr-blocked.
+            let crossKey = TestHelpers.generateRandomData(length: 32)
+            let crossFavNostr = try NostrIdentity.generate()
+            let crossRouteNostr = try NostrIdentity.generate()
+            favoritesService.establishMutualFavorite(
+                peerNoisePublicKey: crossKey,
+                peerNostrPublicKey: crossFavNostr.npub,
+                peerNickname: "cross-blocked"
+            )
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: crossKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: crossKey)
+            }
+            #expect(routeStore.upsert(
+                noisePublicKey: crossKey,
+                nostrPubkey: crossRouteNostr.publicKeyHex,
+                nickname: "cross-blocked"
+            ))
+            identity.setNostrBlocked(crossRouteNostr.publicKeyHex, isBlocked: true)
+
+            // 2b. Learned route whose route pubkey is unblocked, while a non-starred
+            // favorites record for the same Noise key holds a Nostr-blocked pubkey.
+            let routeCrossKey = TestHelpers.generateRandomData(length: 32)
+            let routeCrossFavNostr = try NostrIdentity.generate()
+            let routeCrossRouteNostr = try NostrIdentity.generate()
+            favoritesService.updatePeerFavoritedUs(
+                peerNoisePublicKey: routeCrossKey,
+                favorited: true,
+                peerNickname: "route-cross-blocked",
+                peerNostrPublicKey: routeCrossFavNostr.npub
+            )
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: routeCrossKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: routeCrossKey)
+            }
+            #expect(routeStore.upsert(
+                noisePublicKey: routeCrossKey,
+                nostrPubkey: routeCrossRouteNostr.publicKeyHex,
+                nickname: "route-cross-blocked"
+            ))
+            identity.setNostrBlocked(routeCrossFavNostr.publicKeyHex, isBlocked: true)
+
+            // 3. Fingerprint-blocked mutual favorite (set directly on identityManager without removing favorite).
+            let fpBlockedKey = TestHelpers.generateRandomData(length: 32)
+            let fpBlockedNostr = try NostrIdentity.generate()
+            favoritesService.establishMutualFavorite(
+                peerNoisePublicKey: fpBlockedKey,
+                peerNostrPublicKey: fpBlockedNostr.npub,
+                peerNickname: "fp-blocked-fav"
+            )
+            defer {
+                favoritesService.updatePeerFavoritedUs(peerNoisePublicKey: fpBlockedKey, favorited: false)
+                favoritesService.removeFavorite(peerNoisePublicKey: fpBlockedKey)
+            }
+            identity.setBlocked(fpBlockedKey.sha256Fingerprint(), isBlocked: true)
+
+            // 4. Stale unreachable mesh entry for a Nostr-blocked route must not survive filtering.
+            let staleRouteKey = TestHelpers.generateRandomData(length: 32)
+            let staleRouteNostr = try NostrIdentity.generate()
+            #expect(routeStore.upsert(
+                noisePublicKey: staleRouteKey,
+                nostrPubkey: staleRouteNostr.publicKeyHex,
+                nickname: "stale-blocked-route"
+            ))
+            identity.setNostrBlocked(staleRouteNostr.publicKeyHex, isBlocked: true)
+
+            // 5. Unblocked control route remains visible.
+            let allowedKey = TestHelpers.generateRandomData(length: 32)
+            let allowedNostr = try NostrIdentity.generate()
+            #expect(routeStore.upsert(
+                noisePublicKey: allowedKey,
+                nostrPubkey: allowedNostr.publicKeyHex,
+                nickname: "allowed-route"
+            ))
+
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: PeerID(publicKey: staleRouteKey),
+                    nickname: "stale-blocked-route",
+                    isConnected: false,
+                    noisePublicKey: staleRouteKey,
+                    lastSeen: .distantPast
+                )
+            ])
+            service.refreshPeers()
+
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == favBlockedKey }))
+            #expect(!service.favorites.contains(where: { $0.noisePublicKey == favBlockedKey }))
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == crossKey }))
+            #expect(!service.favorites.contains(where: { $0.noisePublicKey == crossKey }))
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == routeCrossKey }))
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == fpBlockedKey }))
+            #expect(!service.favorites.contains(where: { $0.noisePublicKey == fpBlockedKey }))
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == staleRouteKey }))
+            #expect(service.peers.contains(where: { $0.noisePublicKey == allowedKey }))
+
+            // Unblocking restores the favorite cleanly.
+            identity.setNostrBlocked(favBlockedNostr.publicKeyHex, isBlocked: false)
+            service.refreshPeers()
+            #expect(service.peers.contains(where: { $0.noisePublicKey == favBlockedKey }))
+            #expect(service.favorites.contains(where: { $0.noisePublicKey == favBlockedKey }))
+        }
+    }
+
+    @Test @MainActor
+    func updatePeers_staleUnreachableMeshEntryDoesNotSuppressOfflineFavorite() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let shortID = PeerID(publicKey: noiseKey)
+            let fullID = PeerID(hexData: noiseKey)
+            favoritesService.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "one-sided-fav")
+            defer {
+                favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            // Stale unreachable mesh snapshot drops at the roster filter (no connected peer,
+            // one-sided favorite without Nostr route), so it must not insert into
+            // addedNoiseKeys and suppress the offline favorite record.
+            let snapshots = [TransportPeerSnapshot(
+                peerID: shortID,
+                nickname: "one-sided-fav",
+                isConnected: false,
+                noisePublicKey: noiseKey,
+                lastSeen: .distantPast
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            #expect(!service.peers.contains(where: { $0.noisePublicKey == noiseKey }))
+            let favRows = service.favorites.filter { $0.noisePublicKey == noiseKey }
+            #expect(favRows.count == 1)
+            #expect(favRows.first?.peerID == fullID)
+            #expect(service.getPeer(by: fullID) != nil)
+        }
+    }
 }
 
 private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     private var socialIdentities: [String: SocialIdentity] = [:]
+    private var cryptoIdentities: [String: CryptographicIdentity] = [:]
     private var favorites: Set<String> = []
     private var blockedNostr: Set<String> = []
     private var blockedNostrByFingerprint: [String: String] = [:]
@@ -467,10 +672,18 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         socialIdentities[fingerprint]
     }
 
-    func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {}
+    func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {
+        cryptoIdentities[fingerprint] = CryptographicIdentity(
+            fingerprint: fingerprint,
+            publicKey: noisePublicKey,
+            signingPublicKey: signingPublicKey,
+            firstSeen: cryptoIdentities[fingerprint]?.firstSeen ?? Date()
+        )
+    }
 
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
-        []
+        guard peerID.isShort else { return [] }
+        return cryptoIdentities.values.filter { String($0.fingerprint.prefix(16)) == peerID.id }
     }
 
     func updateSocialIdentity(_ identity: SocialIdentity) {

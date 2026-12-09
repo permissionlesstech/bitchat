@@ -66,6 +66,13 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 self?.updatePeers()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updatePeers()
+            }
+            .store(in: &cancellables)
     }
 
     func configureNostrPeerRouteStore(_ store: NostrPeerRouteStore) {
@@ -148,14 +155,23 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 meshAttached: hasAnyConnected
             )
 
+            // Update fingerprint cache only for verified 32-byte Noise keys.
+            if validNoiseKey != nil, let fingerprint {
+                fingerprintCache[peerID] = fingerprint
+            }
+
+            // Only record a mesh entry in `addedNoiseKeys` / `enrichedPeers`
+            // when it survives the roster visibility filter so a stale
+            // unreachable mesh snapshot neither suppresses nor duplicates an
+            // offline favorite or direct Nostr route row.
+            let survivesPhase5 = peer.isConnected || peer.isReachable || peer.isMutualFavorite || peer.hasDirectNostrRoute
+            guard survivesPhase5 else { continue }
+
             enrichedPeers.append(peer)
             if peer.isConnected { connected.insert(peerID) }
             addedPeerIDs.insert(peerID)
-
-            // Update fingerprint cache only for verified 32-byte Noise keys.
-            if let publicKey = validNoiseKey, let fingerprint {
+            if let publicKey = validNoiseKey, fingerprint != nil {
                 addedNoiseKeys.insert(publicKey)
-                fingerprintCache[peerID] = fingerprint
             }
         }
 
@@ -170,9 +186,16 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             if addedPeerIDs.contains(peerID) { continue }
 
             let fingerprint = cachedFingerprint(forNoiseKey: favoriteKey)
+            let contactRoute = contactRoutes[favoriteKey]
+            guard !isContactBlocked(
+                fingerprint: fingerprint,
+                favorite: favorite,
+                contactRoute: contactRoute
+            ) else { continue }
+
             let peer = buildPeerFromFavorite(
                 favorite: favorite,
-                contactRoute: contactRoutes[favoriteKey],
+                contactRoute: contactRoute,
                 peerID: peerID,
                 fingerprint: fingerprint
             )
@@ -192,8 +215,11 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             if addedPeerIDs.contains(peerID) { continue }
 
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+            guard !isContactBlocked(
+                fingerprint: fingerprint,
+                favorite: favorites[noiseKey],
+                contactRoute: route
+            ) else { continue }
             let peer = buildPeerFromContactRoute(route: route, peerID: peerID, fingerprint: fingerprint)
             enrichedPeers.append(peer)
             addedPeerIDs.insert(peerID)
@@ -283,9 +309,20 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         contactRoutes: [Data: NostrPeerRouteStore.Route],
         meshAttached: Bool
     ) -> BitchatPeer {
+        let validNoiseKey = peerInfo.noisePublicKey.flatMap {
+            $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+        }
+        let favoriteStatus = validNoiseKey.flatMap { favorites[$0] }
+        let route = validNoiseKey.flatMap { contactRoutes[$0] }
+        let contactBlocked = isContactBlocked(
+            fingerprint: fingerprint,
+            favorite: favoriteStatus,
+            contactRoute: route
+        )
+
         // Determine reachability based on lastSeen and identity trust
         let isVerified = fingerprint.map { identityManager.isVerified(fingerprint: $0) } ?? false
-        let isContact = peerInfo.noisePublicKey.map { favorites[$0]?.isFavorite == true || contactRoutes[$0] != nil } ?? false
+        let isContact = !contactBlocked && (favoriteStatus?.isFavorite == true || route != nil)
         let retention: TimeInterval = (isVerified || isContact) ? TransportConfig.bleReachabilityRetentionVerifiedSeconds : TransportConfig.bleReachabilityRetentionUnverifiedSeconds
         // A peer is reachable if we recently saw them AND we are attached to the mesh
         let withinRetention = now.timeIntervalSince(peerInfo.lastSeen) <= retention
@@ -300,18 +337,18 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             isReachable: isReachable,
             localPetname: localPetname(forFingerprint: fingerprint)
         )
-        
-        if let noiseKey = peerInfo.noisePublicKey {
-            if let favoriteStatus = favorites[noiseKey] {
+
+        if !contactBlocked {
+            if let favoriteStatus {
                 peer.favoriteStatus = favoriteStatus
                 peer.nostrPublicKey = favoriteStatus.peerNostrPublicKey
             }
-            if let route = contactRoutes[noiseKey] {
+            if let route {
                 peer.nostrPublicKey = peer.nostrPublicKey ?? route.nostrPubkeyHex
                 peer.hasDirectNostrRoute = true
             }
         }
-        
+
         return peer
     }
     
@@ -396,16 +433,64 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         return peers.first(where: { $0.peerID.id == id })?.peerID
     }
     
+    private func isFingerprintBlocked(_ fingerprint: String) -> Bool {
+        identityManager.isBlocked(fingerprint: fingerprint)
+            || identityManager.getSocialIdentity(for: fingerprint)?.isBlocked == true
+    }
+
+    private func isNostrBlocked(_ rawPubkey: String?) -> Bool {
+        guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey) else {
+            return false
+        }
+        return identityManager.isNostrBlocked(pubkeyHexLowercased: hex)
+    }
+
+    private func isContactBlocked(
+        fingerprint: String?,
+        favorite: FavoritesPersistenceService.FavoriteRelationship?,
+        contactRoute: NostrPeerRouteStore.Route?
+    ) -> Bool {
+        if let fingerprint, isFingerprintBlocked(fingerprint) {
+            return true
+        }
+        if isNostrBlocked(favorite?.peerNostrPublicKey) {
+            return true
+        }
+        if isNostrBlocked(contactRoute?.nostrPubkeyHex) {
+            return true
+        }
+        return false
+    }
+
     /// Check if peer is blocked
     func isBlocked(_ peerID: PeerID) -> Bool {
-        // Get fingerprint
-        guard let fingerprint = getFingerprint(for: peerID) else { return false }
-        
-        // Check SecureIdentityStateManager for block status
-        if let identity = identityManager.getSocialIdentity(for: fingerprint) {
-            return identity.isBlocked
+        if let fingerprint = getFingerprint(for: peerID) {
+            return isFingerprintBlocked(fingerprint)
         }
-        
+
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return isFingerprintBlocked(cachedFingerprint(forNoiseKey: noiseKey))
+        }
+
+        if peerID.prefix == .empty, peerID.isShort {
+            if identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
+                .contains(where: { isFingerprintBlocked($0.fingerprint) }) {
+                return true
+            }
+            if let route = nostrPeerRouteStore?.route(forPeerID: peerID),
+               isFingerprintBlocked(cachedFingerprint(forNoiseKey: route.peerNoisePublicKey)) {
+                return true
+            }
+            if let favorite = favoritesService.getFavoriteStatus(forPeerID: peerID),
+               favorite.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+               isFingerprintBlocked(cachedFingerprint(forNoiseKey: favorite.peerNoisePublicKey)) {
+                return true
+            }
+        }
+
         return false
     }
 
