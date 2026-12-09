@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Observation
 
@@ -225,6 +226,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let nostrRelayManager: NostrRelayManager
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
+    @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -245,6 +247,7 @@ final class PrivateConversationModel {
         nostrRelayManager: NostrRelayManager? = nil,
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
+        verificationService: VerificationService? = nil,
         notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
@@ -260,6 +263,7 @@ final class PrivateConversationModel {
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
+        self.verificationService = verificationService ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
@@ -386,30 +390,45 @@ final class PrivateConversationModel {
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
-        let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
-        if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
-           previousPubkey != currentNostrPubkey {
+        chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
+        NostrProtocol.clearCachedSharedKeys()
+
+        let currentNostrIdentity = try? nostrIdentityBridge.getCurrentNostrIdentity()
+        let nostrIdentityChanged = previousNostrIdentity.flatMap { previous in
+            currentNostrIdentity.map { current in
+                previous.publicKeyHex.lowercased() != current.publicKeyHex.lowercased()
+                    || previous.privateKey != current.privateKey
+            }
+        } ?? false
+        if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
+            chatViewModel.endPrivateChat()
             conversations.clearAll()
+            BridgeCourierService.shared.wipe()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
             NostrPeerInteropStore.shared.resetForPanic()
-            chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
             NostrTransport.sharedAckPacer.resetForPanic()
-            NostrProtocol.clearCachedSharedKeys()
             chatViewModel.clearReadReceiptsForPanic()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
+            verificationService.resetForPanic()
+            chatViewModel.verificationCoordinator.resetForPanic()
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
+        chatViewModel.invalidateEncryptionCache()
+        for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
+            chatViewModel.updateEncryptionStatus(for: peerID)
+        }
+        chatViewModel.updateEncryptionStatusForPeers()
         BridgeCourierService.shared.refresh()
         chatViewModel.syncDirectNostrRoutes()
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
@@ -420,6 +439,33 @@ final class PrivateConversationModel {
             await pushService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
+    }
+
+    private func hasNoiseOrSigningKeyChange() -> Bool {
+        guard let ble = chatViewModel.meshService as? BLEService else { return false }
+
+        func publicKeyChanged(
+            currentPublicKey: Data,
+            keychainAccount: String,
+            derivePublicKey: (Data) throws -> Data
+        ) -> Bool {
+            guard !currentPublicKey.isEmpty,
+                  let rawPrivateKey = ble.keychain.getIdentityKey(forKey: keychainAccount),
+                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
+                return false
+            }
+            return restoredPublicKey != currentPublicKey
+        }
+
+        return publicKeyChanged(
+            currentPublicKey: ble.noiseStaticPublicKeyData(),
+            keychainAccount: "noiseStaticKey",
+            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        ) || publicKeyChanged(
+            currentPublicKey: ble.noiseSigningPublicKeyData(),
+            keychainAccount: "ed25519SigningKey",
+            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
     }
 
     func leaveGroup(peerID: PeerID) -> CommandResult {
