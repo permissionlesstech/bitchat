@@ -117,20 +117,20 @@ struct LoRaChunkFrame: Equatable, Sendable {
         }
 
         let flags = (Self.protocolVersion << 4) | (isCompressed ? Self.compressedFlag : 0)
-        var prefix = Data(capacity: Self.headerBytes + payload.count)
-        prefix.append(contentsOf: Self.magic)
-        prefix.append(flags)
-        prefix.appendBigEndian(packetID)
-        prefix.append(chunkIndex)
-        prefix.append(chunkTotal)
+        var out = Data(capacity: Self.headerBytes + payload.count)
+        out.append(contentsOf: Self.magic)
+        out.append(flags)
+        out.appendBigEndian(packetID)
+        out.append(chunkIndex)
+        out.append(chunkTotal)
 
-        var crcInput = prefix
-        crcInput.append(payload)
-        let crc = LoRaCRC16.ccitt(crcInput)
+        var crc: UInt16 = 0xFFFF
+        LoRaCRC16.update(&crc, with: out)
+        LoRaCRC16.update(&crc, with: payload)
 
-        prefix.appendBigEndian(crc)
-        prefix.append(payload)
-        return prefix
+        out.appendBigEndian(crc)
+        out.append(payload)
+        return out
     }
 
     static func decode(_ data: Data) -> LoRaChunkFrame? {
@@ -160,20 +160,20 @@ struct LoRaChunkFrame: Equatable, Sendable {
         let crcEnd = data.index(start, offsetBy: 11)
         guard let expectedCRC = data[crcStart..<crcEnd].readBigEndian(UInt16.self) else { return nil }
 
-        let payload = Data(data[crcEnd...])
-        guard !payload.isEmpty else { return nil }
+        let payloadSlice = data[crcEnd...]
+        guard !payloadSlice.isEmpty else { return nil }
 
-        var crcInput = Data(capacity: 9 + payload.count)
-        crcInput.append(contentsOf: data[start..<crcStart])
-        crcInput.append(payload)
-        guard LoRaCRC16.ccitt(crcInput) == expectedCRC else { return nil }
+        var crc: UInt16 = 0xFFFF
+        LoRaCRC16.update(&crc, with: data[start..<crcStart])
+        LoRaCRC16.update(&crc, with: payloadSlice)
+        guard crc == expectedCRC else { return nil }
 
         return LoRaChunkFrame(
             isCompressed: isCompressed,
             packetID: packetID,
             chunkIndex: chunkIndex,
             chunkTotal: chunkTotal,
-            payload: payload
+            payload: Data(payloadSlice)
         )
     }
 }
@@ -263,20 +263,23 @@ enum LoRaFrameCodec {
     /// prevention: relays decrement TTL and swap source routes, so hashing only
     /// the immutable packet identity fields prevents BLE ↔ LoRa echo loops.
     static func stablePacketID(for packet: BitchatPacket) -> UInt32 {
-        var preimage = Data(capacity: 32 + packet.payload.count)
-        preimage.append(packet.type)
-        preimage.append(packet.senderID)
+        var hasher = SHA256()
+        var typeByte = packet.type
+        withUnsafeBytes(of: &typeByte) { hasher.update(bufferPointer: $0) }
+        hasher.update(data: packet.senderID)
         if let recipient = packet.recipientID {
-            preimage.append(recipient)
+            hasher.update(data: recipient)
         }
-        preimage.appendBigEndian(packet.timestamp)
-        preimage.append(packet.payload)
-        return stablePacketID(for: preimage)
+        var tsBE = packet.timestamp.bigEndian
+        withUnsafeBytes(of: &tsBE) { hasher.update(bufferPointer: $0) }
+        hasher.update(data: packet.payload)
+        let digest = hasher.finalize()
+        return digest.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
     }
 
     static func stablePacketID(for data: Data) -> UInt32 {
-        let digest = Data(SHA256.hash(data: data))
-        return digest.prefix(4).readBigEndian(UInt32.self) ?? 0
+        let digest = SHA256.hash(data: data)
+        return digest.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
     }
 
     private static func zlibCompress(_ data: Data) -> Data? {
@@ -422,17 +425,36 @@ struct LoRaReassemblyBuffer {
 enum LoRaCRC16 {
     static func ccitt(_ data: Data) -> UInt16 {
         var crc: UInt16 = 0xFFFF
-        for byte in data {
-            crc ^= UInt16(byte) << 8
-            for _ in 0..<8 {
-                if (crc & 0x8000) != 0 {
-                    crc = (crc << 1) ^ 0x1021
-                } else {
-                    crc <<= 1
-                }
+        update(&crc, with: data)
+        return crc
+    }
+
+    static func update<C: Collection>(_ crc: inout UInt16, with bytes: C) where C.Element == UInt8 {
+        var acc = crc
+        let handled = bytes.withContiguousStorageIfAvailable { buf -> Bool in
+            for byte in buf {
+                feed(byte, into: &acc)
+            }
+            return true
+        } ?? false
+        if !handled {
+            for byte in bytes {
+                feed(byte, into: &acc)
             }
         }
-        return crc
+        crc = acc
+    }
+
+    @inline(__always)
+    private static func feed(_ byte: UInt8, into crc: inout UInt16) {
+        crc ^= UInt16(byte) << 8
+        for _ in 0..<8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc <<= 1
+            }
+        }
     }
 }
 

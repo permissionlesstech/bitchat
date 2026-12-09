@@ -136,9 +136,6 @@ final class TriBandRadioCoordinator: ObservableObject {
         loraBridgeService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
         }
-        transport.onOutboundMeshPacketForBridge = { [weak self] packet in
-            self?.loraBridgeService.enqueueForLoRaBridge(packet)
-        }
 
         refreshForPrivacyMode()
     }
@@ -159,12 +156,27 @@ final class TriBandRadioCoordinator: ObservableObject {
         if wifiBulkService.shouldAdvertiseCapability {
             next.insert(.wifiBulk)
         }
-        if loraBridgeService.shouldAdvertiseCapability {
+        let loraActive = loraBridgeService.shouldAdvertiseCapability
+        if loraActive {
             next.insert(.loraBridge)
         }
         transport?.setLocalCapability(.uwbRanging, enabled: next.contains(.uwbRanging))
         transport?.setLocalCapability(.wifiBulk, enabled: next.contains(.wifiBulk))
-        transport?.setLocalCapability(.loraBridge, enabled: next.contains(.loraBridge))
+        transport?.setLocalCapability(.loraBridge, enabled: loraActive)
+        syncOutboundBridgeHook(isActive: loraActive)
+    }
+
+    private func syncOutboundBridgeHook(isActive: Bool) {
+        guard let transport else { return }
+        if isActive {
+            if transport.onOutboundMeshPacketForBridge == nil {
+                transport.onOutboundMeshPacketForBridge = { [weak self] packet in
+                    self?.loraBridgeService.enqueueForLoRaBridge(packet)
+                }
+            }
+        } else if transport.onOutboundMeshPacketForBridge != nil {
+            transport.onOutboundMeshPacketForBridge = nil
+        }
     }
 
     func reachableCapabilityPeers() -> TriBandPeerCapabilitiesSummary {
@@ -245,6 +257,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         loraBridgeService.resetForPanic()
         CrewRadarStore.shared.clearUWBSamples()
         TriBandRadioSettings.resetForPanic()
+        transport?.onOutboundMeshPacketForBridge = nil
         transport?.setLocalCapability(.uwbRanging, enabled: false)
         transport?.setLocalCapability(.wifiBulk, enabled: false)
         transport?.setLocalCapability(.loraBridge, enabled: false)
