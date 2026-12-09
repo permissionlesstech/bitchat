@@ -2861,22 +2861,33 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
     }
 
-    @MainActor
-    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async throws {
-        let relayURL = "wss://keepalive-double-pong.example"
+    private func connectAndDeferKeepalive(
+        relayURL: String,
+        intervalSeconds: TimeInterval = 0.01,
+        pongTimeoutSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePongTimeoutSeconds,
+        allowsDuplicatePongCallbacks: Bool = false
+    ) async throws -> (context: RelayManagerTestContext, connection: MockRelayConnection) {
         let context = makeContext(permission: .denied)
+        context.manager.isKeepaliveEnabled = true
+        context.manager.keepaliveIntervalSeconds = intervalSeconds
+        context.manager.keepalivePongTimeoutSeconds = pongTimeoutSeconds
+        context.sessionFactory.deferKeepalivePings = true
+        context.sessionFactory.allowsDuplicatePongCallbacks = allowsDuplicatePongCallbacks
         context.manager.ensureConnections(to: [relayURL])
         let connected = await waitUntil {
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
         let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        return (context, connection)
+    }
+
+    func test_keepalivePing_duplicatePongCallbacksDoNotCrashOrDuplicateDisconnect() async throws {
+        let relayURL = "wss://keepalive-double-pong.example"
+        let (context, connection) = try await connectAndDeferKeepalive(relayURL: relayURL)
 
         // Simulate CFNetwork invoking pongReceiveHandler twice on a background queue:
         // first a pong, then a stale error from concurrent teardown/race.
-        connection.deferPingCompletions = true
-        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
-
         let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(firstPingSent)
         let firstHandler = try XCTUnwrap(connection.popPendingPingHandler())
@@ -2885,13 +2896,10 @@ final class NostrRelayManagerTests: XCTestCase {
             code: NSURLErrorNetworkConnectionLost,
             userInfo: [NSLocalizedDescriptionKey: "socket dropped"]
         )
-        await withCheckedContinuation { done in
-            DispatchQueue.global().async {
-                firstHandler(nil)
-                firstHandler(transientError)
-                done.resume()
-            }
-        }
+        await Task.detached {
+            firstHandler(nil)
+            firstHandler(transientError)
+        }.value
 
         // First callback (nil) won: relay stays connected and schedules the next keepalive ping.
         let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
@@ -2899,15 +2907,23 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
         XCTAssertEqual(context.scheduler.scheduled.count, 0)
 
-        // Now fail the second keepalive ping twice; must disconnect and cancel cleanly once.
+        // Also exercise manager-level defense-in-depth if a conformer bypasses the adapter guard.
+        connection.allowsDuplicatePongCallbacks = true
         let secondHandler = try XCTUnwrap(connection.popPendingPingHandler())
-        await withCheckedContinuation { done in
-            DispatchQueue.global().async {
-                secondHandler(transientError)
-                secondHandler(transientError)
-                done.resume()
-            }
-        }
+        await Task.detached {
+            secondHandler(nil)
+            secondHandler(transientError)
+        }.value
+
+        let thirdPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(thirdPingSent)
+
+        // Now fail the third keepalive ping twice; must disconnect and cancel cleanly once.
+        let thirdHandler = try XCTUnwrap(connection.popPendingPingHandler())
+        await Task.detached {
+            thirdHandler(transientError)
+            thirdHandler(transientError)
+        }.value
 
         let disconnected = await waitUntil {
             connection.cancelCallCount == 1 &&
@@ -2918,19 +2934,9 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
     }
 
-    @MainActor
     func test_keepalivePing_staleCallbackAfterRetryDoesNotAffectNewConnection() async throws {
         let relayURL = "wss://keepalive-stale-retry.example"
-        let context = makeContext(permission: .denied)
-        context.manager.ensureConnections(to: [relayURL])
-        let connected = await waitUntil {
-            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
-        }
-        XCTAssertTrue(connected)
-        let oldConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
-
-        oldConnection.deferPingCompletions = true
-        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let (context, oldConnection) = try await connectAndDeferKeepalive(relayURL: relayURL)
         let pingSent = await waitUntil { oldConnection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(pingSent)
         let staleHandler = try XCTUnwrap(oldConnection.popPendingPingHandler())
@@ -2946,32 +2952,27 @@ final class NostrRelayManagerTests: XCTestCase {
 
         // Resolving the stale ping with an error must not tear down the replacement socket.
         staleHandler(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        await drainMainQueue()
+        await drainMainQueue()
 
         XCTAssertTrue(context.sessionFactory.latestConnection(for: relayURL) === newConnection)
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
     }
 
-    @MainActor
     func test_keepalivePing_sameConnectionSupersessionIgnoresStaleCallback() async throws {
         let relayURL = "wss://keepalive-same-conn-supersede.example"
-        let context = makeContext(permission: .denied)
-        context.manager.ensureConnections(to: [relayURL])
-        let connected = await waitUntil {
-            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
-        }
-        XCTAssertTrue(connected)
-        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
-
-        connection.deferPingCompletions = true
-        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        let (context, connection) = try await connectAndDeferKeepalive(relayURL: relayURL)
         let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(firstPingSent)
         let supersededHandler = try XCTUnwrap(connection.popPendingPingHandler())
 
-        // Supersede the in-flight keepalive on the SAME connection instance (as
-        // `timeoutConfirmedSend` does when probing a live relay immediately).
-        context.manager.debugScheduleKeepalivePing(for: relayURL, intervalSeconds: 0.01)
+        // Explicitly re-schedule keepalive on the SAME connection instance to verify
+        // token supersession ignores the older callback without tearing down the socket.
+        context.manager.scheduleKeepalivePing(
+            for: RelayPoolKey(url: relayURL),
+            connection: connection,
+            generation: context.manager.connectionGeneration
+        )
         let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(secondPingSent)
         let activeHandler = try XCTUnwrap(connection.popPendingPingHandler())
@@ -3023,21 +3024,10 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(finalCode, NSURLErrorNetworkConnectionLost)
     }
 
-    @MainActor
     func test_keepalivePing_blackholedPongTimesOutAndDisconnectsDeadCircuit() async throws {
         let relayURL = "wss://keepalive-pong-timeout.example"
-        let context = makeContext(permission: .denied)
-        context.manager.ensureConnections(to: [relayURL])
-        let connected = await waitUntil {
-            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
-        }
-        XCTAssertTrue(connected)
-        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
-
-        // Simulate a blackholed Tor circuit where `sendPing` never calls back.
-        connection.deferPingCompletions = true
-        context.manager.debugScheduleKeepalivePing(
-            for: relayURL,
+        let (context, connection) = try await connectAndDeferKeepalive(
+            relayURL: relayURL,
             intervalSeconds: 0.01,
             pongTimeoutSeconds: 0.05
         )
@@ -3056,8 +3046,90 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 1)
     }
 
-    @MainActor
-    func test_connectToRelay_blackholedInitialPingTimesOutCancelsSocketAndSchedulesReconnect() async {
+    func test_timeoutConfirmedSend_wakesSleepingKeepaliveImmediatelyToProbeDeadSocket() async throws {
+        let relayURL = "wss://confirmed-timeout-wakes-keepalive.example"
+        let (context, connection) = try await connectAndDeferKeepalive(
+            relayURL: relayURL,
+            intervalSeconds: 60.0,
+            pongTimeoutSeconds: 0.05
+        )
+        connection.deferSendCompletions = true
+        XCTAssertEqual(connection.pendingPingHandlers.count, 0)
+
+        let event = try makeSignedEvent(content: "wake sleeping keepalive")
+        var sendResults: [Bool] = []
+        context.manager.sendEventImmediately(event, to: [relayURL]) { sendResults.append($0) }
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrConfirmedSendAckTimeoutSeconds)
+
+        let sendTimedOut = await waitUntil { sendResults == [false] }
+        XCTAssertTrue(sendTimedOut)
+        // Confirmed-send ACK timeout must wake the sleeping keepalive and probe immediately.
+        XCTAssertEqual(connection.pendingPingHandlers.count, 1)
+
+        // When the blackholed socket fails to answer that probe, it disconnects and cancels cleanly.
+        let disconnected = await waitUntil {
+            connection.cancelCallCount == 1 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+    }
+
+    func test_timeoutConfirmedSend_coalescesWithInFlightKeepaliveWithoutResettingDeadlineOrFalseDisconnect() async throws {
+        let relayURL = "wss://confirmed-timeout-coalesce-keepalive.example"
+        let (context, connection) = try await connectAndDeferKeepalive(
+            relayURL: relayURL,
+            intervalSeconds: 0.01,
+            pongTimeoutSeconds: 0.25
+        )
+        connection.deferSendCompletions = true
+
+        // Wait for Ping #1 to enter `.awaitingPong`.
+        let firstPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(firstPingSent)
+
+        // Fire a confirmed-send ACK timeout while Ping #1 is already in flight.
+        let firstEvent = try makeSignedEvent(content: "coalesce high-rtt pong")
+        var firstResults: [Bool] = []
+        context.manager.sendEventImmediately(firstEvent, to: [relayURL]) { firstResults.append($0) }
+        context.scheduler.runFirst(matchingDelay: TransportConfig.nostrConfirmedSendAckTimeoutSeconds)
+        let firstTimedOut = await waitUntil { firstResults == [false] }
+        XCTAssertTrue(firstTimedOut)
+
+        // Must coalesce onto Ping #1 rather than queueing a second sendPing on the same socket
+        // (avoiding RFC 6455 §5.5.3 single-pong false disconnects on high-RTT relays).
+        XCTAssertEqual(connection.pendingPingHandlers.count, 1)
+        let inFlightHandler = try XCTUnwrap(connection.popPendingPingHandler())
+        inFlightHandler(nil)
+
+        // Single pong settles Ping #1 and schedules Ping #2 cleanly without disconnecting.
+        context.manager.keepalivePongTimeoutSeconds = 0.08
+        let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
+        XCTAssertTrue(secondPingSent)
+        XCTAssertEqual(connection.cancelCallCount, 0)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, true)
+
+        // Now keep Ping #2 unanswered while repeated confirmed-send timeouts fire:
+        // Ping #2's running pong deadline must NOT be cancelled/reset.
+        for index in 0..<3 {
+            let repeatedEvent = try makeSignedEvent(content: "blackhole-probe-\(index)")
+            var repeatedResults: [Bool] = []
+            context.manager.sendEventImmediately(repeatedEvent, to: [relayURL]) { repeatedResults.append($0) }
+            context.scheduler.runFirst(matchingDelay: TransportConfig.nostrConfirmedSendAckTimeoutSeconds)
+            let repeatedTimedOut = await waitUntil { repeatedResults == [false] }
+            XCTAssertTrue(repeatedTimedOut)
+        }
+        XCTAssertEqual(connection.pendingPingHandlers.count, 1)
+
+        let disconnected = await waitUntil {
+            connection.cancelCallCount == 1 &&
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+    }
+
+    func test_connectToRelay_blackholedInitialPingTimesOutCancelsSocketAndSchedulesReconnect() async throws {
         let relayURL = "wss://connect-ping-timeout.example"
         let context = makeContext(permission: .denied)
         context.sessionFactory.deferPingCompletionsByURL.insert(relayURL)
@@ -3068,9 +3140,7 @@ final class NostrRelayManagerTests: XCTestCase {
             context.sessionFactory.latestConnection(for: relayURL)?.pendingPingHandlers.count == 1
         }
         XCTAssertTrue(initialCreated)
-        guard let wedgedConnection = context.sessionFactory.latestConnection(for: relayURL) else {
-            return XCTFail("Expected wedged initial connection")
-        }
+        let wedgedConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
 
         // Simulate a wedged SOCKS5 / TLS / WebSocket connect where `sendPing` never calls back.
         let timedOut = await waitUntil {
@@ -3082,8 +3152,10 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(timedOut)
 
         // A late pong callback for the timed-out socket must be ignored.
-        wedgedConnection.popPendingPingHandler()?(nil)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let lateHandler = try XCTUnwrap(wedgedConnection.popPendingPingHandler())
+        lateHandler(nil)
+        await drainMainQueue()
+        await drainMainQueue()
         XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, false)
 
         // Running the backoff timer opens a fresh connection that succeeds cleanly.
@@ -4005,6 +4077,8 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol, @uncheck
     var pingErrorByURL: [String: Error?] = [:]
     var sendErrorByURL: [String: Error?] = [:]
     var deferPingCompletionsByURL: Set<String> = []
+    var deferKeepalivePings = false
+    var allowsDuplicatePongCallbacks = false
 
     var requestedURLs: [String] {
         lock.withLock { _requestedURLs }
@@ -4027,6 +4101,8 @@ private final class MockRelaySessionFactory: NostrRelaySessionProtocol, @uncheck
                 sendError: sendErrorByURL[url.absoluteString] ?? nil
             )
             connection.deferPingCompletions = deferPingCompletionsByURL.contains(url.absoluteString)
+            connection.deferAfterFirstPing = deferKeepalivePings
+            connection.allowsDuplicatePongCallbacks = allowsDuplicatePongCallbacks
             _connectionsByURL[url.absoluteString, default: []].append(connection)
             return connection
         }
@@ -4116,21 +4192,36 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         get { lock.withLock { _deferPingCompletions } }
         set { lock.withLock { _deferPingCompletions = newValue } }
     }
+    private var _deferAfterFirstPing = false
+    var deferAfterFirstPing: Bool {
+        get { lock.withLock { _deferAfterFirstPing } }
+        set { lock.withLock { _deferAfterFirstPing = newValue } }
+    }
+    private var _allowsDuplicatePongCallbacks = false
+    var allowsDuplicatePongCallbacks: Bool {
+        get { lock.withLock { _allowsDuplicatePongCallbacks } }
+        set { lock.withLock { _allowsDuplicatePongCallbacks = newValue } }
+    }
+    private var _pingCount = 0
     private var _pendingPingHandlers: [@Sendable (Error?) -> Void] = []
     var pendingPingHandlers: [@Sendable (Error?) -> Void] {
         lock.withLock { _pendingPingHandlers }
     }
 
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        let wrappedHandler = lock.withLock { _allowsDuplicatePongCallbacks }
+            ? pongReceiveHandler
+            : URLSessionWebSocketTaskAdapter.makeOneShotPingHandler(pongReceiveHandler)
         let shouldCallImmediately = lock.withLock { () -> Bool in
-            if _deferPingCompletions {
-                _pendingPingHandlers.append(pongReceiveHandler)
+            _pingCount += 1
+            if _deferPingCompletions || (_deferAfterFirstPing && _pingCount > 1) {
+                _pendingPingHandlers.append(wrappedHandler)
                 return false
             }
             return true
         }
         if shouldCallImmediately {
-            pongReceiveHandler(pingError)
+            wrappedHandler(pingError)
         }
     }
 
