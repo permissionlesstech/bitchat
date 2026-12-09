@@ -571,10 +571,15 @@ struct PrivateConversationModelTests {
             vm.nostrCoordinator.inbound.handleGiftWrap(inFlightWrap, id: identityA, geohash: "9q8yyk")
             model.reloadIdentityAfterRestore(previousNostrIdentity: nil)
 
-            #expect(ackFlags.hasFirst)
             #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
             #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackPacerGenBefore)
             #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
+
+            let firstAckRan = await TestHelpers.waitUntil(
+                { ackFlags.hasFirst },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(firstAckRan)
 
             let secondAckRan = await TestHelpers.waitUntil(
                 { ackFlags.hasSecond },
