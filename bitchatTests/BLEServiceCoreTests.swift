@@ -238,6 +238,65 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func oldSignedLeaveMarkedRSRDoesNotEvictSessionOrPassIngress() async throws {
+        // Follow-up to #2105: `isRSR` is excluded from Ed25519 signing, and gossip sync
+        // never stores or serves LEAVE packets. A connected sync neighbor must
+        // not be able to attach `isRSR = true` to an old captured LEAVE to tear
+        // down an active Noise session or retire authenticated links.
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
+        let alice = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let responderPeerID = PeerID(str: "9988776655443322")
+
+        let message1 = try ble._test_noiseInitiateHandshake(with: alicePeerID)
+        let message2 = try #require(
+            try alice.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        let message3 = try #require(
+            try ble._test_noiseProcessHandshakeMessage(from: alicePeerID, message: message2)
+        )
+        _ = try alice.processHandshakeMessage(from: ble.myPeerID, message: message3)
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+
+        let aliceLink = "central-alice-live"
+        ble._test_bindCentral(aliceLink, to: alicePeerID)
+        ble._test_markNoiseAuthenticatedCentral(aliceLink, to: alicePeerID)
+
+        let responderLink = "central-sync-responder"
+        ble._test_bindCentral(responderLink, to: responderPeerID)
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+
+        let oldLeave = BitchatPacket(
+            type: MessageType.leave.rawValue,
+            senderID: alicePeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000) - 3_600_000,
+            payload: Data("old-leave".utf8),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        var rsrLeave = try #require(alice.signPacket(oldLeave))
+        rsrLeave.ttl = 0
+        rsrLeave.isRSR = true
+
+        // 1. Full ingress path over a solicited bound sync neighbor's link.
+        ble._test_ingestFrame(rsrLeave, link: .central(responderLink))
+        // 2. Direct handler defense-in-depth path.
+        ble._test_handlePacket(
+            rsrLeave,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
+
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+        #expect(ble._test_isNoiseAuthenticatedCentral(aliceLink, for: alicePeerID))
+        #expect(ble.currentPeerSnapshots().contains { $0.peerID == alicePeerID })
+    }
+
+    @Test
     func ingressAllowsRelayedSenderOnBoundLink() async throws {
         let ble = makeService()
         let boundPeer = PeerID(str: "1122334455667788")
