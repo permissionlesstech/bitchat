@@ -186,11 +186,13 @@ extension NostrInboundPipelineContext {
         messageTimestamp: Date,
         isSelfCopy: Bool
     ) {
-        let boundedContent = PrivateMessagePacket.contentFitsOnWire(content)
+        let boundedContent = PrivateMessagePacket.contentFitsOnNostrWire(content)
             ? content
-            : String(content.prefix(PrivateMessagePacket.legacyContentMaxUTF8Bytes))
+            : String(content.prefix(PrivateMessagePacket.maxContentUTF8Bytes))
+        let allowExtended = PrivateMessagePacket.allowsExtendedEncodingOverNostr(boundedContent)
         guard !isSelfCopy,
-              let packetData = PrivateMessagePacket(messageID: messageID, content: boundedContent).encode() else {
+              let packetData = PrivateMessagePacket(messageID: messageID, content: boundedContent)
+                .encode(allowExtendedContent: allowExtended) else {
             return
         }
         handlePrivateMessage(

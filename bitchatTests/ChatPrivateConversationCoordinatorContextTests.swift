@@ -1975,10 +1975,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             peerID = PeerID(str: "abcd1234abcd1234")
         }
 
-        // 8,001 × 2 = 16,002 UTF-8 bytes exceeds PrivateMessagePacket.maxContentUTF8Bytes (16,000).
-        let overHalf = PrivateMessagePacket.maxContentUTF8Bytes / 2 + 1
-        let content = String(repeating: "é", count: overHalf)
-        #expect(content.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
+        let content = String(repeating: "é", count: 128)
         coordinator.sendPrivateMessage(content, to: peerID)
 
         #expect(context.privateChats[peerID]?.map(\.content) == [content])
@@ -1988,8 +1985,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.routedPrivateMessages.isEmpty)
         #expect(context.geoPrivateMessages.isEmpty)
 
-        // The multibyte UTF-8 boundary still sends: 8,000 × 2 = 16,000 bytes.
-        let boundaryContent = String(repeating: "é", count: PrivateMessagePacket.maxContentUTF8Bytes / 2)
+        // The multibyte UTF-8 boundary still sends: 127 × 2 + 1 = 255 bytes.
+        let boundaryContent = String(repeating: "é", count: 127) + "a"
         #expect(boundaryContent.utf8.count == PrivateMessagePacket.maxContentUTF8Bytes)
         coordinator.sendPrivateMessage(boundaryContent, to: peerID)
 
@@ -2407,7 +2404,9 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.favoriteRelationshipsByNoiseKey[peerNoiseKey] = makeFavoriteRelationship(
             noiseKey: peerNoiseKey,
             nostrPublicKey: String(repeating: "c", count: 64),
-            nickname: "jack"
+            nickname: "jack",
+            isFavorite: true,
+            theyFavoritedUs: true
         )
 
         let imageBytes = Data(repeating: 0xAB, count: 2048)
@@ -2423,10 +2422,28 @@ struct ChatPrivateConversationCoordinatorContextTests {
             s: imageBytes.count
         )
         let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
-        #expect(marker.utf8.count > PrivateMessagePacket.legacyContentMaxUTF8Bytes)
-        #expect(PrivateMessagePacket.contentFitsOnWire(marker))
+        #expect(marker.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
+        #expect(!PrivateMessagePacket.contentFitsOnWire(marker))
+        #expect(PrivateMessagePacket.contentFitsOnNostrWire(marker))
 
-        // 1. Sending the ~470-byte remote media marker in a 1:1 DM must NOT fail with "message too long".
+        // Regular >255-byte text must still fail fast with "message too long"
+        // (and never encode as 0x02 over Nostr or BLE) so older clients never silently drop it.
+        let longPlainText = String(repeating: "x", count: 300)
+        #expect(!PrivateMessagePacket.contentFitsOnNostrWire(longPlainText))
+        #expect(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: longPlainText,
+                messageID: "long-text-1",
+                recipientPeerID: peerID,
+                senderPeerID: context.myPeerID
+            ) == nil
+        )
+        #expect(BLENoisePayloadFactory.privateMessage(content: marker, messageID: "ble-marker-1") == nil)
+
+        // 1. Sending the ~470-byte remote media marker to a Nostr-routed peer succeeds
+        //    and stays `.sending` while Nostr relays are offline (even if BLE is connected).
+        context.nostrRelayConnected = false
+        context.connectedPeers.insert(peerID)
         coordinator.sendPrivateMessage(marker, to: peerID)
         let appended = try #require(context.privateChats[peerID]?.last)
         #expect(appended.content == marker)
@@ -2434,6 +2451,14 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.routedPrivateMessages.count == 1)
         let routed = try #require(context.routedPrivateMessages.first)
         #expect(routed.content == marker)
+
+        // A BLE-only peer (no Nostr route) still rejects >255-byte markers cleanly.
+        let bleOnlyPeerID = PeerID(str: "1122334455667788")
+        coordinator.sendPrivateMessage(marker, to: bleOnlyPeerID)
+        #expect(context.privateChats[bleOnlyPeerID]?.last?.deliveryStatus == .failed(
+            reason: String(localized: "content.delivery.reason.too_long", defaultValue: "message too long")
+        ))
+        #expect(context.routedPrivateMessages.count == 1)
 
         // 2. NostrEmbeddedBitChat encodes and decodes the marker cleanly across bitchat1: framing.
         let embedded = try #require(

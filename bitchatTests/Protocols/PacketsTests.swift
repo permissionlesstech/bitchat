@@ -216,7 +216,14 @@ struct PacketsTests {
     @Test
     func privateMessagePacketExtendedTLVValidatesLengthAndDuplicates() throws {
         let longContent = String(repeating: "A", count: 500)
-        let encoded = try #require(PrivateMessagePacket(messageID: "m-ext", content: longContent).encode())
+        // Default legacy encode refuses payloads above 255 bytes (BLE / regular text).
+        #expect(PrivateMessagePacket(messageID: "m-ext", content: longContent).encode() == nil)
+        #expect(BLENoisePayloadFactory.privateMessage(content: longContent, messageID: "m-ext") == nil)
+
+        let encoded = try #require(
+            PrivateMessagePacket(messageID: "m-ext", content: longContent)
+                .encode(allowExtendedContent: true)
+        )
         let decoded = try #require(PrivateMessagePacket.decode(from: encoded))
         #expect(decoded.messageID == "m-ext")
         #expect(decoded.content == longContent)
@@ -232,8 +239,8 @@ struct PacketsTests {
         // Truncated value bytes for type 0x02 must fail.
         #expect(PrivateMessagePacket.decode(from: idTLV + Data([0x02, 0x01, 0x00, 0x41])) == nil)
 
-        // Declared extended length above maxContentUTF8Bytes must fail.
-        let overCapLen = UInt16(PrivateMessagePacket.maxContentUTF8Bytes + 1)
+        // Declared extended length above maxExtendedContentUTF8Bytes must fail.
+        let overCapLen = UInt16(PrivateMessagePacket.maxExtendedContentUTF8Bytes + 1)
         var overCapData = idTLV
         overCapData.append(0x02)
         overCapData.appendBigEndian(overCapLen)

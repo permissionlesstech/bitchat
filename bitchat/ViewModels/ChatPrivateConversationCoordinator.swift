@@ -213,7 +213,8 @@ final class ChatPrivateConversationCoordinator {
             ?? "anon"
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: hasNostrPath)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -244,8 +245,9 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
-        if isConnected || isReachable || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
+        let requiresNostrTransport = !PrivateMessagePacket.contentFitsOnWire(content)
+        if (!requiresNostrTransport && (isConnected || isReachable))
+            || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
         // If we are chatting live over BLE (direct or multi-hop) and route
@@ -387,8 +389,13 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
-        guard PrivateMessagePacket.contentFitsOnWire(content) else {
+    private func initialDeliveryStatus(
+        for content: String,
+        allowsExtendedNostrMedia: Bool = false
+    ) -> DeliveryStatus {
+        let fits = PrivateMessagePacket.contentFitsOnWire(content)
+            || (allowsExtendedNostrMedia && PrivateMessagePacket.contentFitsOnNostrWire(content))
+        guard fits else {
             return .failed(
                 reason: String(
                     localized: "content.delivery.reason.too_long",
@@ -419,7 +426,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: true)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,

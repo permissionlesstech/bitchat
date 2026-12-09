@@ -35,7 +35,7 @@ struct PacketPayloadCapInteropTests {
         #expect(BinaryProtocol.decode(try inflatedFrame(type: .message)) == nil)
     }
 
-    @Test func privateMessageUsesLegacyTLVUpTo255BytesAndExtendedTLVUpTo16000Bytes() throws {
+    @Test func privateMessageUsesLegacyTLVUpTo255BytesAndExtendedTLVWhenOptedIn() throws {
         let withinLegacy = String(repeating: "é", count: 127)
         #expect(withinLegacy.utf8.count == 254)
         #expect(PrivateMessagePacket.contentFitsOnWire(withinLegacy))
@@ -45,24 +45,30 @@ struct PacketPayloadCapInteropTests {
 
         let justOverLegacy = String(repeating: "é", count: 128)
         #expect(justOverLegacy.utf8.count == 256)
-        #expect(PrivateMessagePacket.contentFitsOnWire(justOverLegacy))
-        let extendedEncoded = try #require(PrivateMessagePacket(messageID: "m", content: justOverLegacy).encode())
+        #expect(PrivateMessagePacket.contentFitsOnWire(justOverLegacy) == false)
+        #expect(PrivateMessagePacket(messageID: "m", content: justOverLegacy).encode() == nil)
+        let extendedEncoded = try #require(
+            PrivateMessagePacket(messageID: "m", content: justOverLegacy)
+                .encode(allowExtendedContent: true)
+        )
         #expect(extendedEncoded[3] == 0x02)
         #expect(PrivateMessagePacket.decode(from: extendedEncoded)?.content == justOverLegacy)
 
-        let maxLegacy = String(repeating: "x", count: PrivateMessagePacket.legacyContentMaxUTF8Bytes)
+        let maxLegacy = String(repeating: "x", count: PrivateMessagePacket.maxContentUTF8Bytes)
         let maxLegacyEncoded = try #require(PrivateMessagePacket(messageID: "m", content: maxLegacy).encode())
         #expect(maxLegacyEncoded[3] == 0x01)
+        #expect(PrivateMessagePacket(messageID: "m", content: maxLegacy + "y").encode() == nil)
 
-        let maxExtended = String(repeating: "x", count: PrivateMessagePacket.maxContentUTF8Bytes)
-        #expect(PrivateMessagePacket.contentFitsOnWire(maxExtended))
-        let maxExtendedEncoded = try #require(PrivateMessagePacket(messageID: "m", content: maxExtended).encode())
+        let maxExtended = String(repeating: "x", count: PrivateMessagePacket.maxExtendedContentUTF8Bytes)
+        let maxExtendedEncoded = try #require(
+            PrivateMessagePacket(messageID: "m", content: maxExtended)
+                .encode(allowExtendedContent: true)
+        )
         #expect(maxExtendedEncoded[3] == 0x02)
         #expect(PrivateMessagePacket.decode(from: maxExtendedEncoded)?.content == maxExtended)
 
         let overCap = maxExtended + "y"
-        #expect(PrivateMessagePacket.contentFitsOnWire(overCap) == false)
-        #expect(PrivateMessagePacket(messageID: "m", content: overCap).encode() == nil)
+        #expect(PrivateMessagePacket(messageID: "m", content: overCap).encode(allowExtendedContent: true) == nil)
     }
 
     @Test func androidAndIOSSizedFragmentsStillDecode() throws {

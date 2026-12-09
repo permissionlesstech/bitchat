@@ -2711,6 +2711,107 @@ struct MessageRouterTests {
         #expect(ble.sentCourierMessages.isEmpty)
         #expect(carried.isEmpty)
     }
+
+    @Test @MainActor
+    func sendPrivate_extendedRemoteMediaMarkerRoutesOnlyViaNostrAndSkipsBLEAndCouriers() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let recipientKey = Data(repeating: 0xF1, count: 32)
+        let recipientID = PeerID(hexData: recipientKey)
+        let courierKey = Data(repeating: 0xF2, count: 32)
+        let courierID = PeerID(publicKey: courierKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            recipientKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: recipientKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "lulu",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+
+        var nostrSentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    guard relaySubject.value else {
+                        completion(false)
+                        return
+                    }
+                    nostrSentEvents.append(event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(recipientID)
+        ble.connectedPeers.insert(courierID)
+        ble.updatePeerSnapshots([
+            Self.snapshot(recipientID, key: recipientKey, verified: true),
+            Self.snapshot(courierID, key: courierKey, verified: true)
+        ])
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
+        )
+        var bridgeDeposits = 0
+        router.bridgeCourierDeposit = { _, _, _, completion in
+            bridgeDeposits += 1
+            completion(true)
+        }
+
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: Data(repeating: 0x42, count: 1024))
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: 1024
+        )
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        #expect(marker.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
+
+        // Even while BLE is connected and Nostr relays are offline, the >255-byte
+        // media marker must NEVER go over BLE or BLE/bridge couriers.
+        router.sendPrivate(marker, to: recipientID, recipientNickname: "lulu", messageID: "media-nostr-only-1")
+        router.flushOutbox(for: recipientID)
+        router.retryBridgeCourierDeposits()
+        router.courierBecameAvailable(courierID)
+
+        #expect(ble.sentPrivateMessages.isEmpty)
+        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(bridgeDeposits == 0)
+        #expect(nostrSentEvents.isEmpty)
+
+        // Once Nostr relays come online, the queued marker delivers over Nostr.
+        relaySubject.send(true)
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(await TestHelpers.waitUntil({ nostrSentEvents.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(ble.sentPrivateMessages.isEmpty)
+        let delivered = try Self.decodeFavoriteNotificationContent(from: nostrSentEvents[0], recipient: recipient)
+        #expect(EncryptedRemoteMedia.parseMarker(from: delivered) == descriptor)
+    }
 }
 
 /// Mutable wall clock injected into `MessageRouter` so TTL expiry is testable

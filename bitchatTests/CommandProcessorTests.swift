@@ -654,9 +654,7 @@ struct CommandProcessorTests {
             ? PeerID(nostr_: String(repeating: "a", count: 64))
             : PeerID(str: "abcd1234abcd1234")
         let processor = makePayProcessor(context: context)
-        let token = Self.cashuV3Token(
-            mint: "https://mint.example.com/" + String(repeating: "a", count: PrivateMessagePacket.maxContentUTF8Bytes)
-        )
+        let token = Self.cashuV3Token(mint: "https://mint.example.com/" + String(repeating: "a", count: 240))
         #expect(token.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
 
         switch processor.process("/pay \(token)") {
