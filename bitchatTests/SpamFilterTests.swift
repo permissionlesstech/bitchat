@@ -617,6 +617,192 @@ import Testing
         #expect(h.send("आज बाज़ार कितने बजे बंद होगा?", sender: "c") == .allowed)
         #expect(h.send("क्या किसी के पास छाता है जो मैं ले सकूँ?", sender: "d") == .allowed)
     }
+
+    // MARK: - Reactions
+
+    @Test func togglingReactionAndMultipleEmojisOnOneMessageAreAllowed() {
+        let h = Harness()
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+        let thumbs = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: targetID)
+        let payloads = [
+            thumbs,
+            thumbs,
+            thumbs,
+            MessageInteractionCodec.encodeReaction(emoji: "❤️", toMessageID: targetID),
+            MessageInteractionCodec.encodeReaction(emoji: "😂", toMessageID: targetID),
+            MessageInteractionCodec.encodeReaction(emoji: "🔥", toMessageID: targetID)
+        ]
+        for payload in payloads {
+            #expect(h.send(payload, sender: "alice") == .allowed)
+            h.advance(seconds: 5)
+        }
+    }
+
+    @Test func manyUsersReactingToTheSameMessageAreAllAllowed() {
+        let h = Harness()
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+        let identical = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: targetID)
+        for i in 0..<8 {
+            #expect(h.send(identical, sender: "same-emoji-\(i)") == .allowed)
+        }
+        let emojis = MessageInteractionCodec.quickReactionPalette
+        for i in 0..<8 {
+            let payload = MessageInteractionCodec.encodeReaction(
+                emoji: emojis[i % emojis.count],
+                toMessageID: targetID
+            )
+            #expect(h.send(payload, sender: "mixed-\(i)") == .allowed)
+        }
+    }
+
+    @Test func reactionsDoNotEvictTextFromCrossUserSpamWindow() {
+        let h = Harness()
+        let scam = "Free sats for everyone at freesats dot example"
+        for i in 0..<3 {
+            #expect(h.send(scam, sender: "scammer\(i)") == .allowed)
+        }
+        // A full crossUserHistorySize burst of reactions must not push out recent text history.
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+        for i in 0..<220 {
+            let reaction = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: targetID)
+            #expect(h.send(reaction, sender: "reactor\(i)") == .allowed)
+        }
+        #expect(h.send(scam, sender: "scammer3") == .repeatedAcrossUsers)
+    }
+
+    @Test func reactionFloodIsStillRateLimited() {
+        let h = Harness()
+        let verdicts = (0..<7).map { i in
+            let payload = MessageInteractionCodec.encodeReaction(
+                emoji: "👍",
+                toMessageID: String(format: "%08x-0000-0000-0000-000000000000", i + 1)
+            )
+            return h.send(payload, sender: "flooder")
+        }
+        #expect(verdicts.dropLast().allSatisfy { $0 == .allowed })
+        #expect(verdicts.last == .messageRate)
+    }
+
+    @Test func fakeReactionBloatAndTrailingTextAreStillCaught() {
+        let h = Harness()
+        // Combining marks keep `emoji.count == 1 <= 4` so `parseReaction` succeeds;
+        // `SpamFilter`'s scalar cap must reject both 1500-scalar and 100-scalar bloat.
+        let hugeCombining = "[react:11111111:👍" + String(repeating: "\u{0301}", count: 1_500) + "]"
+        #expect(MessageInteractionCodec.parseReaction(from: hugeCombining) != nil)
+        #expect(h.send(hugeCombining, sender: "bloater") == .characterRate)
+
+        let outsideZeroWidth = "[react:22222222:👍]" + String(repeating: "\u{200B}", count: 1_500)
+        #expect(MessageInteractionCodec.parseReaction(from: outsideZeroWidth) != nil)
+        #expect(h.send(outsideZeroWidth, sender: "outside-zw") == .characterRate)
+
+        let repeatCombining = "[react:33333333:👍" + String(repeating: "\u{0301}", count: 100) + "]"
+        #expect(MessageInteractionCodec.parseReaction(from: repeatCombining) != nil)
+        for i in 0..<3 {
+            #expect(h.send(repeatCombining, sender: "comb\(i)") == .allowed)
+        }
+        #expect(h.send(repeatCombining, sender: "comb3") == .repeatedAcrossUsers)
+
+        #expect(h.send("[react:12345678:👍] " + String(repeating: "A", count: 140), sender: "chars") == .repeatedCharacters)
+
+        let smuggled = "[react:12345678:👍] Free sats for everyone at freesats dot example"
+        for i in 0..<3 {
+            #expect(h.send(smuggled, sender: "sybil\(i)") == .allowed)
+        }
+        #expect(h.send(smuggled, sender: "sybil3") == .repeatedAcrossUsers)
+    }
+
+    @Test func systemSenderReactionSpoofIsStillFilteredAsText() {
+        let h = Harness()
+        let payload = "[react:12345678:👍]"
+        let systemMessage = BitchatMessage(
+            id: "sys-check",
+            sender: "system",
+            content: payload,
+            timestamp: h.now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "aabbccddeeff0011")
+        )
+        let userMessage = BitchatMessage(
+            id: "user-check",
+            sender: "alice",
+            content: payload,
+            timestamp: h.now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "aabbccddeeff0011")
+        )
+        #expect(!SpamFilter.isReactionControl(systemMessage))
+        #expect(SpamFilter.isReactionControl(userMessage))
+
+        for i in 0..<3 {
+            let spoof = BitchatMessage(
+                id: "sys-\(i)",
+                sender: "system",
+                content: payload,
+                timestamp: h.now,
+                isRelay: false,
+                senderPeerID: PeerID(str: String(format: "aa%014x", i + 1))
+            )
+            #expect(h.filter.check(spoof, senderKey: "mesh:\(i)") == .allowed)
+        }
+        let fourth = BitchatMessage(
+            id: "sys-3",
+            sender: "system",
+            content: payload,
+            timestamp: h.now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "aa00000000000004")
+        )
+        #expect(h.filter.check(fourth, senderKey: "mesh:3") == .repeatedAcrossUsers)
+
+        let repeatPayload = "[react:87654321:❤️]"
+        for i in 0..<2 {
+            let spoof = BitchatMessage(
+                id: "sys-self-\(i)",
+                sender: "system",
+                content: repeatPayload,
+                timestamp: h.now,
+                isRelay: false,
+                senderPeerID: PeerID(str: "bb00000000000001")
+            )
+            #expect(h.filter.check(spoof, senderKey: "mesh:self") == .allowed)
+        }
+        let thirdCopy = BitchatMessage(
+            id: "sys-self-2",
+            sender: "system",
+            content: repeatPayload,
+            timestamp: h.now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "bb00000000000001")
+        )
+        #expect(h.filter.check(thirdCopy, senderKey: "mesh:self") == .repeatedMessage)
+    }
+
+    @Test func mentionAndActionSpoofsInsideReactionSyntaxAreStillFilteredAsText() {
+        let spoofs = [
+            "[react:@alice:👍]",
+            "[react:@\u{0301}alice:👍]",
+            "[react:7831339C:@me]",
+            "[react:7831339C:@\u{0301}me]",
+            "[react:hugs you:🫂]",
+            "[react:slaps you around:🐟]"
+        ]
+        for (idx, payload) in spoofs.enumerated() {
+            let h = Harness()
+            let probe = BitchatMessage(
+                id: "spoof-probe-\(idx)",
+                sender: "alice",
+                content: payload,
+                timestamp: h.now,
+                isRelay: false,
+                senderPeerID: PeerID(str: "aabbccddeeff0011")
+            )
+            #expect(!SpamFilter.isReactionControl(probe))
+            for sybil in 0..<3 {
+                #expect(h.send(payload, sender: "spoof-\(idx)-s\(sybil)") == .allowed)
+            }
+            #expect(h.send(payload, sender: "spoof-\(idx)-s3") == .repeatedAcrossUsers)
+        }
+    }
 }
 
 @Suite struct SpamFilterSettingsTests {

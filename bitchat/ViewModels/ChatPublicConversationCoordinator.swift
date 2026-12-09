@@ -72,7 +72,7 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
 
     // MARK: Inbound public message processing
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
-    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool
+    func allowPublicMessage(senderKey: String, contentKey: String?) -> Bool
     /// Hides public spam (floods, repeats, link bursts); see `SpamFilter`.
     var spamFilter: SpamFilter { get }
     /// Buffers a visible-channel message for the batched (~80 ms) pipeline
@@ -141,7 +141,7 @@ extension ChatViewModel: ChatPublicConversationContext {
         meshService.sendMessage(content, mentions: mentions, messageID: messageID, timestamp: timestamp)
     }
 
-    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool {
+    func allowPublicMessage(senderKey: String, contentKey: String?) -> Bool {
         publicRateLimiter.allow(senderKey: senderKey, contentKey: contentKey)
     }
 
@@ -475,7 +475,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         let shouldRateLimit = !isSystem || message.senderPeerID != nil
         if shouldRateLimit {
             let senderKey = normalizedSenderKey(for: message)
-            let contentKey = context.normalizedContentKey(message.content)
+            // Bounded reaction controls toggle per-message chips and legitimately repeat
+            // across many peers; enforce sender buckets here while skipping the global
+            // content bucket so identical emoji reactions are not dropped before SpamFilter.
+            let contentKey: String? = SpamFilter.isReactionControl(message)
+                ? nil
+                : context.normalizedContentKey(message.content)
             if !context.allowPublicMessage(senderKey: senderKey, contentKey: contentKey) {
                 return false
             }
@@ -546,9 +551,21 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         }
     }
 
+    enum ActionHapticKind: Equatable {
+        case hug
+        case slap
+    }
+
+    private static func isHiddenReactionControl(_ message: BitchatMessage) -> Bool {
+        message.sender != "system" && MessageInteractionCodec.parseReaction(from: message.content) != nil
+    }
+
     func checkForMentions(_ message: BitchatMessage) {
         guard !message.isPrivate else { return }
         guard let mentions = message.mentions, !mentions.isEmpty else { return }
+        // Reaction controls collapse into chips or hide as orphans in the UI,
+        // so forged targets/emojis (`[react:@me:👍]`) must never trigger mentions.
+        guard !Self.isHiddenReactionControl(message) else { return }
         let myNickname = context.nickname.normalizedNickname.lowercased()
         let isGeoMessage = message.senderPeerID?.isGeoChat == true
         var myTokens: Set<String> = [myNickname]
@@ -597,15 +614,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         }
     }
 
-    func sendHapticFeedback(for message: BitchatMessage) {
-        #if os(iOS)
-        guard UIApplication.shared.applicationState == .active else { return }
+    func actionHapticKind(for message: BitchatMessage) -> ActionHapticKind? {
         // Fast reject: almost no message is a hug or slap action; avoid
         // geohash identity lookup and token allocations on ordinary chat traffic.
         let hasHugEmoji = message.content.contains("🫂")
         let hasSlapEmoji = message.content.contains("🐟")
-        guard hasHugEmoji || hasSlapEmoji else { return }
-        guard !context.spamFilter.wasHidden(messageID: message.id) else { return }
+        guard hasHugEmoji || hasSlapEmoji else { return nil }
+        guard !Self.isHiddenReactionControl(message) else { return nil }
+        guard !context.spamFilter.wasHidden(messageID: message.id) else { return nil }
+        guard !isOwnMessage(message) else { return nil }
 
         var tokens: [String] = [context.nickname]
         switch context.activeChannel {
@@ -617,10 +634,20 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             break
         }
 
-        let isHugForMe = hasHugEmoji && (tokens.contains { message.content.contains("hugs \($0)") } || message.content.contains("hugs you"))
-        let isSlapForMe = hasSlapEmoji && (tokens.contains { message.content.contains("slaps \($0) around") } || message.content.contains("slaps you around"))
+        if hasHugEmoji && (tokens.contains { message.content.contains("hugs \($0)") } || message.content.contains("hugs you")) {
+            return .hug
+        }
+        if hasSlapEmoji && (tokens.contains { message.content.contains("slaps \($0) around") } || message.content.contains("slaps you around")) {
+            return .slap
+        }
+        return nil
+    }
 
-        if isHugForMe && !isOwnMessage(message) {
+    func sendHapticFeedback(for message: BitchatMessage) {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else { return }
+        switch actionHapticKind(for: message) {
+        case .hug:
             let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
             impactFeedback.prepare()
 
@@ -631,10 +658,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                     impactFeedback.impactOccurred()
                 }
             }
-        } else if isSlapForMe && !isOwnMessage(message) {
+        case .slap:
             let impactFeedback = UIImpactFeedbackGenerator(style: .heavy)
             impactFeedback.prepare()
             impactFeedback.impactOccurred()
+        case nil:
+            break
         }
         #endif
     }
