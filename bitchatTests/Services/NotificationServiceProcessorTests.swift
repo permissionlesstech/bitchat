@@ -1603,6 +1603,251 @@ struct NotificationServiceProcessorTests {
         #expect(hex.count == 512)
         #expect(hex == bytes.map { String(format: "%02x", $0) }.joined())
     }
+
+    @Test func nseDecryptsCompressedExtendedTLVEncryptedRemoteMediaPush() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let imageBytes = Data(repeating: 0xCD, count: 1024)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: imageBytes)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: imageBytes.count
+        )
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        let messageID = "remote-photo-nse-1"
+        let embedded = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: marker,
+                messageID: messageID,
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+
+        let decrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: wrap.pubkey,
+                ciphertext: wrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(!decrypted.isSilentControl)
+        #expect(decrypted.embeddedMessageID == messageID)
+        #expect(decrypted.fullContent == marker)
+        #expect(decrypted.isBitChatEmbedded)
+        #expect(decrypted.isLegacyV2)
+        #expect(!decrypted.isGroupMessage)
+        #expect(decrypted.previewText == NotificationServiceProcessor.localized(
+            "push.preview.encrypted_media",
+            fallback: "Encrypted media"
+        ))
+    }
+
+    @Test func processPopulatesBitChatHandoffContentRespectsRAMOnlyModeAndFlagsGroupMessages() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-bitchat-handoff-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set([sender.publicKeyHex.lowercased(): "Lulu"], forKey: NotificationServiceProcessor.peerNamesKey)
+
+        // 1. Everyday mode (persistPrivateHistory = true) seals BitChat legacy v2 content + embeddedMessageID.
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let embeddedLegacy = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "Can u get my message?",
+                messageID: "bc-legacy-msg-1",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let legacyWrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedLegacy,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            peerWireMode: .bitchatLegacyV2,
+            rumorCreatedAt: now
+        )
+        let legacyContent = UNMutableNotificationContent()
+        legacyContent.userInfo = ["event_id": legacyWrap.id, "gw": ["p": legacyWrap.pubkey, "c": legacyWrap.content]]
+        let legacyDecrypted = try #require(
+            NotificationServiceProcessor.process(
+                content: legacyContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(legacyDecrypted.fullContent == "Can u get my message?")
+        #expect(legacyDecrypted.embeddedMessageID == "bc-legacy-msg-1")
+        #expect(legacyDecrypted.isBitChatEmbedded)
+        #expect(legacyDecrypted.isLegacyV2)
+        #expect(!legacyDecrypted.isGroupMessage)
+        #expect(legacyContent.title == "Lulu")
+        #expect(legacyContent.body == "Can u get my message?")
+
+        let legacyHandoffID = try #require(legacyContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedLegacy = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: legacyHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedLegacy.decryptedContent == "Can u get my message?")
+        #expect(consumedLegacy.embeddedMessageID == "bc-legacy-msg-1")
+        #expect(consumedLegacy.isBitChatEmbedded == true)
+        #expect(consumedLegacy.isLegacyV2 == true)
+        #expect(consumedLegacy.isGroupMessage != true)
+
+        // 2. NIP-44 v2 BitChat DM records isLegacyV2 == false.
+        let embeddedV2 = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "Modern NIP-44 v2 hello",
+                messageID: "bc-nip44-msg-2",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let nip44Wrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedV2,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            peerWireMode: .bitchatNIP44v2,
+            rumorCreatedAt: now
+        )
+        let nip44Content = UNMutableNotificationContent()
+        nip44Content.userInfo = ["event_id": nip44Wrap.id, "gw": ["p": nip44Wrap.pubkey, "c": nip44Wrap.content]]
+        _ = try #require(
+            NotificationServiceProcessor.process(
+                content: nip44Content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let nip44HandoffID = try #require(nip44Content.userInfo["bitchat_handoff_id"] as? String)
+        let consumedV2 = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: nip44HandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedV2.decryptedContent == "Modern NIP-44 v2 hello")
+        #expect(consumedV2.embeddedMessageID == "bc-nip44-msg-2")
+        #expect(consumedV2.isBitChatEmbedded == true)
+        #expect(consumedV2.isLegacyV2 == false)
+        #expect(consumedV2.isGroupMessage != true)
+
+        // 3. RAM-only mode (persistPrivateHistory = false) MUST omit decryptedContent from sealed handoff.
+        defaults.set(false, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let embeddedRAM = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "RAM-only secret",
+                messageID: "bc-ram-msg-3",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let ramWrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedRAM,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let ramContent = UNMutableNotificationContent()
+        ramContent.userInfo = ["event_id": ramWrap.id, "gw": ["p": ramWrap.pubkey, "c": ramWrap.content]]
+        _ = try #require(
+            NotificationServiceProcessor.process(
+                content: ramContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let ramHandoffID = try #require(ramContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedRAM = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: ramHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedRAM.decryptedContent == nil)
+        #expect(consumedRAM.embeddedMessageID == "bc-ram-msg-3")
+        #expect(consumedRAM.isBitChatEmbedded == true)
+
+        // 4. Group message packet (0x25) flags isGroupMessage == true and never stores DM plaintext.
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let groupEmbedded = try #require(
+            NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+                payload: Data(repeating: 0xAB, count: 48),
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201")
+            )
+        )
+        let groupWrap = try NostrProtocol.createPrivateMessage(
+            content: groupEmbedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let groupContent = UNMutableNotificationContent()
+        groupContent.userInfo = ["event_id": groupWrap.id, "gw": ["p": groupWrap.pubkey, "c": groupWrap.content]]
+        let groupDecrypted = try #require(
+            NotificationServiceProcessor.process(
+                content: groupContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(groupDecrypted.isGroupMessage)
+        #expect(groupDecrypted.fullContent == nil)
+        let groupHandoffID = try #require(groupContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedGroup = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: groupHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedGroup.isGroupMessage == true)
+        #expect(consumedGroup.decryptedContent == nil)
+    }
 }
 
 private final class LockAsyncSignal: @unchecked Sendable {

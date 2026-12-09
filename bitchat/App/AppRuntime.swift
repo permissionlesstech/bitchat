@@ -46,6 +46,12 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
+    var drainPushAuthenticatedHandoffs: (_ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> [PushAuthenticatedHandoff] = { expectedRecipient, nostrPrivateKey in
+        PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
+        )
+    }
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
@@ -376,6 +382,7 @@ final class AppRuntime {
         dependencies.startNetworkActivation()
         syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
+        drainPendingPushAuthenticatedHandoffs()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
@@ -427,6 +434,7 @@ final class AppRuntime {
         }
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
+        drainPendingPushAuthenticatedHandoffs()
         flushDeferredBackgroundGeoWorkIfNeeded()
         checkForSharedContent()
         let hasLinked = dependencies.hasLinkedDevices
@@ -713,6 +721,7 @@ final class AppRuntime {
         if includeActiveNotifications {
             chatViewModel.pruneAllExpiredPrivateMessages()
             chatViewModel.handleDidBecomeActive()
+            drainPendingPushAuthenticatedHandoffs()
             flushPendingNostrDeliveries()
             checkForSharedContent()
         }
@@ -820,33 +829,49 @@ final class AppRuntime {
         if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["bitchat_handoff_id"] != nil {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
-            if let handoffID = userInfo["bitchat_handoff_id"] as? String,
-               let currentIdentity = try? idBridge.getCurrentNostrIdentity(),
-               let handoff = dependencies.consumePushAuthenticatedHandoff(
-                   handoffID,
-                   currentIdentity.publicKeyHex.lowercased(),
-                   currentIdentity.privateKey
-               ) {
-                let senderHex = handoff.senderPubkeyHex.lowercased()
-                let targetPeerID = chatViewModel.accountDMConversationKey(
-                    for: senderHex, fallback: PeerID(str: handoff.peerID)
-                )
-                chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
-                chatViewModel.startPrivateChat(with: targetPeerID)
-                if let content = handoff.decryptedContent, !content.isEmpty {
-                    let rumorID = handoff.rumorID ?? UUID().uuidString
-                    let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
-                    chatViewModel.ingestPushDecryptedStandardNIP17Message(
-                        messageID: rumorID,
-                        content: content,
-                        senderPubkeyHex: senderHex,
-                        peerID: targetPeerID,
-                        recipientPubkeyHex: currentIdentity.publicKeyHex,
-                        timestamp: createdAt
-                    )
+            if let currentIdentity = try? idBridge.getCurrentNostrIdentity() {
+                let expectedRecipient = currentIdentity.publicKeyHex.lowercased()
+                var openedPeerID: PeerID?
+
+                if let handoffID = userInfo["bitchat_handoff_id"] as? String,
+                   let handoff = dependencies.consumePushAuthenticatedHandoff(
+                       handoffID,
+                       expectedRecipient,
+                       currentIdentity.privateKey
+                   ) {
+                    if handoff.isGroupMessage != true {
+                        let senderHex = handoff.senderPubkeyHex.lowercased()
+                        let targetPeerID = chatViewModel.accountDMConversationKey(
+                            for: senderHex, fallback: PeerID(str: handoff.peerID)
+                        )
+                        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+                        let resolvedPeerID = ingestPushAuthenticatedHandoff(
+                            handoff,
+                            currentIdentity: currentIdentity,
+                            preferredPeerID: targetPeerID,
+                            markAsRead: false
+                        ) ?? targetPeerID
+                        chatViewModel.startPrivateChat(with: resolvedPeerID)
+                        if let msgID = handoff.embeddedMessageID ?? handoff.rumorID,
+                           !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
+                            conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+                        }
+                        chatViewModel.markPrivateChatRead(resolvedPeerID)
+                        openedPeerID = resolvedPeerID
+                    }
                 }
-                conversations.requestPrivateLanding()
-                clearDeliveredNotifications(forPrivatePeer: targetPeerID)
+
+                // Also drain any sibling push-decrypted messages that arrived
+                // while closed so multi-message bursts appear immediately.
+                drainPendingPushAuthenticatedHandoffs(
+                    activeIdentity: currentIdentity,
+                    explicitOpenPeerID: openedPeerID
+                )
+
+                if let openedPeerID {
+                    conversations.requestPrivateLanding()
+                    clearDeliveredNotifications(forPrivatePeer: openedPeerID)
+                }
             }
             return
         }
@@ -962,6 +987,92 @@ final class AppRuntime {
             threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
         }
         dependencies.clearDeliveredNotifications(threads)
+    }
+
+    @discardableResult
+    private func ingestPushAuthenticatedHandoff(
+        _ handoff: PushAuthenticatedHandoff,
+        currentIdentity: NostrIdentity,
+        preferredPeerID: PeerID? = nil,
+        markAsRead: Bool
+    ) -> PeerID? {
+        guard handoff.isGroupMessage != true else { return nil }
+        let senderHex = handoff.senderPubkeyHex.lowercased()
+        let targetPeerID = preferredPeerID ?? chatViewModel.accountDMConversationKey(
+            for: senderHex, fallback: PeerID(str: handoff.peerID)
+        )
+        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+        guard let content = handoff.decryptedContent, !content.isEmpty else {
+            return targetPeerID
+        }
+        let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+        if handoff.isBitChatEmbedded == true {
+            let messageID = handoff.embeddedMessageID ?? handoff.rumorID ?? UUID().uuidString
+            return chatViewModel.ingestPushDecryptedBitChatMessage(
+                messageID: messageID,
+                content: content,
+                senderPubkeyHex: senderHex,
+                peerID: targetPeerID,
+                timestamp: createdAt,
+                isLegacyV2: handoff.isLegacyV2 ?? true,
+                markAsRead: markAsRead
+            )
+        } else {
+            let rumorID = handoff.rumorID ?? UUID().uuidString
+            chatViewModel.ingestPushDecryptedStandardNIP17Message(
+                messageID: rumorID,
+                content: content,
+                senderPubkeyHex: senderHex,
+                peerID: targetPeerID,
+                recipientPubkeyHex: currentIdentity.publicKeyHex,
+                timestamp: createdAt,
+                markAsRead: markAsRead
+            )
+            return targetPeerID
+        }
+    }
+
+    private func drainPendingPushAuthenticatedHandoffs(
+        activeIdentity: NostrIdentity? = nil,
+        explicitOpenPeerID: PeerID? = nil
+    ) {
+        guard chatViewModel.networkActivationAllowed,
+              let identity = activeIdentity ?? (try? idBridge.getCurrentNostrIdentity()) else {
+            return
+        }
+        let expectedRecipient = identity.publicKeyHex.lowercased()
+        let pending = dependencies.drainPushAuthenticatedHandoffs(expectedRecipient, identity.privateKey)
+        guard !pending.isEmpty else { return }
+
+        let openPeerID = explicitOpenPeerID ?? (chatViewModel.isAppActive ? conversations.selectedPrivatePeerID : nil)
+        var landedOpenPeer = false
+        for handoff in pending {
+            guard handoff.isGroupMessage != true else { continue }
+            let senderHex = handoff.senderPubkeyHex.lowercased()
+            let targetPeerID = chatViewModel.accountDMConversationKey(
+                for: senderHex, fallback: PeerID(str: handoff.peerID)
+            )
+            let isViewingTarget: Bool = {
+                guard let openPeerID else { return false }
+                if openPeerID == targetPeerID { return true }
+                if !openPeerID.isGroup, !targetPeerID.isGroup {
+                    return chatViewModel.canonicalMuteKey(for: openPeerID) == chatViewModel.canonicalMuteKey(for: targetPeerID)
+                }
+                return false
+            }()
+            _ = ingestPushAuthenticatedHandoff(
+                handoff,
+                currentIdentity: identity,
+                preferredPeerID: targetPeerID,
+                markAsRead: isViewingTarget
+            )
+            if isViewingTarget {
+                landedOpenPeer = true
+            }
+        }
+        if landedOpenPeer {
+            conversations.requestPrivateLanding()
+        }
     }
 }
 
@@ -1122,6 +1233,10 @@ private extension AppRuntime {
         didHandleInitialNostrConnection = true
 
         chatViewModel.ensureNostrMessageHandlingSubscribed()
+        // Retry any pending/failed push gateway registration once Tor/relays
+        // come online instead of waiting for the next foreground transition.
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await refreshPush() }
 
         if isInitialConnection {
             // If the app launched offline (or teleported before activation

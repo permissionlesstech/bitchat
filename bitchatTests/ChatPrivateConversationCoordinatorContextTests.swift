@@ -2394,4 +2394,157 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[nostrConvKey] == nil)
         #expect(context.privateMessageNotifications.isEmpty)
     }
+
+    @Test @MainActor
+    func encryptedRemoteMediaMarkerFitsAndRoundTripsIn1to1NostrDM() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let peerNoiseKey = Data(repeating: 0x55, count: 32)
+        let peerID = PeerID(hexData: peerNoiseKey)
+        context.favoriteRelationshipsByNoiseKey[peerNoiseKey] = makeFavoriteRelationship(
+            noiseKey: peerNoiseKey,
+            nostrPublicKey: String(repeating: "c", count: 64),
+            nickname: "jack",
+            isFavorite: true,
+            theyFavoritedUs: true
+        )
+
+        let imageBytes = Data(repeating: 0xAB, count: 2048)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: imageBytes)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: imageBytes.count
+        )
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        #expect(marker.utf8.count > PrivateMessagePacket.maxContentUTF8Bytes)
+        #expect(!PrivateMessagePacket.contentFitsOnWire(marker))
+        #expect(PrivateMessagePacket.contentFitsOnNostrWire(marker))
+
+        // Regular >255-byte text must still fail fast with "message too long"
+        // (and never encode as 0x02 over Nostr or BLE) so older clients never silently drop it.
+        let longPlainText = String(repeating: "x", count: 300)
+        #expect(!PrivateMessagePacket.contentFitsOnNostrWire(longPlainText))
+        #expect(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: longPlainText,
+                messageID: "long-text-1",
+                recipientPeerID: peerID,
+                senderPeerID: context.myPeerID
+            ) == nil
+        )
+        #expect(BLENoisePayloadFactory.privateMessage(content: marker, messageID: "ble-marker-1") == nil)
+
+        // 1. Sending the ~470-byte remote media marker to a Nostr-routed peer succeeds
+        //    and stays `.sending` while Nostr relays are offline (even if BLE is connected).
+        context.nostrRelayConnected = false
+        context.connectedPeers.insert(peerID)
+        coordinator.sendPrivateMessage(marker, to: peerID)
+        let appended = try #require(context.privateChats[peerID]?.last)
+        #expect(appended.content == marker)
+        #expect(appended.deliveryStatus == .sending)
+        #expect(context.routedPrivateMessages.count == 1)
+        let routed = try #require(context.routedPrivateMessages.first)
+        #expect(routed.content == marker)
+
+        // A BLE-only peer (no Nostr route) still rejects >255-byte markers cleanly.
+        let bleOnlyPeerID = PeerID(str: "1122334455667788")
+        coordinator.sendPrivateMessage(marker, to: bleOnlyPeerID)
+        #expect(context.privateChats[bleOnlyPeerID]?.last?.deliveryStatus == .failed(
+            reason: String(localized: "content.delivery.reason.too_long", defaultValue: "message too long")
+        ))
+        #expect(context.routedPrivateMessages.count == 1)
+
+        // 2. NostrEmbeddedBitChat encodes and decodes the marker cleanly across bitchat1: framing.
+        let embedded = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: routed.content,
+                messageID: routed.messageID,
+                recipientPeerID: peerID,
+                senderPeerID: context.myPeerID
+            )
+        )
+        let packetData = try #require(Base64URLCoding.decode(String(embedded.dropFirst("bitchat1:".count))))
+        let decodedPacket = try #require(BitchatPacket.from(packetData))
+        let noisePayload = try #require(NoisePayload.decode(decodedPacket.payload))
+        #expect(noisePayload.type == NoisePayloadType.privateMessage)
+        let pm = try #require(PrivateMessagePacket.decode(from: noisePayload.data))
+        #expect(pm.messageID == routed.messageID)
+        #expect(EncryptedRemoteMedia.parseMarker(from: pm.content) == descriptor)
+    }
+
+    @Test @MainActor
+    func pushDecryptedBitChatMessageRelayReplayDeduplicatesBubbleAndEmitsDeliveryAndReadAcks() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "d", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+        let timestamp = Date()
+
+        context.isAppActive = true
+        context.selectedPrivateChatPeer = convKey
+        context.sendReadReceiptsEnabled = true
+
+        // 1. Push handoff inserts the message immediately before relays connect.
+        let inserted = coordinator.ingestPushDecryptedBitChatMessage(
+            messageID: "push-bitchat-1",
+            content: "You smell",
+            senderPubkey: senderHex,
+            convKey: convKey,
+            messageTimestamp: timestamp
+        )
+        #expect(inserted.didInsert)
+        #expect(inserted.conversationPeerID == convKey)
+        #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+
+        // 2. When relays reconnect and replay the same PrivateMessagePacket, it
+        //    must NOT duplicate the bubble, and MUST emit both DELIVERED and READ.
+        let pm = PrivateMessagePacket(messageID: "push-bitchat-1", content: "You smell")
+        let payload = NoisePayload(type: .privateMessage, data: try #require(pm.encode()))
+        coordinator.handlePrivateMessage(
+            payload,
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: timestamp,
+            isGeohashDM: false
+        )
+        #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["push-bitchat-1"])
+        #expect(context.geoReadReceipts.map(\.messageID) == ["push-bitchat-1"])
+
+        // 3. When read receipts are disabled, replay still sends DELIVERED and
+        //    withholds READ without transmitting a read receipt.
+        context.sendReadReceiptsEnabled = false
+        let inserted2 = coordinator.ingestPushDecryptedBitChatMessage(
+            messageID: "push-bitchat-2",
+            content: "No read receipt",
+            senderPubkey: senderHex,
+            convKey: convKey,
+            messageTimestamp: timestamp.addingTimeInterval(5)
+        )
+        #expect(inserted2.didInsert)
+
+        let pm2 = PrivateMessagePacket(messageID: "push-bitchat-2", content: "No read receipt")
+        let payload2 = NoisePayload(type: .privateMessage, data: try #require(pm2.encode()))
+        coordinator.handlePrivateMessage(
+            payload2,
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: timestamp.addingTimeInterval(5),
+            isGeohashDM: false
+        )
+        #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1", "push-bitchat-2"])
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["push-bitchat-1", "push-bitchat-2"])
+        #expect(context.geoReadReceipts.map(\.messageID) == ["push-bitchat-1"])
+        #expect(context.hasHandledRead("push-bitchat-2", in: convKey))
+    }
 }

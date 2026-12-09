@@ -365,18 +365,19 @@ extension ChatViewModel {
     }
 
     /// Immediately inserts a standard NIP-17 DM already decrypted by
-    /// `bitchatNotificationServiceExtension` when the user taps the notification,
-    /// so the opened chat displays the sender name and message without waiting for
-    /// Nostr relays to reconnect and replay the gift wrap. `recipientPubkeyHex`
-    /// is the account identity the extension decrypted it for, so the relay
-    /// replay of the same wrap is deduplicated under the same identity.
+    /// `bitchatNotificationServiceExtension` when the user taps the notification
+    /// or brings the app to the foreground, so the chat displays the sender name
+    /// and message without waiting for Nostr relays to reconnect and replay.
+    /// `recipientPubkeyHex` is the account identity the extension decrypted it for,
+    /// so the relay replay of the same wrap is deduplicated under the same identity.
     func ingestPushDecryptedStandardNIP17Message(
         messageID: String,
         content: String,
         senderPubkeyHex: String,
         peerID: PeerID,
         recipientPubkeyHex: String,
-        timestamp: Date
+        timestamp: Date,
+        markAsRead: Bool = true
     ) {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
@@ -391,10 +392,54 @@ extension ChatViewModel {
             messageTimestamp: timestamp,
             isSelfCopy: false
         )
-        if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-            conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+        if markAsRead {
+            if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+            }
+            markPrivateChatRead(peerID)
+        } else if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
+            markPrivateChatUnread(peerID, firstUnreadMessageID: messageID)
         }
-        markPrivateChatRead(peerID)
+    }
+
+    /// Immediately inserts a BitChat (`bitchat1:`) DM already authenticated and
+    /// decrypted by `bitchatNotificationServiceExtension`, preserving its exact
+    /// BitChat wire mode and `embeddedMessageID` so the tapped chat displays the
+    /// new message immediately and later relay replay still emits `DELIVERED`
+    /// without creating a duplicate bubble.
+    @discardableResult
+    func ingestPushDecryptedBitChatMessage(
+        messageID: String,
+        content: String,
+        senderPubkeyHex: String,
+        peerID: PeerID,
+        timestamp: Date,
+        isLegacyV2: Bool,
+        markAsRead: Bool = true
+    ) -> PeerID {
+        let normalizedPubkey = senderPubkeyHex.lowercased()
+        NostrPeerInteropStore.shared.recordMode(
+            isLegacyV2 ? .bitchatLegacyV2 : .bitchatNIP44v2,
+            forPubkeyHex: normalizedPubkey
+        )
+        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        let result = privateConversationCoordinator.ingestPushDecryptedBitChatMessage(
+            messageID: messageID,
+            content: content,
+            senderPubkey: normalizedPubkey,
+            convKey: peerID,
+            messageTimestamp: timestamp
+        )
+        let conversationPeerID = result.conversationPeerID
+        if markAsRead {
+            if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(conversationPeerID))
+            }
+            markPrivateChatRead(conversationPeerID)
+        } else if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+            markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: messageID)
+        }
+        return conversationPeerID
     }
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {

@@ -203,14 +203,14 @@ private extension ChatViewModelBootstrapper {
                 )
             }
         }
-        // A message with no reachable transport that was handed to a courier
-        // shows a distinct "carried" state instead of sitting in "sending"
-        // forever. Never downgrade a confirmed receipt: the courier copy can
-        // race direct delivery when the peer reappears.
+        // A message with no reachable transport that was handed to a physical
+        // BLE courier shows a distinct "carried" state instead of sitting in
+        // "sending" forever. Never downgrade a live send or confirmed receipt:
+        // a courier copy can race direct/Nostr delivery.
         viewModel.messageRouter.onMessageCarried = { [weak viewModel] messageID, peerID in
             guard let viewModel else { return }
             switch viewModel.conversations.deliveryStatus(forMessageID: messageID) {
-            case .delivered, .read:
+            case .sent, .delivered, .read:
                 break
             default:
                 SecureLogger.debug(
@@ -221,8 +221,9 @@ private extension ChatViewModelBootstrapper {
             }
         }
         // When a queued/offline DM flushes onto a newly available transport
-        // (BLE reconnect or Nostr relay recovery), advance `.sending` → `.sent`
-        // (ConversationStore's no-downgrade rule protects `.carried`/`.delivered`/`.read`).
+        // (BLE reconnect, Nostr relay recovery, or bridge drop relay OK),
+        // advance `.sending`/`.carried` → `.sent` (ConversationStore's
+        // no-downgrade rule protects `.delivered`/`.read`).
         viewModel.messageRouter.onMessageSent = { [weak viewModel] messageID, _ in
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
@@ -779,7 +780,7 @@ private extension ChatViewModelBootstrapper {
             )
         }
         // The completion flows back only after a default relay accepts the
-        // event, so a rejected or unacknowledged write never becomes carried.
+        // event, so a rejected or unacknowledged write never becomes sent.
         viewModel.messageRouter.startBridgeDepositSweep()
         bleService.onVerifiedPeerAnnounce = { _ in
             Task { @MainActor in
