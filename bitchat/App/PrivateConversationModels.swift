@@ -391,7 +391,6 @@ final class PrivateConversationModel {
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
-        NostrTransport.sharedAckPacer.resetForPanic()
         NostrProtocol.clearCachedSharedKeys()
 
         let currentNostrIdentity = try? nostrIdentityBridge.getCurrentNostrIdentity()
@@ -414,6 +413,7 @@ final class PrivateConversationModel {
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
             NostrPeerInteropStore.shared.resetForPanic()
+            NostrTransport.sharedAckPacer.resetForPanic()
             chatViewModel.clearReadReceiptsForPanic()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()

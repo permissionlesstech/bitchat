@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import CryptoKit
 import Foundation
 import Testing
@@ -15,6 +16,31 @@ import Testing
 @Suite("PrivateConversationModel Tests")
 @MainActor
 struct PrivateConversationModelTests {
+
+    private func makeGeohashAckCaptureTransport(
+        keychain: KeychainManagerProtocol,
+        idBridge: NostrIdentityBridge,
+        onSend: @escaping @MainActor @Sendable (NostrEvent) -> Void
+    ) -> NostrTransport {
+        NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: onSend,
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                ackPacer: NostrTransport.sharedAckPacer
+            )
+        )
+    }
 
     private func makeModel() -> (PrivateConversationModel, ChatViewModel, ConversationStore, PeerIdentityStore) {
         let keychain = MockKeychain()
@@ -154,12 +180,15 @@ struct PrivateConversationModelTests {
             defer {
                 CrewRadarStore.shared.wipe()
                 NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
             }
 
             let keychain = MockKeychain()
             let idBridge = NostrIdentityBridge(keychain: keychain)
             let identityA = try NostrIdentity.generate()
             let identityB = try NostrIdentity.generate()
+            let remotePeer = try NostrIdentity.generate()
             _ = try idBridge.importNostrIdentity(identityA)
 
             let conversations = ConversationStore()
@@ -178,6 +207,12 @@ struct PrivateConversationModelTests {
                 locationManager: LocationChannelManager(storage: storage),
                 userDefaults: storage,
                 panicMediaWipe: {}
+            )
+            var sentAckEvents: [NostrEvent] = []
+            vm.geohashNostrTransportStorage = makeGeohashAckCaptureTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                onSend: { sentAckEvents.append($0) }
             )
             let model = PrivateConversationModel(
                 chatViewModel: vm,
@@ -213,7 +248,7 @@ struct PrivateConversationModelTests {
             #expect(!CrewRadarStore.shared.pinsByGroupID.isEmpty)
             #expect(CrewRadarStore.shared.isSharingLocation(for: groupID))
 
-            let peerHex = String(repeating: "c", count: 64)
+            let peerHex = remotePeer.publicKeyHex
             let geoPeer = PeerID(nostr_: peerHex)
             vm.registerNostrKeyMapping(peerHex, for: geoPeer)
             vm.registerGeoDMGeohash("9q8yyk", for: geoPeer)
@@ -222,6 +257,17 @@ struct PrivateConversationModelTests {
             vm.markReadReceiptWithheld("rr-withheld-1")
             vm.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: identityA.publicKeyHex)
             vm.deduplicationService.recordNostrEvent("ev-persona-a", persist: true)
+            vm.privateConversationCoordinator.sendDeliveryAckIfNeeded(
+                to: "deliv-replace-1",
+                senderPubKey: peerHex,
+                from: identityA
+            )
+            vm.privateConversationCoordinator.sendReadReceiptIfNeeded(
+                to: "read-replace-1",
+                senderPubKey: peerHex,
+                from: identityA,
+                in: geoPeer
+            )
 
             let inboundGenBefore = vm.nostrCoordinator.inbound.wipeGeneration
             let ackPacerGenBefore = NostrTransport.sharedAckPacer.currentGeneration()
@@ -245,22 +291,30 @@ struct PrivateConversationModelTests {
             #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
             #expect(!vm.hasSentReadReceipt("rr-sent-1"))
             #expect(!vm.hasWithheldReadReceipt("rr-withheld-1"))
+            #expect(!vm.hasHandledRead("read-replace-1", in: geoPeer))
             #expect(vm.sentGeoDeliveryAcks.isEmpty)
             #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-persona-a"))
+
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            await Task.yield()
+            #expect(sentAckEvents.isEmpty)
         }
     }
 
-    @Test("reloadIdentityAfterRestore preserves outboxes and session caches on same-identity re-import")
+    @Test("reloadIdentityAfterRestore preserves outboxes, pending ACKs, and session caches on same-identity re-import")
     func reloadIdentityAfterRestorePreservesStateOnSameIdentityReimport() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             defer {
                 CrewRadarStore.shared.wipe()
                 NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
             }
 
             let keychain = MockKeychain()
             let idBridge = NostrIdentityBridge(keychain: keychain)
             let identityA = try NostrIdentity.generate()
+            let remotePeer = try NostrIdentity.generate()
             _ = try idBridge.importNostrIdentity(identityA)
 
             let conversations = ConversationStore()
@@ -280,6 +334,12 @@ struct PrivateConversationModelTests {
                 userDefaults: storage,
                 panicMediaWipe: {}
             )
+            var sentAckEvents: [NostrEvent] = []
+            vm.geohashNostrTransportStorage = makeGeohashAckCaptureTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                onSend: { sentAckEvents.append($0) }
+            )
             let model = PrivateConversationModel(
                 chatViewModel: vm,
                 conversations: conversations,
@@ -292,16 +352,33 @@ struct PrivateConversationModelTests {
                 BitchatMessage(id: "keep-msg", sender: "Alice", content: "hello", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
                 to: .directPeer(peer)
             )
-            let groupID = Data(repeating: 0x24, count: 16)
+            let creator = GroupMember(
+                fingerprint: vm.myNoiseFingerprint(),
+                signingKey: vm.mySigningPublicKey(),
+                nickname: "me"
+            )
+            let remoteMember = GroupMember(
+                fingerprint: String(repeating: "d", count: 64),
+                signingKey: Data(repeating: 0xEE, count: 32),
+                nickname: "Bob"
+            )
+            let group = try #require(vm.groupStore.createGroup(named: "Keep", creator: creator))
+            _ = try #require(vm.groupStore.updateRoster(groupID: group.groupID, members: [creator, remoteMember]))
+            let envelopePayload = try GroupMessageEnvelope(
+                groupID: group.groupID,
+                epoch: group.epoch,
+                nonce: Data(repeating: 0x01, count: 12),
+                ciphertext: Data(repeating: 0x02, count: 20)
+            ).encode()
             _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
-                groupID: groupID,
+                groupID: group.groupID,
                 messageID: "grp-keep-1",
-                payload: Data([0x03, 0x04]),
-                pendingMemberFingerprints: [String(repeating: "d", count: 64)],
+                payload: envelopePayload,
+                pendingMemberFingerprints: [remoteMember.fingerprint],
                 hadMeshDeliveryAtSend: false,
                 createdAt: Date()
             ))
-            let peerHex = String(repeating: "e", count: 64)
+            let peerHex = remotePeer.publicKeyHex
             let geoPeer = PeerID(nostr_: peerHex)
             vm.registerNostrKeyMapping(peerHex, for: geoPeer)
             NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: peerHex)
@@ -309,16 +386,70 @@ struct PrivateConversationModelTests {
             vm.markGeoDeliveryAckSent("geo-keep-1", fromIdentity: identityA.publicKeyHex)
             vm.deduplicationService.recordNostrEvent("ev-keep-1", persist: true)
 
-            // Same-identity reload must preserve existing outboxes, chats, and caches.
+            // Warm the NIP-44 shared key cache and keep a detached gift-wrap decrypt in flight.
+            let warmupWrap = try NostrProtocol.createPrivateMessage(
+                content: "warmup",
+                recipientPubkey: identityA.publicKeyHex,
+                senderIdentity: remotePeer,
+                peerWireMode: .bitchatNIP44v2
+            )
+            _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: warmupWrap,
+                recipientIdentity: identityA
+            )
+            let embedded = try #require(
+                NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                    content: "in-flight-same-identity",
+                    messageID: "gm-same-inflight-1"
+                )
+            )
+            let inFlightWrap = try NostrProtocol.createPrivateMessage(
+                content: embedded,
+                recipientPubkey: identityA.publicKeyHex,
+                senderIdentity: remotePeer
+            )
+
+            let inboundGenBefore = vm.nostrCoordinator.inbound.wipeGeneration
+            let ackPacerGenBefore = NostrTransport.sharedAckPacer.currentGeneration()
+            let sharedKeyGenBefore = NostrProtocol.currentSharedKeyCacheGeneration()
+
+            vm.privateConversationCoordinator.sendDeliveryAckIfNeeded(
+                to: "deliv-same-1",
+                senderPubKey: peerHex,
+                from: identityA
+            )
+            vm.privateConversationCoordinator.sendReadReceiptIfNeeded(
+                to: "read-same-1",
+                senderPubKey: peerHex,
+                from: identityA,
+                in: geoPeer
+            )
+            vm.nostrCoordinator.inbound.handleGiftWrap(inFlightWrap, id: identityA, geohash: "9q8yyk")
+
+            // Same-identity reload must invalidate in-flight decrypts and cached shared keys,
+            // while preserving existing outboxes, chats, receipt/dedup markers, and queued ACKs.
             model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
 
+            #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
+            #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackPacerGenBefore)
             #expect(conversations.conversationsByID[.directPeer(peer)]?.messages.count == 1)
             #expect(vm.groupOutboxStore?.entries.count == 1)
             #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
             #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: peerHex) == .standardNIP17Plaintext)
             #expect(vm.hasSentReadReceipt("rr-keep-1"))
             #expect(vm.hasSentGeoDeliveryAck("geo-keep-1", fromIdentity: identityA.publicKeyHex))
+            #expect(vm.hasSentGeoDeliveryAck("deliv-same-1", fromIdentity: identityA.publicKeyHex))
+            #expect(vm.hasHandledRead("read-same-1", in: geoPeer))
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-keep-1"))
+
+            let acksPublished = await TestHelpers.waitUntil(
+                { sentAckEvents.count == 2 },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(acksPublished)
+            #expect(conversations.conversationsByID[.directPeer(geoPeer)] == nil)
+            #expect(!vm.deduplicationService.hasProcessedNostrEvent(inFlightWrap.id))
 
             // Transient Keychain lock errors when reading the current Nostr identity must not trigger a destructive wipe.
             let uncachedBridge = NostrIdentityBridge(keychain: keychain)
@@ -338,7 +469,7 @@ struct PrivateConversationModelTests {
         }
     }
 
-    @Test("reloadIdentityAfterRestore clears Nostr shared keys, ack pacer, and in-flight decrypts without previousNostrIdentity or on device-seed rotation")
+    @Test("reloadIdentityAfterRestore invalidates shared keys and in-flight decrypts while preserving ack pacer when keys are unchanged")
     func reloadIdentityAfterRestoreClearsTransientNostrStateWithoutPreviousIdentity() async throws {
         final class AckFlagBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -427,8 +558,8 @@ struct PrivateConversationModelTests {
             _ = try idBridge.importNostrIdentity(identityA, deviceSeed: seedB)
 
             // Queue two ACK closures, spawn the detached decrypt, and reload in one synchronous
-            // @MainActor turn so resetForPanic() flushes item #1 before item #2's 350ms timer
-            // and before the detached decrypt's delivery hop can run.
+            // @MainActor turn: shared keys and in-flight decrypts clear unconditionally, while
+            // sharedAckPacer stays intact because identity keys and receipt markers were preserved.
             let ackFlags = AckFlagBox()
             let lane = "restore-test-\(UUID().uuidString)"
             NostrTransport.sharedAckPacer.enqueue(lane: lane) {
@@ -442,19 +573,19 @@ struct PrivateConversationModelTests {
 
             #expect(ackFlags.hasFirst)
             #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
-            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackPacerGenBefore)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackPacerGenBefore)
             #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGenBefore)
 
-            // Allow time for both the paced timer and detached decrypt task to complete if unguarded.
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            await Task.yield()
-
-            #expect(!ackFlags.hasSecond)
+            let secondAckRan = await TestHelpers.waitUntil(
+                { ackFlags.hasSecond },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(secondAckRan)
             #expect(conversations.conversationsByID[.directPeer(PeerID(nostr_: peer.publicKeyHex))] == nil)
             #expect(!vm.deduplicationService.hasProcessedNostrEvent(inFlightWrap.id))
 
             // Also verify same-pubkey device-seed rotation with non-nil previousNostrIdentity
-            // clears transient Nostr caches while keeping existing conversation history intact.
+            // clears cached shared keys and in-flight decrypts while keeping conversation history and ack pacer intact.
             let existingPeer = PeerID(str: "1234567890abcdef")
             _ = conversations.append(
                 BitchatMessage(id: "seed-keep-msg", sender: "Alice", content: "keep", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: existingPeer),
@@ -468,7 +599,7 @@ struct PrivateConversationModelTests {
             model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
 
             #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedGen2)
-            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGen2)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackGen2)
             #expect(vm.nostrCoordinator.inbound.wipeGeneration > inboundGen2)
             #expect(conversations.conversationsByID[.directPeer(existingPeer)]?.messages.count == 1)
         }
@@ -619,6 +750,7 @@ struct PrivateConversationModelTests {
             relaysAreConnected = true
 
             let preSwapQR = try #require(verificationService.buildMyQRString(nickname: "alice", npub: identityA.npub))
+            let ackGenNoiseSwap = NostrTransport.sharedAckPacer.currentGeneration()
             let noiseB = Curve25519.KeyAgreement.PrivateKey()
             let previousAfterNoiseSwap = try IdentityRecoveryKit.restore(
                 payload: IdentityBackupPayload(
@@ -653,12 +785,14 @@ struct PrivateConversationModelTests {
             #expect(vm.groupOutboxStore?.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
             #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: String(repeating: "b", count: 64)) == nil)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenNoiseSwap)
             #expect(!vm.hasSentReadReceipt("rr-noise-swap"))
             #expect(vm.sentGeoDeliveryAcks.isEmpty)
             #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-noise-swap"))
 
             // 2. Replace ONLY the Ed25519 signing key while keeping the same Noise and Nostr keys.
             seedPersonaState(messageID: "sign-swap", eventID: "ev-sign-swap")
+            let ackGenSignSwap = NostrTransport.sharedAckPacer.currentGeneration()
             let signingC = Curve25519.Signing.PrivateKey()
             let previousAfterSignSwap = try IdentityRecoveryKit.restore(
                 payload: IdentityBackupPayload(
@@ -682,11 +816,13 @@ struct PrivateConversationModelTests {
             #expect(conversations.conversationsByID.isEmpty)
             #expect(vm.groupOutboxStore?.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenSignSwap)
             #expect(!vm.hasSentReadReceipt("rr-sign-swap"))
             #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-sign-swap"))
 
             // 3. Replace Noise static key when previousNostrIdentity is nil: must still wipe persona state.
             seedPersonaState(messageID: "nil-prev-noise", eventID: "ev-nil-prev-noise")
+            let ackGenNilPrev = NostrTransport.sharedAckPacer.currentGeneration()
             let noiseD = Curve25519.KeyAgreement.PrivateKey()
             _ = try IdentityRecoveryKit.restore(
                 payload: IdentityBackupPayload(
@@ -706,11 +842,13 @@ struct PrivateConversationModelTests {
             #expect(conversations.conversationsByID.isEmpty)
             #expect(vm.groupOutboxStore?.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenNilPrev)
             #expect(!vm.hasSentReadReceipt("rr-nil-prev-noise"))
             #expect(!vm.deduplicationService.hasProcessedNostrEvent("ev-nil-prev-noise"))
 
             // 4. Re-import the exact same Noise, Ed25519, and Nostr keys with BLEService: must preserve persona state and flush queued drops.
             seedPersonaState(messageID: "same-ble", eventID: "ev-same-ble")
+            let ackGenSameBLE = NostrTransport.sharedAckPacer.currentGeneration()
             relaysAreConnected = false
             var sameIdentityDropCompletions: [Bool] = []
             bridgeCourier.depositDrop(
@@ -738,6 +876,7 @@ struct PrivateConversationModelTests {
             #expect(bridgeCourier.pendingDrops.isEmpty)
             #expect(publishedDropEventIDs.count == 1)
             #expect(sameIdentityDropCompletions == [true])
+            #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackGenSameBLE)
             #expect(conversations.conversationsByID[.directPeer(PeerID(str: "1122334455667788"))]?.messages.count == 1)
             #expect(vm.groupOutboxStore?.entries.count == 1)
             #expect(!vm.nostrKeyMapping.isEmpty)
