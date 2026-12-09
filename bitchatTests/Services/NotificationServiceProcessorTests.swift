@@ -9,6 +9,7 @@
 
 import BitFoundation
 import Combine
+import Compression
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -2120,6 +2121,374 @@ struct NotificationServiceProcessorTests {
         )
         #expect(NotificationServiceProcessor.shouldSuppressNotification(latePush))
         #expect(latePush.userInfo["bitchat_handoff_id"] == nil)
+    }
+
+    @Test func processSuppressesBareAndColonFavoriteControlsAndFallsBackOnOversizedOrInvalidCompressedFrames() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-fav-compressed-controls-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+            blockedPubkeys: [],
+            mutedPubkeys: [],
+            in: defaults
+        )
+
+        func makeWrappedNotification(embeddedContent: String) throws -> (content: UNMutableNotificationContent, decrypted: NotificationServiceProcessor.DecryptedPushDM?) {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: embeddedContent,
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.userInfo = [
+                "event_id": wrap.id,
+                "gw": ["p": wrap.pubkey, "c": wrap.content]
+            ]
+            let decrypted = NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+            return (content, decrypted)
+        }
+
+        func makeRawCompressedEmbeddedPacket(
+            version: UInt8,
+            compressedPayloadWithHeader: Data,
+            route: [Data]? = nil
+        ) -> String {
+            let hasRoute = version == 2 && !(route?.isEmpty ?? true)
+            var flags = BinaryProtocol.Flags.hasRecipient | BinaryProtocol.Flags.isCompressed
+            if hasRoute {
+                flags |= BinaryProtocol.Flags.hasRoute
+            }
+            var data = Data()
+            data.append(version)
+            data.append(MessageType.noiseEncrypted.rawValue)
+            data.append(7)
+            var tsBE = UInt64(1_750_000_000_000).bigEndian
+            withUnsafeBytes(of: &tsBE) { data.append(contentsOf: $0) }
+            data.append(flags)
+            if version == 2 {
+                var lenBE = UInt32(compressedPayloadWithHeader.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+            } else {
+                var lenBE = UInt16(compressedPayloadWithHeader.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+            }
+            data.append(Data(repeating: 0x11, count: 8))
+            data.append(Data(repeating: 0x22, count: 8))
+            if hasRoute, let route {
+                data.append(UInt8(route.count))
+                for hop in route {
+                    data.append(hop.prefix(8))
+                }
+            }
+            data.append(compressedPayloadWithHeader)
+            return "bitchat1:" + Base64URLCoding.encode(data)
+        }
+
+        // 1. Bare and colon-delimited [FAVORITED]/[UNFAVORITED] (uncompressed) -> suppressed
+        let controlPayloads = [
+            "[FAVORITED]",
+            "[UNFAVORITED]",
+            "  [FAVORITED] \n",
+            "  [UNFAVORITED]  ",
+            "[FAVORITED]:\(sender.npub)",
+            "[UNFAVORITED]:\(sender.npub)"
+        ]
+        for (idx, body) in controlPayloads.enumerated() {
+            let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: body,
+                messageID: "fav-ctrl-\(idx)",
+                timestamp: now
+            ))
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            let unwrapped = try #require(decrypted)
+            #expect(unwrapped.isSilentControl)
+            #expect(unwrapped.embeddedMessageID == "fav-ctrl-\(idx)")
+            #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
+            #expect(NotificationServiceProcessor.deliveryContent(for: content).userInfo.isEmpty)
+        }
+
+        // 2. Compressed signed invite acceptance ([FAVORITED]:npub:k:s:b) -> suppressed
+        let friendInvite = try #require(FriendInvite.makeSigned(
+            nickname: "Alice",
+            noisePublicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nostrIdentity: sender
+        ))
+        let acceptancePM = PrivateMessagePacket(
+            messageID: "compressed-invite-fav",
+            content: friendInvite.favoriteAcceptancePayload()
+        )
+        var acceptanceNoise = Data([NoisePayloadType.privateMessage.rawValue])
+        acceptanceNoise.append(try #require(acceptancePM.encode()))
+        let acceptanceWire = try #require(BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: Data(repeating: 0x11, count: 8),
+            recipientID: Data(repeating: 0x22, count: 8),
+            timestamp: 1_750_000_000_000,
+            payload: acceptanceNoise,
+            signature: nil,
+            ttl: 7,
+            version: 1
+        ).toBinaryData(padding: true))
+        #expect((acceptanceWire[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed) != 0)
+        let (accContent, accDecrypted) = try makeWrappedNotification(
+            embeddedContent: "bitchat1:" + Base64URLCoding.encode(acceptanceWire)
+        )
+        #expect(accDecrypted?.isSilentControl == true)
+        #expect(accDecrypted?.embeddedMessageID == "compressed-invite-fav")
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(accContent))
+
+        // 3. Explicitly compressed bare [FAVORITED] / [UNFAVORITED] (v2 routed frame) -> suppressed
+        for (idx, body) in ["[FAVORITED]", "[UNFAVORITED]"].enumerated() {
+            let pm = PrivateMessagePacket(messageID: "comp-bare-fav-\(idx)", content: body)
+            var rawNoise = Data([NoisePayloadType.privateMessage.rawValue])
+            rawNoise.append(try #require(pm.encode()))
+            let compressed = try #require(Self.zlibCompressForTest(rawNoise))
+            var v2Payload = Data()
+            var origLenBE = UInt32(rawNoise.count).bigEndian
+            withUnsafeBytes(of: &origLenBE) { v2Payload.append(contentsOf: $0) }
+            v2Payload.append(compressed)
+
+            let embedded = makeRawCompressedEmbeddedPacket(
+                version: 2,
+                compressedPayloadWithHeader: v2Payload,
+                route: [Data(repeating: 0x33, count: 8)]
+            )
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            #expect(decrypted?.isSilentControl == true)
+            #expect(decrypted?.embeddedMessageID == "comp-bare-fav-\(idx)")
+            #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 4. Normal user prose mentioning [FAVORITED] is NOT suppressed
+        for (idx, body) in ["I [FAVORITED] your message", "[FAVORITED] looks awesome"].enumerated() {
+            let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: body,
+                messageID: "fav-prose-\(idx)",
+                timestamp: now
+            ))
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            #expect(decrypted?.isSilentControl == false)
+            #expect(content.body == body)
+            #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 5. Valid compressed v1 & v2 DMs still decode and notify normally
+        let longDM = "Hello Alice, compressed status update: "
+            + String(repeating: "all mesh links nominal! ", count: 5)
+        for version: UInt8 in [1, 2] {
+            let pm = PrivateMessagePacket(messageID: "comp-dm-v\(version)", content: longDM)
+            var rawNoise = Data([NoisePayloadType.privateMessage.rawValue])
+            rawNoise.append(try #require(pm.encode()))
+            let wire = try #require(BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: Data(repeating: 0x22, count: 8),
+                timestamp: 1_750_000_000_000,
+                payload: rawNoise,
+                signature: nil,
+                ttl: 7,
+                version: version
+            ).toBinaryData(padding: true))
+            #expect((wire[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed) != 0)
+            let (content, decrypted) = try makeWrappedNotification(
+                embeddedContent: "bitchat1:" + Base64URLCoding.encode(wire)
+            )
+            #expect(decrypted?.isSilentControl == false)
+            #expect(decrypted?.embeddedMessageID == "comp-dm-v\(version)")
+            #expect(content.title == "Alice")
+            #expect(content.body == NotificationServiceProcessor.sanitizePreviewText(longDM))
+            #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 6. Oversized/high-ratio and corrupt/under-declared compressed frames fall back safely
+        //    to a generic alert (isSilentControl == false, nil fullContent/previewText, no silent drop)
+        let bombRaw = Data(repeating: 0x00, count: 4_096)
+        let bombCompressed = try #require(Self.zlibCompressForTest(bombRaw))
+        var bombPayload = Data()
+        var bombLenBE = UInt32(4_096).bigEndian
+        withUnsafeBytes(of: &bombLenBE) { bombPayload.append(contentsOf: $0) }
+        bombPayload.append(bombCompressed)
+        let (bombContent, bombDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 2, compressedPayloadWithHeader: bombPayload)
+        )
+        #expect(bombDecrypted?.isSilentControl == false)
+        #expect(bombDecrypted?.fullContent == nil)
+        #expect(bombDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(bombContent))
+        #expect(bombContent.title == "Alice")
+        #expect(bombContent.body == NotificationServiceProcessor.fallbackBody)
+
+        var corruptPayload = Data([0x00, 0x20])
+        corruptPayload.append(Data([0xFF, 0xFE, 0xFD, 0xFC, 0xFB]))
+        let (corruptContent, corruptDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: corruptPayload)
+        )
+        #expect(corruptDecrypted?.isSilentControl == false)
+        #expect(corruptDecrypted?.fullContent == nil)
+        #expect(corruptDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(corruptContent))
+        #expect(corruptContent.title == "Alice")
+        #expect(corruptContent.body == NotificationServiceProcessor.fallbackBody)
+
+        // Under-declared compressed frame must reject truncation and fall back cleanly
+        let sampleDM = PrivateMessagePacket(
+            messageID: "under-declared-dm",
+            content: "Secret text that must not be silently truncated on under-declared length"
+        )
+        var sampleNoise = Data([NoisePayloadType.privateMessage.rawValue])
+        sampleNoise.append(try #require(sampleDM.encode()))
+        let sampleCompressed = try #require(Self.zlibCompressForTest(sampleNoise))
+        var underDeclaredPayload = Data()
+        var underDeclaredLenBE = UInt16(sampleNoise.count - 12).bigEndian
+        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclaredPayload.append(contentsOf: $0) }
+        underDeclaredPayload.append(sampleCompressed)
+        let (underContent, underDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: underDeclaredPayload)
+        )
+        #expect(underDecrypted?.isSilentControl == false)
+        #expect(underDecrypted?.fullContent == nil)
+        #expect(underDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(underContent))
+        #expect(underContent.body == NotificationServiceProcessor.fallbackBody)
+    }
+
+    @Test func decompressEmbeddedPayloadRejectsBombsRatioUnderDeclaredAndInvalidHeaders() throws {
+        // 1. Valid v1 & v2 payloads including non-zero startIndex Data slices
+        let sample = Data("Hello compressed BitChat Noise payload! ".utf8) + Data(repeating: 0x5A, count: 120)
+        let compressedSample = try #require(Self.zlibCompressForTest(sample))
+
+        var v1Payload = Data([0xAA, 0xBB, 0xCC])
+        var v1LenBE = UInt16(sample.count).bigEndian
+        withUnsafeBytes(of: &v1LenBE) { v1Payload.append(contentsOf: $0) }
+        v1Payload.append(compressedSample)
+        let v1Slice = v1Payload.dropFirst(3)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 1) == sample)
+
+        var v2Payload = Data([0xDD, 0xEE])
+        var v2LenBE = UInt32(sample.count).bigEndian
+        withUnsafeBytes(of: &v2LenBE) { v2Payload.append(contentsOf: $0) }
+        v2Payload.append(compressedSample)
+        let v2Slice = v2Payload.dropFirst(2)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v2Slice, version: 2) == sample)
+
+        // 2. Unsupported version or truncated headers / missing compressed stream
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 0) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 3) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data(), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00]), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x10]), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x00, 0x10]), version: 2) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x00, 0x00, 0x10]), version: 2) == nil)
+
+        // 3. Zero original size
+        var zeroV1 = Data([0x00, 0x00])
+        zeroV1.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(zeroV1, version: 1) == nil)
+
+        var zeroV2 = Data([0x00, 0x00, 0x00, 0x00])
+        zeroV2.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(zeroV2, version: 2) == nil)
+
+        // 4. Max original size boundary (maxPlaintextBytes + 512 succeeds; +513 fails)
+        let maxDecompressedBytes = NotificationServiceProcessor.maxPlaintextBytes + 512
+        var pattern = Data(capacity: 3_072)
+        var lcg: UInt32 = 0x1234_5678
+        for _ in 0..<3_072 {
+            lcg = lcg &* 1_664_525 &+ 1_013_904_223
+            pattern.append(UInt8((lcg >> 24) & 0xFF))
+        }
+        var maxSizedInput = Data()
+        while maxSizedInput.count < maxDecompressedBytes {
+            maxSizedInput.append(pattern)
+        }
+        maxSizedInput = Data(maxSizedInput.prefix(maxDecompressedBytes))
+        let maxCompressed = try #require(Self.zlibCompressForTest(maxSizedInput))
+        #expect(maxCompressed.count * 32 >= maxSizedInput.count)
+
+        var atCap = Data()
+        var capLenBE = UInt32(maxDecompressedBytes).bigEndian
+        withUnsafeBytes(of: &capLenBE) { atCap.append(contentsOf: $0) }
+        atCap.append(maxCompressed)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(atCap, version: 2) == maxSizedInput)
+
+        var overCap = Data()
+        var overCapLenBE = UInt32(maxDecompressedBytes + 1).bigEndian
+        withUnsafeBytes(of: &overCapLenBE) { overCap.append(contentsOf: $0) }
+        overCap.append(maxCompressed)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overCap, version: 2) == nil)
+
+        // 5. Deflate ratio bomb (>32x) rejected before decompression
+        let bombZeros = Data(repeating: 0x00, count: 4_096)
+        let compressedZeros = try #require(Self.zlibCompressForTest(bombZeros))
+        #expect(compressedZeros.count * 32 < bombZeros.count)
+        var ratioBombV2 = Data()
+        var bombLenBE = UInt32(bombZeros.count).bigEndian
+        withUnsafeBytes(of: &bombLenBE) { ratioBombV2.append(contentsOf: $0) }
+        ratioBombV2.append(compressedZeros)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(ratioBombV2, version: 2) == nil)
+
+        var overRatioBoundary = Data()
+        var overRatioLenBE = UInt16(compressedSample.count * 32 + 1).bigEndian
+        withUnsafeBytes(of: &overRatioLenBE) { overRatioBoundary.append(contentsOf: $0) }
+        overRatioBoundary.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overRatioBoundary, version: 1) == nil)
+
+        // 6. Length mismatch: shorter actual output AND larger actual output (under-declared) than declared
+        var overDeclared = Data()
+        var overDeclaredLenBE = UInt16(sample.count + 20).bigEndian
+        withUnsafeBytes(of: &overDeclaredLenBE) { overDeclared.append(contentsOf: $0) }
+        overDeclared.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overDeclared, version: 1) == nil)
+
+        var underDeclared = Data()
+        var underDeclaredLenBE = UInt16(sample.count - 20).bigEndian
+        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclared.append(contentsOf: $0) }
+        underDeclared.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(underDeclared, version: 1) == nil)
+
+        // 7. Corrupt or mid-stream truncated compressed stream
+        var corrupt = Data([0x00, 0x20])
+        corrupt.append(Data([0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA]))
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(corrupt, version: 1) == nil)
+
+        var truncatedStream = Data()
+        withUnsafeBytes(of: &v1LenBE) { truncatedStream.append(contentsOf: $0) }
+        truncatedStream.append(compressedSample.dropLast(2))
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(truncatedStream, version: 1) == nil)
+    }
+
+    private static func zlibCompressForTest(_ data: Data) -> Data? {
+        let capacity = max(data.count + 64, 128)
+        var output = Data(count: capacity)
+        let compressedSize = data.withUnsafeBytes { srcBuf in
+            output.withUnsafeMutableBytes { dstBuf in
+                guard let srcPtr = srcBuf.bindMemory(to: UInt8.self).baseAddress,
+                      let dstPtr = dstBuf.bindMemory(to: UInt8.self).baseAddress else {
+                    return 0
+                }
+                return compression_encode_buffer(dstPtr, capacity, srcPtr, data.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard compressedSize > 0 else { return nil }
+        output.count = compressedSize
+        return output
     }
 }
 
