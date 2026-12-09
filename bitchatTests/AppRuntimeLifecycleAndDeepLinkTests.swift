@@ -1332,6 +1332,114 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         #expect(retriedOnConnect)
     }
+
+    @Test("AppRuntime.applicationWillTerminate cleans ephemeral Blossom media in Everyday mode and wipes cache in Stealth mode")
+    func applicationWillTerminateCleansEncryptedMediaCache() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-term-blossom-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-blossom-cache-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                try MainActor.assumeIsolated {
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                    let runtime = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+
+                    let ephPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                    let ephSealed = try EncryptedRemoteMedia.seal(plaintext: ephPlain)
+                    let ephDesc = EncryptedRemoteMediaDescriptor(
+                        v: EncryptedRemoteMediaDescriptor.currentVersion,
+                        u: "https://blossom.example.com/\(ephSealed.cipherSha256Hex)",
+                        k: Base64URLCoding.encode(ephSealed.keyData),
+                        h: ephSealed.cipherSha256Hex,
+                        p: ephSealed.plainSha256Hex,
+                        m: "image/jpeg",
+                        n: "runtime-eph.jpg",
+                        s: ephPlain.count
+                    )
+                    let keepPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                    let keepSealed = try EncryptedRemoteMedia.seal(plaintext: keepPlain)
+                    let keepDesc = EncryptedRemoteMediaDescriptor(
+                        v: EncryptedRemoteMediaDescriptor.currentVersion,
+                        u: "https://blossom.example.com/\(keepSealed.cipherSha256Hex)",
+                        k: Base64URLCoding.encode(keepSealed.keyData),
+                        h: keepSealed.cipherSha256Hex,
+                        p: keepSealed.plainSha256Hex,
+                        m: "image/jpeg",
+                        n: "runtime-keep.jpg",
+                        s: keepPlain.count
+                    )
+
+                    _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: ephPlain, descriptor: ephDesc, defaults: defaults))
+                    _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: keepPlain, descriptor: keepDesc, defaults: defaults))
+
+                    let ephPeer = PeerID(str: "3344556677889901")
+                    let keepPeer = PeerID(str: "3344556677889902")
+                    runtime.chatViewModel.encryptedHistoryStore.setTimer(.ephemeral, for: ephPeer)
+                    runtime.chatViewModel.seedPrivateChat([
+                        BitchatMessage(
+                            id: "runtime-eph-msg",
+                            sender: "Alice",
+                            content: try EncryptedRemoteMedia.encodeMarker(ephDesc),
+                            timestamp: Date(),
+                            isRelay: false,
+                            isPrivate: true,
+                            senderPeerID: ephPeer
+                        )
+                    ], for: ephPeer)
+                    runtime.chatViewModel.seedPrivateChat([
+                        BitchatMessage(
+                            id: "runtime-keep-msg",
+                            sender: "Bob",
+                            content: try EncryptedRemoteMedia.encodeMarker(keepDesc),
+                            timestamp: Date(),
+                            isRelay: false,
+                            isPrivate: true,
+                            senderPeerID: keepPeer
+                        )
+                    ], for: keepPeer)
+
+                    runtime.applicationWillTerminate()
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephDesc) == nil)
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) != nil)
+
+                    // Switching to Stealth wipes all remaining encrypted media cache on terminate.
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    runtime.applicationWillTerminate()
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) == nil)
+
+                    // Cold launch in Stealth or RAM-only mode sweeps leftover Blossom cache files immediately.
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                    _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: keepPlain, descriptor: keepDesc, defaults: defaults))
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) != nil)
+
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    _ = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) == nil)
+                }
+            }
+        }
+    }
 }
 
 private actor WakeAsyncGate {
