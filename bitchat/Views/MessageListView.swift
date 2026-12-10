@@ -381,14 +381,6 @@ private struct MessageListContentView: View {
             .onChange(of: selectedProfileTarget != nil) { _, presented in
                 reportChildModalPresentation(id: senderProfileModalID, isPresented: presented)
             }
-            .onChange(of: appEnvironmentModels?.appChromeModel.panicResetToken) { _, _ in
-                if selectedProfileTarget != nil {
-                    selectedProfileTarget = nil
-                }
-                pendingOpenConversationPeerID = nil
-                pendingMentionSender = nil
-                showClearConfirmation = false
-            }
             .onDisappear {
                 handleListDisappear()
             }
@@ -397,6 +389,14 @@ private struct MessageListContentView: View {
         // scroll offset from a populated room never carries over into a
         // shorter or empty timeline on iOS.
         .id(contextKey)
+        .onChange(of: appEnvironmentModels?.appChromeModel.panicResetToken) { _, _ in
+            if selectedProfileTarget != nil {
+                selectedProfileTarget = nil
+            }
+            pendingOpenConversationPeerID = nil
+            pendingMentionSender = nil
+            showClearConfirmation = false
+        }
         .environment(\.openURL, OpenURLAction { url in
             guard MessageListExternalURLPolicy.isAllowed(url) else {
                 return .discarded
@@ -1296,10 +1296,24 @@ private extension MessageListContentView {
         // No mark in this context means the timeline was swapped wholesale:
         // nothing is booked as "new", the list lands instead.
         let mark = contextMark(for: contextKey)
-        let appended = mark.map { MessageListScrollPolicy.appended(since: $0, in: messages) }
-            ?? MessageListScrollPolicy.Appended()
+        let consumedControlMessageIDs = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
+            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+        ).consumedControlMessageIDs
+        let appended = mark.map {
+            MessageListScrollPolicy.appended(
+                since: $0,
+                in: messages,
+                consumedControlMessageIDs: consumedControlMessageIDs
+            )
+        } ?? MessageListScrollPolicy.Appended()
         let currentWindowCount = liveWindowCount(privatePeer)
-        let newestIsOwn = messages.last.map { conversationUIModel.isSentByCurrentUser($0) } ?? false
+        let newestIsOwn = MessageListScrollPolicy.newestRenderedMessage(
+            in: messages,
+            consumedControlMessageIDs: consumedControlMessageIDs
+        ).map { conversationUIModel.isSentByCurrentUser($0) } ?? false
+        let hasNewOwnMessage = newestIsOwn && appended.rendered > 0
         if scenePhase != .active {
             didReceiveTimelineChangeWhileInactive = true
         }
@@ -1308,6 +1322,7 @@ private extension MessageListContentView {
             messages: messages,
             newestIsOwn: newestIsOwn,
             appendedCount: appended.total,
+            renderedAppendedCount: appended.rendered,
             windowCount: currentWindowCount,
             isAtBottom: isAtBottom
         )
@@ -1319,7 +1334,7 @@ private extension MessageListContentView {
 
         // Sending a new message in this DM means the user has caught up;
         // clear the session unread divider and jump immediately to the bottom.
-        if newestIsOwn && appended.total > 0 {
+        if hasNewOwnMessage {
             onClearUnreadAnchor?(privatePeer)
         }
 
@@ -1348,7 +1363,7 @@ private extension MessageListContentView {
             // Ensure we consider ourselves at bottom for subsequent messages
             isAtBottom = true
             unseenCount = 0
-            if newestIsOwn && appended.total > 0 {
+            if hasNewOwnMessage {
                 cancelFollowScroll()
                 scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: Date())
             } else {

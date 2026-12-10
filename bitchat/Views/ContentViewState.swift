@@ -28,6 +28,8 @@ struct ContentRootModalPresentationState {
     var isOnboardingPresented = false
     var isWalkieTalkiePresented = false
     var isLegacyConsentPresented = false
+    var isShareImportAlertPresented = false
+    var isAuxiliarySheetPresented = false
 
     var hasPresentation: Bool {
         isPeopleSheetPresented
@@ -42,6 +44,8 @@ struct ContentRootModalPresentationState {
             || isOnboardingPresented
             || isWalkieTalkiePresented
             || isLegacyConsentPresented
+            || isShareImportAlertPresented
+            || isAuxiliarySheetPresented
     }
 }
 
@@ -56,7 +60,9 @@ extension ContentRootModalPresentationState {
         isMediaPickerPresented: Bool = false,
         isOnboardingPresented: Bool = false,
         isWalkieTalkiePresented: Bool = false,
-        isLegacyConsentPresented: Bool = false
+        isLegacyConsentPresented: Bool = false,
+        isShareImportAlertPresented: Bool = false,
+        isAuxiliarySheetPresented: Bool = false
     ) {
         self.init(
             isPeopleSheetPresented: isPeopleSheetPresented,
@@ -73,7 +79,9 @@ extension ContentRootModalPresentationState {
             isMediaPickerPresented: isMediaPickerPresented,
             isOnboardingPresented: isOnboardingPresented,
             isWalkieTalkiePresented: isWalkieTalkiePresented,
-            isLegacyConsentPresented: isLegacyConsentPresented
+            isLegacyConsentPresented: isLegacyConsentPresented,
+            isShareImportAlertPresented: isShareImportAlertPresented,
+            isAuxiliarySheetPresented: isAuxiliarySheetPresented
         )
     }
 }

@@ -339,4 +339,216 @@ struct MediaRetentionTests {
         #expect(store.migrateFileProtectionIfNeeded() == 0)
     }
     #endif
+
+    #if os(iOS)
+    private final class RecordingMediaFileManager: FileManager, @unchecked Sendable {
+        private let lock = NSLock()
+        private var directoryAttributesByPath: [String: [FileAttributeKey: Any]] = [:]
+        private var fileAttributesByPath: [String: [FileAttributeKey: Any]] = [:]
+
+        override func createDirectory(
+            at url: URL,
+            withIntermediateDirectories createIntermediates: Bool,
+            attributes: [FileAttributeKey: Any]? = nil
+        ) throws {
+            if let attributes {
+                lock.withLock {
+                    directoryAttributesByPath[url.standardizedFileURL.path] = attributes
+                }
+            }
+            try super.createDirectory(
+                at: url,
+                withIntermediateDirectories: createIntermediates,
+                attributes: attributes
+            )
+        }
+
+        override func setAttributes(
+            _ attributes: [FileAttributeKey: Any],
+            ofItemAtPath path: String
+        ) throws {
+            let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            lock.withLock {
+                fileAttributesByPath[standardizedPath] = attributes
+            }
+            try super.setAttributes(attributes, ofItemAtPath: path)
+        }
+
+        func recordedDirectoryAttributes(for url: URL) -> [FileAttributeKey: Any]? {
+            lock.withLock {
+                directoryAttributesByPath[url.standardizedFileURL.path]
+            }
+        }
+
+        func recordedFileAttributes(for url: URL) -> [FileAttributeKey: Any]? {
+            lock.withLock {
+                fileAttributesByPath[url.standardizedFileURL.path]
+            }
+        }
+    }
+    #endif
+
+    private func isExcludedFromBackup(_ url: URL) throws -> Bool {
+        try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+    }
+
+    @Test
+    func panicWipeAndMarkerExcludeFromBackupAndApplyProtection() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #if os(iOS)
+        let fileManager = RecordingMediaFileManager()
+        #else
+        let fileManager = FileManager.default
+        #endif
+        let store = BLEIncomingFileStore(fileManager: fileManager, baseDirectory: root)
+
+        _ = try #require(store.save(
+            data: Data([0x01, 0x02]),
+            preferredName: "pre-panic.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+
+        try store.panicWipe()
+
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+        let markerURL = root.appendingPathComponent(".panic-recovery-pending", isDirectory: false)
+        let expectedSubdirectories = [
+            "voicenotes",
+            "voicenotes/incoming",
+            "voicenotes/outgoing",
+            "images",
+            "images/incoming",
+            "images/outgoing",
+            "files",
+            "files/incoming",
+            "files/outgoing"
+        ]
+
+        #expect(try isExcludedFromBackup(root))
+        #expect(try isExcludedFromBackup(filesDir))
+        #expect(try isExcludedFromBackup(markerURL))
+        for subdirectory in expectedSubdirectories {
+            let dir = filesDir.appendingPathComponent(subdirectory, isDirectory: true)
+            #expect(try isExcludedFromBackup(dir), "Expected \(subdirectory) excluded from backup")
+            #if os(iOS)
+            let protection = fileManager.recordedDirectoryAttributes(for: dir)?[.protectionKey] as? FileProtectionType
+            #expect(protection == .completeUntilFirstUserAuthentication)
+            #endif
+        }
+
+        #if os(iOS)
+        #expect(BLEIncomingFileStore.mediaWriteOptions.contains(.completeFileProtectionUntilFirstUserAuthentication))
+        let rootProtection = fileManager.recordedDirectoryAttributes(for: root)?[.protectionKey] as? FileProtectionType
+        let filesProtection = fileManager.recordedDirectoryAttributes(for: filesDir)?[.protectionKey] as? FileProtectionType
+        #expect(rootProtection == .completeUntilFirstUserAuthentication)
+        #expect(filesProtection == .completeUntilFirstUserAuthentication)
+        #endif
+    }
+
+    @Test
+    func saveAndIncomingDirectoryExcludeMediaTreeAndFilesFromBackup() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #if os(iOS)
+        let fileManager = RecordingMediaFileManager()
+        #else
+        let fileManager = FileManager.default
+        #endif
+        let store = BLEIncomingFileStore(fileManager: fileManager, baseDirectory: root)
+
+        let saved = try #require(store.save(
+            data: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            preferredName: "photo.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        let incomingVoice = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+
+        #expect(try isExcludedFromBackup(root))
+        #expect(try isExcludedFromBackup(root.appendingPathComponent("files", isDirectory: true)))
+        #expect(try isExcludedFromBackup(saved.deletingLastPathComponent()))
+        #expect(try isExcludedFromBackup(saved))
+        #expect(try isExcludedFromBackup(incomingVoice))
+        #expect(try isExcludedFromBackup(incomingVoice.deletingLastPathComponent()))
+
+        #if os(iOS)
+        let savedDirProtection = fileManager.recordedDirectoryAttributes(for: saved.deletingLastPathComponent())?[.protectionKey] as? FileProtectionType
+        let voiceDirProtection = fileManager.recordedDirectoryAttributes(for: incomingVoice)?[.protectionKey] as? FileProtectionType
+        #expect(savedDirProtection == .completeUntilFirstUserAuthentication)
+        #expect(voiceDirProtection == .completeUntilFirstUserAuthentication)
+        #endif
+    }
+
+    @Test
+    func privateMediaReceiptStoreExcludesFilesDirectoryAndAppliesProtection() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #if os(iOS)
+        let fileManager = RecordingMediaFileManager()
+        #else
+        let fileManager = FileManager.default
+        #endif
+        let store = BLEPrivateMediaReceiptStore(fileManager: fileManager, baseDirectory: root)
+        let messageID = "media-00112233445566778899aabbccddeeff"
+
+        #expect(store.state(for: messageID) == .absent)
+
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+        #expect(try isExcludedFromBackup(root))
+        #expect(try isExcludedFromBackup(filesDir))
+
+        #if os(iOS)
+        let filesProtection = fileManager.recordedDirectoryAttributes(for: filesDir)?[.protectionKey] as? FileProtectionType
+        #expect(filesProtection == .completeUntilFirstUserAuthentication)
+        #endif
+    }
+
+    @Test
+    func mediaHelpersExcludeFilesDirectoriesFromBackupAndApplyProtection() throws {
+        let messageRoot = makeRoot()
+        let coordinatorRoot = makeRoot()
+        let fileTarget = messageRoot.appendingPathComponent("note.m4a", isDirectory: false)
+        defer {
+            try? FileManager.default.removeItem(at: messageRoot)
+            try? FileManager.default.removeItem(at: coordinatorRoot)
+        }
+        #if os(iOS)
+        let fileManager = RecordingMediaFileManager()
+        #else
+        let fileManager = FileManager.default
+        #endif
+
+        let messageFilesDir = try BitchatMessage.makeFilesDirectory(
+            in: messageRoot,
+            fileManager: fileManager
+        )
+        let coordinatorFilesDir = try ChatMediaTransferCoordinator.makeApplicationFilesDirectory(
+            in: coordinatorRoot,
+            fileManager: fileManager
+        )
+        try Data([0x01, 0x02]).write(to: fileTarget)
+        BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(
+            to: fileTarget,
+            fileManager: fileManager
+        )
+
+        #expect(try isExcludedFromBackup(messageRoot))
+        #expect(try isExcludedFromBackup(messageFilesDir))
+        #expect(try isExcludedFromBackup(coordinatorRoot))
+        #expect(try isExcludedFromBackup(coordinatorFilesDir))
+        #expect(try isExcludedFromBackup(fileTarget))
+
+        #if os(iOS)
+        let messageProtection = fileManager.recordedDirectoryAttributes(for: messageFilesDir)?[.protectionKey] as? FileProtectionType
+        let coordinatorProtection = fileManager.recordedDirectoryAttributes(for: coordinatorFilesDir)?[.protectionKey] as? FileProtectionType
+        let fileProtection = fileManager.recordedFileAttributes(for: fileTarget)?[.protectionKey] as? FileProtectionType
+        #expect(messageProtection == .completeUntilFirstUserAuthentication)
+        #expect(coordinatorProtection == .completeUntilFirstUserAuthentication)
+        #expect(fileProtection == .completeUntilFirstUserAuthentication)
+        #endif
+    }
 }

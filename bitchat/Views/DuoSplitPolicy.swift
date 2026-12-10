@@ -37,12 +37,14 @@ enum PeopleSheetPresentationPolicy {
         scenePhase: ScenePhase,
         isBluetoothAlertPresented: Bool,
         isVoiceAlertPresented: Bool,
+        isShareImportAlertPresented: Bool = false,
         isSplitLayout: Bool
     ) -> Bool {
         guard !isSplitLayout else { return false }
         return scenePhase == .active
             && !isBluetoothAlertPresented
             && !isVoiceAlertPresented
+            && !isShareImportAlertPresented
     }
 
     /// Clearing the contact-detail target when the people/DM sheet dismisses
@@ -52,6 +54,7 @@ enum PeopleSheetPresentationPolicy {
         scenePhase: ScenePhase,
         isBluetoothAlertPresented: Bool,
         isVoiceAlertPresented: Bool,
+        isShareImportAlertPresented: Bool = false,
         isSplitLayout: Bool,
         selectedPrivatePeerID: PeerID?
     ) -> Bool {
@@ -60,6 +63,7 @@ enum PeopleSheetPresentationPolicy {
             scenePhase: scenePhase,
             isBluetoothAlertPresented: isBluetoothAlertPresented,
             isVoiceAlertPresented: isVoiceAlertPresented,
+            isShareImportAlertPresented: isShareImportAlertPresented,
             isSplitLayout: isSplitLayout
         ) {
             return true

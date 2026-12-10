@@ -60,17 +60,42 @@ private final class CaptureLeaseSession: SessionApplying, @unchecked Sendable {
 private final class GatedVoiceCaptureSession: VoiceCaptureSession {
     let isLive = false
     private let startError: Error?
+    private let gatePermission: Bool
+    private let gateStart: Bool
+    private(set) var permissionStarted = false
+    private(set) var startCalled = false
     private(set) var finishStarted = false
     private(set) var cancelCount = 0
     private(set) var panicCancelCount = 0
+    private var permissionContinuation: CheckedContinuation<Bool, Never>?
+    private var startContinuation: CheckedContinuation<Void, Never>?
     private var finishContinuation: CheckedContinuation<URL?, Never>?
 
-    init(startError: Error? = nil) {
+    init(
+        startError: Error? = nil,
+        gatePermission: Bool = false,
+        gateStart: Bool = false
+    ) {
         self.startError = startError
+        self.gatePermission = gatePermission
+        self.gateStart = gateStart
     }
 
-    func requestPermission() async -> Bool { true }
+    func requestPermission() async -> Bool {
+        permissionStarted = true
+        guard gatePermission else { return true }
+        return await withCheckedContinuation { continuation in
+            permissionContinuation = continuation
+        }
+    }
+
     func start() async throws {
+        startCalled = true
+        if gateStart {
+            await withCheckedContinuation { continuation in
+                startContinuation = continuation
+            }
+        }
         if let startError { throw startError }
     }
 
@@ -87,6 +112,18 @@ private final class GatedVoiceCaptureSession: VoiceCaptureSession {
 
     func panicCancelSynchronously() {
         panicCancelCount += 1
+    }
+
+    func resolvePermission(_ granted: Bool) {
+        let continuation = permissionContinuation
+        permissionContinuation = nil
+        continuation?.resume(returning: granted)
+    }
+
+    func resolveStart() {
+        let continuation = startContinuation
+        startContinuation = nil
+        continuation?.resume()
     }
 
     func resolveFinish(with url: URL?) {
@@ -259,6 +296,14 @@ private final class OutboundVoiceFrameCollector: @unchecked Sendable {
             packets.filter { $0.type == MessageType.voiceFrame.rawValue }
         }
     }
+
+    #if os(iOS)
+    func fileTransferPackets() -> [BitchatPacket] {
+        lock.withLock {
+            packets.filter { $0.type == MessageType.fileTransfer.rawValue }
+        }
+    }
+    #endif
 
     func reset() {
         lock.withLock {
@@ -844,20 +889,11 @@ struct VoiceCaptureSessionTests {
             vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
 
             let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
-            manager.onSystemTransmitBegan = { [weak vm, weak uiModel = harness.uiModel] target in
-                guard let vm, let uiModel else { return }
-                if case .error = vm.state {
-                    vm.showAlert = false
-                }
-                vm.start(
-                    shouldShow: target != nil || uiModel.canSendVoiceInCurrentContext,
-                    target: target
-                )
-            }
-            manager.onSystemTransmitEnded = { [weak vm, weak uiModel = harness.uiModel] in
-                guard let vm, let uiModel else { return }
-                vm.finish(completion: uiModel.sendVoiceNote(at:target:))
-            }
+            ContentView.bindSystemPTTCallbacks(
+                on: manager,
+                voiceRecordingVM: vm,
+                uiModel: harness.uiModel
+            )
             let draftModel = ComposerDraftModel()
             draftModel.messageText = "secret draft"
             var cancelCountAtLeave = -1
@@ -900,73 +936,492 @@ struct VoiceCaptureSessionTests {
             #expect(draftModel.messageText.isEmpty)
         }
     }
-    #endif
 
-    @Test func lockedRecordingStopsAndDeliversFromReplacementPresenter() async throws {
-        let session = GatedVoiceCaptureSession()
-        let viewModel = VoiceRecordingViewModel()
-        viewModel.sessionProvider = { session }
-        var now = Date()
-        viewModel.now = { now }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voice-locked-stop-\(UUID().uuidString).m4a")
-        try Data([0x01]).write(to: url)
-        defer { try? FileManager.default.removeItem(at: url) }
+    @Test func systemPTTCallbacksDeliverLegitimateRecordingThroughDedicatedOwner() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let outputDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-live-system-ptt-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: outputDirectory) }
 
-        let ownerA = UUID()
-        let ownerB = UUID()
-        var deliveredURL: URL?
-        var deliveredTarget: VoiceNoteTarget?
+            let harness = makeIsolatedPanicVoiceHarness()
+            defer { harness.cleanup() }
 
-        viewModel.start(shouldShow: true, target: .publicMesh, owner: ownerA)
-        await waitUntil { self.isRecording(viewModel.state) }
-        viewModel.lockRecording()
-        #expect(viewModel.isLockedRecording)
-        #expect(viewModel.holdOwner == nil)
+            let collector = OutboundVoiceFrameCollector()
+            harness.ble._test_onOutboundPacket = collector.record
 
-        // Tearing down the original presenter must not cancel the locked capture.
-        viewModel.controlRemoved(owner: ownerA)
-        #expect(self.isRecording(viewModel.state))
-        #expect(session.cancelCount == 0)
+            let capture = SpyPTTCapture(
+                framesToEmit: [Data(repeating: 0xAA, count: 130)],
+                encodedFramesOnStop: 60
+            )
 
-        now = now.addingTimeInterval(2)
-        viewModel.stopLockedRecording(owner: ownerB) { receivedURL, target in
-            deliveredURL = receivedURL
-            deliveredTarget = target
+            var now = Date()
+            let liveSession = PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    harness.ble.sendVoiceFrameBroadcast(packet)
+                },
+                capture: capture,
+                now: { now },
+                burstID: Data(repeating: 0x5A, count: VoiceBurstPacket.burstIDSize),
+                outputDirectory: outputDirectory
+            )
+            let vm = VoiceRecordingViewModel()
+            vm.now = { now }
+            vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
+
+            let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+            ContentView.bindSystemPTTCallbacks(
+                on: manager,
+                voiceRecordingVM: vm,
+                uiModel: harness.uiModel
+            )
+
+            manager.joinChannel(
+                SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+            )
+            manager.onSystemTransmitBegan?(.publicMesh)
+            await waitUntil { self.isRecording(vm.state) }
+
+            #expect(vm.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+            #expect(vm.isLiveStreaming)
+
+            now = now.addingTimeInterval(2)
+            manager.onSystemTransmitEnded?()
+            await waitUntil { vm.state == .idle && capture.stopCount == 1 }
+            await waitUntil {
+                !harness.viewModel.messages.isEmpty &&
+                !collector.fileTransferPackets().isEmpty &&
+                collector.voiceFramePackets().contains { packet in
+                    guard let decoded = VoiceBurstPacket.decode(packet.payload),
+                          case .end = decoded.kind else { return false }
+                    return true
+                }
+            }
+            await harness.ble._test_drainAllPipelines()
+
+            #expect(vm.holdOwner == nil)
+            #expect(capture.startCount == 1)
+            #expect(harness.viewModel.messages.contains {
+                $0.content.hasPrefix(MimeType.Category.audio.messagePrefix)
+            })
         }
-        await waitUntil { session.finishStarted }
-        session.resolveFinish(with: url)
-        await waitUntil { deliveredURL != nil }
-
-        #expect(deliveredURL == url)
-        #expect(deliveredTarget == .publicMesh)
-        #expect(viewModel.state == .idle)
-        #expect(!viewModel.isLockedRecording)
     }
 
-    @Test func lockedRecordingCancelsFromReplacementPresenterWhileUnlockedStillGuardsOwner() async {
-        let session = GatedVoiceCaptureSession()
-        let viewModel = VoiceRecordingViewModel()
-        viewModel.sessionProvider = { session }
+    @Test func systemPTTCallbacksAndInAppControlsCannotClobberEachOther() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeIsolatedPanicVoiceHarness()
+            defer { harness.cleanup() }
 
-        let ownerA = UUID()
-        let ownerB = UUID()
+            let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+            let composerOwner = UUID()
 
-        viewModel.start(shouldShow: true, target: .publicMesh, owner: ownerA)
-        await waitUntil { self.isRecording(viewModel.state) }
+            // 1. System PTT starts with its dedicated owner; in-app and unowned controls cannot start, lock, or clobber it,
+            // and both composer HUD cancel and Walkie-Talkie active-hint controls stay suppressed.
+            let sessionA = GatedVoiceCaptureSession()
+            let vmA = VoiceRecordingViewModel()
+            vmA.sessionProvider = { sessionA }
+            ContentView.bindSystemPTTCallbacks(
+                on: manager,
+                voiceRecordingVM: vmA,
+                uiModel: harness.uiModel
+            )
 
-        // While unlocked, a different presenter cannot cancel or finish ownerA's hold.
-        viewModel.cancel(owner: ownerB)
-        viewModel.finish(owner: ownerB, completion: { _, _ in })
-        #expect(self.isRecording(viewModel.state))
-        #expect(session.cancelCount == 0)
+            // 0. Bound system PTT callback fails closed when target is nil.
+            manager.onSystemTransmitBegan?(nil)
+            #expect(vmA.state == .idle)
+            #expect(vmA.holdOwner == nil)
+            #expect(!sessionA.permissionStarted)
+            #expect(!sessionA.startCalled)
 
-        viewModel.lockRecording()
-        viewModel.cancel(owner: ownerB)
-        await waitUntil { session.cancelCount == 1 }
+            manager.onSystemTransmitBegan?(.publicMesh)
+            await waitUntil { self.isRecording(vmA.state) }
+            #expect(vmA.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+            #expect(ContentComposerView.activeCancelOwner(in: vmA, micOwnerID: composerOwner) == nil)
+            #expect(WalkieTalkieSheetView.secondaryControl(for: vmA) == .foreignActiveHidden)
 
-        #expect(viewModel.state == .idle)
-        #expect(!viewModel.isLockedRecording)
-        #expect(session.cancelCount == 1)
+            vmA.start(shouldShow: true, target: .publicMesh, owner: composerOwner)
+            vmA.lockRecording(owner: composerOwner)
+            vmA.finish(owner: composerOwner) { _, _ in }
+            vmA.cancel(owner: composerOwner)
+            vmA.controlRemoved(owner: composerOwner)
+            vmA.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+            vmA.lockRecording(owner: WalkieTalkieOwner.pad)
+            vmA.stopLockedRecording(owner: WalkieTalkieOwner.pad) { _, _ in }
+            vmA.finish(owner: WalkieTalkieOwner.pad) { _, _ in }
+            vmA.cancel(owner: WalkieTalkieOwner.pad)
+            vmA.controlRemoved(owner: WalkieTalkieOwner.pad)
+            vmA.lockRecording()
+            vmA.finish { _, _ in }
+            vmA.cancel()
+
+            #expect(self.isRecording(vmA.state))
+            #expect(!vmA.isLockedRecording)
+            #expect(vmA.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+            #expect(WalkieTalkieSheetView.secondaryControl(for: vmA) == .foreignActiveHidden)
+            #expect(!sessionA.finishStarted)
+            #expect(sessionA.cancelCount == 0)
+
+            manager.onSystemTransmitEnded?()
+            await waitUntil { sessionA.finishStarted }
+            #expect(vmA.state == .idle)
+            #expect(vmA.holdOwner == nil)
+
+            // 2. Composer owns hold; system PTT begin/end cannot clobber it.
+            let sessionB = GatedVoiceCaptureSession()
+            let vmB = VoiceRecordingViewModel()
+            vmB.sessionProvider = { sessionB }
+            ContentView.bindSystemPTTCallbacks(
+                on: manager,
+                voiceRecordingVM: vmB,
+                uiModel: harness.uiModel
+            )
+
+            vmB.start(shouldShow: true, target: .publicMesh, owner: composerOwner)
+            await waitUntil { self.isRecording(vmB.state) }
+
+            manager.onSystemTransmitBegan?(nil)
+            manager.onSystemTransmitBegan?(.publicMesh)
+            manager.onSystemTransmitEnded?()
+            #expect(self.isRecording(vmB.state))
+            #expect(vmB.holdOwner == AnyHashable(composerOwner))
+            #expect(!sessionB.finishStarted)
+
+            vmB.finish(owner: composerOwner) { _, _ in }
+            await waitUntil { sessionB.finishStarted }
+            #expect(vmB.state == .idle)
+
+            // 3. Locked Walkie-Talkie pad hold cannot be clobbered by system PTT end.
+            let sessionC = GatedVoiceCaptureSession()
+            let vmC = VoiceRecordingViewModel()
+            vmC.sessionProvider = { sessionC }
+            ContentView.bindSystemPTTCallbacks(
+                on: manager,
+                voiceRecordingVM: vmC,
+                uiModel: harness.uiModel
+            )
+
+            vmC.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+            await waitUntil { self.isRecording(vmC.state) }
+            vmC.lockRecording(owner: WalkieTalkieOwner.pad)
+
+            manager.onSystemTransmitBegan?(.publicMesh)
+            manager.onSystemTransmitEnded?()
+            #expect(self.isRecording(vmC.state))
+            #expect(vmC.isLockedRecording)
+            #expect(vmC.holdOwner == AnyHashable(WalkieTalkieOwner.pad))
+            #expect(!sessionC.finishStarted)
+
+            vmC.cancel(owner: WalkieTalkieOwner.pad)
+            await waitUntil { sessionC.cancelCount == 1 }
+            #expect(vmC.state == .idle)
+        }
+    }
+    #endif
+
+    @Test func holdOwnerIsolationPreventsCrossControlClobberInBothDirections() async {
+        let composerOwner = UUID()
+        let walkieOwner = UUID()
+
+        // Direction 1: composer owns hold; nil and foreign owners cannot start, lock, or clobber it.
+        let sessionA = GatedVoiceCaptureSession()
+        let vmA = VoiceRecordingViewModel()
+        vmA.sessionProvider = { sessionA }
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vmA) == .idleHint)
+        vmA.start(shouldShow: true, target: .publicMesh, owner: composerOwner)
+        await waitUntil { self.isRecording(vmA.state) }
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vmA) == .foreignActiveHidden)
+
+        vmA.start(shouldShow: true, target: .publicMesh, owner: walkieOwner)
+        vmA.start(shouldShow: true, target: .publicMesh)
+        vmA.lockRecording()
+        vmA.lockRecording(owner: walkieOwner)
+        #expect(!vmA.isLockedRecording)
+
+        vmA.finish { _, _ in }
+        vmA.cancel()
+        vmA.stopLockedRecording { _, _ in }
+        vmA.finish(owner: walkieOwner) { _, _ in }
+        vmA.cancel(owner: walkieOwner)
+        vmA.stopLockedRecording(owner: walkieOwner) { _, _ in }
+        vmA.controlRemoved(owner: walkieOwner)
+        #expect(self.isRecording(vmA.state))
+        #expect(vmA.holdOwner == AnyHashable(composerOwner))
+        #expect(!sessionA.finishStarted)
+        #expect(sessionA.cancelCount == 0)
+
+        vmA.lockRecording(owner: composerOwner)
+        #expect(vmA.isLockedRecording)
+
+        vmA.finish(owner: composerOwner) { _, _ in }
+        await waitUntil { sessionA.finishStarted }
+        #expect(vmA.state == .idle)
+        #expect(vmA.holdOwner == nil)
+        #expect(!vmA.isLockedRecording)
+
+        // Direction 2: unowned hold (owner: nil); non-nil owner cannot start, lock, or clobber it.
+        let sessionB = GatedVoiceCaptureSession()
+        let vmB = VoiceRecordingViewModel()
+        vmB.sessionProvider = { sessionB }
+        vmB.start(shouldShow: true, target: .publicMesh)
+        await waitUntil { self.isRecording(vmB.state) }
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vmB) == .foreignActiveHidden)
+
+        vmB.start(shouldShow: true, target: .publicMesh, owner: walkieOwner)
+        vmB.lockRecording(owner: walkieOwner)
+        #expect(!vmB.isLockedRecording)
+
+        vmB.finish(owner: walkieOwner) { _, _ in }
+        vmB.cancel(owner: walkieOwner)
+        vmB.stopLockedRecording(owner: walkieOwner) { _, _ in }
+        vmB.controlRemoved(owner: walkieOwner)
+        #expect(self.isRecording(vmB.state))
+        #expect(vmB.holdOwner == nil)
+        #expect(!sessionB.finishStarted)
+        #expect(sessionB.cancelCount == 0)
+
+        vmB.lockRecording()
+        #expect(vmB.isLockedRecording)
+        vmB.stopLockedRecording { _, _ in }
+        await waitUntil { sessionB.finishStarted }
+        #expect(vmB.state == .idle)
+        #expect(!vmB.isLockedRecording)
+    }
+
+    @Test func walkieTalkieLockedHoldSurvivesRemountAndCanCancelFromComposerHUD() async throws {
+        let composerOwner = UUID()
+
+        // 1. Locked Walkie-Talkie hold survives unmount/remount and can be canceled from the composer HUD.
+        let sessionA = GatedVoiceCaptureSession()
+        let vm = VoiceRecordingViewModel()
+        vm.sessionProvider = { sessionA }
+
+        var activePadHoldGeneration: UInt64?
+        vm.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        activePadHoldGeneration = vm.isOwned(by: WalkieTalkieOwner.pad) ? vm.holdGeneration : nil
+        await waitUntil { self.isRecording(vm.state) }
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vm) == .activeGestureHint)
+
+        vm.lockRecording(owner: composerOwner)
+        #expect(!vm.isLockedRecording)
+        vm.lockRecording(owner: WalkieTalkieOwner.pad)
+        #expect(vm.isLockedRecording)
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vm) == .lockedCancel)
+
+        // Sheet dismiss / Duo unfold / cockpit switch runs onDisappear while locked: hold must persist.
+        WalkieTalkieSheetView.handlePadDisappear(
+            voiceRecordingVM: vm,
+            activePadHoldGeneration: &activePadHoldGeneration
+        )
+        #expect(activePadHoldGeneration == nil)
+        #expect(self.isRecording(vm.state))
+        #expect(vm.isLockedRecording)
+        #expect(vm.isOwned(by: WalkieTalkieOwner.pad))
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vm) == .lockedCancel)
+
+        // Unrelated composer mic gestures or unowned callers cannot stop or cancel the locked hold directly.
+        vm.stopLockedRecording(owner: composerOwner) { _, _ in }
+        vm.finish(owner: composerOwner) { _, _ in }
+        vm.cancel(owner: composerOwner)
+        vm.stopLockedRecording { _, _ in }
+        vm.finish { _, _ in }
+        vm.cancel()
+        #expect(self.isRecording(vm.state))
+        #expect(vm.isLockedRecording)
+        #expect(vm.isOwned(by: WalkieTalkieOwner.pad))
+        #expect(!sessionA.finishStarted)
+        #expect(sessionA.cancelCount == 0)
+
+        let cancelOwner = try #require(ContentComposerView.activeCancelOwner(in: vm, micOwnerID: composerOwner))
+        #expect(cancelOwner == AnyHashable(WalkieTalkieOwner.pad))
+
+        vm.cancel(owner: cancelOwner)
+        await waitUntil { sessionA.cancelCount == 1 }
+        #expect(vm.state == .idle)
+        #expect(!vm.isLockedRecording)
+        #expect(vm.holdOwner == nil)
+        #expect(WalkieTalkieSheetView.secondaryControl(for: vm) == .idleHint)
+
+        // 2. Re-mounted Walkie-Talkie view can stop and deliver a previously locked hold.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("walkie-remount-send-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let noteURL = directory.appendingPathComponent("locked-note.m4a")
+        try Data([0x01, 0x02]).write(to: noteURL)
+
+        var now = Date()
+        let sessionB = GatedVoiceCaptureSession()
+        let sendVM = VoiceRecordingViewModel()
+        sendVM.now = { now }
+        sendVM.sessionProvider = { sessionB }
+
+        var sendPadHoldGeneration: UInt64?
+        sendVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        sendPadHoldGeneration = sendVM.isOwned(by: WalkieTalkieOwner.pad) ? sendVM.holdGeneration : nil
+        await waitUntil { self.isRecording(sendVM.state) }
+        sendVM.lockRecording(owner: WalkieTalkieOwner.pad)
+
+        WalkieTalkieSheetView.handlePadDisappear(
+            voiceRecordingVM: sendVM,
+            activePadHoldGeneration: &sendPadHoldGeneration
+        )
+        #expect(sendVM.isOwned(by: WalkieTalkieOwner.pad))
+
+        now = now.addingTimeInterval(2)
+        var deliveredURL: URL?
+        var deliveredTarget: VoiceNoteTarget?
+        sendVM.stopLockedRecording(owner: WalkieTalkieOwner.pad) { url, target in
+            deliveredURL = url
+            deliveredTarget = target
+        }
+        await waitUntil { sessionB.finishStarted }
+        sessionB.resolveFinish(with: noteURL)
+        await waitUntil { deliveredURL != nil }
+
+        #expect(deliveredURL == noteURL)
+        #expect(deliveredTarget == .publicMesh)
+        #expect(sendVM.state == .idle)
+        #expect(!sendVM.isLockedRecording)
+        #expect(sendVM.holdOwner == nil)
+    }
+
+    @Test func holdIsolationHoldsAcrossPermissionAndPreparingPhasesAndDismissalCancelsPendingPermission() async {
+        let composerOwner = UUID()
+        let foreignOwner = UUID()
+
+        // 1. Cross-control isolation holds throughout .requestingPermission and .preparing.
+        let sessionA = GatedVoiceCaptureSession(gatePermission: true, gateStart: true)
+        let vm = VoiceRecordingViewModel()
+        vm.sessionProvider = { sessionA }
+
+        vm.start(shouldShow: true, target: .publicMesh, owner: composerOwner)
+        await waitUntil { sessionA.permissionStarted }
+        #expect(vm.state == .requestingPermission)
+
+        vm.start(shouldShow: true, target: .publicMesh, owner: foreignOwner)
+        vm.lockRecording(owner: foreignOwner)
+        vm.finish(owner: foreignOwner) { _, _ in }
+        vm.cancel(owner: foreignOwner)
+        vm.controlRemoved(owner: foreignOwner)
+        vm.finish { _, _ in }
+        vm.cancel()
+        #expect(vm.state == .requestingPermission)
+        #expect(vm.isOwned(by: composerOwner))
+
+        sessionA.resolvePermission(true)
+        await waitUntil { sessionA.startCalled }
+        #expect(vm.state == .preparing)
+
+        vm.start(shouldShow: true, target: .publicMesh, owner: foreignOwner)
+        vm.lockRecording(owner: foreignOwner)
+        vm.finish(owner: foreignOwner) { _, _ in }
+        vm.cancel(owner: foreignOwner)
+        vm.controlRemoved(owner: foreignOwner)
+        vm.finish { _, _ in }
+        vm.cancel()
+        #expect(vm.state == .preparing)
+        #expect(vm.isOwned(by: composerOwner))
+
+        sessionA.resolveStart()
+        await waitUntil { self.isRecording(vm.state) }
+        vm.cancel(owner: composerOwner)
+        await waitUntil { sessionA.cancelCount == 1 }
+        #expect(vm.state == .idle)
+
+        // 2. Dismissing WalkieTalkieSheetView during .requestingPermission cancels the pending hold.
+        let sessionB = GatedVoiceCaptureSession(gatePermission: true)
+        let padVM = VoiceRecordingViewModel()
+        padVM.sessionProvider = { sessionB }
+
+        padVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        var activePadHoldGeneration: UInt64? = padVM.isOwned(by: WalkieTalkieOwner.pad)
+            ? padVM.holdGeneration
+            : nil
+        await waitUntil { sessionB.permissionStarted }
+        #expect(padVM.state == .requestingPermission)
+
+        WalkieTalkieSheetView.handlePadDisappear(
+            voiceRecordingVM: padVM,
+            activePadHoldGeneration: &activePadHoldGeneration
+        )
+        #expect(activePadHoldGeneration == nil)
+        #expect(padVM.state == .idle)
+        #expect(padVM.holdOwner == nil)
+
+        sessionB.resolvePermission(true)
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        #expect(!sessionB.startCalled)
+        #expect(padVM.state == .idle)
+        #expect(padVM.holdOwner == nil)
+
+        // 3. Dismissing a separate idle WalkieTalkieSheetView (activePadHoldGeneration == nil) cannot cancel an active pad hold.
+        let sessionC = GatedVoiceCaptureSession()
+        padVM.sessionProvider = { sessionC }
+        padVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        await waitUntil { self.isRecording(padVM.state) }
+
+        var idleUnmountedPadGeneration: UInt64?
+        WalkieTalkieSheetView.handlePadDisappear(
+            voiceRecordingVM: padVM,
+            activePadHoldGeneration: &idleUnmountedPadGeneration
+        )
+        #expect(self.isRecording(padVM.state))
+        #expect(padVM.isOwned(by: WalkieTalkieOwner.pad))
+
+        padVM.cancel(owner: WalkieTalkieOwner.pad)
+        await waitUntil { sessionC.cancelCount == 1 }
+        #expect(padVM.state == .idle)
+
+        // 4. Stale activePadHoldGeneration after a permission-denied / cancelled gesture cannot clobber a newer remounted pad hold.
+        let sessionD = GatedVoiceCaptureSession(gatePermission: true)
+        padVM.sessionProvider = { sessionD }
+        padVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        var staleSheetGeneration: UInt64? = padVM.isOwned(by: WalkieTalkieOwner.pad)
+            ? padVM.holdGeneration
+            : nil
+        await waitUntil { sessionD.permissionStarted }
+        sessionD.resolvePermission(false)
+        await waitUntil { padVM.state == .permissionDenied }
+        padVM.showAlert = false
+        #expect(padVM.state == .idle)
+        #expect(padVM.holdOwner == nil)
+
+        let sessionE = GatedVoiceCaptureSession()
+        padVM.sessionProvider = { sessionE }
+        padVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        await waitUntil { self.isRecording(padVM.state) }
+
+        WalkieTalkieSheetView.handlePadDisappear(
+            voiceRecordingVM: padVM,
+            activePadHoldGeneration: &staleSheetGeneration
+        )
+        #expect(staleSheetGeneration == nil)
+        #expect(self.isRecording(padVM.state))
+        #expect(padVM.isOwned(by: WalkieTalkieOwner.pad))
+        #expect(sessionE.cancelCount == 0)
+
+        padVM.cancel(owner: WalkieTalkieOwner.pad)
+        await waitUntil { sessionE.cancelCount == 1 }
+        #expect(padVM.state == .idle)
+
+        // 5. Locking while suspended in .preparing resets isLockedRecording if start() fails.
+        let sessionF = GatedVoiceCaptureSession(
+            startError: VoiceRecorder.RecorderError.recordingInProgress,
+            gateStart: true
+        )
+        padVM.sessionProvider = { sessionF }
+        padVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+        await waitUntil { sessionF.startCalled }
+        #expect(padVM.state == .preparing)
+
+        padVM.lockRecording(owner: WalkieTalkieOwner.pad)
+        #expect(padVM.isLockedRecording)
+
+        sessionF.resolveStart()
+        await waitUntil { padVM.state == .idle }
+        #expect(!padVM.isLockedRecording)
+        #expect(padVM.holdOwner == nil)
     }
 }

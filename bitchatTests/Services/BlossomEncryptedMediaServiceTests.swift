@@ -16,11 +16,23 @@ import Testing
 @MainActor
 struct BlossomEncryptedMediaServiceTests {
 
-    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+    private func makeIsolatedDefaults(
+        serverURL: String? = "https://blossom.example.com"
+    ) throws -> (UserDefaults, String) {
         let name = "blossom-enc-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name)!
-        defaults.set("https://blossom.example.com", forKey: BlossomMediaService.serverURLKey)
+        let defaults = try #require(UserDefaults(suiteName: name))
+        if let serverURL {
+            defaults.set(serverURL, forKey: BlossomMediaService.serverURLKey)
+        }
         return (defaults, name)
+    }
+
+    private nonisolated static func decodeAuthEvent(from request: URLRequest) throws -> NostrEvent {
+        let header = try #require(request.value(forHTTPHeaderField: "Authorization"))
+        #expect(header.hasPrefix("Nostr "))
+        let encoded = String(header.dropFirst("Nostr ".count))
+        let jsonData = try #require(Data(base64Encoded: encoded))
+        return try JSONDecoder().decode(NostrEvent.self, from: jsonData)
     }
 
     private func makeMinimalValidPNG() -> Data {
@@ -45,7 +57,7 @@ struct BlossomEncryptedMediaServiceTests {
         defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
         try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-            let (defaults, suiteName) = makeIsolatedDefaults()
+            let (defaults, suiteName) = try makeIsolatedDefaults()
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
             let sender = try NostrIdentity.generate()
@@ -108,7 +120,7 @@ struct BlossomEncryptedMediaServiceTests {
 
     @Test("uploadEncryptedBlob enforces size bounds, network/Tor gates, response validation, and panic cancellation")
     func uploadEncryptedBlobErrorAndPanicPaths() async throws {
-        let (defaults, suiteName) = makeIsolatedDefaults()
+        let (defaults, suiteName) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let sender = try NostrIdentity.generate()
 
@@ -171,29 +183,25 @@ struct BlossomEncryptedMediaServiceTests {
         }
 
         // Panic reset mid-upload cancels instead of returning descriptor.
-        var panicServiceRef: BlossomMediaService?
+        let panicServiceRef = Box<BlossomMediaService?>(nil)
         let panicService = BlossomMediaService(
             defaults: defaults,
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
                 performRequest: { req, _ in
-                    await MainActor.run { panicServiceRef?.resetForPanic() }
+                    let svc = panicServiceRef.withLock { $0 }
+                    await MainActor.run { svc?.resetForPanic() }
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
                     return (Data(#"{"url":"https://cdn.example.com/x","sha256":"\#(hash)"}"#.utf8), 200)
                 },
                 now: { Date() }
             )
         )
-        panicServiceRef = panicService
+        panicServiceRef.withLock { $0 = panicService }
         await SharedStateTestGate.shared.withExclusiveAccess {
-            do {
+            await #expect(throws: CancellationError.self) {
                 _ = try await panicService.uploadEncryptedBlob(plaintext: Data("panic".utf8), mimeType: "audio/mp4", fileName: "p.m4a", senderIdentity: sender)
-                Issue.record("Expected CancellationError after resetForPanic during upload")
-            } catch is CancellationError {
-                // Expected
-            } catch {
-                Issue.record("Unexpected error: \(error)")
             }
         }
     }
@@ -205,7 +213,7 @@ struct BlossomEncryptedMediaServiceTests {
         defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
         try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
-            let (defaults, suiteName) = makeIsolatedDefaults()
+            let (defaults, suiteName) = try makeIsolatedDefaults()
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
             // 1. Valid PNG image succeeds.
@@ -280,141 +288,362 @@ struct BlossomEncryptedMediaServiceTests {
             )
             defer { BlossomMediaService.removeCachedDecryptedFile(for: audioDesc) }
 
-            var cancelServiceRef: BlossomMediaService?
+            let cancelServiceRef = Box<BlossomMediaService?>(nil)
             let cancelService = BlossomMediaService(
                 defaults: defaults,
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
                     performRequest: { _, _ in
-                        await MainActor.run { cancelServiceRef?.invalidateEncryptedMediaCache(for: audioDesc) }
+                        let svc = cancelServiceRef.withLock { $0 }
+                        await MainActor.run { svc?.invalidateEncryptedMediaCache(for: audioDesc) }
                         return (sealedAudio.ciphertext, 200)
                     },
                     now: { Date() }
                 )
             )
-            cancelServiceRef = cancelService
-            do {
+            cancelServiceRef.withLock { $0 = cancelService }
+            await #expect(throws: CancellationError.self) {
                 _ = try await cancelService.downloadAndDecryptBlob(audioDesc)
-                Issue.record("Expected CancellationError after cache invalidation mid-download")
-            } catch is CancellationError {
-                // Expected
             }
         }
     }
 
-    @Test("uploadEncryptedBlob uses octet-stream-capable defaults, fails over on HTTP 415, and respects explicit custom server overrides")
+    @Test("uploadEncryptedBlob uses per-attempt throwaway auth keys on default servers, cools down failed hosts, and respects custom server overrides")
     func encryptedUploadDefaultServerFailoverAndCustomServerIsolation() async throws {
-        let sender = try NostrIdentity.generate()
-        let plaintext = Data("voice-note-failover-\(UUID().uuidString)".utf8)
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-failover-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-        // 1. No custom server configured: never hits blossom.primal.net, fails over past HTTP 415.
-        let defaultSuite = "blossom-enc-defaults-\(UUID().uuidString)"
-        let defaultDefaults = UserDefaults(suiteName: defaultSuite)!
-        defer { defaultDefaults.removePersistentDomain(forName: defaultSuite) }
-
-        let attemptedURLs = Box<[String]>([])
-        let failoverService = BlossomMediaService(
-            defaults: defaultDefaults,
-            dependencies: BlossomMediaDependencies(
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let sender = try NostrIdentity.generate()
+            let plaintext = Data("voice-note-failover-\(UUID().uuidString)".utf8)
+            let pngData = makeMinimalValidPNG()
+            let currentTime = Box<Date>(Date(timeIntervalSince1970: 1_700_000_000))
+            let baseDeps = BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { request, _ in
-                    let urlString = request.url?.absoluteString ?? ""
-                    let attempt = attemptedURLs.withLock { list -> Int in
-                        list.append(urlString)
-                        return list.count
-                    }
-                    if attempt == 1 {
-                        return (Data("unsupported media type application/octet-stream".utf8), 415)
-                    }
-                    let body = try #require(request.httpBody)
-                    let hash = Data(SHA256.hash(data: body)).hexEncodedString()
-                    let host = request.url?.host ?? "blossom.example.com"
-                    let resp = #"{"url":"https://\#(host)/\#(hash).bin","sha256":"\#(hash)"}"#
-                    return (Data(resp.utf8), 201)
-                },
-                now: { Date() }
+                performRequest: { _, _ in (Data(), 200) },
+                now: { currentTime.withLock { $0 } }
             )
-        )
 
-        let descriptor = try await failoverService.uploadEncryptedBlob(
-            plaintext: plaintext,
-            mimeType: "audio/mp4",
-            fileName: "voice.m4a",
-            senderIdentity: sender
-        )
-        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+            // 1. Default servers (including whitespace-only serverURLKey): never hits blossom.primal.net,
+            //    signs each attempt with a valid throwaway Nostr key + fresh timestamp, and cools down host 0.
+            let (defaultDefaults, defaultSuite) = try makeIsolatedDefaults(serverURL: "  \t\n ")
+            defer { defaultDefaults.removePersistentDomain(forName: defaultSuite) }
 
-        let urls = attemptedURLs.withLock { $0 }
-        #expect(urls.count == 2)
-        #expect(urls.allSatisfy { !$0.contains("blossom.primal.net") })
-        #expect(urls[0] == "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[0])/upload")
-        #expect(urls[1] == "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1])/upload")
-        #expect(descriptor.u.hasPrefix(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1]))
+            let primaryUploadURL = "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[0])/upload"
+            let secondaryUploadURL = "\(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1])/upload"
+            let publicPrimaryUploadURL = "\(BlossomMediaService.defaultPublicMediaServerURLStrings[0])/upload"
 
-        // 2. Explicit custom server configured: never leaks to third-party defaults on HTTP 415.
-        let customSuite = "blossom-enc-custom-\(UUID().uuidString)"
-        let customDefaults = UserDefaults(suiteName: customSuite)!
-        defer { customDefaults.removePersistentDomain(forName: customSuite) }
-        customDefaults.set("https://selfhosted.example.com", forKey: BlossomMediaService.serverURLKey)
+            let failURLOnce = Box<Set<String>>([primaryUploadURL, publicPrimaryUploadURL])
+            let attemptedURLs = Box<[String]>([])
+            let attemptedAuthEvents = Box<[NostrEvent]>([])
+            var failoverDeps = baseDeps
+            failoverDeps.performRequest = { request, _ in
+                let urlString = request.url?.absoluteString ?? ""
+                let authEvent = try Self.decodeAuthEvent(from: request)
+                attemptedAuthEvents.withLock { $0.append(authEvent) }
+                attemptedURLs.withLock { $0.append(urlString) }
 
-        let customAttempts = Box<[String]>([])
-        let customService = BlossomMediaService(
-            defaults: customDefaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { request, _ in
-                    customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
-                    return (Data(), 415)
-                },
-                now: { Date() }
-            )
-        )
-        await #expect(throws: BlossomMediaError.uploadFailed(415)) {
-            _ = try await customService.uploadEncryptedBlob(
+                let shouldFail = failURLOnce.withLock { $0.remove(urlString) != nil }
+                if shouldFail {
+                    currentTime.withLock { $0 = $0.addingTimeInterval(40) }
+                    return (Data("unsupported media type".utf8), 415)
+                }
+                let body = try #require(request.httpBody)
+                let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                let host = request.url?.host ?? "blossom.example.com"
+                let ext = request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg" ? "jpg" : "bin"
+                let resp = #"{"url":"https://\#(host)/\#(hash).\#(ext)","sha256":"\#(hash)"}"#
+                return (Data(resp.utf8), 201)
+            }
+            let failoverService = BlossomMediaService(defaults: defaultDefaults, dependencies: failoverDeps)
+
+            let descriptor = try await failoverService.uploadEncryptedBlob(
                 plaintext: plaintext,
                 mimeType: "audio/mp4",
                 fileName: "voice.m4a",
                 senderIdentity: sender
             )
-        }
-        #expect(customAttempts.withLock { $0 } == ["https://selfhosted.example.com/upload"])
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
 
-        // 3. Panic wipe mid-failover aborts immediately without trying remaining fallback servers.
-        let panicAttempts = Box<Int>(0)
-        var panicServiceRef: BlossomMediaService?
-        let panicService = BlossomMediaService(
-            defaults: defaultDefaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in
-                    panicAttempts.withLock { $0 += 1 }
-                    await MainActor.run { panicServiceRef?.resetForPanic() }
-                    return (Data(), 503)
-                },
-                now: { Date() }
+            let urls = attemptedURLs.withLock { $0 }
+            let authEvents = attemptedAuthEvents.withLock { $0 }
+            #expect(urls == [primaryUploadURL, secondaryUploadURL])
+            #expect(descriptor.u.hasPrefix(BlossomMediaService.defaultEncryptedBlobServerURLStrings[1]))
+            #expect(authEvents.count == 2)
+            #expect(authEvents.allSatisfy {
+                $0.kind == 24242
+                    && $0.pubkey != sender.publicKeyHex
+                    && $0.isValidSignature()
+                    && $0.tags.contains(["t", "upload"])
+                    && $0.tags.contains(["x", descriptor.h])
+            })
+            #expect(authEvents[0].pubkey != authEvents[1].pubkey)
+            #expect(authEvents[1].created_at == authEvents[0].created_at + 40)
+
+            // Follow-up upload 10s later (inside 300s cooldown) skips server[0] and hits server[1] directly.
+            currentTime.withLock { $0 = $0.addingTimeInterval(10) }
+            attemptedURLs.withLock { $0.removeAll() }
+            let secondDescriptor = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice2.m4a",
+                senderIdentity: sender
             )
-        )
-        panicServiceRef = panicService
-        await SharedStateTestGate.shared.withExclusiveAccess {
-            do {
-                _ = try await panicService.uploadEncryptedBlob(
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: secondDescriptor) }
+            #expect(attemptedURLs.withLock { $0 } == [secondaryUploadURL])
+
+            // Per-(host, contentType) isolation: `nostr.download` is cooled down for
+            // `application/octet-stream`, NOT for `image/jpeg`, so `uploadImage` failing over
+            // from `blossom.primal.net` still uses `nostr.download`.
+            attemptedURLs.withLock { $0.removeAll() }
+            _ = try await failoverService.uploadImage(rawData: pngData, senderIdentity: sender)
+            #expect(attemptedURLs.withLock { $0 } == [publicPrimaryUploadURL, primaryUploadURL])
+
+            // `resetForPanic()` BEFORE 300s elapses wipes `failedHostCooldownUntil`, so server[0]
+            // is immediately tried first again on encrypted uploads.
+            currentTime.withLock { $0 = $0.addingTimeInterval(10) }
+            await SharedStateTestGate.shared.withExclusiveAccess {
+                failoverService.resetForPanic()
+            }
+            attemptedURLs.withLock { $0.removeAll() }
+            let thirdDescriptor = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice3.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: thirdDescriptor) }
+            #expect(attemptedURLs.withLock { $0 } == [primaryUploadURL])
+
+            // Backward wall-clock jump (< 300s) clears host cooldown instead of extending it,
+            // and natural 300s forward advance also expires cooldown.
+            _ = failURLOnce.withLock { $0.insert(primaryUploadURL) }
+            attemptedURLs.withLock { $0.removeAll() }
+            let fourthDescriptor = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice4.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: fourthDescriptor) }
+            #expect(attemptedURLs.withLock { $0 } == [primaryUploadURL, secondaryUploadURL])
+
+            currentTime.withLock { $0 = $0.addingTimeInterval(-50) }
+            attemptedURLs.withLock { $0.removeAll() }
+            let fifthDescriptor = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice5.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: fifthDescriptor) }
+            #expect(attemptedURLs.withLock { $0 } == [primaryUploadURL])
+
+            _ = failURLOnce.withLock { $0.insert(primaryUploadURL) }
+            _ = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice6.m4a",
+                senderIdentity: sender
+            )
+            currentTime.withLock { $0 = $0.addingTimeInterval(BlossomMediaService.hostFailureCooldownSeconds) }
+            attemptedURLs.withLock { $0.removeAll() }
+            let sixthDescriptor = try await failoverService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice7.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: sixthDescriptor) }
+            #expect(attemptedURLs.withLock { $0 } == [primaryUploadURL])
+
+            // 2. Explicit custom server configured: retains `senderIdentity` and never leaks to third-party defaults;
+            //    invalid or non-String serverURLKey values fail closed before issuing network requests.
+            let (customDefaults, customSuite) = try makeIsolatedDefaults(serverURL: "https://selfhosted.example.com")
+            defer { customDefaults.removePersistentDomain(forName: customSuite) }
+
+            let customAttempts = Box<[String]>([])
+            let customPubkeys = Box<[String]>([])
+            var customDeps = baseDeps
+            customDeps.performRequest = { request, _ in
+                customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
+                let authEvent = try Self.decodeAuthEvent(from: request)
+                customPubkeys.withLock { $0.append(authEvent.pubkey) }
+                return (Data(), 415)
+            }
+            let customService = BlossomMediaService(defaults: customDefaults, dependencies: customDeps)
+            await #expect(throws: BlossomMediaError.uploadFailed(415)) {
+                _ = try await customService.uploadEncryptedBlob(
                     plaintext: plaintext,
                     mimeType: "audio/mp4",
                     fileName: "voice.m4a",
                     senderIdentity: sender
                 )
-                Issue.record("Expected CancellationError after resetForPanic during failover")
-            } catch is CancellationError {
-                // Expected
-            } catch {
-                Issue.record("Unexpected error: \(error)")
             }
+            #expect(customAttempts.withLock { $0 } == ["https://selfhosted.example.com/upload"])
+            #expect(customPubkeys.withLock { $0 } == [sender.publicKeyHex])
+
+            customAttempts.withLock { $0.removeAll() }
+            customDefaults.set("http://insecure.example.com", forKey: BlossomMediaService.serverURLKey)
+            await #expect(throws: BlossomMediaError.invalidServerURL) {
+                _ = try await customService.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "voice.m4a",
+                    senderIdentity: sender
+                )
+            }
+            customDefaults.set(12345, forKey: BlossomMediaService.serverURLKey)
+            await #expect(throws: BlossomMediaError.invalidServerURL) {
+                _ = try await customService.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "voice.m4a",
+                    senderIdentity: sender
+                )
+            }
+            #expect(customAttempts.withLock { $0 }.isEmpty)
+
+            // 3. Panic wipe or network-disable mid-failover aborts immediately without cooling down host 0
+            //    or trying remaining fallback servers.
+            let panicAttempts = Box<[String]>([])
+            let shouldTriggerPanic = Box<Bool>(true)
+            let panicServiceRef = Box<BlossomMediaService?>(nil)
+            var panicDeps = baseDeps
+            panicDeps.performRequest = { request, _ in
+                panicAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
+                if shouldTriggerPanic.withLock({ let v = $0; $0 = false; return v }) {
+                    let svc = panicServiceRef.withLock { $0 }
+                    await MainActor.run { svc?.resetForPanic() }
+                    return (Data(), 503)
+                }
+                let body = try #require(request.httpBody)
+                let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                let host = request.url?.host ?? "blossom.example.com"
+                return (Data(#"{"url":"https://\#(host)/\#(hash).bin","sha256":"\#(hash)"}"#.utf8), 201)
+            }
+            let panicService = BlossomMediaService(defaults: defaultDefaults, dependencies: panicDeps)
+            panicServiceRef.withLock { $0 = panicService }
+            await SharedStateTestGate.shared.withExclusiveAccess {
+                await #expect(throws: CancellationError.self) {
+                    _ = try await panicService.uploadEncryptedBlob(
+                        plaintext: plaintext,
+                        mimeType: "audio/mp4",
+                        fileName: "voice.m4a",
+                        senderIdentity: sender
+                    )
+                }
+            }
+            #expect(panicAttempts.withLock { $0 } == [primaryUploadURL])
+
+            panicAttempts.withLock { $0.removeAll() }
+            let postPanicDescriptor = try await panicService.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice-post-panic.m4a",
+                senderIdentity: sender
+            )
+            defer { BlossomMediaService.removeCachedDecryptedFile(for: postPanicDescriptor) }
+            #expect(panicAttempts.withLock { $0 } == [primaryUploadURL])
+
+            let netDisabledAttempts = Box<Int>(0)
+            var netDisabledDeps = baseDeps
+            netDisabledDeps.performRequest = { _, _ in
+                netDisabledAttempts.withLock { $0 += 1 }
+                throw BlossomMediaError.networkDisabled
+            }
+            let netDisabledService = BlossomMediaService(defaults: defaultDefaults, dependencies: netDisabledDeps)
+            await #expect(throws: BlossomMediaError.networkDisabled) {
+                _ = try await netDisabledService.uploadEncryptedBlob(
+                    plaintext: plaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "voice-netoff.m4a",
+                    senderIdentity: sender
+                )
+            }
+            #expect(netDisabledAttempts.withLock { $0 } == 1)
         }
-        #expect(panicAttempts.withLock { $0 } == 1)
+    }
+
+    @Test("uploadImage fails over across public media defaults with fresh auth headers and isolates custom server overrides")
+    func publicImageUploadFailoverAndCustomServerIsolation() async throws {
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-public-failover-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let sender = try NostrIdentity.generate()
+            let pngData = makeMinimalValidPNG()
+            let currentTime = Box<Date>(Date(timeIntervalSince1970: 1_700_010_000))
+            let (defaultDefaults, defaultSuite) = try makeIsolatedDefaults(serverURL: nil)
+            defer { defaultDefaults.removePersistentDomain(forName: defaultSuite) }
+
+            let attemptedURLs = Box<[String]>([])
+            let attemptedEvents = Box<[NostrEvent]>([])
+            let service = BlossomMediaService(
+                defaults: defaultDefaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { request, _ in
+                        let authEvent = try Self.decodeAuthEvent(from: request)
+                        attemptedEvents.withLock { $0.append(authEvent) }
+                        let attempt = attemptedURLs.withLock { list -> Int in
+                            list.append(request.url?.absoluteString ?? "")
+                            return list.count
+                        }
+                        if attempt == 1 {
+                            currentTime.withLock { $0 = $0.addingTimeInterval(15) }
+                            return (Data(), 502)
+                        }
+                        let body = try #require(request.httpBody)
+                        let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                        let host = request.url?.host ?? "blossom.example.com"
+                        return (Data(#"{"url":"https://\#(host)/\#(hash).jpg","sha256":"\#(hash)"}"#.utf8), 200)
+                    },
+                    now: { currentTime.withLock { $0 } }
+                )
+            )
+
+            let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+            #expect(attemptedURLs.withLock { $0 } == [
+                "\(BlossomMediaService.defaultPublicMediaServerURLStrings[0])/upload",
+                "\(BlossomMediaService.defaultPublicMediaServerURLStrings[1])/upload"
+            ])
+            #expect(attachment.url.absoluteString.hasPrefix(BlossomMediaService.defaultPublicMediaServerURLStrings[1]))
+            let events = attemptedEvents.withLock { $0 }
+            #expect(events.count == 2)
+            #expect(events.allSatisfy { $0.pubkey == sender.publicKeyHex && $0.isValidSignature() })
+            #expect(events[0].id != events[1].id)
+            #expect(events[1].created_at == events[0].created_at + 15)
+
+            let (customDefaults, customSuite) = try makeIsolatedDefaults(serverURL: "https://selfhosted-public.example.com")
+            defer { customDefaults.removePersistentDomain(forName: customSuite) }
+            let customAttempts = Box<[String]>([])
+            let customPubkeys = Box<[String]>([])
+            let customService = BlossomMediaService(
+                defaults: customDefaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { request, _ in
+                        customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
+                        let authEvent = try Self.decodeAuthEvent(from: request)
+                        customPubkeys.withLock { $0.append(authEvent.pubkey) }
+                        return (Data(), 503)
+                    },
+                    now: { currentTime.withLock { $0 } }
+                )
+            )
+            await #expect(throws: BlossomMediaError.uploadFailed(503)) {
+                _ = try await customService.uploadImage(rawData: pngData, senderIdentity: sender)
+            }
+            #expect(customAttempts.withLock { $0 } == ["https://selfhosted-public.example.com/upload"])
+            #expect(customPubkeys.withLock { $0 } == [sender.publicKeyHex])
+        }
     }
 
     @Test("downloadAndDecryptBlob fails with diskCacheDisabled before any Tor wait or network request")

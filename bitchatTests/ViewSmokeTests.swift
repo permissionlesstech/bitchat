@@ -696,6 +696,62 @@ struct ViewSmokeTests {
         )
     }
 
+    @Test("Share-import alert participates in root and people-sheet modal guards")
+    @MainActor
+    func shareImportAlertGuards_preventRootAndSheetModalCollisions() throws {
+        #expect(
+            ContentRootModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentRootModalPresentationState(
+                isAuxiliarySheetPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentPeopleSheetModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let defaultsSuite = "ViewSmokeTests.shareImport.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+        let store = SharedContentStore(
+            defaults: defaults,
+            keyStore: InMemorySharedContentKeyStore(scope: defaultsSuite)
+        )
+        let url = try #require(URL(string: "https://music.apple.com/fr/album/believe/73273758?i=73273491"))
+        try store.stage(SharedContentPayload(kind: .url, content: url.absoluteString, title: "Believe"))
+
+        let baseModels = makeSmokeFeatureModels(for: viewModel)
+        let importModel = SharedContentImportModel(store: store)
+        let peerID = PeerID(str: "5152535455565758")
+        baseModels.privateConversationModel.openConversation(for: peerID)
+        _ = importModel.refresh(
+            destination: .privateConversation(peerID: peerID, displayName: "lulu")
+        )
+        #expect(importModel.offer != nil)
+
+        let models = AppEnvironmentModels(
+            publicChatModel: baseModels.publicChatModel,
+            privateInboxModel: baseModels.privateInboxModel,
+            privateConversationModel: baseModels.privateConversationModel,
+            verificationModel: baseModels.verificationModel,
+            conversationUIModel: baseModels.conversationUIModel,
+            composerAutocompleteModel: baseModels.composerAutocompleteModel,
+            locationChannelsModel: baseModels.locationChannelsModel,
+            peerListModel: baseModels.peerListModel,
+            appChromeModel: baseModels.appChromeModel,
+            boardAlertsModel: baseModels.boardAlertsModel,
+            sharedContentImportModel: importModel
+        )
+        _ = mount(ContentView().installAppEnvironment(models))
+        _ = mount(ContentPeopleSheetHarness().installAppEnvironment(models))
+    }
+
     @Test
     func geohashAndTextMessageViews_renderCoreBranches() {
         let (viewModel, _, _) = makeSmokeViewModel()
@@ -1188,6 +1244,54 @@ struct ViewSmokeTests {
         }
     }
 
+    @Test("Duo vertical chrome rail mounts across all 4 tabs in Glass and Matrix themes")
+    func duoVerticalChromeRailAllTabsMount() throws {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let railLayout = try #require(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            containerWidth: 382
+        ))
+        let navItems: [SectionNavItem<AppRootTab>] = [
+            SectionNavItem(tab: .chats, title: "Chats", systemImage: "bubble.left.and.bubble.right.fill", showsAlertDot: true),
+            SectionNavItem(tab: .nearby, title: "Nearby", systemImage: "antenna.radiowaves.left.and.right"),
+            SectionNavItem(tab: .places, title: "Places", systemImage: "globe.americas.fill"),
+            SectionNavItem(tab: .settings, title: "Settings", systemImage: "gearshape.fill")
+        ]
+        let actions: [DuoRailActionItem] = [
+            DuoRailActionItem(id: "people", systemImage: "antenna.radiowaves.left.and.right", accessibilityLabel: "People", countLabel: 7, action: {}),
+            DuoRailActionItem(id: "walkie", systemImage: "radio", accessibilityLabel: "Walkie", isPulsing: true, action: {}),
+            DuoRailActionItem(id: "search", systemImage: "magnifyingglass", accessibilityLabel: "Search", isSelected: true, action: {}),
+            DuoRailActionItem(id: "notices", systemImage: "pin.fill", accessibilityLabel: "Notices", badgeCount: 2, action: {})
+        ]
+
+        for theme in [AppTheme.liquidGlass, .matrix] {
+            let rail = DuoVerticalRail(
+                layout: railLayout,
+                currentTab: .nearby,
+                navItems: navItems,
+                actions: actions,
+                onSelectTab: { _ in },
+                onTripleTapPanic: {}
+            )
+            .environment(\.appTheme, theme)
+            .frame(width: 84, height: 678)
+            _ = mount(rail)
+
+            for tab in [AppRootTab.chats, .nearby, .places, .settings] {
+                let compact = installSmokeEnvironment(
+                    ContentView(initialTab: tab)
+                        .environment(\.appTheme, theme)
+                        .environment(\.usesVerticalChromeRail, true)
+                        .frame(width: 382, height: 658),
+                    featureModels: featureModels
+                )
+                _ = mount(compact)
+            }
+        }
+    }
+
     @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")
     func duoFlexTabletopViewsMount() {
         let (viewModel, _, _) = makeSmokeViewModel()
@@ -1424,6 +1528,42 @@ struct ViewSmokeTests {
         models.appChromeModel.panicClearAllData()
         let clearedByPanic = await TestHelpers.waitUntil { !probe.childPresented }
         #expect(clearedByPanic)
+    }
+
+    @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")
+    func imagePreviewExportPolicy_guardsMissingAndInvalidURLs() async throws {
+        let sampleURL = try makeTemporaryImageURL()
+        #expect(ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        let directoryURL = sampleURL.deletingLastPathComponent()
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: directoryURL))
+
+        let remoteURL = try #require(URL(string: "https://example.com/image.jpg"))
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: remoteURL))
+
+        #if os(iOS)
+        var validTriggeredUnavailable = false
+        let validController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { validTriggeredUnavailable = true }
+        )
+        #expect(validController is UIDocumentPickerViewController)
+        #expect(!validTriggeredUnavailable)
+        #endif
+
+        try FileManager.default.removeItem(at: sampleURL)
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        #if os(iOS)
+        var missingTriggeredUnavailable = false
+        let fallbackController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { missingTriggeredUnavailable = true }
+        )
+        #expect(!(fallbackController is UIDocumentPickerViewController))
+        let notified = await TestHelpers.waitUntil { missingTriggeredUnavailable }
+        #expect(notified)
+        #endif
     }
 
     @Test("PrivateMessageListView advances timelineRevision across in-place delivery status transitions")
