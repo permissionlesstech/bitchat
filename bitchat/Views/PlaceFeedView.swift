@@ -33,7 +33,7 @@ struct PlaceFeedView: View {
     @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    /// Lifetime until the post fades; defaults to the user's last choice (or permanent `∞`).
+    /// Lifetime until the post fades; starts at permanent `∞` (see `PostExpiry.lastUsed`).
     @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
     /// Owned here, not in the bar: the bar leaves the view when notes turn
     /// off or the feed disappears, and its own state would lose the text.

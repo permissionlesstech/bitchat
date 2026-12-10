@@ -542,6 +542,7 @@ private final class GateMockRelayController: NetworkActivationRelayControlling {
     private(set) var recoverFailedRelaysCallCount = 0
     func connect() { connectCallCount += 1 }
     func disconnect() { disconnectCallCount += 1 }
+    func resetForPanicWipe() {}
     func resetForNetworkRecovery() {
         resetForNetworkRecoveryCallCount += 1
         connectCallCount += 1

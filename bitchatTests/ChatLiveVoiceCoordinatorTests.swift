@@ -68,6 +68,8 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         appendedGroupMessages.append((message, groupPeerID))
     }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
     func handlePrivateMessage(_ message: BitchatMessage) { handledPrivateMessages.append(message) }
     func appendPublicMeshMessage(_ message: BitchatMessage) { appendedPublicMessages.append(message) }
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
@@ -219,6 +221,7 @@ struct ChatLiveVoiceCoordinatorTests {
         context.selectedPrivateChatPeer = peer
         let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
         let burstID = makeBurstID(0xB2)
         let hex = burstID.hexEncodedString()
         let fileName = "voice_\(hex).m4a"
@@ -275,6 +278,7 @@ struct ChatLiveVoiceCoordinatorTests {
         let context = MockChatLiveVoiceContext()
         let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
         let burstID = makeBurstID(0xC1)
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
@@ -326,6 +330,7 @@ struct ChatLiveVoiceCoordinatorTests {
         context.selectedPrivateChatPeer = peer
         let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
         let burstID = makeBurstID(0xC3)
 
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
@@ -360,6 +365,7 @@ struct ChatLiveVoiceCoordinatorTests {
         context.selectedPrivateChatPeer = peer
         let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
         let burstID = makeBurstID(0xC4)
 
         send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
@@ -1285,6 +1291,7 @@ struct ChatLiveVoiceCoordinatorTests {
             reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
         )
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
         let dmBurstID = makeBurstID(0xA2)
         send(try #require(VoiceBurstPacket(burstID: dmBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: alice)
@@ -1351,6 +1358,7 @@ struct ChatLiveVoiceCoordinatorTests {
             reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
         )
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
         // Bob talks on #mesh, Charlie talks in @Charlie DM, Alice talks inside #medics group.
         let meshBurstID = makeBurstID(0xB1)

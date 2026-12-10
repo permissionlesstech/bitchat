@@ -107,6 +107,8 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         appendedGroupMessages.append((message, groupPeerID))
     }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
 }
 
 @Suite("Walkie-Talkie Ergonomics", .serialized)
@@ -593,6 +595,7 @@ struct WalkieTalkieTests {
         final class NoopRelays: NetworkActivationRelayControlling {
             func connect() {}
             func disconnect() {}
+            func resetForPanicWipe() {}
             func resetForNetworkRecovery() {}
             func recoverFailedRelays() {}
         }
@@ -612,6 +615,43 @@ struct WalkieTalkieTests {
             proxyController: NoopProxy(),
             notificationCenter: NotificationCenter()
         )
+    }
+
+    @Test("SystemPTTChannelManager coalesces warmup calls and retries cleanly after failure")
+    func test_systemPTTWarmupCoalescesAndRetriesAfterFailure() async {
+        struct FakeLoadError: Error {}
+        var loadCount = 0
+        var pendingCompletions: [@Sendable (Result<SystemPTTChannelManager.ChannelManagerBox, Error>) -> Void] = []
+
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            channelManagerLoader: { completion in
+                loadCount += 1
+                pendingCompletions.append(completion)
+            }
+        )
+
+        // Overlapping warmUpIfNeeded() calls must share one underlying creation.
+        manager.warmUpIfNeeded()
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 1)
+        #expect(pendingCompletions.count == 1)
+
+        // A failed initialization clears in-flight state so later warmups can retry.
+        pendingCompletions.removeFirst()(.failure(FakeLoadError()))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 2)
+        #expect(pendingCompletions.count == 1)
+
+        // Once initialized, subsequent warmUpIfNeeded() calls are no-ops.
+        let fakeManager = NSObject()
+        pendingCompletions.removeFirst()(.success(SystemPTTChannelManager.ChannelManagerBox(value: fakeManager)))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 2)
     }
 
     @Test("Walkie-Talkie modal sheet uses a tall detent and grabber clearance so chrome does not clip")
