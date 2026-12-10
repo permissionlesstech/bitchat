@@ -36,28 +36,38 @@ extension BitchatMessage {
               content.hasSuffix(" *") else {
             return nil
         }
-        let actor = sender.splitSuffix().0
-        guard Self.isNameToken(actor, maxLength: 50) else { return nil }
-
+        // A self-copy is authenticated as ours by the NIP-17 ingress. The
+        // sending device can have a different nickname, so validate the wire
+        // actor token rather than matching the receiving device's nickname.
         let inner = content.dropFirst(2).dropLast(2)
-        if inner == "\(actor) took a screenshot" {
+        let screenshotSuffix = " took a screenshot"
+        if inner.hasSuffix(screenshotSuffix),
+           Self.isNameToken(String(inner.dropLast(screenshotSuffix.count)), maxLength: 50) {
             return String(
                 localized: "system.screenshot.you",
                 defaultValue: "you took a screenshot",
                 comment: "Local system line after your screenshot notice was sent to the DM peer"
             )
         }
-        if let target = Self.actionTarget(in: inner, prefix: "🫂 \(actor) hugs ", suffix: "") {
-            let resolvedTarget = (target == "you") ? peerNickname : target
-            return "🫂 you hugged \(resolvedTarget)"
+        if let target = Self.selfCopyActionTarget(in: inner, emoji: "🫂", verb: "hugs", suffix: "") {
+            return "🫂 you hugged \(target == "you" ? peerNickname : target)"
         }
-        if let target = Self.actionTarget(
-            in: inner, prefix: "🐟 \(actor) slaps ", suffix: " around a bit with a large trout"
-        ) {
-            let resolvedTarget = (target == "you") ? peerNickname : target
-            return "🐟 you slapped \(resolvedTarget) around a bit with a large trout"
+        let slapSuffix = " around a bit with a large trout"
+        if let target = Self.selfCopyActionTarget(in: inner, emoji: "🐟", verb: "slaps", suffix: slapSuffix) {
+            return "🐟 you slapped \(target == "you" ? peerNickname : target)\(slapSuffix)"
         }
         return nil
+    }
+
+    private static func selfCopyActionTarget(
+        in inner: Substring, emoji: String, verb: String, suffix: String
+    ) -> String? {
+        let prefix = "\(emoji) "
+        guard inner.hasPrefix(prefix),
+              inner.hasSuffix(suffix) else { return nil }
+        let actor = String(inner.dropFirst(prefix.count).prefix(while: { $0 != " " }))
+        guard isNameToken(actor, maxLength: 50) else { return nil }
+        return actionTarget(in: inner, prefix: "\(emoji) \(actor) \(verb) ", suffix: suffix)
     }
 
     private var parsedAction: (content: Substring, body: String)? {

@@ -349,6 +349,7 @@ enum IdentityRecoveryKit {
             favorites.clearAllFavorites()
             groupStore?.wipe()
             _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.linkedDevicesKey)
+            _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey)
             if providedFavorites == nil {
                 DeviceLinkingService.shared.resetForPanic()
             }
@@ -379,7 +380,7 @@ enum IdentityRecoveryKit {
 
         if let groupStore {
             for item in payload.groups {
-                _ = groupStore.upsert(item.group, key: item.symmetricKey)
+                _ = groupStore.restoreFromBackup(item.group, key: item.symmetricKey)
             }
         }
 

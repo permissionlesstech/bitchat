@@ -82,7 +82,7 @@ private func runBlockingMediaPreparation<T>(
 
 @MainActor
 final class ChatMediaTransferCoordinator {
-    unowned let context: any ChatMediaTransferContext
+    private(set) weak var context: (any ChatMediaTransferContext)?
     private let prepareImagePacket: @Sendable (URL) throws -> ChatPreparedImage
     private let imagePreparationBarrier = ImagePreparationBarrier()
     private let prepareVoiceNotePacket: @Sendable (URL) throws -> BitchatFilePacket
@@ -108,7 +108,7 @@ final class ChatMediaTransferCoordinator {
         )
     ] = [:]
     var reconnectRetryExpiryTasks: [String: Task<Void, Never>] = [:]
-    private var remoteUploadTasks: [String: Task<Void, Never>] = [:]
+    private var remoteUploadTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     /// Holds initial encrypted private-media sends so a MainActor → transport
     /// session-rotation race that rejects with `.awaitingCapabilityProof` can
     /// transparently re-resolve capability proof once instead of failing.
@@ -119,9 +119,13 @@ final class ChatMediaTransferCoordinator {
         for task in reconnectRetryExpiryTasks.values {
             task.cancel()
         }
-        for task in remoteUploadTasks.values {
-            task.cancel()
+        for entry in remoteUploadTasks.values {
+            entry.task.cancel()
         }
+    }
+
+    var activeRemoteUploadCount: Int {
+        remoteUploadTasks.count
     }
 
     var retainedReconnectRetryCount: Int {
@@ -162,6 +166,10 @@ final class ChatMediaTransferCoordinator {
     }
 
     func sendVoiceNote(at url: URL, target: VoiceNoteTarget? = nil) {
+        guard let context else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
         let targetPeer: PeerID?
         switch target {
         case .privateChat(let peerID):
@@ -206,15 +214,15 @@ final class ChatMediaTransferCoordinator {
         let barrier = imagePreparationBarrier
         let generation = barrier.currentGeneration
 
-        Task.detached(priority: .userInitiated) { [weak self, weak context = self.context, barrier] in
+        Task.detached(priority: .userInitiated) { [weak self, barrier] in
             do {
                 let packet = try await runBlockingMediaPreparation {
                     try prepareVoiceNotePacket(url)
                 }
 
-                await MainActor.run { [weak self, weak context, barrier] in
+                await MainActor.run { [weak self, barrier] in
                     guard let self,
-                          context != nil,
+                          let context = self.context,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
                         return
@@ -227,15 +235,15 @@ final class ChatMediaTransferCoordinator {
                             messageID: messageID
                         )
                     } else {
-                        self.context.sendFileBroadcast(packet, transferId: transferId)
+                        context.sendFileBroadcast(packet, transferId: transferId)
                     }
                 }
             } catch ChatMediaPreparationError.voiceNoteTooLarge(let size) {
                 SecureLogger.warning("Voice note exceeds size limit (\(size) bytes)", category: .media)
                 try? FileManager.default.removeItem(at: url)
-                await MainActor.run { [weak self, weak context, barrier] in
+                await MainActor.run { [weak self, barrier] in
                     guard let self,
-                          context != nil,
+                          self.context != nil,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
                         return
@@ -244,9 +252,9 @@ final class ChatMediaTransferCoordinator {
                 }
             } catch {
                 SecureLogger.error("Voice note send failed: \(error)", category: .media)
-                await MainActor.run { [weak self, weak context, barrier] in
+                await MainActor.run { [weak self, barrier] in
                     guard let self,
-                          context != nil,
+                          self.context != nil,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
                         return
@@ -285,6 +293,10 @@ final class ChatMediaTransferCoordinator {
         cleanup: (@Sendable () -> Void)? = nil,
         work: @escaping @Sendable () throws -> ChatPreparedImage
     ) {
+        guard let context else {
+            cleanup?()
+            return
+        }
         let targetPeer: PeerID?
         if let destination {
             guard destination.allowsImages else {
@@ -306,7 +318,7 @@ final class ChatMediaTransferCoordinator {
         let generation = imagePreparationBarrier.currentGeneration
         let barrier = imagePreparationBarrier
         let purgeImageCache = self.purgeImageCache
-        Task.detached(priority: .userInitiated) { [weak self, weak context = self.context, barrier, purgeImageCache] in
+        Task.detached(priority: .userInitiated) { [weak self, barrier, purgeImageCache] in
             defer { cleanup?() }
             do {
                 let prepared = try await runBlockingMediaPreparation {
@@ -316,9 +328,9 @@ final class ChatMediaTransferCoordinator {
                     )
                 }
                 guard let prepared else { return }
-                await MainActor.run { [weak self, weak context, barrier, purgeImageCache] in
+                await MainActor.run { [weak self, barrier, purgeImageCache] in
                     guard let self,
-                          context != nil,
+                          self.context != nil,
                           barrier.isCurrent(generation) else {
                         purgeImageCache(prepared.outputURL)
                         try? FileManager.default.removeItem(at: prepared.outputURL)
@@ -329,21 +341,27 @@ final class ChatMediaTransferCoordinator {
                 }
             } catch ChatMediaPreparationError.imageTooLarge(let size) {
                 SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .media)
-                await MainActor.run { [weak self, weak context, barrier] in
-                    guard let self, context != nil, barrier.isCurrent(generation) else { return }
-                    self.context.addSystemMessage("Image is too large to send.")
+                await MainActor.run { [weak self, barrier] in
+                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                    context.addSystemMessage("Image is too large to send.")
                 }
             } catch {
                 SecureLogger.error("\(logContext) failed: \(error)", category: .media)
-                await MainActor.run { [weak self, weak context, barrier] in
-                    guard let self, context != nil, barrier.isCurrent(generation) else { return }
-                    self.context.addSystemMessage("Failed to prepare image for sending.")
+                await MainActor.run { [weak self, barrier] in
+                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                    context.addSystemMessage("Failed to prepare image for sending.")
                 }
             }
         }
     }
 
     private func enqueuePreparedImage(_ prepared: ChatPreparedImage, targetPeer: PeerID?) {
+        guard let context else {
+            purgeImageCache(prepared.outputURL)
+            try? FileManager.default.removeItem(at: prepared.outputURL)
+            purgeImageCache(prepared.outputURL)
+            return
+        }
         let privateMessageID = targetPeer.flatMap { peerID in
             PrivateMediaMessageIdentity.stableID(
                 for: prepared.packet,
@@ -377,6 +395,20 @@ final class ChatMediaTransferCoordinator {
         messageID: String? = nil
     ) -> BitchatMessage {
         let timestamp = Date()
+        guard let context else {
+            return BitchatMessage(
+                id: messageID,
+                sender: "",
+                content: content,
+                timestamp: timestamp,
+                isRelay: false,
+                originalSender: nil,
+                isPrivate: targetPeer != nil,
+                recipientNickname: nil,
+                senderPeerID: nil,
+                deliveryStatus: .sending
+            )
+        }
         let message: BitchatMessage
 
         if let peerID = targetPeer {
@@ -422,6 +454,7 @@ final class ChatMediaTransferCoordinator {
         transferId: String,
         messageID: String
     ) {
+        guard let context else { return }
         // Groups and remote (non-BLE-reachable) 1:1 DMs upload AES-256-GCM
         // encrypted blobs to Blossom and transmit the key+hash descriptor
         // inside the E2EE Nostr / GroupCrypto message envelope.
@@ -467,7 +500,8 @@ final class ChatMediaTransferCoordinator {
     private func startRemoteMediaIfRoutable(
         _ packet: BitchatFilePacket, to peerID: PeerID, transferId: String, messageID: String
     ) -> Bool {
-        guard peerID.isGroup || !context.isPeerBLEMediaReachable(peerID),
+        guard let context,
+              peerID.isGroup || !context.isPeerBLEMediaReachable(peerID),
               let identity = context.currentNostrIdentityForMedia(to: peerID) else { return false }
         sendEncryptedRemoteMedia(
             packet, to: peerID, transferId: transferId,
@@ -490,85 +524,85 @@ final class ChatMediaTransferCoordinator {
         let generation = barrier.currentGeneration
         let blossomMediaService = self.blossomMediaService
 
-        remoteUploadTasks[transferId]?.cancel()
-        remoteUploadTasks[transferId] = Task { @MainActor [weak self, weak context = self.context] in
-            defer { self?.remoteUploadTasks.removeValue(forKey: transferId) }
-            // Validate transfer ownership synchronously so strong references to
-            // `self` and `context` are never held across the async network upload
-            // (which would let `self` outlive `unowned context`).
-            let shouldUpload: Bool = {
-                guard !Task.isCancelled,
-                      let self,
-                      context != nil,
-                      barrier.isCurrent(generation),
-                      self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
-                    return false
+        let uploadID = UUID()
+        remoteUploadTasks[transferId]?.task.cancel()
+        remoteUploadTasks[transferId] = (
+            id: uploadID,
+            task: Task { @MainActor [weak self] in
+                defer {
+                    if self?.remoteUploadTasks[transferId]?.id == uploadID {
+                        self?.remoteUploadTasks.removeValue(forKey: transferId)
+                    }
                 }
-                return true
-            }()
-            guard shouldUpload else { return }
+                guard !Task.isCancelled,
+                      self?.context != nil,
+                      barrier.isCurrent(generation),
+                      self?.isRegisteredTransfer(transferId, messageID: placeholderMessageID) == true else {
+                    return
+                }
 
-            do {
-                let descriptor = try await blossomMediaService.uploadEncryptedBlob(
-                    plaintext: plaintext,
-                    mimeType: mimeType,
-                    fileName: fileName,
-                    senderIdentity: senderIdentity
-                )
-                guard !Task.isCancelled,
-                      let self,
-                      let context,
-                      barrier.isCurrent(generation),
-                      self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
-                    return
-                }
-                let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
-                // Only cache the decrypted plaintext once transfer ownership is
-                // still live and the marker is about to enter the timeline, so
-                // canceled uploads or `/clear` never leave orphaned files.
-                _ = blossomMediaService.precacheDecryptedFile(
-                    plaintext: plaintext,
-                    descriptor: descriptor,
-                    allowDiskCache: context.allowsEncryptedMediaDiskCache(for: peerID)
-                )
-                // Swap out the temporary local placeholder with the real
-                // encrypted marker message so it travels through NIP-17 /
-                // GroupCrypto, durable outbox, encrypted history, and linked devices.
-                self.clearTransferMapping(for: placeholderMessageID)
-                context.removeOutgoingMediaMessage(withID: placeholderMessageID)
-                context.sendRemoteEncryptedMediaMarker(marker, to: peerID)
-            } catch {
-                guard !Task.isCancelled,
-                      let self,
-                      let context,
-                      barrier.isCurrent(generation),
-                      self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
-                    return
-                }
-                // No descriptor has left this device. If this same DM now has
-                // an encrypted mesh path, the original placeholder can finish
-                // there without publishing a second chat message.
-                if peerID.prefix == .empty, context.isPeerBLEMediaReachable(peerID),
-                   context.privateMediaSendPolicy(to: peerID) == .encrypted {
-                    self.continuePrivateMediaSend(
-                        packet, to: peerID, transferId: transferId,
-                        messageID: placeholderMessageID, policy: .encrypted
+                do {
+                    let descriptor = try await blossomMediaService.uploadEncryptedBlob(
+                        plaintext: plaintext,
+                        mimeType: mimeType,
+                        fileName: fileName,
+                        senderIdentity: senderIdentity
                     )
-                    return
-                }
-                let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: fileName) != nil
-                if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/"), streamedLive {
-                    // Live mesh voice burst already streamed to nearby group members; keep replayable.
+                    guard !Task.isCancelled,
+                          let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                        return
+                    }
+                    let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+                    // Only cache the decrypted plaintext once transfer ownership is
+                    // still live and the marker is about to enter the timeline, so
+                    // canceled uploads or `/clear` never leave orphaned files.
+                    _ = blossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: descriptor,
+                        allowDiskCache: context.allowsEncryptedMediaDiskCache(for: peerID)
+                    )
+                    // Swap out the temporary local placeholder with the real
+                    // encrypted marker message so it travels through NIP-17 /
+                    // GroupCrypto, durable outbox, encrypted history, and linked devices.
                     self.clearTransferMapping(for: placeholderMessageID)
-                    context.updateMessageDeliveryStatus(placeholderMessageID, status: .sent)
-                    return
+                    context.removeOutgoingMediaMessage(withID: placeholderMessageID)
+                    context.sendRemoteEncryptedMediaMarker(marker, to: peerID)
+                } catch {
+                    guard !Task.isCancelled,
+                          let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                        return
+                    }
+                    // No descriptor has left this device. If this same DM now has
+                    // an encrypted mesh path, the original placeholder can finish
+                    // there without publishing a second chat message.
+                    if peerID.prefix == .empty, context.isPeerBLEMediaReachable(peerID),
+                       context.privateMediaSendPolicy(to: peerID) == .encrypted {
+                        self.continuePrivateMediaSend(
+                            packet, to: peerID, transferId: transferId,
+                            messageID: placeholderMessageID, policy: .encrypted
+                        )
+                        return
+                    }
+                    let streamedLive = ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: fileName) != nil
+                    if peerID.isGroup, mimeType.lowercased().hasPrefix("audio/"), streamedLive {
+                        // Live mesh voice burst already streamed to nearby group members; keep replayable.
+                        self.clearTransferMapping(for: placeholderMessageID)
+                        context.updateMessageDeliveryStatus(placeholderMessageID, status: .sent)
+                        return
+                    }
+                    self.handleMediaSendFailure(
+                        messageID: placeholderMessageID,
+                        reason: error.localizedDescription
+                    )
                 }
-                self.handleMediaSendFailure(
-                    messageID: placeholderMessageID,
-                    reason: error.localizedDescription
-                )
             }
-        }
+        )
     }
 
     private func continuePrivateMediaSend(
@@ -578,6 +612,7 @@ final class ChatMediaTransferCoordinator {
         messageID: String,
         policy: PrivateMediaSendPolicy
     ) {
+        guard let context else { return }
         switch policy {
         case .encrypted:
             if !reprobedInitialCapabilityMessageIDs.contains(messageID) {
@@ -601,10 +636,11 @@ final class ChatMediaTransferCoordinator {
                    transferID: transferId,
                    onFallbackToBLE: { [weak self] in
                        guard let self,
+                             let context = self.context,
                              self.isRegisteredTransfer(transferId, messageID: messageID) else {
                            return
                        }
-                       self.context.sendFilePrivate(
+                       context.sendFilePrivate(
                            packet,
                            to: peerID,
                            transferId: transferId,
@@ -622,9 +658,9 @@ final class ChatMediaTransferCoordinator {
             )
 
         case .awaitingCapabilityProof:
-            context.resolvePrivateMediaSendPolicy(to: peerID) { [weak self, weak context = self.context] resolvedPolicy in
+            context.resolvePrivateMediaSendPolicy(to: peerID) { [weak self] resolvedPolicy in
                 guard let self,
-                      context != nil,
+                      self.context != nil,
                       self.isRegisteredTransfer(transferId, messageID: messageID) else {
                     return
                 }
@@ -658,8 +694,8 @@ final class ChatMediaTransferCoordinator {
                 for: peerID,
                 transferId: transferId,
                 messageID: messageID
-            ) { [weak self, weak context = self.context] approved in
-                guard let self, context != nil else { return }
+            ) { [weak self] approved in
+                guard let self, let context = self.context else { return }
                 // Consent belongs to this exact placeholder/transfer. A late
                 // dialog callback after cancel/delete must never resurrect it.
                 guard self.messageIDToTransferId[messageID] == transferId,
@@ -677,7 +713,7 @@ final class ChatMediaTransferCoordinator {
                     )
                     return
                 }
-                self.context.sendFilePrivate(
+                context.sendFilePrivate(
                     packet,
                     to: peerID,
                     transferId: transferId,
@@ -729,7 +765,7 @@ final class ChatMediaTransferCoordinator {
            messageIDToTransferId[messageID] == transferID {
             messageIDToTransferId.removeValue(forKey: messageID)
         }
-        context.cancelLegacyPrivateMediaConsent(
+        context?.cancelLegacyPrivateMediaConsent(
             transferId: transferID,
             messageID: messageID
         )
@@ -771,7 +807,7 @@ final class ChatMediaTransferCoordinator {
             messageID: messageID,
             cancelActiveTransfer: false
         )
-        context.updateMessageDeliveryStatus(messageID, status: .failed(reason: reason))
+        context?.updateMessageDeliveryStatus(messageID, status: .failed(reason: reason))
         clearTransferMapping(for: messageID)
     }
 
@@ -784,7 +820,7 @@ final class ChatMediaTransferCoordinator {
             if isReconnectRetryTransfer(id, messageID: messageID) {
                 return
             }
-            context.updateMessageDeliveryStatus(messageID, status: .partiallyDelivered(reached: 0, total: total))
+            context?.updateMessageDeliveryStatus(messageID, status: .partiallyDelivered(reached: 0, total: total))
 
         case .updated(let id, let sent, let total):
             guard let messageID = currentMessageID(forTransferID: id) else {
@@ -793,7 +829,7 @@ final class ChatMediaTransferCoordinator {
             if isReconnectRetryTransfer(id, messageID: messageID) {
                 return
             }
-            context.updateMessageDeliveryStatus(messageID, status: .partiallyDelivered(reached: sent, total: total))
+            context?.updateMessageDeliveryStatus(messageID, status: .partiallyDelivered(reached: sent, total: total))
 
         case .completed(let id, _):
             guard let messageID = currentMessageID(forTransferID: id) else {
@@ -816,7 +852,7 @@ final class ChatMediaTransferCoordinator {
                     .locallyCompleted
                 reconnectRetryRecords[messageID]?.createdAt = now()
             }
-            context.updateMessageDeliveryStatus(messageID, status: .sent)
+            context?.updateMessageDeliveryStatus(messageID, status: .sent)
             clearTransferMapping(for: messageID)
             if let deferredTerminalReason {
                 terminalizeReconnectRetry(
@@ -849,7 +885,7 @@ final class ChatMediaTransferCoordinator {
                 cancelActiveTransfer: false
             )
             clearTransferMapping(for: messageID)
-            context.removeOutgoingMediaMessage(withID: messageID)
+            context?.removeOutgoingMediaMessage(withID: messageID)
         case .rejected(let id, let reason):
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
@@ -862,7 +898,7 @@ final class ChatMediaTransferCoordinator {
                reason == privateMediaCapabilityUnresolvedReason,
                let pending = pendingInitialCapabilityReprobes.removeValue(forKey: messageID),
                reprobedInitialCapabilityMessageIDs.insert(messageID).inserted,
-               context.privateMediaSendPolicy(to: pending.peerID) == .awaitingCapabilityProof {
+               context?.privateMediaSendPolicy(to: pending.peerID) == .awaitingCapabilityProof {
                 discardReconnectRetry(
                     messageID: messageID,
                     cancelActiveTransfer: false
@@ -966,7 +1002,7 @@ final class ChatMediaTransferCoordinator {
 
     func cancelMediaSend(messageID: String) {
         cancelAllMediaSendOwners(messageID: messageID)
-        context.removeOutgoingMediaMessage(withID: messageID)
+        context?.removeOutgoingMediaMessage(withID: messageID)
     }
 
     /// Lets `/clear` cancel send ownership without implicitly deciding which
@@ -981,6 +1017,7 @@ final class ChatMediaTransferCoordinator {
         // after the bubble and payload have been deleted.
         cancelAllMediaSendOwners(messageID: messageID)
 
+        guard let context else { return }
         guard context.requiresPrivateMediaTombstone(
             messageID: messageID
         ) else {
@@ -994,9 +1031,9 @@ final class ChatMediaTransferCoordinator {
         let generation = deletionGeneration
         context.persistDeletedPrivateMedia(
             messageIDs: [messageID]
-        ) { [weak self, weak context = self.context] persisted in
+        ) { [weak self] persisted in
             guard let self,
-                  context != nil,
+                  let context = self.context,
                   self.deletionGeneration == generation else {
                 return
             }
@@ -1005,7 +1042,7 @@ final class ChatMediaTransferCoordinator {
                     "Refusing to delete private media without a durable tombstone id=\(messageID.prefix(12))…",
                     category: .media
                 )
-                self.context.notifyMediaDeletionRefused(
+                context.notifyMediaDeletionRefused(
                     messageID: messageID
                 )
                 return
@@ -1024,9 +1061,9 @@ final class ChatMediaTransferCoordinator {
         if receiverJournalOwnsPayload {
             // The journal already owns the exact path. A basename cleanup here
             // could delete a different arrival that reused it after unlink.
-            context.removeMessage(withID: messageID, cleanupFile: false)
+            context?.removeMessage(withID: messageID, cleanupFile: false)
         } else {
-            context.removeUntombstonedMediaMessage(withID: messageID)
+            context?.removeUntombstonedMediaMessage(withID: messageID)
         }
     }
 
@@ -1044,9 +1081,9 @@ final class ChatMediaTransferCoordinator {
         // BLEService.messageQueue. Its admission must be canceled before the
         // mapping/consent owner is released.
         if let transferId = messageIDToTransferId[messageID] {
-            remoteUploadTasks.removeValue(forKey: transferId)?.cancel()
+            remoteUploadTasks.removeValue(forKey: transferId)?.task.cancel()
             if transferIdToMessageIDs[transferId]?.first == messageID {
-                context.cancelTransfer(transferId)
+                context?.cancelTransfer(transferId)
             }
         }
         clearTransferMapping(for: messageID)
@@ -1113,8 +1150,8 @@ final class ChatMediaTransferCoordinator {
             task.cancel()
         }
         reconnectRetryExpiryTasks.removeAll(keepingCapacity: false)
-        for task in remoteUploadTasks.values {
-            task.cancel()
+        for entry in remoteUploadTasks.values {
+            entry.task.cancel()
         }
         remoteUploadTasks.removeAll(keepingCapacity: false)
         reconnectRetryRecords.removeAll(keepingCapacity: false)
@@ -1124,7 +1161,7 @@ final class ChatMediaTransferCoordinator {
         transferIdToMessageIDs.removeAll(keepingCapacity: false)
         messageIDToTransferId.removeAll(keepingCapacity: false)
         for transferID in transferIDs {
-            context.cancelTransfer(transferID)
+            context?.cancelTransfer(transferID)
         }
     }
 }
