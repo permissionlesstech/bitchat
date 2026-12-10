@@ -8,6 +8,7 @@
 
 import CryptoKit
 import Foundation
+import os
 import Testing
 import BitFoundation
 @testable import bitchat
@@ -544,7 +545,7 @@ struct GroupStoreTests {
         #expect(!restored.isRemoved(groupID: scopedID, throughEpoch: 5))
     }
 
-    @Test func scopedRemovalWritesCoalesceAndFlushTheLatestState() async throws {
+    @Test func scopedRemovalWritesCoalesceAndFlushTheLatestState() throws {
         let keychain = MockKeychain()
         let file = tempFileURL()
         let (defaults, suite, center) = makeIsolatedDefaults()
@@ -555,7 +556,11 @@ struct GroupStoreTests {
         func openStore() -> GroupStore {
             GroupStore(keychain: keychain, fileURL: file, defaults: defaults, notificationCenter: center)
         }
-        let store = openStore()
+        let windows = OSAllocatedUnfairLock(initialState: [GroupStore.ScopedSaveCompletion]())
+        let store = GroupStore(
+            keychain: keychain, fileURL: file, defaults: defaults, notificationCenter: center,
+            scheduleScopedSaveWindowEnd: { completion in windows.withLock { $0.append(completion) } }
+        )
         let creator = makeMember(seed: 42)
         let id = Data(repeating: 7, count: BitchatGroup.groupIDLength)
         store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: 1)
@@ -565,8 +570,14 @@ struct GroupStoreTests {
         #expect(store.isRemoved(groupID: id, throughEpoch: 5, creator: creator))
         AppSupportFileStore.drainPendingWrites()
         #expect(try Data(contentsOf: file) == first) // no intermediate seals or writes
-        let didSave = await TestHelpers.waitUntil({ (try? Data(contentsOf: file)).map { $0 != first } == true }, timeout: 5)
-        try #require(didSave)
+        let scheduled = windows.withLock { current in
+            defer { current.removeAll() }
+            return current
+        }
+        try #require(scheduled.count == 1)
+        scheduled[0]()
+        AppSupportFileStore.drainPendingWrites()
+        #expect(try Data(contentsOf: file) != first)
         #expect(openStore().isRemoved(groupID: id, throughEpoch: 5, creator: creator))
 
         store.rememberRemovalBeforeInvite(groupID: id, creator: creator, epoch: 6)
@@ -587,7 +598,11 @@ struct GroupStoreTests {
         let creator = makeMember(seed: 42)
         let groupID = Data(repeating: 0x07, count: BitchatGroup.groupIDLength)
 
-        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center)
+        let windows = OSAllocatedUnfairLock(initialState: [GroupStore.ScopedSaveCompletion]())
+        let store = GroupStore(
+            keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: center,
+            scheduleScopedSaveWindowEnd: { completion in windows.withLock { $0.append(completion) } }
+        )
         store.rememberRemovalBeforeInvite(groupID: groupID, creator: creator, epoch: 5)
         AppSupportFileStore.drainPendingWrites()
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
@@ -599,7 +614,14 @@ struct GroupStoreTests {
             store.wipe()
         }
         store.flushPendingRemovalPersistence()
-        try await Task.sleep(for: .milliseconds(1200)) // let the previous save window elapse
+        if enterStealth {
+            // Wait for the notification's actor hop, then end the cancelled save window.
+            let scrubbed = await TestHelpers.waitUntil { !FileManager.default.fileExists(atPath: fileURL.path) }
+            try #require(scrubbed)
+        }
+        let scheduled = windows.withLock { $0 }
+        try #require(scheduled.count == 1)
+        scheduled[0]()
         AppSupportFileStore.drainPendingWrites()
         #expect(store.isRemoved(groupID: groupID, throughEpoch: 6, creator: creator) == enterStealth)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))

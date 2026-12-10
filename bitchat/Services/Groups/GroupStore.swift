@@ -149,6 +149,8 @@ final class GroupStore: ObservableObject {
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
     typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
+    typealias ScopedSaveCompletion = @MainActor @Sendable () -> Void
+    private let scheduleScopedSaveWindowEnd: @Sendable (@escaping ScopedSaveCompletion) -> Void
     private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
@@ -206,7 +208,10 @@ final class GroupStore: ObservableObject {
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
         loadSynchronously: Bool = true,
-        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil
+        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil,
+        scheduleScopedSaveWindowEnd: @escaping @Sendable (@escaping ScopedSaveCompletion) -> Void = { completion in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { completion() }
+        }
     ) {
         self.keychain = keychain
         self.defaults = defaults
@@ -221,6 +226,7 @@ final class GroupStore: ObservableObject {
         )
         self.fileStore = fileStore
         self.readRosterAsync = readRosterAsync ?? fileStore.readRawAsync
+        self.scheduleScopedSaveWindowEnd = scheduleScopedSaveWindowEnd
         if persistsToDisk {
             privacyModeObserver = notificationCenter.addObserver(
                 forName: PrivacyModeSettings.didChangeNotification,
@@ -700,8 +706,8 @@ final class GroupStore: ObservableObject {
         persist()
         // The shared serial queue runs this marker AFTER the leading write. Even on
         // slow storage only one scoped save is outstanding; nothing sleeps on the I/O queue.
-        AppSupportFileStore.performOffMain { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        AppSupportFileStore.performOffMain { [weak self, scheduleScopedSaveWindowEnd] in
+            scheduleScopedSaveWindowEnd { [weak self] in
                 guard let self, self.scopedSaveWindow == window else { return }
                 self.scopedSaveWindow = nil
                 if self.scopedSaveDirty { self.scheduleScopedRemovalSave() }
