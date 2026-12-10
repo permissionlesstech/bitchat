@@ -2129,6 +2129,79 @@ struct ChatMediaTransferCoordinatorContextTests {
         }
     }
 
+    private final class SuspendedBlossomUploadHarness: @unchecked Sendable {
+        typealias Continuation = CheckedContinuation<(Data, Int), Error>
+        private let lock = NSLock()
+        private let failOnCancel: Bool
+        private var entries: [(id: UUID, continuation: Continuation)] = []
+        private var started = 0
+        private var cancelled = 0
+
+        init(failOnCancel: Bool = true) {
+            self.failOnCancel = failOnCancel
+        }
+
+        var startedCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return started
+        }
+
+        var cancelledCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func performRequest() async throws -> (Data, Int) {
+            let id = UUID()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    lock.lock()
+                    started += 1
+                    entries.append((id: id, continuation: continuation))
+                    lock.unlock()
+                }
+            } onCancel: {
+                self.lock.lock()
+                self.cancelled += 1
+                if self.failOnCancel,
+                   let index = self.entries.firstIndex(where: { $0.id == id }) {
+                    let entry = self.entries.remove(at: index)
+                    self.lock.unlock()
+                    entry.continuation.resume(throwing: CancellationError())
+                } else {
+                    self.lock.unlock()
+                }
+            }
+        }
+
+        func resumeNext(urlString: String) {
+            lock.lock()
+            guard !entries.isEmpty else {
+                lock.unlock()
+                return
+            }
+            let entry = entries.removeFirst()
+            lock.unlock()
+            let json = "{\"url\":\"\(urlString)\"}"
+            entry.continuation.resume(returning: (Data(json.utf8), 200))
+        }
+
+        @MainActor
+        func makeService(defaults: UserDefaults) -> BlossomMediaService {
+            BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in try await self.performRequest() },
+                    now: { Date() }
+                )
+            )
+        }
+    }
+
     @Test @MainActor
     func sendEncryptedRemoteMedia_doesNotRetainSelfOrTrapWhenOwnerDeallocatesMidUpload() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
@@ -2138,25 +2211,14 @@ struct ChatMediaTransferCoordinatorContextTests {
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
-            let uploadStarted = LockBox<Bool>(false)
-            let uploadContinuation = LockBox<CheckedContinuation<(Data, Int), Error>?>(nil)
-            let blossom = BlossomMediaService(
-                defaults: defaults,
-                dependencies: BlossomMediaDependencies(
-                    awaitTorReady: { true },
-                    isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
-                        try await withCheckedThrowingContinuation { continuation in
-                            uploadContinuation.set(continuation)
-                            uploadStarted.set(true)
-                        }
-                    },
-                    now: { Date() }
-                )
-            )
-
+            let harness = SuspendedBlossomUploadHarness(failOnCancel: false)
+            let blossom = harness.makeService(defaults: defaults)
             let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_dealloc.m4a")
             defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+            let preparer = StaticVoiceNotePreparer(
+                fileName: "remote_dealloc.m4a",
+                content: Data("encrypted-remote-voice-dealloc".utf8)
+            )
 
             weak var weakContext: MockChatMediaTransferContext?
             weak var weakCoordinator: ChatMediaTransferCoordinator?
@@ -2169,15 +2231,7 @@ struct ChatMediaTransferCoordinatorContextTests {
 
                 let coordinator = ChatMediaTransferCoordinator(
                     context: context,
-                    prepareVoiceNotePacket: { url in
-                        let bytes = Data("encrypted-remote-voice-dealloc".utf8)
-                        return BitchatFilePacket(
-                            fileName: url.lastPathComponent,
-                            fileSize: UInt64(bytes.count),
-                            mimeType: "audio/mp4",
-                            content: bytes
-                        )
-                    },
+                    prepareVoiceNotePacket: { try preparer.prepare($0) },
                     blossomMediaService: blossom
                 )
                 weakContext = context
@@ -2185,23 +2239,26 @@ struct ChatMediaTransferCoordinatorContextTests {
 
                 coordinator.sendVoiceNote(at: voiceURL)
                 #expect(await TestHelpers.waitUntil(
-                    { uploadStarted.get() },
+                    { harness.startedCount == 1 },
                     timeout: TestConstants.settleTimeout
                 ))
             }
 
             // Dropping the owner while the upload is awaiting must not keep
-            // `ChatMediaTransferCoordinator` alive past its `unowned context`.
+            // `ChatMediaTransferCoordinator` alive past its `context`, and
+            // `deinit` cancels the in-flight upload task immediately.
             #expect(weakContext == nil)
             #expect(weakCoordinator == nil)
+            #expect(await TestHelpers.waitUntil(
+                { harness.cancelledCount == 1 },
+                timeout: TestConstants.settleTimeout
+            ))
 
-            // Resuming the suspended upload after deallocation must exit
-            // cleanly without trapping on `unowned context`.
-            let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-dealloc.bin\"}"
-            uploadContinuation.get()?.resume(returning: (Data(json.utf8), 200))
-            uploadContinuation.set(nil)
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(30))
+            // Resuming the suspended upload after deallocation must drain on
+            // the main actor without trapping.
+            harness.resumeNext(urlString: "https://blossom.primal.net/encrypted-blob-dealloc.bin")
+            await Task { @MainActor in }.value
+            await Task { @MainActor in }.value
 
             #expect(weakContext == nil)
             #expect(weakCoordinator == nil)
@@ -2209,72 +2266,104 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func sendEncryptedRemoteMedia_doesNotTrapWhenContextDeallocatesBeforeCoordinator() async throws {
+    func sendEncryptedRemoteMedia_cancelsUploadClearsMappingsAndProtectsReplacedSlot() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let senderIdentity = try NostrIdentity.generate()
             let remotePeer = PeerID(nostr_: senderIdentity.publicKeyHex)
-            let suiteName = "blossom-coordinator-orphan-\(UUID().uuidString)"
+            let suiteName = "blossom-coordinator-lifecycle-\(UUID().uuidString)"
             let defaults = try #require(UserDefaults(suiteName: suiteName))
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
-            let uploadStarted = LockBox<Bool>(false)
-            let uploadContinuation = LockBox<CheckedContinuation<(Data, Int), Error>?>(nil)
-            let blossom = BlossomMediaService(
-                defaults: defaults,
-                dependencies: BlossomMediaDependencies(
-                    awaitTorReady: { true },
-                    isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
-                        try await withCheckedThrowingContinuation { continuation in
-                            uploadContinuation.set(continuation)
-                            uploadStarted.set(true)
-                        }
-                    },
-                    now: { Date() }
-                )
+            let harness = SuspendedBlossomUploadHarness()
+            let blossom = harness.makeService(defaults: defaults)
+            let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_lifecycle.m4a")
+            defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+            let preparer = StaticVoiceNotePreparer(
+                fileName: "remote_lifecycle.m4a",
+                content: Data("encrypted-remote-voice-lifecycle".utf8)
             )
 
-            let voiceURL = try makeCoordinatorVoiceURL(fileName: "remote_orphan.m4a")
-            defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+            // 1. Completing an upload clears transfer mappings; cancelling mid-upload aborts the task.
+            let context = MockChatMediaTransferContext()
+            context.selectedPrivateChatPeer = remotePeer
+            context.bleMediaReachableOverride = false
+            context.nostrIdentityForMedia = senderIdentity
 
-            weak var weakContext: MockChatMediaTransferContext?
-            let coordinator: ChatMediaTransferCoordinator
+            let coordinator = ChatMediaTransferCoordinator(
+                context: context,
+                prepareVoiceNotePacket: { try preparer.prepare($0) },
+                blossomMediaService: blossom,
+                transferIDFactory: { _ in "shared-transfer-slot" }
+            )
+
+            coordinator.sendVoiceNote(at: voiceURL)
+            try #require(await TestHelpers.waitUntil(
+                { harness.startedCount == 1 && coordinator.activeRemoteUploadCount == 1 },
+                timeout: TestConstants.settleTimeout
+            ))
+            let firstPlaceholderID = try #require(context.privateChats[remotePeer]?.first?.id)
+            coordinator.cancelMediaSend(messageID: firstPlaceholderID)
+            try #require(await TestHelpers.waitUntil(
+                { harness.cancelledCount == 1 && coordinator.activeRemoteUploadCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(coordinator.transferIdToMessageIDs.isEmpty)
+            #expect(coordinator.messageIDToTransferId.isEmpty)
+
+            // 2. Replacing an active `remoteUploadTasks[transferId]` slot must not let the
+            // cancelled predecessor's `defer` delete the live replacement upload.
+            coordinator.sendVoiceNote(at: voiceURL)
+            try #require(await TestHelpers.waitUntil(
+                { harness.startedCount == 2 && coordinator.activeRemoteUploadCount == 1 },
+                timeout: TestConstants.settleTimeout
+            ))
+            coordinator.sendVoiceNote(at: voiceURL)
+            try #require(await TestHelpers.waitUntil(
+                { harness.startedCount == 3 && harness.cancelledCount == 2 },
+                timeout: TestConstants.settleTimeout
+            ))
+            await Task { @MainActor in }.value
+            #expect(coordinator.activeRemoteUploadCount == 1)
+
+            // Completing the live replacement clears `shared-transfer-slot` mappings cleanly.
+            harness.resumeNext(urlString: "https://blossom.primal.net/encrypted-blob-live.bin")
+            try #require(await TestHelpers.waitUntil(
+                { coordinator.activeRemoteUploadCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(coordinator.messageIDToTransferId.count == 1) // first unreplaced placeholder only
+            coordinator.resetForPanic()
+            #expect(coordinator.transferIdToMessageIDs.isEmpty)
+            #expect(coordinator.messageIDToTransferId.isEmpty)
+
+            // 3. Retaining `coordinator` past `context` exits cleanly via `weak var context`.
+            weak var weakOrphanContext: MockChatMediaTransferContext?
+            let orphanCoordinator: ChatMediaTransferCoordinator
             do {
-                let context = MockChatMediaTransferContext()
-                context.selectedPrivateChatPeer = remotePeer
-                context.bleMediaReachableOverride = false
-                context.nostrIdentityForMedia = senderIdentity
-                weakContext = context
+                let orphanContext = MockChatMediaTransferContext()
+                orphanContext.selectedPrivateChatPeer = remotePeer
+                orphanContext.bleMediaReachableOverride = false
+                orphanContext.nostrIdentityForMedia = senderIdentity
+                weakOrphanContext = orphanContext
 
-                coordinator = ChatMediaTransferCoordinator(
-                    context: context,
-                    prepareVoiceNotePacket: { url in
-                        let bytes = Data("encrypted-remote-voice-orphan".utf8)
-                        return BitchatFilePacket(
-                            fileName: url.lastPathComponent,
-                            fileSize: UInt64(bytes.count),
-                            mimeType: "audio/mp4",
-                            content: bytes
-                        )
-                    },
+                orphanCoordinator = ChatMediaTransferCoordinator(
+                    context: orphanContext,
+                    prepareVoiceNotePacket: { try preparer.prepare($0) },
                     blossomMediaService: blossom
                 )
-                coordinator.sendVoiceNote(at: voiceURL)
-                #expect(await TestHelpers.waitUntil(
-                    { uploadStarted.get() },
+                orphanCoordinator.sendVoiceNote(at: voiceURL)
+                try #require(await TestHelpers.waitUntil(
+                    { harness.startedCount == 4 && orphanCoordinator.activeRemoteUploadCount == 1 },
                     timeout: TestConstants.settleTimeout
                 ))
             }
-
-            // Even if a caller retains `coordinator` past `context`, resuming
-            // the upload must guard on `weak context` instead of trapping.
-            #expect(weakContext == nil)
-            let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-orphan.bin\"}"
-            uploadContinuation.get()?.resume(returning: (Data(json.utf8), 200))
-            uploadContinuation.set(nil)
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(30))
-            withExtendedLifetime(coordinator) {}
+            #expect(weakOrphanContext == nil)
+            harness.resumeNext(urlString: "https://blossom.primal.net/encrypted-blob-orphan.bin")
+            try #require(await TestHelpers.waitUntil(
+                { orphanCoordinator.activeRemoteUploadCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            withExtendedLifetime(orphanCoordinator) {}
         }
     }
 
