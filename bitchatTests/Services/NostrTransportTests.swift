@@ -8,8 +8,10 @@
 
 import Combine
 import Foundation
+import os
 import Testing
 import BitFoundation
+import Tor
 @testable import bitchat
 
 @Suite("NostrTransport Tests")
@@ -1400,6 +1402,329 @@ struct NostrTransportTests {
         #expect(probe.sentEvents.isEmpty)
         withExtendedLifetime(transport) {}
     }
+
+    @Test("Account-identity DELIVERED and READ ACKs route on .nostrDM while derived geohash identities stay on .nostrGeo")
+    @MainActor
+    func accountIdentityAcksRouteOnStandingDMPoolAndPreserveGeohashIsolation() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        let geoIdentity = try NostrIdentity.generate()
+        let unmappedGeoIdentity = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+
+        let dispatched = OSAllocatedUnfairLock(initialState: [(event: NostrEvent, context: TorURLSession.IsolationContext)]())
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { accountIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    dispatched.withLock { $0.append((event, ctx)) }
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    dispatched.withLock { $0.append((event, ctx)) }
+                    completion(true)
+                },
+                geohashForIdentity: { id in
+                    id.publicKeyHex.lowercased() == geoIdentity.publicKeyHex.lowercased() ? "9q8yy" : nil
+                }
+            )
+        )
+
+        transport.sendDeliveryAckGeohash(for: "acct-del-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendReadReceiptGeohash("acct-read-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendDeliveryAckGeohash(for: "geo-del-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
+        transport.sendReadReceiptGeohash("geo-read-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
+        transport.sendPrivateMessageGeohash(content: "geo pm", toRecipientHex: recipient.publicKeyHex, from: geoIdentity, messageID: "geo-pm-1")
+        let confirmed = OSAllocatedUnfairLock(initialState: false)
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo pm confirmed",
+            toRecipientHex: recipient.publicKeyHex,
+            from: geoIdentity,
+            messageID: "geo-pm-2"
+        ) { ok in
+            confirmed.withLock { $0 = ok }
+        }
+        transport.sendDeliveryAckGeohash(for: "unmapped-del-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
+        transport.sendReadReceiptGeohash("unmapped-read-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
+
+        let allDispatched = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 8 } && confirmed.withLock { $0 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(allDispatched)
+
+        let records = dispatched.withLock { $0 }
+        let expectedUnmapped = TorURLSession.IsolationContext.nostrGeo("dm-\(unmappedGeoIdentity.publicKeyHex.lowercased().prefix(12))")
+        var contextsByMessageID: [String: TorURLSession.IsolationContext] = [:]
+        for record in records {
+            let decoded = try decodeEmbeddedPayload(from: record.event, recipient: recipient)
+            switch decoded.payload.type {
+            case .delivered, .readReceipt:
+                let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
+                contextsByMessageID[mid] = record.context
+            case .privateMessage:
+                let pm = try decodePrivateMessage(from: decoded.payload)
+                contextsByMessageID[pm.messageID] = record.context
+            default:
+                Issue.record("Unexpected payload type \(decoded.payload.type)")
+            }
+        }
+
+        #expect(contextsByMessageID["acct-del-1"] == .nostrDM)
+        #expect(contextsByMessageID["acct-read-1"] == .nostrDM)
+        #expect(contextsByMessageID["geo-del-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-read-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-pm-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-pm-2"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["unmapped-del-1"] == expectedUnmapped)
+        #expect(contextsByMessageID["unmapped-read-1"] == expectedUnmapped)
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("geohashIsolationContext fails closed when currentIdentity is nil, throws, changes, or geohash-mapped")
+    @MainActor
+    func geohashIsolationContextFailsClosedAcrossMissingRotatedAndMappedIdentities() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let firstAccount = try NostrIdentity.generate()
+        let rotatedAccount = try NostrIdentity.generate()
+        let mappedGeo = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+
+        enum IdentityBehavior {
+            case present(NostrIdentity)
+            case missing
+            case throwError
+        }
+        struct TestKeychainError: Error {}
+
+        var behavior: IdentityBehavior = .missing
+        let dispatched = OSAllocatedUnfairLock(initialState: [(id: String, context: TorURLSession.IsolationContext)]())
+        let probe = NostrTransportProbe()
+        let pacer = NostrTransport.AckPacer { delay, action in
+            probe.enqueueScheduledAction(delay: delay, action: action)
+        }
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: {
+                    switch behavior {
+                    case .present(let id):
+                        return id
+                    case .missing:
+                        return nil
+                    case .throwError:
+                        throw TestKeychainError()
+                    }
+                },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                ackPacer: pacer,
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    if let decoded = try? decodeEmbeddedPayload(from: event, recipient: recipient),
+                       let mid = String(data: decoded.payload.data, encoding: .utf8) {
+                        dispatched.withLock { $0.append((mid, ctx)) }
+                    }
+                },
+                geohashForIdentity: { id in
+                    id.publicKeyHex.lowercased() == mappedGeo.publicKeyHex.lowercased() ? "u4pru" : nil
+                }
+            )
+        )
+
+        // 1. currentIdentity == nil -> must NOT match or route onto .nostrDM.
+        transport.sendDeliveryAckGeohash(for: "nil-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentNil = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 1 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentNil)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+
+        // 2. currentIdentity throws -> must NOT route onto .nostrDM.
+        behavior = .throwError
+        try #require(probe.runNextScheduledAction())
+        transport.sendReadReceiptGeohash("throw-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentThrow = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 2 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentThrow)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+
+        // 3. Explicit geohash mapping wins over currentIdentity equality (fail-closed geohash isolation).
+        behavior = .present(mappedGeo)
+        try #require(probe.runNextScheduledAction())
+        transport.sendDeliveryAckGeohash(for: "mapped-wins", toRecipientHex: recipient.publicKeyHex, from: mappedGeo)
+        let sentMapped = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 3 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentMapped)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("u4pru"))
+
+        // 4. Identity rotates before a queued ACK dispatches -> pre-rotation ACK isolates away from the new account's .nostrDM.
+        behavior = .present(firstAccount)
+        try #require(probe.runNextScheduledAction())
+        transport.sendDeliveryAckGeohash(for: "pre-rotate-queued", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        transport.sendDeliveryAckGeohash(for: "post-queue-before-rotate", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentFourth = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 4 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentFourth)
+        behavior = .present(rotatedAccount)
+        try #require(probe.runNextScheduledAction())
+        let sentFifth = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 5 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentFifth)
+        let records = dispatched.withLock { $0 }
+        #expect(records[3] == ("pre-rotate-queued", .nostrDM))
+        #expect(records[4].0 == "post-queue-before-rotate")
+        #expect(records[4].1 == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Inbound account DMs send DELIVERED and live READ ACKs on connected .nostrDM pool without opening duplicate pools")
+    @MainActor
+    func inboundAccountDMsTransmitAcksOverConnectedDMPoolWithoutOpeningDuplicatePool() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        let meshPeerID = PeerID(str: "0123456789abcdef")
+
+        let registry = AccountDMRelaySessionRegistry()
+        let relayManager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { registry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    registry.session(for: context)
+                }
+            )
+        )
+
+        // Pre-connect the standing .nostrDM pool (the only pool live during a silent push wake).
+        // Non-.nostrDM sessions intentionally stall their handshake ping so any duplicate .nostrGeo("dm-...")
+        // socket cannot finish connecting before disconnect(), reproducing the 6s silent push drop.
+        relayManager.connect()
+        let standingConnected = await TestHelpers.waitUntil(
+            {
+                relayManager.isDMRelayConnected
+                    && NostrRelayManager.builtInRelays.allSatisfy {
+                        registry.connection(context: .nostrDM, url: $0) != nil
+                    }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(standingConnected)
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { accountIdentity },
+                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    relayManager.sendEvent(event, isolationContext: ctx)
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                },
+                geohashForIdentity: { id in
+                    relayManager.geohash(forDerivedPubkeyHex: id.publicKeyHex)
+                }
+            )
+        )
+        transport.senderPeerID = meshPeerID
+
+        transport.sendDeliveryAckGeohash(
+            for: "acct-msg-live-1",
+            toRecipientHex: peerIdentity.publicKeyHex,
+            from: accountIdentity
+        )
+        transport.sendReadReceiptGeohash(
+            "acct-msg-live-1",
+            toRecipientHex: peerIdentity.publicKeyHex,
+            from: accountIdentity
+        )
+
+        let expectedRelay = try #require(NostrRelayManager.builtInRelays.first)
+        let dmConn = try #require(registry.connection(context: .nostrDM, url: expectedRelay))
+
+        let acksSent = await TestHelpers.waitUntil(
+            { dmConn.sentEventIDs().count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(acksSent, "DELIVERED and live READ ACKs must transmit immediately over the connected .nostrDM socket")
+        #expect(relayManager.debugPendingMessageQueueCount == 0)
+        for relay in NostrRelayManager.builtInRelays {
+            #expect(relayManager.debugActivePoolContexts(for: relay) == [.nostrDM])
+        }
+        #expect(registry.requestedContexts == [.nostrDM])
+
+        // Simulate silent push wake teardown after 6s: ACKs already left on .nostrDM.
+        relayManager.disconnect()
+
+        let decodedTypes = try dmConn.sentEvents().map { event -> (NoisePayloadType, String) in
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: peerIdentity)
+            let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
+            #expect(decoded.packet.recipientID == nil)
+            #expect(decoded.packet.senderID != meshPeerID.routingData)
+            return (decoded.payload.type, mid)
+        }
+        #expect(decodedTypes.count == 2)
+        #expect(decodedTypes.contains { $0.0 == .delivered && $0.1 == "acct-msg-live-1" })
+        #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
+        withExtendedLifetime(transport) {}
+    }
 }
 
 private enum NostrTransportTestError: Error {
@@ -1489,5 +1814,108 @@ private final class AckOrderRecorder: @unchecked Sendable {
         lock.lock()
         orderStorage.append(index)
         lock.unlock()
+    }
+}
+
+private final class AccountDMRelaySessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [TorURLSession.IsolationContext: AccountDMRelayMockSession] = [:]
+    private var order: [TorURLSession.IsolationContext] = []
+
+    var requestedContexts: [TorURLSession.IsolationContext] {
+        lock.withLock { order }
+    }
+
+    func session(for context: TorURLSession.IsolationContext) -> AccountDMRelayMockSession {
+        lock.withLock {
+            if let existing = sessions[context] {
+                return existing
+            }
+            order.append(context)
+            let created = AccountDMRelayMockSession(completePingImmediately: context == .nostrDM)
+            sessions[context] = created
+            return created
+        }
+    }
+
+    func connection(context: TorURLSession.IsolationContext, url: String) -> AccountDMRelayMockConnection? {
+        lock.withLock {
+            sessions[context]?.latestConnection(for: url)
+        }
+    }
+}
+
+private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let completePingImmediately: Bool
+    private var connectionsByURL: [String: [AccountDMRelayMockConnection]] = [:]
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        lock.withLock {
+            let conn = AccountDMRelayMockConnection(completePingImmediately: completePingImmediately)
+            connectionsByURL[url.absoluteString, default: []].append(conn)
+            return conn
+        }
+    }
+
+    func latestConnection(for url: String) -> AccountDMRelayMockConnection? {
+        lock.withLock { connectionsByURL[url]?.last }
+    }
+}
+
+private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let completePingImmediately: Bool
+    private var sentStrings: [String] = []
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func resume() {}
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        _ = closeCode
+        _ = reason
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+        if case .string(let text) = message {
+            lock.withLock { sentStrings.append(text) }
+        }
+        completionHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        _ = completionHandler
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        if completePingImmediately {
+            pongReceiveHandler(nil)
+        }
+    }
+
+    func sentEvents() -> [NostrEvent] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> NostrEvent? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "EVENT",
+                  let dict = arr[1] as? [String: Any],
+                  let event = try? NostrEvent(from: dict) else {
+                return nil
+            }
+            return event
+        }
+    }
+
+    func sentEventIDs() -> [String] {
+        sentEvents().map(\.id)
     }
 }
