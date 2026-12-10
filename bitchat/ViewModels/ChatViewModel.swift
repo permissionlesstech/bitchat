@@ -374,6 +374,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let panicNetworkLifecycle: PanicNetworkLifecycle
     let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
+    let sharedUserDefaultsProvider: @MainActor () -> UserDefaults?
+    let wipePushLocalStateForPanic: @MainActor () -> Void
     var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
@@ -1015,7 +1017,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
-        panicNotificationOperations: PanicNotificationOperations = .live
+        panicNotificationOperations: PanicNotificationOperations = .live,
+        sharedUserDefaultsProvider: @escaping @MainActor () -> UserDefaults? = { BitchatApp.sharedUserDefaults() },
+        wipePushLocalStateForPanic: @escaping @MainActor () -> Void = { PushWakeupService.shared.wipeLocalStateForPanic() }
     ) {
         let conversations = conversations ?? ConversationStore()
         let peerIdentityStore = peerIdentityStore ?? PeerIdentityStore()
@@ -1036,6 +1040,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicNetworkLifecycle = panicNetworkLifecycle
         self.panicNotificationOperations = panicNotificationOperations
         self.isNostrActivationAllowed = nostrActivationAllowed
+        self.sharedUserDefaultsProvider = sharedUserDefaultsProvider
+        self.wipePushLocalStateForPanic = wipePushLocalStateForPanic
         self.groupStore = GroupStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests,
