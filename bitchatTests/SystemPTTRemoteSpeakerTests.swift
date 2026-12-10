@@ -107,7 +107,7 @@ extension WalkieTalkieTests {
     @MainActor
     func test_systemPTTRetriesFailedSpeakerUpdates() {
         enum TransientFailure: Error { case update }
-        let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+        let manager = SystemPTTChannelManager(isRuntimeAvailable: { true }, isStealthModeProvider: { false })
         var attempts: [String?] = []
         manager.setRemoteParticipantHandler = { speaker, _ in
             attempts.append(speaker)
