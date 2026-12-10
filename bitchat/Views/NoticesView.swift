@@ -34,8 +34,8 @@ struct NoticesView: View {
     /// Owned here, not in the bar: the bar leaves the view on a geo tab
     /// without a location, and its own state would lose the text.
     @State private var draft = ComposerTextDraft()
-    /// Lifetime until the notice fades; defaults to the user's last choice
-    /// (`.permanent` on geo, `.days7` on mesh).
+    /// Lifetime until the notice fades: `.permanent` on geo, the last mesh
+    /// choice (else `.days7`) on mesh.
     @State private var expiry: PostExpiry
     /// Mirrors the app-info kill switch so its notification produces an
     /// immediate presentation update as well as tearing down subscriptions.
@@ -322,8 +322,7 @@ struct NoticesView: View {
                 }
             }
             reconcileGeoSession()
-            // Each tab restores its own last-used expiry (defaulting to ∞ on
-            // geo and 7d on mesh).
+            // Geo starts at ∞; mesh restores its last choice (else 7d).
             expiry = PostExpiry.lastUsed(allowsPermanent: newTab == .geo)
             urgent = false
         }

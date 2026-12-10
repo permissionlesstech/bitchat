@@ -145,4 +145,63 @@ struct NotificationRedactionTests {
         #expect(content.title == "Mutual verification")
         #expect(content.body == "You and alice verified each other")
     }
+
+    @Test func disabledPrivateHistoryEnforcesHiddenPreviews() {
+        let suiteName = "bitchat.tests.notifications.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        NotificationPrivacySettings.setHideMessagePreviews(false, in: defaults)
+        #expect(!NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+        #expect(NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+
+        // Re-enabling history restores the Everyday opt-out preference.
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
+        #expect(!NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+    }
+
+    @Test func forceRedactOverridesShownPreviewsForDMGroupAndInvite() throws {
+        let (service, deliverer) = makeService(hidePreviews: false)
+        let dmPeer = PeerID(str: "00112233445566ff")
+        let groupPeer = PeerID(str: "group_00112233445566778899aabbccddeeff")
+
+        service.sendPrivateMessageNotification(
+            from: "alice",
+            message: "secret dm",
+            peerID: dmPeer,
+            forceRedact: true
+        )
+        service.sendGroupMessageNotification(
+            from: "bob",
+            groupName: "ops-room",
+            message: "secret group msg",
+            groupPeerID: groupPeer,
+            forceRedact: true
+        )
+        service.sendGroupInviteNotification(
+            groupName: "ops-room",
+            notice: "bob added you to ops-room",
+            groupPeerID: groupPeer,
+            forceRedact: true
+        )
+
+        #expect(deliverer.requests.count == 3)
+        let dm = deliverer.requests[0].content
+        #expect(!dm.title.contains("alice"))
+        #expect(!dm.body.contains("secret dm"))
+        #expect(dm.userInfo["peerID"] as? String == dmPeer.id)
+
+        let group = deliverer.requests[1].content
+        #expect(!group.title.contains("bob"))
+        #expect(!group.title.contains("ops-room"))
+        #expect(!group.body.contains("secret group msg"))
+        #expect(group.userInfo["peerID"] as? String == groupPeer.id)
+
+        let invite = deliverer.requests[2].content
+        #expect(!invite.title.contains("ops-room"))
+        #expect(!invite.body.contains("ops-room"))
+        #expect(!invite.body.contains("bob"))
+        #expect(invite.userInfo["peerID"] as? String == groupPeer.id)
+    }
 }

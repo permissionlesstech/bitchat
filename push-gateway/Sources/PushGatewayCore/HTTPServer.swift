@@ -384,7 +384,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
     }
 
-    private func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
+    func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
         guardLock.withLock {
             let cutoff = now.addingTimeInterval(-60)
             let existing = rateBuckets[bucketKey]
@@ -409,18 +409,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
                     )
                 }
                 if rateBuckets.count >= maxRateBuckets {
-                    // Evict non-saturated (ephemeral flood) buckets ahead of actively
-                    // rate-limited buckets, breaking ties by oldest `lastSeen` so
-                    // flooding fresh keys cannot reset active rate limits on target pubkeys.
+                    // Never reset an active quota just to admit a new key.
                     let evictCount = max(1, rateBuckets.count / 4)
                     let victims = rateBuckets
-                        .sorted { lhs, rhs in
-                            if lhs.value.isSaturated != rhs.value.isSaturated {
-                                return !lhs.value.isSaturated
-                            }
-                            return lhs.value.lastSeen < rhs.value.lastSeen
-                        }
+                        .filter { !$0.value.isSaturated }
+                        .sorted { $0.value.lastSeen < $1.value.lastSeen }
                         .prefix(evictCount)
+                    guard !victims.isEmpty else { return false }
                     for (key, _) in victims {
                         rateBuckets.removeValue(forKey: key)
                     }

@@ -177,6 +177,35 @@ struct GeoChannelCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func panicWipe_endsSamplingWithoutOpeningOldBookmarksAgain() async throws {
+        TorManager.shared.setAppForeground(true)
+        let locationManager = makeLocationManager()
+        let context = MockGeoChannelContext()
+        let coordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            torManager: TorManager.shared,
+            context: context
+        )
+        defer { withExtendedLifetime(coordinator) {} }
+
+        locationManager.toggleBookmark("dr5ru")
+        locationManager.toggleBookmark("u4pru")
+        #expect(await waitUntil { context.beginSamplingCalls.last == ["dr5ru", "u4pru"] })
+
+        let beginCallsBeforeWipe = context.beginSamplingCalls.count
+        let endCountBeforeWipe = context.endSamplingCount
+        locationManager.panicWipe()
+
+        // The wipe publishes the cleared channel list before the cleared
+        // bookmarks. Sampling must end without opening the old cells again
+        // (with Tor off that would dial their relays right after the wipe).
+        #expect(await waitUntil { context.endSamplingCount > endCountBeforeWipe })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(context.beginSamplingCalls.count == beginCallsBeforeWipe)
+    }
+
+    @Test @MainActor
     func buildingCellJoinsSamplingOnlyAfterNotesReveal() async {
         TorManager.shared.setAppForeground(true)
         let locationManager = makeLocationManager(

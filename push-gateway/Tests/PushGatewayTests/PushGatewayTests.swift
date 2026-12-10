@@ -1864,6 +1864,19 @@ struct PushGatewayTests {
             maxRateBuckets: 8
         )
 
+        // A separate router starts with seven saturated buckets and one evictable bucket.
+        let capped = PushGatewayRouter(
+            store: store, apns: apns, allowedOrigins: [], maxRateBuckets: 8
+        )
+        for index in 0..<7 {
+            #expect(capped.allowRateLimited(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
+        }
+        #expect(capped.allowRateLimited(bucketKey: "other", limitPerMinute: 2, now: baseNow))
+        #expect(capped.allowRateLimited(bucketKey: "new", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimited(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimited(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
+        #expect(capped.allowRateLimited(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
+
         let targetKey = try BitSecp256k1.SchnorrPrivateKey()
         let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
         let regBody = try JSONSerialization.data(withJSONObject: [
@@ -3544,6 +3557,49 @@ struct PushGatewayTests {
         let digest = SHA256.hash(data: Data(eventID.utf8))
         #expect(APNSClient.collapseID(forEventID: eventID) == NIP98Verifier.lowercaseHex(digest))
         #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
+    }
+
+    @Test func apnsClientSets24HourExpirationSoOfflineDevicesReceiveStoredAlerts() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let expectedExpiration = String(Int(fixedNow.addingTimeInterval(APNSClient.defaultExpirationSeconds).timeIntervalSince1970))
+        let p256 = P256.Signing.PrivateKey()
+        let capturedExpirations = LockedList<String>()
+
+        let client = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedExpirations.append(req.value(forHTTPHeaderField: "apns-expiration") ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let alertResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: "evt-alert-1",
+            now: fixedNow
+        )
+        let silentResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: true,
+            eventID: "evt-silent-1",
+            now: fixedNow
+        )
+
+        #expect(alertResult == .delivered)
+        #expect(silentResult == .delivered)
+        #expect(capturedExpirations.snapshot == [expectedExpiration, expectedExpiration])
+        #expect(expectedExpiration != "0")
     }
 }
 

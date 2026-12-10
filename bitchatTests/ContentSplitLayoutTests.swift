@@ -7,6 +7,7 @@
 //
 
 import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import bitchat
 
@@ -181,4 +182,68 @@ final class ContentSplitLayoutTests: XCTestCase {
         XCTAssertEqual(layout.trailingWidth, 1600 - ContentSplitLayout.maximumDesktopLeadingWidth - ContentSplitLayout.desktopGapWidth, accuracy: 0.01)
         XCTAssertEqual(layout.leadingWidth + layout.gapWidth + layout.trailingWidth, 1600, accuracy: 0.01)
     }
+
+    #if os(iOS)
+    func test_verticalRailResolvesDuoTrailingColumnMetrics() throws {
+        // Folded Duo outer display (466x678): 382pt safe content + 84pt trailing bar.
+        let rail = try XCTUnwrap(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            containerWidth: 382,
+            isRightToLeft: false,
+            occlusions: [],
+            statusCornerHeight: 124
+        ))
+        XCTAssertEqual(rail.edge, .trailing)
+        XCTAssertEqual(rail.width, 84, accuracy: 0.01)
+        XCTAssertEqual(rail.outerPadding, 24, accuracy: 0.01)
+        XCTAssertEqual(rail.innerPadding, 12, accuracy: 0.01)
+        XCTAssertEqual(rail.leadingPadding, 12, accuracy: 0.01)
+        XCTAssertEqual(rail.trailingPadding, 24, accuracy: 0.01)
+        XCTAssertEqual(rail.bottomPadding, 24, accuracy: 0.01)
+        XCTAssertEqual(rail.topClearance, 174, accuracy: 0.01)
+        XCTAssertEqual(rail.ignoredSafeAreaEdges, [.top, .bottom, .trailing])
+    }
+
+    func test_verticalRailMirrorsPaddingOnLeadingEdge() throws {
+        let rail = try XCTUnwrap(DuoVerticalRailLayout.resolve(
+            preferredEdge: .leading,
+            safeArea: EdgeInsets(top: 0, leading: 84, bottom: 34, trailing: 0),
+            containerWidth: 867,
+            isRightToLeft: true
+        ))
+        XCTAssertEqual(rail.edge, .leading)
+        XCTAssertEqual(rail.leadingPadding, 24, accuracy: 0.01)
+        XCTAssertEqual(rail.trailingPadding, 12, accuracy: 0.01)
+        XCTAssertEqual(rail.bottomPadding, 24, accuracy: 0.01)
+        XCTAssertEqual(rail.ignoredSafeAreaEdges, [.top, .bottom, .leading])
+    }
+
+    func test_verticalRailClearsRailOcclusionAndIgnoresOppositeSideOcclusion() throws {
+        let railOcclusion = CGRect(x: 394, y: 12, width: 48, height: 184) // maxY = 196 on physical right
+        let oppositeOcclusion = CGRect(x: 8, y: 0, width: 40, height: 240) // physical left — must not push right rail
+
+        let rail = try XCTUnwrap(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            containerWidth: 382,
+            isRightToLeft: false,
+            occlusions: [railOcclusion, oppositeOcclusion]
+        ))
+        XCTAssertEqual(rail.topClearance, 196, accuracy: 0.01)
+    }
+
+    func test_verticalRailReturnsNilWithoutSystemVerticalBar() {
+        XCTAssertNil(DuoVerticalRailLayout.resolve(
+            preferredEdge: nil,
+            safeArea: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0),
+            containerWidth: 393
+        ))
+        XCTAssertNil(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 24),
+            containerWidth: 393
+        ))
+    }
+    #endif
 }
