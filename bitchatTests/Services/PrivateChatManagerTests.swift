@@ -543,4 +543,94 @@ struct PrivateChatManagerTests {
         _ = manager.consolidateMessages(for: bridgePeer, persistedReadReceipts: [])
         #expect(migratedTimers.isEmpty)
     }
+
+    @Test @MainActor
+    func consolidateMessages_mergesAuthenticatedAccountNostrAliasAndPreservesGeoDMIsolation() {
+        let transport = MockTransport()
+        transport.myPeerID = PeerID(str: "a1b2c3d4e5f60718")
+        let (manager, store) = Self.makeManager(transport: transport)
+
+        let noiseKey = Data((30..<62).map(UInt8.init))
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let nostrAlias = PeerID(nostr_: String(repeating: "aa", count: 32))
+        let locationGeoDM = PeerID(nostr_: String(repeating: "bb", count: 32))
+
+        var migratedTimers: [(PeerID, PeerID)] = []
+        manager.migrateDisappearingTimer = { from, to in
+            migratedTimers.append((from, to))
+        }
+        manager.resolveAccountNostrPeerID = { peerID in
+            peerID == stablePeerID ? nostrAlias : nil
+        }
+
+        store.append(
+            BitchatMessage(
+                id: "nostr-incoming",
+                sender: "alice",
+                content: "hi before invite",
+                timestamp: Date().addingTimeInterval(-120),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Me",
+                senderPeerID: nostrAlias
+            ),
+            to: .directPeer(nostrAlias)
+        )
+        store.append(
+            BitchatMessage(
+                id: "nostr-outgoing",
+                sender: "Me",
+                content: "reply before invite",
+                timestamp: Date().addingTimeInterval(-110),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "alice",
+                senderPeerID: transport.myPeerID
+            ),
+            to: .directPeer(nostrAlias)
+        )
+        store.markUnread(.directPeer(nostrAlias))
+
+        store.append(
+            BitchatMessage(
+                id: "geo-incoming",
+                sender: "stranger",
+                content: "location dm",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Me",
+                senderPeerID: locationGeoDM
+            ),
+            to: .directPeer(locationGeoDM)
+        )
+        store.markUnread(.directPeer(locationGeoDM))
+
+        let hadUnread = manager.consolidateMessages(for: stablePeerID, persistedReadReceipts: [])
+
+        #expect(hadUnread)
+        #expect(manager.privateChats[nostrAlias] == nil)
+        #expect(!manager.unreadMessages.contains(nostrAlias))
+        #expect(manager.unreadMessages.contains(stablePeerID))
+        #expect(manager.privateChats[stablePeerID]?.map(\.id) == ["nostr-incoming", "nostr-outgoing"])
+        #expect(manager.privateChats[stablePeerID]?.first?.senderPeerID == stablePeerID)
+        #expect(manager.privateChats[stablePeerID]?.last?.senderPeerID == transport.myPeerID)
+        #expect(migratedTimers.contains(where: { $0.0 == nostrAlias && $0.1 == stablePeerID }))
+
+        // Unrelated location GeoDM remains untouched.
+        #expect(manager.privateChats[locationGeoDM]?.map(\.id) == ["geo-incoming"])
+        #expect(manager.unreadMessages.contains(locationGeoDM))
+
+        // `noise:<64hex>` consolidates unprefixed 64-hex, 16-hex short, and account Nostr aliases symmetrically.
+        let noisePrefixed = PeerID(str: "noise:\(stablePeerID.id)")
+        manager.resolveAccountNostrPeerID = { peerID in
+            peerID == noisePrefixed ? nostrAlias : nil
+        }
+        let hadPrefixedUnread = manager.consolidateMessages(for: noisePrefixed, persistedReadReceipts: [])
+        #expect(hadPrefixedUnread)
+        #expect(manager.privateChats[stablePeerID] == nil)
+        #expect(manager.privateChats[noisePrefixed]?.map(\.id) == ["nostr-incoming", "nostr-outgoing"])
+        #expect(manager.privateChats[noisePrefixed]?.first?.senderPeerID == noisePrefixed)
+        #expect(manager.privateChats[noisePrefixed]?.last?.senderPeerID == transport.myPeerID)
+    }
 }

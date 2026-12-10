@@ -3,9 +3,9 @@
 // bitchat
 //
 // Decodes Cashu ecash tokens (V3 `cashuA` = base64url JSON, V4 `cashuB` =
-// base64url CBOR) just far enough to summarize them for the UI: total
-// amount, unit, mint host, and memo. The app never contacts a mint — tokens
-// are bearer strings and redemption is delegated to an external wallet.
+// base64url CBOR) to summarize them for chat chips and gate pasted `/pay`
+// sends: total amount, unit, mint host, and memo. Full cryptographic token
+// decoding and mint swaps live in `CashuProtocol` / `CashuWalletStore`.
 //
 // This parses attacker-controlled message content, so every path is
 // bounds-checked, size-capped, and returns nil instead of trapping.
@@ -26,7 +26,7 @@ enum CashuTokenDecoder {
         let amount: Int?
         /// Currency unit as declared by the token (commonly "sat"), if any.
         let unit: String?
-        /// Host of the (first) mint URL, for display.
+        /// Host of the mint URL (or "<first> +N" for multi-mint V3 tokens), for display.
         let mintHost: String?
         /// Optional sender memo, sanitized for display.
         let memo: String?
@@ -137,7 +137,7 @@ enum CashuTokenDecoder {
     private static func decodeUncached(_ raw: String, strict: Bool) -> TokenInfo? {
         guard let token = bareToken(from: raw) else { return nil }
         let version = String(token[token.index(token.startIndex, offsetBy: 5)])
-        guard let payload = base64URLDecode(String(token.dropFirst(6))), !payload.isEmpty else {
+        guard let payload = decodeBase64URL(String(token.dropFirst(6))) else {
             return nil
         }
         let info: TokenInfo?
@@ -166,19 +166,50 @@ enum CashuTokenDecoder {
 
     // MARK: - Base64url
 
-    private static func base64URLDecode(_ input: String) -> Data? {
-        var s = input
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        // Normalize padding (wallets emit both padded and unpadded forms)
-        s = s.replacingOccurrences(of: "=", with: "")
-        let remainder = s.count % 4
-        if remainder == 1 { return nil }
-        if remainder > 0 { s += String(repeating: "=", count: 4 - remainder) }
-        return Data(base64Encoded: s)
+    /// Decodes an unpadded or canonically padded (RFC 4648) base64/base64url token payload,
+    /// rejecting empty payloads, embedded `=`, incomplete padding, and excess trailing `=`.
+    static func decodeBase64URL(_ input: String) -> Data? {
+        let utf8 = input.utf8
+        var trailingPadding = 0
+        for byte in utf8.reversed() {
+            if byte == UInt8(ascii: "=") {
+                trailingPadding += 1
+            } else {
+                break
+            }
+        }
+        if trailingPadding > 0 {
+            guard trailingPadding <= 2, utf8.count % 4 == 0 else { return nil }
+        }
+        guard let endIndex = utf8.index(
+            utf8.endIndex,
+            offsetBy: -trailingPadding,
+            limitedBy: utf8.startIndex
+        ), endIndex > utf8.startIndex else {
+            return nil
+        }
+        let unpadded = String(input[..<endIndex])
+        guard let data = Base64URLCoding.decode(unpadded), !data.isEmpty else {
+            return nil
+        }
+        return data
     }
 
     // MARK: - V3 (JSON)
+
+    /// Extracts a positive integer-typed JSON number, rejecting JSON booleans,
+    /// floating-point or exponent spellings (which Foundation may have rounded
+    /// before reaching `NSNumber`), and values outside `Int64`.
+    static func parseJSONIntegerAmount(_ raw: Any?) -> Int64? {
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number),
+              let value = Int64(exactly: number),
+              value > 0 else {
+            return nil
+        }
+        return value
+    }
 
     private static func decodeV3(_ payload: Data, strict: Bool) -> TokenInfo? {
         guard let obj = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
@@ -188,40 +219,69 @@ enum CashuTokenDecoder {
         }
         var total: Int64 = 0
         var sawAmount = false
-        var mintHost: String?
+        var hasMalformedProof = false
+        var firstHost: String?
+        var seenHosts = Set<String>()
+        var hasUnresolvedMintHost = false
+        var seenSecretsByMint: [String: Set<Data>] = [:]
         for entry in entries {
-            if mintHost == nil, let mint = entry["mint"] as? String {
-                mintHost = sanitizedHost(from: mint)
+            let canonicalMint: String
+            if let mint = entry["mint"] as? String {
+                canonicalMint = CashuProtocol.canonicalMintURL(mint)
+                if let host = normalizedHost(from: mint) {
+                    if firstHost == nil {
+                        firstHost = String(host.prefix(48))
+                    }
+                    seenHosts.insert(host)
+                } else {
+                    hasUnresolvedMintHost = true
+                }
+            } else {
+                canonicalMint = ""
+                hasUnresolvedMintHost = true
             }
             guard let proofs = entry["proofs"] as? [[String: Any]], !proofs.isEmpty else {
                 if strict { return nil }
+                hasMalformedProof = true
                 continue
             }
+            var entrySecrets = seenSecretsByMint.removeValue(forKey: canonicalMint) ?? []
             for proof in proofs {
-                guard let number = proof["amount"] as? NSNumber,
-                      CFGetTypeID(number) != CFBooleanGetTypeID(),
-                      !CFNumberIsFloatType(number) else {
+                guard let value = parseJSONIntegerAmount(proof["amount"]),
+                      value <= maxAmount else {
                     if strict { return nil }
+                    hasMalformedProof = true
                     continue
                 }
-                // Require integer-typed JSON amounts, even for integral float spellings:
-                // floating-point values may already have rounded before reaching NSNumber.
-                // The comparison below also guards int64Value overflow.
-                let value = number.int64Value
-                guard value > 0, value <= maxAmount,
-                      number.compare(NSNumber(value: value)) == .orderedSame else {
-                    if strict { return nil }
-                    continue
+                if let secret = proof["secret"] as? String, !secret.isEmpty {
+                    // Cashu hashes UTF-8 secret bytes (`secretPointY`), independent of Swift's
+                    // Unicode canonical equality.
+                    if !entrySecrets.insert(Data(secret.utf8)).inserted {
+                        if strict { return nil }
+                        hasMalformedProof = true
+                        continue
+                    }
                 }
                 total += value
                 guard total <= maxAmount else { return nil }
                 sawAmount = true
             }
+            if !entrySecrets.isEmpty {
+                seenSecretsByMint[canonicalMint] = entrySecrets
+            }
+        }
+        let parsedUnit = parseJSONUnit(obj["unit"])
+        if strict, parsedUnit.isInvalid { return nil }
+        let mintHost: String?
+        if let firstHost, !(entries.count > 1 && hasUnresolvedMintHost) {
+            mintHost = seenHosts.count > 1 ? "\(firstHost) +\(seenHosts.count - 1)" : firstHost
+        } else {
+            mintHost = nil
         }
         return TokenInfo(
             version: "A",
-            amount: sawAmount ? Int(total) : nil,
-            unit: sanitizedUnit(obj["unit"] as? String),
+            amount: (sawAmount && !hasMalformedProof && !parsedUnit.isInvalid) ? Int(total) : nil,
+            unit: parsedUnit.value,
             mintHost: mintHost,
             memo: sanitizedMemo(obj["memo"] as? String)
         )
@@ -235,32 +295,46 @@ enum CashuTokenDecoder {
         var reader = CashuCBORReader(data: payload, mode: .chat)
         guard case .map(let pairs)? = reader.readCompleteValue() else { return nil }
         var mintHost: String?
-        var unit: String?
+        var parsedUnit: ParsedUnit = .omitted
         var memo: String?
         var total: Int64 = 0
         var sawAmount = false
+        var hasMalformedProof = false
+        var seenSecrets = Set<ArraySlice<UInt8>>()
         for (key, value) in pairs {
             guard case .text(let name, _) = key else { continue }
             switch (name, value) {
             case ("m", .text(let mint, _)):
                 mintHost = sanitizedHost(from: mint)
             case ("u", .text(let u, _)):
-                unit = sanitizedUnit(u)
+                parsedUnit = parseUnitText(u)
+            case ("u", _):
+                parsedUnit = .invalid
             case ("d", .text(let d, _)):
                 memo = sanitizedMemo(d)
             case ("t", .array(let groups)):
-                for value in groups {
-                    guard case .map(let group) = value,
+                for groupValue in groups {
+                    guard case .map(let group) = groupValue,
                           case .array(let proofs)? = cborValue("p", in: group), !proofs.isEmpty else {
                         if strict { return nil }
+                        hasMalformedProof = true
                         continue
                     }
-                    for value in proofs {
-                        guard case .map(let proof) = value,
+                    for proofValue in proofs {
+                        guard case .map(let proof) = proofValue,
                               case .uint(let amount)? = cborValue("a", in: proof),
                               amount > 0, amount <= UInt64(maxAmount) else {
                             if strict { return nil }
+                            hasMalformedProof = true
                             continue
+                        }
+                        if case .text(_, let secretUTF8)? = cborValue("s", in: proof), !secretUTF8.isEmpty {
+                            // Compare raw UTF-8 secret bytes to match `CashuProtocol.secretPointY`.
+                            if !seenSecrets.insert(secretUTF8).inserted {
+                                if strict { return nil }
+                                hasMalformedProof = true
+                                continue
+                            }
                         }
                         total += Int64(amount)
                         guard total <= maxAmount else { return nil }
@@ -271,10 +345,11 @@ enum CashuTokenDecoder {
                 break
             }
         }
+        if strict, parsedUnit.isInvalid { return nil }
         return TokenInfo(
             version: "B",
-            amount: sawAmount ? Int(total) : nil,
-            unit: unit,
+            amount: (sawAmount && !hasMalformedProof && !parsedUnit.isInvalid) ? Int(total) : nil,
+            unit: parsedUnit.value,
             mintHost: mintHost,
             memo: memo
         )
@@ -289,18 +364,46 @@ enum CashuTokenDecoder {
 
     // MARK: - Display Sanitization (values are attacker-controlled)
 
-    private static func sanitizedHost(from mint: String) -> String? {
-        let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
-        return String(host.lowercased().prefix(48))
-    }
+    private enum ParsedUnit {
+        case omitted
+        case valid(String)
+        case invalid
 
-    private static func sanitizedUnit(_ unit: String?) -> String? {
-        guard let unit, !unit.isEmpty, unit.count <= 12,
-              unit.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
+        var value: String? {
+            if case .valid(let unit) = self { return unit }
             return nil
         }
-        return unit
+
+        var isInvalid: Bool {
+            if case .invalid = self { return true }
+            return false
+        }
+    }
+
+    private static func parseJSONUnit(_ raw: Any?) -> ParsedUnit {
+        guard let raw, !(raw is NSNull) else { return .omitted }
+        guard let string = raw as? String else { return .invalid }
+        return parseUnitText(string)
+    }
+
+    private static func parseUnitText(_ raw: String) -> ParsedUnit {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .omitted }
+        guard trimmed.count <= 12,
+              trimmed.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
+            return .invalid
+        }
+        return .valid(trimmed)
+    }
+
+    private static func normalizedHost(from mint: String) -> String? {
+        let trimmed = mint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= 512, let host = URL(string: trimmed)?.host, !host.isEmpty else { return nil }
+        return host.lowercased()
+    }
+
+    private static func sanitizedHost(from mint: String) -> String? {
+        normalizedHost(from: mint).map { String($0.prefix(48)) }
     }
 
     private static func sanitizedMemo(_ memo: String?) -> String? {

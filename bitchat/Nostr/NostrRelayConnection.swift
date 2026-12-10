@@ -1,3 +1,4 @@
+import BitLogger
 import Combine
 import Foundation
 import os
@@ -8,6 +9,9 @@ protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void)
     func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    /// Invokes `pongReceiveHandler` at most once on an arbitrary queue; may
+    /// invoke it zero times on cancellation, session invalidation, or a
+    /// blackholed stream, so callers must bound waits with their own timeout.
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
 }
 
@@ -15,7 +19,7 @@ protocol NostrRelaySessionProtocol {
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol
 }
 
-private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
+final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let base: URLSessionWebSocketTask
 
     init(base: URLSessionWebSocketTask) {
@@ -38,19 +42,43 @@ private final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol
         base.receive(completionHandler: completionHandler)
     }
 
-    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
-        // Guard against URLSessionWebSocketTask invoking pongReceiveHandler more
-        // than once (e.g. concurrent pong and socket teardown/cancellation).
-        let completed = OSAllocatedUnfairLock(initialState: false)
-        base.sendPing { error in
-            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
-                if alreadyCompleted { return false }
-                alreadyCompleted = true
-                return true
+    private enum PingCallbackState {
+        case pending
+        case completed(hadError: Bool)
+    }
+
+    /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
+    /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
+    /// the downstream handler at most once, logging if a non-nil teardown error
+    /// arrives after an initial pong.
+    static func makeOneShotPingHandler(
+        _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
+    ) -> @Sendable (Error?) -> Void {
+        let state = OSAllocatedUnfairLock(initialState: PingCallbackState.pending)
+        return { error in
+            let previous = state.withLock { current -> PingCallbackState in
+                let prior = current
+                if case .pending = current {
+                    current = .completed(hadError: error != nil)
+                }
+                return prior
             }
-            guard shouldInvoke else { return }
-            pongReceiveHandler(error)
+            switch previous {
+            case .pending:
+                pongReceiveHandler(error)
+            case .completed(let hadError):
+                if !hadError, let error {
+                    SecureLogger.debug(
+                        "Ignored trailing WebSocket ping error after pong (code=\((error as NSError).code))",
+                        category: .nostr
+                    )
+                }
+            }
         }
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        base.sendPing(pongReceiveHandler: Self.makeOneShotPingHandler(pongReceiveHandler))
     }
 }
 
@@ -121,6 +149,15 @@ struct NostrRelayManagerDependencies {
     /// Releases the active hold when a dynamic isolation context no longer owns
     /// any live sockets.
     var markSessionContextIdle: (@Sendable (TorURLSession.IsolationContext) -> Void)? = nil
+    /// Rotates the SOCKS5 isolation credential for a context so retry attempts
+    /// build a fresh Tor circuit instead of reusing a dead/blocked exit node.
+    var rotateSessionForContext: ((TorURLSession.IsolationContext) -> Void)? = nil
+    /// Ensures Tor has started (or wakes a dormant instance) when a foreground
+    /// DM send finds Tor unready while network activation is allowed.
+    var ensureTorRunning: (() -> Void)? = nil
+    /// Restarts Arti when all standing DM relays fail across consecutive
+    /// rotated Tor circuits while Tor still reports ready (blackholed guard).
+    var restartTorForStalledCircuits: (() -> Void)? = nil
 }
 
 extension NostrRelayManagerDependencies {
@@ -190,6 +227,15 @@ extension NostrRelayManagerDependencies {
             },
             markSessionContextIdle: { context in
                 TorURLSession.shared.markContextIdle(context)
+            },
+            rotateSessionForContext: { context in
+                TorURLSession.shared.rotateSession(for: context)
+            },
+            ensureTorRunning: {
+                TorManager.shared.startIfNeeded()
+            },
+            restartTorForStalledCircuits: {
+                TorManager.shared.ensureRunningOnForeground(forceRestart: true)
             }
         )
     }

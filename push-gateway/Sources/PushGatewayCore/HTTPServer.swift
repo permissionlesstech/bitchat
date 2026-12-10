@@ -524,7 +524,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
         let sanitizedDevice = DeviceRegistration(
             token: cleanToken,
-            platform: payload.device.platform,
+            platform: Self.normalizedPlatform(payload.device.platform),
             bundleID: resolvedBundleID,
             sandbox: payload.device.sandbox,
             silentOnly: payload.device.silentOnly,
@@ -633,6 +633,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
         return HTTPResponse(statusCode: 200, body: safePage)
     }
 
+    /// Clients send only "ios" or "macos". Storing a fixed name keeps a request
+    /// from parking up to the body cap per registration in memory and on disk.
+    static func normalizedPlatform(_ raw: String?) -> String {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "macos" ? "macos" : "ios"
+    }
+
     private func handleRegister(_ request: HTTPRequest, now: Date) -> HTTPResponse {
         guard allowPreAuthRequest(request, now: now) else {
             return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
@@ -689,7 +695,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
         let device = DeviceRegistration(
             token: cleanToken,
-            platform: payload.platform ?? "ios",
+            platform: Self.normalizedPlatform(payload.platform),
             bundleID: resolvedBundleID,
             sandbox: payload.sandbox ?? false,
             silentOnly: payload.silent_only ?? false,

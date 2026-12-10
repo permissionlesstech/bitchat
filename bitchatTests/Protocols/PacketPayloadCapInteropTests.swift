@@ -35,20 +35,40 @@ struct PacketPayloadCapInteropTests {
         #expect(BinaryProtocol.decode(try inflatedFrame(type: .message)) == nil)
     }
 
-    @Test func privateMessageOver255UTF8BytesDoesNotEncode() {
-        let within = String(repeating: "é", count: 127)
-        #expect(within.utf8.count == 254)
-        #expect(PrivateMessagePacket.contentFitsOnWire(within))
-        #expect(PrivateMessagePacket(messageID: "m", content: within).encode() != nil)
+    @Test func privateMessageUsesLegacyTLVUpTo255BytesAndExtendedTLVWhenOptedIn() throws {
+        let withinLegacy = String(repeating: "é", count: 127)
+        #expect(withinLegacy.utf8.count == 254)
+        #expect(PrivateMessagePacket.contentFitsOnWire(withinLegacy))
+        let legacyEncoded = try #require(PrivateMessagePacket(messageID: "m", content: withinLegacy).encode())
+        #expect(legacyEncoded[3] == 0x01)
+        #expect(PrivateMessagePacket.decode(from: legacyEncoded)?.content == withinLegacy)
 
-        let over = String(repeating: "é", count: 128)
-        #expect(over.utf8.count == 256)
-        #expect(PrivateMessagePacket.contentFitsOnWire(over) == false)
-        #expect(PrivateMessagePacket(messageID: "m", content: over).encode() == nil)
+        let justOverLegacy = String(repeating: "é", count: 128)
+        #expect(justOverLegacy.utf8.count == 256)
+        #expect(PrivateMessagePacket.contentFitsOnWire(justOverLegacy) == false)
+        #expect(PrivateMessagePacket(messageID: "m", content: justOverLegacy).encode() == nil)
+        let extendedEncoded = try #require(
+            PrivateMessagePacket(messageID: "m", content: justOverLegacy)
+                .encode(allowExtendedContent: true)
+        )
+        #expect(extendedEncoded[3] == 0x02)
+        #expect(PrivateMessagePacket.decode(from: extendedEncoded)?.content == justOverLegacy)
 
-        let ascii = String(repeating: "x", count: PrivateMessagePacket.maxContentUTF8Bytes)
-        #expect(PrivateMessagePacket(messageID: "m", content: ascii).encode() != nil)
-        #expect(PrivateMessagePacket(messageID: "m", content: ascii + "y").encode() == nil)
+        let maxLegacy = String(repeating: "x", count: PrivateMessagePacket.maxContentUTF8Bytes)
+        let maxLegacyEncoded = try #require(PrivateMessagePacket(messageID: "m", content: maxLegacy).encode())
+        #expect(maxLegacyEncoded[3] == 0x01)
+        #expect(PrivateMessagePacket(messageID: "m", content: maxLegacy + "y").encode() == nil)
+
+        let maxExtended = String(repeating: "x", count: PrivateMessagePacket.maxExtendedContentUTF8Bytes)
+        let maxExtendedEncoded = try #require(
+            PrivateMessagePacket(messageID: "m", content: maxExtended)
+                .encode(allowExtendedContent: true)
+        )
+        #expect(maxExtendedEncoded[3] == 0x02)
+        #expect(PrivateMessagePacket.decode(from: maxExtendedEncoded)?.content == maxExtended)
+
+        let overCap = maxExtended + "y"
+        #expect(PrivateMessagePacket(messageID: "m", content: overCap).encode(allowExtendedContent: true) == nil)
     }
 
     @Test func androidAndIOSSizedFragmentsStillDecode() throws {
@@ -60,11 +80,14 @@ struct PacketPayloadCapInteropTests {
         let packet = makePacket(type: .fileTransfer, payload: inner, version: 2)
 
         // 469 B: Android's MAX_FRAGMENT_SIZE and the iOS default chunk.
-        // 482 B: the largest iOS chunk, from a 524-byte BLE link limit.
+        // The 524-byte BLE link limit minus a directed v1 frame (14 + 8 + 8 + 13).
         // 500 B: the chunk both platforms used before mid-2025.
+        let linkLimit = 524
+        let directedChunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: linkLimit)
+        #expect(BinaryProtocol.v1HeaderSize + BinaryProtocol.senderIDSize + BinaryProtocol.recipientIDSize + 13 + directedChunk <= linkLimit)
         let chunkSizes = [
             TransportConfig.bleDefaultFragmentSize,
-            BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 524),
+            directedChunk,
             500
         ]
         for chunkSize in chunkSizes {

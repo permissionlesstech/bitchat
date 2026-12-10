@@ -56,6 +56,7 @@ extension ChatViewModel {
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
+        lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
@@ -71,11 +72,7 @@ extension ChatViewModel {
         // single-writer ConversationStore; the derived `messages` view and
         // the legacy mirror empty with it)
         conversations.clearAll()
-        clearPendingGeohashSystemMessages()
-        torStatusAnnounced = false
-        torInitialReadyAnnounced = false
-        torRestartPending = false
-        torStallAnnounced = false
+        clearTorTransientActivity()
         torBlocked = false
         NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()
@@ -93,6 +90,7 @@ extension ChatViewModel {
         // Clear UserDefaults identity data
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
+        userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
         PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
@@ -171,9 +169,11 @@ extension ChatViewModel {
         LocalWebOfTrustService.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
+        CashuMintClient.shared.resetForPanic()
         CashuWalletStore.shared.wipe()
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
+        TriBandRadioCoordinator.shared.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
         // Wipe all local push state & OS APNs registration synchronously now;
@@ -232,7 +232,7 @@ extension ChatViewModel {
         participantTracker.clear()
 
         // Clear read receipt tracking
-        sentReadReceipts.removeAll()
+        clearReadReceiptsForPanic()
         flushPersistedReadReceiptsSynchronously()
         deduplicationService.clearAll()
 

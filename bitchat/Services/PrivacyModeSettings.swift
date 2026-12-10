@@ -30,6 +30,7 @@ enum PrivacyModeSettings {
     static let hideAppSwitcherKey = "bitchat.hideAppSwitcherScreen"
     static let migrationCompletedKey = "bitchat.privacyMode.migrationV2Completed"
     static let didChangeNotification = Notification.Name("bitchat.privacyModeDidChange")
+    static let didTightenAppSwitcherPrivacyUserInfoKey = "didTightenAppSwitcherPrivacy"
 
     /// Pre-2.0 keys written on every 1.x launch or user session. Presence of any
     /// of these while `modeKey` is absent proves this container is an upgrade from
@@ -94,7 +95,11 @@ enum PrivacyModeSettings {
             defaults.set(false, forKey: persistHistoryKey)
         }
 
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: [didTightenAppSwitcherPrivacyUserInfoKey: true]
+        )
         return true
     }
 
@@ -140,7 +145,11 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: persistHistoryKey)
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: enabled ? nil : [didTightenAppSwitcherPrivacyUserInfoKey: true]
+        )
     }
 
     /// Whether outbound read receipts are emitted when viewing private messages.
@@ -171,15 +180,15 @@ enum PrivacyModeSettings {
     }
 
     /// Whether the iOS app-switcher privacy cover is active.
-    /// Defaults to `false` in Everyday Mode (when local history is persisted) for
-    /// snappy app switching, and is always `true` in Stealth Mode or whenever
-    /// private history is RAM-only (`persistPrivateHistory == false`) so iOS never
-    /// writes an unencrypted screenshot of an ephemeral chat to disk.
+    /// Defaults to `true` in Everyday Mode (opt-out in Settings), and is always
+    /// `true` in Stealth Mode or whenever private history is RAM-only
+    /// (`persistPrivateHistory == false`) so iOS never writes an unencrypted
+    /// screenshot of an ephemeral chat to disk.
     static func shouldHideAppSwitcherScreen(in defaults: UserDefaults = .standard) -> Bool {
         if currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults) {
             return true
         }
-        return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? false
+        return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? true
     }
 
     #if os(iOS)
@@ -195,7 +204,11 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: hideAppSwitcherKey)
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: enabled ? [didTightenAppSwitcherPrivacyUserInfoKey: true] : nil
+        )
     }
 
     /// Whether the hidden triple-tap panic wipe gesture on the top bar is armed.
@@ -216,7 +229,11 @@ enum PrivacyModeSettings {
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
         }
-        notificationCenter.post(name: didChangeNotification, object: nil)
+        notificationCenter.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: newMode == .stealth ? [didTightenAppSwitcherPrivacyUserInfoKey: true] : nil
+        )
     }
 
     /// Applies a full mode switch across Tor routing, notification redaction,
@@ -227,9 +244,11 @@ enum PrivacyModeSettings {
         in defaults: UserDefaults = .standard,
         networkActivation: NetworkActivationService? = nil,
         notificationService: NotificationService = .shared,
+        systemPTT: SystemPTTChannelManager? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
+        let ptt = systemPTT ?? .shared
         setMode(newMode, in: defaults)
         switch newMode {
         case .everyday:
@@ -240,6 +259,7 @@ enum PrivacyModeSettings {
             activation.setUserTorEnabled(true)
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
             notificationService.clearNearbyNotificationsForStealth()
+            ptt.leaveCurrentChannel()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             Task { await PushWakeupService.shared.handleStealthModeActivated() }

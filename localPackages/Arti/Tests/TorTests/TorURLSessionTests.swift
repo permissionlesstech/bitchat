@@ -176,6 +176,37 @@ struct TorURLSessionTests {
         #expect(directSession !== torSession)
     }
 
+    @Test func rotateSessionRotatesTargetContextCircuitPasswordWithoutDisturbingPeers() {
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
+        manager.setProxyMode(useTor: true)
+
+        let initialEpoch = manager.currentEpochNonce
+        let dmBefore = manager.session(for: .nostrDM)
+        let courierBefore = manager.session(for: .nostrCourier)
+        let geoBefore = manager.session(for: .nostrGeo("9q8yy"))
+
+        #expect(manager.currentPassword(for: .nostrDM) == initialEpoch)
+        #expect(manager.currentPassword(for: .nostrCourier) == initialEpoch)
+
+        manager.rotateSession(for: .nostrDM)
+
+        let dmAfter = manager.session(for: .nostrDM)
+        let rotatedPassword = manager.currentPassword(for: .nostrDM)
+        #expect(dmAfter !== dmBefore)
+        #expect(rotatedPassword != initialEpoch)
+        #expect(manager.session(for: .nostrCourier) === courierBefore)
+        #expect(manager.currentPassword(for: .nostrCourier) == initialEpoch)
+        #expect(manager.session(for: .nostrGeo("9q8yy")) === geoBefore)
+
+        // A second rotation advances the password again so consecutive retries get distinct circuits.
+        manager.rotateSession(for: .nostrDM)
+        #expect(manager.currentPassword(for: .nostrDM) != rotatedPassword)
+
+        // Full rebuild clears per-context generation suffixes under the fresh epoch.
+        manager.rebuild()
+        #expect(manager.currentPassword(for: .nostrDM) == manager.currentEpochNonce)
+    }
+
     @Test @MainActor
     func slowColdBootstrapPastInitialDeadlinesRecoversLiveArtiAutomatically() async throws {
         let tempDir = FileManager.default.temporaryDirectory

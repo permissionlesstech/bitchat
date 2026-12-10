@@ -12,6 +12,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import os
 #if os(iOS)
 import UIKit
 #endif
@@ -187,13 +188,16 @@ final class PrivacyModeSettingsTests: XCTestCase {
         XCTAssertFalse(PTTSettings.publicAutoPlayEnabled(in: defaults))
     }
 
-    func test_hideAppSwitcherScreen_defaultsOffInEverydayAndAlwaysOnInStealthOrRamOnly() {
+    func test_hideAppSwitcherScreen_defaultsOnInEverydayAndAlwaysOnInStealthOrRamOnly() {
         let defaults = makeDefaults()
 
-        // Everyday default (persisted history): off for snappy switching.
+        // Everyday default (persisted history): on by default.
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+
+        // Explicit Everyday opt-out and re-enable toggles work.
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Everyday opt-in toggle works.
         PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
@@ -204,7 +208,7 @@ final class PrivacyModeSettingsTests: XCTestCase {
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Re-enabling history restores the Everyday toggle value (false).
+        // Re-enabling history restores the explicit Everyday opt-out (false).
         PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
@@ -212,19 +216,79 @@ final class PrivacyModeSettingsTests: XCTestCase {
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
-        // Panic wipe in Stealth keeps it on; panic wipe in Everyday resets to off.
+        // Panic wipe keeps the cover on in Stealth and restores the default ON in Everyday.
         PrivacyModeSettings.resetForPanic(in: defaults)
         XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
 
         PrivacyModeSettings.setMode(.everyday, in: defaults)
-        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults)
-        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
-        PrivacyModeSettings.resetForPanic(in: defaults)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults)
         XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+        PrivacyModeSettings.resetForPanic(in: defaults)
+        XCTAssertTrue(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults))
+    }
+
+    func test_privacyModeNotifications_flagOnlyAppSwitcherTighteningTransitions() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let tightenedFlags = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let observer = center.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { notification in
+            let tightened = (notification.userInfo?[PrivacyModeSettings.didTightenAppSwitcherPrivacyUserInfoKey] as? Bool) == true
+            tightenedFlags.withLock { $0.append(tightened) }
+        }
+        defer { center.removeObserver(observer) }
+
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        XCTAssertEqual(tightenedFlags.withLock { $0 }, [true, false, true, true, false, false, false])
+
+        // 1.x legacy migration also flags tightening.
+        let legacyDefaults = makeDefaults()
+        legacyDefaults.set("alice", forKey: "bitchat.nickname")
+        XCTAssertTrue(PrivacyModeSettings.migrateLegacyInstallIfNeeded(in: legacyDefaults, notificationCenter: center))
+        XCTAssertEqual(tightenedFlags.withLock { $0.last }, true)
     }
 }
 
 #if os(iOS)
+private final class PartialFailSnapshotFileManager: FileManager {
+    private let blockedNames: Set<String>
+    private let unreadableDirSuffixes: Set<String>
+
+    init(blockedNames: Set<String> = [], unreadableDirSuffixes: Set<String> = []) {
+        self.blockedNames = blockedNames
+        self.unreadableDirSuffixes = unreadableDirSuffixes
+        super.init()
+    }
+
+    override func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions = []
+    ) throws -> [URL] {
+        if unreadableDirSuffixes.contains(where: { url.path.hasSuffix($0) }) {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+        }
+        return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+    }
+
+    override func removeItem(at URL: URL) throws {
+        if blockedNames.contains(URL.lastPathComponent) {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+        }
+        try super.removeItem(at: URL)
+    }
+}
+
 @MainActor
 final class PrivacyScreenTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
@@ -234,7 +298,7 @@ final class PrivacyScreenTests: XCTestCase {
         return defaults
     }
 
-    func test_privacyScreen_skipsCoverInEverydayDefault() {
+    func test_privacyScreen_coversInEverydayDefaultAndHonorsExplicitOptOut() {
         let defaults = makeDefaults()
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -242,10 +306,19 @@ final class PrivacyScreenTests: XCTestCase {
             notificationCenter: center,
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
             windowsProvider: { [window] },
-            onClearSnapshots: {}
+            onClearSnapshots: { true }
         )
         screen.install()
 
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
         center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertEqual(screen.coveredWindowCount, 0)
         XCTAssertTrue(window.subviews.isEmpty)
@@ -256,12 +329,16 @@ final class PrivacyScreenTests: XCTestCase {
         let center = NotificationCenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         var clearCount = 0
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
 
         let screen = PrivacyScreen(
             notificationCenter: center,
             shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
             windowsProvider: { [window] },
-            onClearSnapshots: { clearCount += 1 }
+            onClearSnapshots: {
+                clearCount += 1
+                return true
+            }
         )
         screen.install()
 
@@ -297,6 +374,105 @@ final class PrivacyScreenTests: XCTestCase {
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
+    func test_privacyScreen_clearsSnapshotsOnEveryTighteningTransitionEvenWhenAlreadyCovered() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var clearCount = 0
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: {
+                clearCount += 1
+                return true
+            }
+        )
+        screen.install()
+
+        // Explicit tightening still sweeps snapshots even though Everyday Mode covers by default.
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 1)
+
+        // Unrelated setting changes do not trigger redundant snapshot cleanup.
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 1)
+
+        // Disabling history persistence while already covered still clears snapshots.
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 2)
+
+        // Entering Stealth while already covered still clears snapshots.
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: center)
+        XCTAssertEqual(clearCount, 3)
+    }
+
+    func test_clearPreMigrationSnapshotsIfNeeded_runsOnceWhenCoveringAndSkipsExplicitOptOut() {
+        let defaultDefaults = makeDefaults()
+        var defaultClearCount = 0
+        let defaultScreen = PrivacyScreen(
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaultDefaults) },
+            onClearSnapshots: {
+                defaultClearCount += 1
+                return true
+            }
+        )
+
+        defaultScreen.clearPreMigrationSnapshotsIfNeeded(in: defaultDefaults)
+        defaultScreen.clearPreMigrationSnapshotsIfNeeded(in: defaultDefaults)
+
+        XCTAssertEqual(defaultClearCount, 1)
+        XCTAssertTrue(defaultDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        let optOutDefaults = makeDefaults()
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: optOutDefaults)
+        var optOutClearCount = 0
+        let optOutScreen = PrivacyScreen(
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: optOutDefaults) },
+            onClearSnapshots: {
+                optOutClearCount += 1
+                return true
+            }
+        )
+
+        optOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optOutDefaults)
+        XCTAssertEqual(optOutClearCount, 0)
+        XCTAssertFalse(optOutDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+        XCTAssertFalse(PrivacyModeSettings.shouldHideAppSwitcherScreen(in: optOutDefaults))
+
+        PrivacyModeSettings.setHideAppSwitcherScreen(true, in: optOutDefaults)
+        optOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optOutDefaults)
+        optOutScreen.clearPreMigrationSnapshotsIfNeeded(in: optOutDefaults)
+        XCTAssertEqual(optOutClearCount, 1)
+        XCTAssertTrue(optOutDefaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+    }
+
+    func test_clearPreMigrationSnapshotsIfNeeded_retriesAfterCleanupFailure() {
+        let defaults = makeDefaults()
+        var attempts = 0
+        var shouldSucceed = false
+        let screen = PrivacyScreen(
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            onClearSnapshots: {
+                attempts += 1
+                return shouldSucceed
+            }
+        )
+
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertFalse(defaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        shouldSucceed = true
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(defaults.bool(forKey: PrivacyScreen.preMigrationSnapshotCleanupKey))
+
+        screen.clearPreMigrationSnapshotsIfNeeded(in: defaults)
+        XCTAssertEqual(attempts, 2)
+    }
+
     func test_clearCachedSnapshots_removesBothSplashBoardAndLegacyCachesSnapshots() throws {
         let tempLibrary = FileManager.default.temporaryDirectory
             .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
@@ -318,11 +494,140 @@ final class PrivacyScreenTests: XCTestCase {
         try Data("legacy".utf8).write(to: legacySnapshot)
         try Data("keep".utf8).write(to: unrelatedFile)
 
-        PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary)
+        XCTAssertTrue(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary))
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: modernSnapshot.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedFile.path))
+    }
+
+    func test_clearCachedSnapshots_continuesAfterSingleItemRemovalFailure() throws {
+        let tempLibrary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempLibrary) }
+
+        let splashBoardRoot = tempLibrary.appendingPathComponent("SplashBoard/Snapshots", isDirectory: true)
+        let blockedScene = splashBoardRoot.appendingPathComponent("locked-scene", isDirectory: true)
+        let removableScene = splashBoardRoot.appendingPathComponent("removable-scene", isDirectory: true)
+        let legacyDir = tempLibrary.appendingPathComponent("Caches/Snapshots/chat.bitchat", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: blockedScene, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: removableScene, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+
+        let blockedSnapshot = blockedScene.appendingPathComponent("locked.ktx")
+        let removableSnapshot = removableScene.appendingPathComponent("chat.ktx")
+        let legacySnapshot = legacyDir.appendingPathComponent("legacy.png")
+
+        try Data("locked".utf8).write(to: blockedSnapshot)
+        try Data("chat".utf8).write(to: removableSnapshot)
+        try Data("legacy".utf8).write(to: legacySnapshot)
+
+        let fileManager = PartialFailSnapshotFileManager(blockedNames: ["locked-scene"])
+        XCTAssertFalse(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary, fileManager: fileManager))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blockedSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: removableSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
+    }
+
+    func test_clearCachedSnapshots_continuesAndReturnsFalseWhenDirectoryListingFails() throws {
+        let tempLibrary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-library-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempLibrary) }
+
+        let splashBoardDir = tempLibrary.appendingPathComponent("SplashBoard/Snapshots/scene-board", isDirectory: true)
+        let legacyDir = tempLibrary.appendingPathComponent("Caches/Snapshots/chat.bitchat", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: splashBoardDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+
+        let modernSnapshot = splashBoardDir.appendingPathComponent("snapshot.ktx")
+        let legacySnapshot = legacyDir.appendingPathComponent("legacy.png")
+        try Data("modern".utf8).write(to: modernSnapshot)
+        try Data("legacy".utf8).write(to: legacySnapshot)
+
+        let fileManager = PartialFailSnapshotFileManager(unreadableDirSuffixes: ["SplashBoard/Snapshots"])
+        XCTAssertFalse(PrivacyScreen.clearCachedSnapshots(libraryDirectory: tempLibrary, fileManager: fileManager))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: modernSnapshot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacySnapshot.path))
+    }
+
+    func test_privacyScreen_coversInEverydayModeWhenSensitiveSurfaceProviderIsActive() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var hasEphemeralSurface = true
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            hasSensitiveSurface: { hasEphemeralSurface },
+            windowsProvider: { [window] },
+            onClearSnapshots: { true }
+        )
+        screen.install()
+
+        // Opted-out Everyday Mode still covers while an ephemeral conversation is active.
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Switching to Everyday Mode while an ephemeral surface is active must not strip the cover.
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: center)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+
+        // Uncovering on foreground and leaving the ephemeral surface restores opted-out Everyday behavior.
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        hasEphemeralSurface = false
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+    }
+
+    func test_privacyScreen_coversInEverydayModeWhileSensitiveSurfaceTokenIsActive() {
+        let defaults = makeDefaults()
+        let center = NotificationCenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        PrivacyModeSettings.setHideAppSwitcherScreen(false, in: defaults, notificationCenter: center)
+
+        let screen = PrivacyScreen(
+            notificationCenter: center,
+            shouldCover: { PrivacyModeSettings.shouldHideAppSwitcherScreen(in: defaults) },
+            windowsProvider: { [window] },
+            onClearSnapshots: { true }
+        )
+        screen.install()
+
+        let tokenA = screen.beginSensitiveSurface()
+        let tokenB = screen.beginSensitiveSurface()
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
+
+        // Ending one overlapping surface keeps the cover active for the other.
+        screen.endSensitiveSurface(tokenA)
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 1)
+        XCTAssertEqual(window.subviews.count, 1)
+        center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+
+        // Ending the last surface restores opted-out Everyday behavior.
+        screen.endSensitiveSurface(tokenB)
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(screen.coveredWindowCount, 0)
+        XCTAssertTrue(window.subviews.isEmpty)
     }
 }
 #endif
@@ -535,6 +840,254 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.timer(for: aliasA), .off)
         XCTAssertEqual(store.timer(for: aliasB), .hours24)
     }
+
+    func test_ramOnlyTimerTransitionNotifiesForDirectAndAliasUpdates() {
+        var transitionCount = 0
+        let store = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            onTimerBecameEphemeral: { transitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let source = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let reconciled = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let migrated = PeerID(str: "cccccccccccccccc")
+        let alreadyEphemeral = PeerID(str: "dddddddddddddddd")
+
+        store.setTimer(.ephemeral, for: source)
+        XCTAssertEqual(transitionCount, 1)
+
+        // Repeating `.ephemeral` on the same peer does not trigger duplicate cleanup.
+        store.setTimer(.ephemeral, for: source)
+        XCTAssertEqual(transitionCount, 1)
+
+        // Reconciling into a non-ephemeral alias notifies once.
+        store.setTimer(.hours24, for: reconciled)
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(store.timer(for: reconciled), .ephemeral)
+        XCTAssertEqual(transitionCount, 2)
+
+        // Reconciling again when destination is already ephemeral does not re-notify.
+        store.reconcileTimer(from: source, to: reconciled)
+        XCTAssertEqual(transitionCount, 2)
+
+        // Migrating into a non-ephemeral alias notifies once.
+        store.migrateTimer(from: source, to: migrated)
+        XCTAssertEqual(store.timer(for: migrated), .ephemeral)
+        XCTAssertEqual(transitionCount, 3)
+
+        // Migrating into an already-ephemeral destination does not re-notify.
+        store.setTimer(.ephemeral, for: alreadyEphemeral)
+        XCTAssertEqual(transitionCount, 4)
+        store.migrateTimer(from: migrated, to: alreadyEphemeral)
+        XCTAssertEqual(transitionCount, 4)
+    }
+
+    func test_restoringPersistedEphemeralTimersNotifiesOnAsyncLoadAndProtectedDataRecovery() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let alice = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bob = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let carol = PeerID(str: "cccccccccccccccc")
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: alice)
+        writer.setTimer(.ephemeral, for: bob)
+        writer.setTimer(.hours24, for: carol)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // 1. Cold-launch async load restoring multiple persisted `.ephemeral` timers notifies once.
+        var asyncTransitionCount = 0
+        let asyncReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            onTimerBecameEphemeral: { asyncTransitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let asyncLoaded = expectation(description: "loadAsync restores ephemeral timers")
+        asyncReader.loadAsync { _ in
+            asyncLoaded.fulfill()
+        }
+        await fulfillment(of: [asyncLoaded], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(asyncReader.timer(for: alice), .ephemeral)
+        XCTAssertEqual(asyncReader.timer(for: bob), .ephemeral)
+        XCTAssertEqual(asyncReader.timer(for: carol), .hours24)
+        XCTAssertEqual(asyncTransitionCount, 1)
+
+        // Re-loading when those peers are already `.ephemeral` in memory does not re-notify.
+        _ = asyncReader.load()
+        XCTAssertEqual(asyncTransitionCount, 1)
+
+        // 2. Protected-data recovery notifies once when unlocking restores persisted `.ephemeral` timers.
+        let center = NotificationCenter()
+        let fileLocked = OSAllocatedUnfairLock(initialState: true)
+        var recoveryTransitionCount = 0
+        let lockedReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            onTimerBecameEphemeral: { recoveryTransitionCount += 1 },
+            persistenceEnabledProvider: { true },
+            notificationCenter: center,
+            readData: { url in
+                if fileLocked.withLock({ $0 }) {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        let initialLockedLoad = expectation(description: "locked loadAsync marks store unavailable")
+        lockedReader.loadAsync { _ in
+            initialLockedLoad.fulfill()
+        }
+        await fulfillment(of: [initialLockedLoad], timeout: TestConstants.settleTimeout)
+        XCTAssertTrue(lockedReader.isLoadUnavailable)
+        XCTAssertEqual(recoveryTransitionCount, 0)
+
+        let recovered = expectation(description: "protected-data unlock restores ephemeral timers")
+        lockedReader.onProtectedDataRecovery = { _, _ in
+            recovered.fulfill()
+        }
+        fileLocked.withLock { $0 = false }
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await fulfillment(of: [recovered], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(lockedReader.timer(for: alice), .ephemeral)
+        XCTAssertEqual(lockedReader.timer(for: bob), .ephemeral)
+        XCTAssertEqual(recoveryTransitionCount, 1)
+
+        // 3. Restoring only non-ephemeral timers does not trigger snapshot cleanup.
+        let nonEphemeralURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: nonEphemeralURL.deletingLastPathComponent()) }
+        let nonEphemeralWriter = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: nonEphemeralURL,
+            persistenceEnabledProvider: { true }
+        )
+        nonEphemeralWriter.setTimer(.hours24, for: carol)
+        nonEphemeralWriter.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        var nonEphemeralTransitionCount = 0
+        let nonEphemeralReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: nonEphemeralURL,
+            onTimerBecameEphemeral: { nonEphemeralTransitionCount += 1 },
+            persistenceEnabledProvider: { true }
+        )
+        let nonEphemeralLoaded = expectation(description: "loadAsync restores non-ephemeral timers")
+        nonEphemeralReader.loadAsync { _ in
+            nonEphemeralLoaded.fulfill()
+        }
+        await fulfillment(of: [nonEphemeralLoaded], timeout: TestConstants.settleTimeout)
+        XCTAssertEqual(nonEphemeralReader.timer(for: carol), .hours24)
+        XCTAssertEqual(nonEphemeralTransitionCount, 0)
+    }
+
+    func test_hasActiveEphemeralChat_coversSelectedAndInMemoryEphemeralConversations() {
+        let store = EncryptedHistoryStore(
+            keychain: MockKeychain(),
+            persistsToDisk: false,
+            persistenceEnabledProvider: { true }
+        )
+        let conversations = ConversationStore()
+        let dmPeer = PeerID(str: "1122334455667788")
+        let groupPeer = PeerID(groupID: Data(repeating: 0x33, count: 16))
+        let persistedPeer = PeerID(str: "8877665544332211")
+
+        store.setTimer(.hours24, for: persistedPeer)
+        conversations.setSelectedPrivatePeer(persistedPeer)
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+
+        // Open ephemeral DM covers even before any message is sent.
+        store.setTimer(.ephemeral, for: dmPeer)
+        conversations.setSelectedPrivatePeer(dmPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Open ephemeral group covers even before any message is sent.
+        store.setTimer(.ephemeral, for: groupPeer)
+        conversations.setSelectedPrivatePeer(groupPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Open ephemeral Geo-DM covers too.
+        let geoDMPeer = PeerID(nostr_: String(repeating: "ab", count: 32))
+        XCTAssertTrue(geoDMPeer.isGeoDM)
+        store.setTimer(.ephemeral, for: geoDMPeer)
+        conversations.setSelectedPrivatePeer(geoDMPeer)
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Closing empty ephemeral chats turns the cover predicate back off.
+        conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+
+        // An ephemeral chat holding in-memory messages (shown in the Chats inbox)
+        // still keeps the cover active even after closing the chat sheet.
+        conversations.append(
+            BitchatMessage(id: "ephem-1", sender: "alice", content: "burn after reading", timestamp: Date(), isRelay: false, isPrivate: true),
+            to: .directPeer(dmPeer)
+        )
+        XCTAssertTrue(store.hasActiveEphemeralChat(in: conversations))
+
+        // Removing the ephemeral conversation clears the active-surface flag.
+        conversations.removeConversation(.directPeer(dmPeer))
+        XCTAssertFalse(store.hasActiveEphemeralChat(in: conversations))
+    }
+
+    func test_hasActiveEphemeralChat_failsClosedWhileTimersLoad() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let alice = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: alice)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        // Hold the cold-launch read. Until it finishes, every timer reads `.off`.
+        let readGate = DispatchSemaphore(value: 0)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true },
+            readData: { url in
+                readGate.wait()
+                return try Data(contentsOf: url)
+            }
+        )
+        let conversations = ConversationStore()
+        conversations.setSelectedPrivatePeer(alice)
+        let loaded = expectation(description: "loadAsync restores timers")
+        reader.loadAsync { _ in loaded.fulfill() }
+
+        XCTAssertEqual(reader.timer(for: alice), .off)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+        // The inbox is covered too: a live message can arrive before the timers load.
+        conversations.setSelectedPrivatePeer(nil)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+
+        readGate.signal()
+        await fulfillment(of: [loaded], timeout: TestConstants.settleTimeout)
+
+        // Timers are known now, so only a RAM-only chat keeps the cover.
+        XCTAssertEqual(reader.timer(for: alice), .ephemeral)
+        XCTAssertFalse(reader.hasActiveEphemeralChat(in: conversations))
+        conversations.setSelectedPrivatePeer(alice)
+        XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
+    }
 }
 
 final class FriendInviteTests: XCTestCase {
@@ -558,14 +1111,31 @@ final class FriendInviteTests: XCTestCase {
     }
 
     func test_universalAndDeepLinkRoundTrip() throws {
-        let (invite, _) = try sampleInvite(nickname: "alice")
+        let (invite, _) = try sampleInvite(nickname: "alice & bob #1 = best")
         let universal = try XCTUnwrap(invite.universalURL)
+        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
         let deep = try XCTUnwrap(invite.deepLinkURL)
+        let qr = try XCTUnwrap(invite.qrCodeURL)
 
+        // Phase 1 emits `?` for compatibility with released v2.1.x query-only clients.
         XCTAssertEqual(universal.scheme, "https")
         XCTAssertEqual(universal.host, "bitchat.free")
-        XCTAssertEqual(deep.scheme, "bitchat")
+        XCTAssertEqual(universal.path, "/invite")
+        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite?"))
         XCTAssertEqual(FriendInvite.parse(url: universal), invite)
+
+        // Fragment helper places parameters strictly in the client-only `#` fragment and round-trips.
+        XCTAssertEqual(fragmentUniversal.scheme, "https")
+        XCTAssertEqual(fragmentUniversal.host, "bitchat.free")
+        XCTAssertEqual(fragmentUniversal.path, "/invite")
+        XCTAssertNil(fragmentUniversal.query)
+        XCTAssertNotNil(fragmentUniversal.fragment)
+        XCTAssertTrue(fragmentUniversal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
+        XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
+        XCTAssertEqual(FriendInvite.parse(from: "Add me: \(fragmentUniversal.absoluteString)"), invite)
+
+        XCTAssertEqual(deep.scheme, "bitchat")
+        XCTAssertEqual(qr, deep, "In-person QR payload should prefer offline bitchat:// deep link")
         XCTAssertEqual(FriendInvite.parse(url: deep), invite)
     }
 
@@ -574,6 +1144,42 @@ final class FriendInviteTests: XCTestCase {
         XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
+    }
+
+    func test_parseAcceptsFragmentAndQueryUniversalLinksAndRejectsCleartextHTTP() throws {
+        let (invite, _) = try sampleInvite(nickname: "carol")
+        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
+        let fragmentPayload = try XCTUnwrap(
+            URLComponents(url: fragmentUniversal, resolvingAgainstBaseURL: false)?.percentEncodedFragment
+        )
+
+        // Both fragment (`#`) and query (`?`) formats parse across apex and www hosts.
+        let fragmentWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite#\(fragmentPayload)"))
+        let queryURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)"))
+        let queryWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite?\(fragmentPayload)"))
+        let queryWithSectionAnchor = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#top"))
+        XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
+        XCTAssertEqual(FriendInvite.parse(url: fragmentWWWURL), invite)
+        XCTAssertEqual(FriendInvite.parse(url: queryURL), invite)
+        XCTAssertEqual(FriendInvite.parse(url: queryWWWURL), invite)
+        XCTAssertEqual(FriendInvite.parse(url: queryWithSectionAnchor), invite)
+        // An anchor with `key=value` after `#` must not hide the `?` invite.
+        for anchor in ["source=message", ":~:text=hello", "n=Eve", "_=_"] {
+            let anchored = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#\(anchor)"))
+            XCTAssertEqual(FriendInvite.parse(url: anchored), invite, "anchor \(anchor)")
+        }
+
+        // Fragment parameters take precedence over conflicting query parameters.
+        let fragmentOverQueryURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?v=99&k=bad#\(fragmentPayload)"))
+        XCTAssertEqual(FriendInvite.parse(url: fragmentOverQueryURL), invite)
+
+        // Cleartext http:// Universal Links must be rejected (both fragment and query forms).
+        let httpFragmentURL = try XCTUnwrap(URL(string: "http://bitchat.free/invite#\(fragmentPayload)"))
+        let httpQueryURL = try XCTUnwrap(URL(string: "http://bitchat.free/invite?\(fragmentPayload)"))
+        let httpWWWURL = try XCTUnwrap(URL(string: "http://www.bitchat.free/invite#\(fragmentPayload)"))
+        XCTAssertNil(FriendInvite.parse(url: httpFragmentURL))
+        XCTAssertNil(FriendInvite.parse(url: httpQueryURL))
+        XCTAssertNil(FriendInvite.parse(url: httpWWWURL))
     }
 
     func test_parseRejectsRecombinedVictimNpubAndUnsignedInvites() throws {

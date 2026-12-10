@@ -6,14 +6,16 @@
 // For more information, see <https://unlicense.org>
 //
 
+import SwiftUI
 #if os(iOS)
 import BitLogger
 @preconcurrency import UIKit
 
 /// Covers the window while the app is backgrounded when app-switcher privacy
-/// is active (always in Stealth Mode or RAM-only history mode, opt-in in
-/// Everyday Mode), so the snapshot iOS writes to disk for the app switcher
-/// shows a placeholder instead of an open conversation.
+/// is active (on by default, opt-out in Everyday Mode when local history is
+/// persisted, and always on in Stealth Mode or RAM-only history mode), so the
+/// snapshot iOS writes to disk for the app switcher shows a placeholder instead
+/// of an open conversation.
 ///
 /// The cover is added synchronously on `didEnterBackground` (scene and app
 /// notifications) rather than `willResignActive`, and removed synchronously on
@@ -31,30 +33,52 @@ import BitLogger
 @MainActor
 final class PrivacyScreen {
     static let shared = PrivacyScreen()
+    static let preMigrationSnapshotCleanupKey = "bitchat.appSwitcherSnapshotCleanupV1Attempted"
 
     private nonisolated let notificationCenter: NotificationCenter
     private let shouldCover: () -> Bool
+    private var sensitiveSurfaceProvider: () -> Bool
     private let windowsProvider: () -> [UIWindow]
-    private let onClearSnapshots: () -> Void
+    private let onClearSnapshots: () -> Bool
 
     private var covers: [ObjectIdentifier: UIView] = [:]
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var lastShouldCover = false
+    private var activeSensitiveSurfaceTokens: Set<UUID> = []
 
     init(
         notificationCenter: NotificationCenter = .default,
         shouldCover: @escaping () -> Bool = { PrivacyModeSettings.shouldHideAppSwitcherScreen() },
+        hasSensitiveSurface: @escaping () -> Bool = { false },
         windowsProvider: @escaping () -> [UIWindow] = { PrivacyScreen.allWindows() },
-        onClearSnapshots: @escaping () -> Void = {
-            if !TestEnvironment.isRunningTests {
-                PrivacyScreen.clearCachedSnapshots()
-            }
+        onClearSnapshots: @escaping () -> Bool = {
+            guard !TestEnvironment.isRunningTests else { return true }
+            return PrivacyScreen.clearCachedSnapshots()
         }
     ) {
         self.notificationCenter = notificationCenter
         self.shouldCover = shouldCover
+        self.sensitiveSurfaceProvider = hasSensitiveSurface
         self.windowsProvider = windowsProvider
         self.onClearSnapshots = onClearSnapshots
+    }
+
+    func setSensitiveSurfaceProvider(_ provider: @escaping () -> Bool) {
+        sensitiveSurfaceProvider = provider
+    }
+
+    func beginSensitiveSurface() -> UUID {
+        let token = UUID()
+        activeSensitiveSurfaceTokens.insert(token)
+        return token
+    }
+
+    func endSensitiveSurface(_ token: UUID) {
+        activeSensitiveSurfaceTokens.remove(token)
+    }
+
+    private var effectiveShouldCover: Bool {
+        shouldCover() || sensitiveSurfaceProvider() || !activeSensitiveSurfaceTokens.isEmpty
     }
 
     deinit {
@@ -65,6 +89,19 @@ final class PrivacyScreen {
 
     var coveredWindowCount: Int {
         covers.count
+    }
+
+    /// Clears cached app-switcher snapshots once after upgrading from builds
+    /// where Everyday Mode left the cover off by default. Skipped while the
+    /// user has an explicit Everyday opt-out (`shouldCover() == false`) so
+    /// their chosen switcher preview is left intact until covering becomes
+    /// active again. Only marks the cleanup complete when `onClearSnapshots()`
+    /// succeeds so transient filesystem errors are retried on a later launch.
+    func clearPreMigrationSnapshotsIfNeeded(in defaults: UserDefaults = .standard) {
+        guard shouldCover() else { return }
+        guard !defaults.bool(forKey: Self.preMigrationSnapshotCleanupKey) else { return }
+        guard onClearSnapshots() else { return }
+        defaults.set(true, forKey: Self.preMigrationSnapshotCleanupKey)
     }
 
     /// Idempotent: repeated calls do not stack observers.
@@ -137,14 +174,15 @@ final class PrivacyScreen {
                 forName: PrivacyModeSettings.didChangeNotification,
                 object: nil,
                 queue: nil
-            ) { [weak self] _ in
+            ) { [weak self] notification in
+                let didTighten = (notification.userInfo?[PrivacyModeSettings.didTightenAppSwitcherPrivacyUserInfoKey] as? Bool) == true
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.handlePrivacySettingsChanged()
+                        self?.handlePrivacySettingsChanged(didTighten: didTighten)
                     }
                 } else {
                     DispatchQueue.main.async { [weak self] in
-                        self?.handlePrivacySettingsChanged()
+                        self?.handlePrivacySettingsChanged(didTighten: didTighten)
                     }
                 }
             }
@@ -153,11 +191,32 @@ final class PrivacyScreen {
 
     /// Deletes iOS app-switcher snapshot images stored inside the app's
     /// container (`Library/SplashBoard/Snapshots` on modern iOS and the legacy
-    /// `Library/Caches/Snapshots` directory).
+    /// `Library/Caches/Snapshots` directory), continuing past individual item
+    /// failures and asking UIKit to ignore any cached launch snapshot.
+    ///
+    /// - Returns: `true` if every snapshot directory was readable and every
+    ///   existing item was removed without error (or no snapshot directories
+    ///   existed); `false` if locating `Library`, listing a directory, or
+    ///   removing any item failed so callers can retry later.
+    @discardableResult
     nonisolated static func clearCachedSnapshots(
         libraryDirectory: URL? = nil,
         fileManager: FileManager = .default
-    ) {
+    ) -> Bool {
+        defer {
+            if libraryDirectory == nil && !TestEnvironment.isRunningTests {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        UIApplication.shared.ignoreSnapshotOnNextApplicationLaunch()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.ignoreSnapshotOnNextApplicationLaunch()
+                    }
+                }
+            }
+        }
+
         let resolvedLibraryDir: URL
         if let libraryDirectory {
             resolvedLibraryDir = libraryDirectory
@@ -171,7 +230,7 @@ final class PrivacyScreen {
                 )
             } catch {
                 SecureLogger.error("Failed to locate Library directory for snapshot cleanup: \(error)", category: .session)
-                return
+                return false
             }
         }
 
@@ -181,36 +240,47 @@ final class PrivacyScreen {
         ]
 
         var removedAny = false
+        var allSucceeded = true
         for snapshotsDir in snapshotDirs {
             guard fileManager.fileExists(atPath: snapshotsDir.path) else { continue }
+            let contents: [URL]
             do {
-                let contents = try fileManager.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
-                for item in contents {
+                contents = try fileManager.contentsOfDirectory(at: snapshotsDir, includingPropertiesForKeys: nil)
+            } catch {
+                allSucceeded = false
+                SecureLogger.error("Failed to list app switcher snapshots in \(snapshotsDir.path): \(error)", category: .session)
+                continue
+            }
+            for item in contents {
+                do {
                     try fileManager.removeItem(at: item)
                     removedAny = true
+                } catch {
+                    allSucceeded = false
+                    SecureLogger.error("Failed to clear app switcher snapshot \(item.lastPathComponent) in \(snapshotsDir.path): \(error)", category: .session)
                 }
-            } catch {
-                SecureLogger.error("Failed to clear app switcher snapshots in \(snapshotsDir.path): \(error)", category: .session)
             }
         }
 
         if removedAny {
             SecureLogger.info("🗑️ Cleared app switcher snapshots", category: .session)
         }
+        return allSucceeded
     }
 
-    private func handlePrivacySettingsChanged() {
-        let nowCovering = shouldCover()
-        if !nowCovering {
-            hideAll()
-        } else if !lastShouldCover {
-            onClearSnapshots()
+    private func handlePrivacySettingsChanged(didTighten: Bool) {
+        let appWideCovering = shouldCover()
+        if appWideCovering && (!lastShouldCover || didTighten) {
+            _ = onClearSnapshots()
         }
-        lastShouldCover = nowCovering
+        if !effectiveShouldCover {
+            hideAll()
+        }
+        lastShouldCover = appWideCovering
     }
 
     private func showIfEnabled(windows: [UIWindow]) {
-        guard shouldCover() else { return }
+        guard effectiveShouldCover else { return }
         show(windows: windows)
     }
 
@@ -262,6 +332,41 @@ final class PrivacyScreen {
         UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)
+    }
+}
+#endif
+
+extension View {
+    /// Marks a view as displaying RAM-only or secret material (such as Crew
+    /// Radar GPS pins or device-linking PINs) so iOS covers the app-switcher
+    /// snapshot while this view is presented, even when app-switcher privacy
+    /// is turned off in Everyday Mode.
+    func privacySensitiveSurface() -> some View {
+        #if os(iOS)
+        modifier(PrivacySensitiveSurfaceModifier())
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct PrivacySensitiveSurfaceModifier: ViewModifier {
+    @State private var token: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if token == nil {
+                    token = PrivacyScreen.shared.beginSensitiveSurface()
+                }
+            }
+            .onDisappear {
+                if let token {
+                    PrivacyScreen.shared.endSensitiveSurface(token)
+                    self.token = nil
+                }
+            }
     }
 }
 #endif

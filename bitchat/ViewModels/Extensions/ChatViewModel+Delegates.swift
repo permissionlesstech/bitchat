@@ -386,6 +386,9 @@ extension ChatViewModel {
         case .readReceiptEvicted(let messageID):
             unmarkReadReceiptsSent([messageID])
 
+        case .noiseSessionCleared(let peerID):
+            updateEncryptionStatus(for: peerID)
+
         case .bluetoothStateUpdated(let state):
             updateBluetoothState(state)
         }
@@ -484,12 +487,6 @@ extension ChatViewModel {
     @MainActor
     func addPublicSystemMessage(_ content: String) {
         publicConversationCoordinator.addPublicSystemMessage(content)
-    }
-
-    /// Add a system message only if viewing a geohash location channel (never post to mesh).
-    @MainActor
-    func addGeohashOnlySystemMessage(_ content: String) {
-        publicConversationCoordinator.addGeohashOnlySystemMessage(content)
     }
 
     /// Add a local system message to one specific geohash timeline, active or

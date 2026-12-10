@@ -88,6 +88,14 @@ enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
 
 @MainActor
 final class EncryptedHistoryStore: ObservableObject {
+    /// A deleted message of one `nostr_` thread. It blocks that thread only,
+    /// so deleting one identity's chat never hides another identity's copy
+    /// of the same message ID.
+    struct ThreadTombstone: Codable, Hashable, Sendable {
+        let threadID: String
+        let messageID: String
+    }
+
     struct Snapshot: Codable, Equatable, @unchecked Sendable {
         static let currentVersion = 1
 
@@ -95,11 +103,21 @@ final class EncryptedHistoryStore: ObservableObject {
         var messagesByPeerID: [String: [BitchatMessage]]
         var timersByPeerID: [String: DisappearingTimer]
         var unreadPeerIDs: [String]
+        var firstUnreadMessageIDByPeerID: [String: String]
         var nostrKeyMapping: [String: String]
         var geoDMGeohashByPeerID: [String: String]
         var nostrWireModesByPubkey: [String: String]
         var sentReadReceipts: [String]
+        /// The subset of `sentReadReceipts` whose READ was withheld, never sent.
+        var withheldReadReceipts: [String]
+        /// Handled reads in `nostr_` threads, per thread.
+        var scopedReadReceipts: [ScopedReadReceipt]
+        /// The subset of `scopedReadReceipts` whose READ was withheld.
+        var scopedWithheldReadReceipts: [ScopedReadReceipt]
+        /// Deleted message IDs of mesh and Noise-key threads.
         var deletedMessageIDs: [String]
+        /// Deleted messages of `nostr_` threads, per thread.
+        var deletedThreadMessages: [ThreadTombstone]
         var deletedBeforeByKey: [String: Date]
 
         init(
@@ -107,22 +125,32 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID: [String: [BitchatMessage]] = [:],
             timersByPeerID: [String: DisappearingTimer] = [:],
             unreadPeerIDs: [String] = [],
+            firstUnreadMessageIDByPeerID: [String: String] = [:],
             nostrKeyMapping: [String: String] = [:],
             geoDMGeohashByPeerID: [String: String] = [:],
             nostrWireModesByPubkey: [String: String] = [:],
             sentReadReceipts: [String] = [],
+            withheldReadReceipts: [String] = [],
+            scopedReadReceipts: [ScopedReadReceipt] = [],
+            scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
             deletedMessageIDs: [String] = [],
+            deletedThreadMessages: [ThreadTombstone] = [],
             deletedBeforeByKey: [String: Date] = [:]
         ) {
             self.version = version
             self.messagesByPeerID = messagesByPeerID
             self.timersByPeerID = timersByPeerID
             self.unreadPeerIDs = unreadPeerIDs
+            self.firstUnreadMessageIDByPeerID = firstUnreadMessageIDByPeerID
             self.nostrKeyMapping = nostrKeyMapping
             self.geoDMGeohashByPeerID = geoDMGeohashByPeerID
             self.nostrWireModesByPubkey = nostrWireModesByPubkey
             self.sentReadReceipts = sentReadReceipts
+            self.withheldReadReceipts = withheldReadReceipts
+            self.scopedReadReceipts = scopedReadReceipts
+            self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
             self.deletedMessageIDs = deletedMessageIDs
+            self.deletedThreadMessages = deletedThreadMessages
             self.deletedBeforeByKey = deletedBeforeByKey
         }
 
@@ -131,11 +159,16 @@ final class EncryptedHistoryStore: ObservableObject {
             case messagesByPeerID
             case timersByPeerID
             case unreadPeerIDs
+            case firstUnreadMessageIDByPeerID
             case nostrKeyMapping
             case geoDMGeohashByPeerID
             case nostrWireModesByPubkey
             case sentReadReceipts
+            case withheldReadReceipts
+            case scopedReadReceipts
+            case scopedWithheldReadReceipts
             case deletedMessageIDs
+            case deletedThreadMessages
             case deletedBeforeByKey
         }
 
@@ -145,18 +178,68 @@ final class EncryptedHistoryStore: ObservableObject {
             self.messagesByPeerID = try container.decode([String: [BitchatMessage]].self, forKey: .messagesByPeerID)
             self.timersByPeerID = try container.decode([String: DisappearingTimer].self, forKey: .timersByPeerID)
             self.unreadPeerIDs = try container.decode([String].self, forKey: .unreadPeerIDs)
+            self.firstUnreadMessageIDByPeerID = try container.decodeIfPresent([String: String].self, forKey: .firstUnreadMessageIDByPeerID) ?? [:]
             self.nostrKeyMapping = try container.decode([String: String].self, forKey: .nostrKeyMapping)
             self.geoDMGeohashByPeerID = try container.decodeIfPresent([String: String].self, forKey: .geoDMGeohashByPeerID) ?? [:]
             self.nostrWireModesByPubkey = try container.decodeIfPresent([String: String].self, forKey: .nostrWireModesByPubkey) ?? [:]
             self.sentReadReceipts = try container.decodeIfPresent([String].self, forKey: .sentReadReceipts) ?? []
+            self.withheldReadReceipts = try container.decodeIfPresent([String].self, forKey: .withheldReadReceipts) ?? []
+            self.scopedReadReceipts = try container.decodeIfPresent(
+                [ScopedReadReceipt].self, forKey: .scopedReadReceipts
+            ) ?? []
+            self.scopedWithheldReadReceipts = try container.decodeIfPresent(
+                [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
+            ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
+            self.deletedThreadMessages = try container.decodeIfPresent(
+                [ThreadTombstone].self, forKey: .deletedThreadMessages
+            ) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
+            if !container.contains(.scopedReadReceipts) {
+                movePlainReadRecordsIntoNostrThreads()
+            }
+        }
+
+        /// One-time step for a snapshot written before `nostr_` threads had
+        /// their own READ records. A plain record whose message sits only in
+        /// `nostr_` threads moves into those threads. A plain record whose
+        /// message also sits in a mesh or Noise-key thread stays plain,
+        /// because that thread may be the one that was read.
+        private mutating func movePlainReadRecordsIntoNostrThreads() {
+            var threadIDsByMessageID: [String: [String]] = [:]
+            var plainThreadMessageIDs = Set<String>()
+            for (rawPeerID, messages) in messagesByPeerID {
+                let threadID = ScopedReadReceipt.threadID(for: PeerID(str: rawPeerID))
+                for message in messages {
+                    if let threadID {
+                        threadIDsByMessageID[message.id, default: []].append(threadID)
+                    } else {
+                        plainThreadMessageIDs.insert(message.id)
+                    }
+                }
+            }
+            let withheld = Set(withheldReadReceipts)
+            var moved = Set<String>()
+            for messageID in sentReadReceipts where !plainThreadMessageIDs.contains(messageID) {
+                guard let threadIDs = threadIDsByMessageID[messageID] else { continue }
+                moved.insert(messageID)
+                for threadID in threadIDs {
+                    let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    scopedReadReceipts.append(record)
+                    if withheld.contains(messageID) {
+                        scopedWithheldReadReceipts.append(record)
+                    }
+                }
+            }
+            sentReadReceipts.removeAll { moved.contains($0) }
+            withheldReadReceipts.removeAll { moved.contains($0) }
         }
 
         var isEmpty: Bool {
             messagesByPeerID.values.allSatisfy(\.isEmpty)
                 && timersByPeerID.isEmpty
                 && deletedMessageIDs.isEmpty
+                && deletedThreadMessages.isEmpty
                 && deletedBeforeByKey.isEmpty
         }
     }
@@ -174,6 +257,8 @@ final class EncryptedHistoryStore: ObservableObject {
     @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
     private var deletedMessageIDs: [String] = []
     private var deletedMessageIDSet: Set<String> = []
+    private var deletedThreadMessages: [ThreadTombstone] = []
+    private var deletedThreadMessageSet: Set<ThreadTombstone> = []
     private var deletedBeforeByKey: [String: Date] = [:]
 
     /// Thread-safe generation token shared between `@MainActor` callers and
@@ -206,6 +291,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let onTimerBecameEphemeral: () -> Void
     private let persistenceEnabledProvider: () -> Bool
     private nonisolated let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
@@ -218,7 +304,7 @@ final class EncryptedHistoryStore: ObservableObject {
     var isLoadUnavailable: Bool { loadUnavailable }
     /// True while a cold-launch or unlock-recovery `loadAsync` is in flight so
     /// early saves never overwrite unread durable history before restoration completes.
-    private var isLoadInFlight = false
+    private(set) var isLoadInFlight = false
     /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
     /// caller can flush the merged/new state once `loadAsync` settles (even
     /// when the disk file did not exist yet).
@@ -242,6 +328,7 @@ final class EncryptedHistoryStore: ObservableObject {
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        onTimerBecameEphemeral: @escaping () -> Void = {},
         persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.persistPrivateHistory },
         notificationCenter: NotificationCenter = .default,
         readData: (@Sendable (URL) throws -> Data)? = nil
@@ -254,6 +341,7 @@ final class EncryptedHistoryStore: ObservableObject {
             fileName: "private-chats.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
         self.notificationCenter = notificationCenter
         self.readData = readData
@@ -280,12 +368,45 @@ final class EncryptedHistoryStore: ObservableObject {
         timers[peerID] ?? .off
     }
 
+    /// `true` when media of this chat must not go to disk: the chat is RAM-only,
+    /// or the timers are not loaded yet and every timer still reads `.off`.
+    func requiresMemoryOnlyMedia(for peerID: PeerID) -> Bool {
+        isLoadInFlight || loadUnavailable || timer(for: peerID).duration == 0
+    }
+
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
         if timer == .off {
             timers.removeValue(forKey: peerID)
         } else {
             timers[peerID] = timer
         }
+        if becameEphemeral {
+            onTimerBecameEphemeral()
+        }
+    }
+
+    /// Returns `true` when the currently selected private/group conversation is
+    /// RAM-only (`.ephemeral`), or when any `.ephemeral` conversation currently
+    /// holds in-memory messages (whose latest preview appears in the Chats inbox).
+    /// Also `true` while persisted timers are not loaded yet: until then every
+    /// timer reads `.off`, so this fails closed.
+    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+        if isLoadInFlight || loadUnavailable {
+            return true
+        }
+        if let selected = conversations.selectedPrivatePeerID,
+           timer(for: selected) == .ephemeral {
+            return true
+        }
+        for (id, conversation) in conversations.conversationsByID {
+            guard !conversation.messages.isEmpty,
+                  case .direct(let handle) = id else { continue }
+            if timer(for: handle.routingPeerID) == .ephemeral {
+                return true
+            }
+        }
+        return false
     }
 
     /// Moves a disappearing timer when a conversation migrates from one peer ID
@@ -311,8 +432,11 @@ final class EncryptedHistoryStore: ObservableObject {
 
     // MARK: - Deletion Tombstones (Prevent Nostr Replay Resurrection)
 
+    /// `messageIDs` are deleted messages of mesh and Noise-key threads;
+    /// `threadMessages` are deleted messages of `nostr_` threads.
     func recordDeletedPrivateMessages(
         messageIDs: [String],
+        threadMessages: [ThreadTombstone] = [],
         keys: [String],
         deletedAt: Date = Date()
     ) {
@@ -329,6 +453,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDSet.remove(id)
             }
         }
+        recordDeletedThreadMessages(threadMessages)
         for rawKey in keys {
             let key = rawKey.lowercased()
             guard !key.isEmpty else { continue }
@@ -342,13 +467,35 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
+    private func recordDeletedThreadMessages(_ threadMessages: [ThreadTombstone]) {
+        for tombstone in threadMessages where !tombstone.messageID.isEmpty {
+            if deletedThreadMessageSet.insert(tombstone).inserted {
+                deletedThreadMessages.append(tombstone)
+            }
+        }
+        if deletedThreadMessages.count > Self.maxDeletedMessageIDs {
+            let overflow = deletedThreadMessages.count - Self.maxDeletedMessageIDs
+            for tombstone in deletedThreadMessages.prefix(overflow) {
+                deletedThreadMessageSet.remove(tombstone)
+            }
+            deletedThreadMessages.removeFirst(overflow)
+        }
+    }
+
     func isDeletedPrivateMessage(
         messageID: String,
         peerID: PeerID,
         senderPubkey: String?,
         timestamp: Date
     ) -> Bool {
-        if deletedMessageIDSet.contains(messageID) {
+        // A `nostr_` thread checks only its own deleted messages, and other
+        // threads only the plain list: deleting one identity's chat must not
+        // hide another identity's copy of the same message ID.
+        if let threadID = ScopedReadReceipt.threadID(for: peerID) {
+            if deletedThreadMessageSet.contains(ThreadTombstone(threadID: threadID, messageID: messageID)) {
+                return true
+            }
+        } else if deletedMessageIDSet.contains(messageID) {
             return true
         }
         let candidateKeys: [String] = [
@@ -375,10 +522,6 @@ final class EncryptedHistoryStore: ObservableObject {
             return nil
         }
         AppSupportFileStore.drainPendingWrites()
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return nil
-        }
 
         let sealedBytes: Data
         do {
@@ -407,8 +550,20 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
     /// the main thread, delivering only the finished snapshot on `@MainActor`.
     func loadAsync(now: Date = Date(), completion: @escaping @MainActor @Sendable (Snapshot?) -> Void) {
+        loadAsyncWithOutcome(now: now) { snapshot, _ in
+            completion(snapshot)
+        }
+    }
+
+    /// Reads, decrypts, decodes, and prunes the sealed history file off the main
+    /// thread and reports whether disk state is authoritative (`shouldPruneOrphans`
+    /// is true only for `.empty` and `.loaded`, never for transient locked/error states).
+    func loadAsyncWithOutcome(
+        now: Date = Date(),
+        completion: @escaping @MainActor @Sendable (Snapshot?, _ shouldPruneOrphans: Bool) -> Void
+    ) {
         guard persistenceEnabledProvider(), let fileURL = fileStore.fileURL else {
-            completion(nil)
+            completion(nil, false)
             return
         }
         let generation = generationGate.current()
@@ -416,6 +571,9 @@ final class EncryptedHistoryStore: ObservableObject {
         let existingCachedKey = cachedKey
         let keychainRef = keychain
         let customReadData = readData
+        let testCacheDirectory = TestEnvironment.isRunningTests
+            ? BlossomMediaCacheTestScope.directoryOverride
+            : nil
         isLoadInFlight = true
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
@@ -467,46 +625,61 @@ final class EncryptedHistoryStore: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self, self.generationGate.matches(generation) else {
-                    completion(nil)
+                    completion(nil, false)
                     return
                 }
                 self.isLoadInFlight = false
                 guard self.persistenceEnabledProvider() else {
-                    completion(nil)
+                    completion(nil, false)
                     return
+                }
+                let runWithTestCacheScope: (@MainActor () -> Void) -> Void = { body in
+                    if let testCacheDirectory {
+                        BlossomMediaCacheTestScope.$directoryOverride.withValue(testCacheDirectory) {
+                            MainActor.assumeIsolated {
+                                body()
+                            }
+                        }
+                    } else {
+                        body()
+                    }
                 }
                 switch outcome {
                 case .empty:
                     self.loadUnavailable = false
-                    completion(nil)
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .loaded(let pruned, let orphanedMedia, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
-                    }
                     self.applyLoadedTimers(pruned.timersByPeerID)
-                    self.applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
-                    completion(pruned)
+                    self.applyLoadedTombstones(
+                        messageIDs: pruned.deletedMessageIDs,
+                        threadMessages: pruned.deletedThreadMessages,
+                        beforeByKey: pruned.deletedBeforeByKey
+                    )
+                    runWithTestCacheScope {
+                        for descriptor in orphanedMedia {
+                            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                        }
+                        completion(pruned, true)
+                    }
                 case .unavailable(let error):
                     self.loadUnavailable = true
                     SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
-                    completion(nil)
+                    completion(nil, false)
                 case .keyUnavailable:
                     self.loadUnavailable = true
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
-                    completion(nil)
+                    completion(nil, false)
                 case .failed:
-                    completion(nil)
+                    completion(nil, false)
                 }
             }
         }
         if let customReadData {
             AppSupportFileStore.performOffMain {
-                guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                    handleReadResult(.success(nil))
-                    return
-                }
                 do {
                     handleReadResult(.success(try customReadData(fileURL)))
                 } catch {
@@ -521,23 +694,32 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Retries loading `private-chats.sealed` once iOS protected data becomes
     /// available after a locked-screen background wake (`EPERM` or locked Keychain),
     /// reconciling any live messages sent or received while locked.
-    func retryLoadAfterProtectedDataAvailable(now: Date = Date()) {
-        guard loadUnavailable, !isLoadInFlight else { return }
+    func retryLoadAfterProtectedDataAvailable(
+        now: Date = Date(),
+        onFinished: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        guard loadUnavailable, !isLoadInFlight else {
+            onFinished?()
+            return
+        }
         guard persistenceEnabledProvider() else {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
             clearDiskFileOnly()
+            onFinished?()
             return
         }
         guard fileStore.fileURL != nil else {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            onFinished?()
             return
         }
-        loadAsync(now: now) { [weak self] snapshot in
-            guard let self, !self.loadUnavailable else { return }
+        loadAsyncWithOutcome(now: now) { [weak self] snapshot, shouldPruneOrphans in
+            defer { onFinished?() }
+            guard let self, shouldPruneOrphans, !self.loadUnavailable else { return }
             let hadDeferredSave = self.consumeDeferredSaveWhileUnavailable() || self.consumeDeferredSaveDuringLoad()
             let pendingSnapshot = self.pendingUnavailableSnapshot
             self.pendingUnavailableSnapshot = nil
@@ -562,7 +744,11 @@ final class EncryptedHistoryStore: ObservableObject {
             }
             loadUnavailable = false
             applyLoadedTimers(pruned.timersByPeerID)
-            applyLoadedTombstones(messageIDs: pruned.deletedMessageIDs, beforeByKey: pruned.deletedBeforeByKey)
+            applyLoadedTombstones(
+                messageIDs: pruned.deletedMessageIDs,
+                threadMessages: pruned.deletedThreadMessages,
+                beforeByKey: pruned.deletedBeforeByKey
+            )
             return pruned
         } catch {
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
@@ -580,6 +766,9 @@ final class EncryptedHistoryStore: ObservableObject {
         geoDMGeohashByPeerID: [PeerID: String] = [:],
         nostrWireModesByPubkey: [String: String] = [:],
         sentReadReceipts: Set<String> = [],
+        withheldReadReceipts: Set<String> = [],
+        scopedReadReceipts: Set<ScopedReadReceipt> = [],
+        scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -596,6 +785,9 @@ final class EncryptedHistoryStore: ObservableObject {
                     geoDMGeohashByPeerID: geoDMGeohashByPeerID,
                     nostrWireModesByPubkey: nostrWireModesByPubkey,
                     sentReadReceipts: sentReadReceipts,
+                    withheldReadReceipts: withheldReadReceipts,
+                    scopedReadReceipts: scopedReadReceipts,
+                    scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                     now: now
                 )
             }
@@ -615,6 +807,9 @@ final class EncryptedHistoryStore: ObservableObject {
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: nostrWireModesByPubkey,
             sentReadReceipts: sentReadReceipts,
+            withheldReadReceipts: withheldReadReceipts,
+            scopedReadReceipts: scopedReadReceipts,
+            scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -626,10 +821,14 @@ final class EncryptedHistoryStore: ObservableObject {
         geoDMGeohashByPeerID: [PeerID: String],
         nostrWireModesByPubkey: [String: String],
         sentReadReceipts: Set<String>,
+        withheldReadReceipts: Set<String>,
+        scopedReadReceipts: Set<ScopedReadReceipt>,
+        scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
         var unreadPeerIDs: [String] = []
+        var firstUnreadMessageIDByPeerID: [String: String] = [:]
         var mappedKeys: [String: String] = [:]
         var mappedGeohashes: [String: String] = [:]
         var persistedMessageIDs = Set<String>()
@@ -675,6 +874,10 @@ final class EncryptedHistoryStore: ObservableObject {
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
+                if let firstUnreadID = conversation.firstUnreadMessageID,
+                   persistedMessageIDs.contains(firstUnreadID) {
+                    firstUnreadMessageIDByPeerID[rawPeerID] = firstUnreadID
+                }
             }
             if let nostrKey = nostrKeyMapping[peerID] {
                 mappedKeys[rawPeerID] = nostrKey
@@ -691,7 +894,19 @@ final class EncryptedHistoryStore: ObservableObject {
 
         // Only seal read-receipt IDs for retained non-ephemeral messages so
         // RAM-only or disappeared chats never leak message IDs onto disk.
-        let retainedReadReceipts = sentReadReceipts.intersection(persistedMessageIDs).sorted()
+        // Plain records belong to mesh and Noise-key threads only.
+        let plainThreadIDs = ScopedReadReceipt.plainThreadMessageIDs(messagesByPeerID)
+        let retainedReadReceipts = sentReadReceipts.intersection(plainThreadIDs).sorted()
+        let retainedWithheldReceipts = withheldReadReceipts.intersection(plainThreadIDs).sorted()
+        // Thread records are kept only while their own thread is saved
+        // with the message.
+        let persistedIDsByThreadID = messagesByPeerID.mapValues { Set($0.map(\.id)) }
+        let retainedScopedReceipts = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+            Array(scopedReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
+        ))
+        let retainedScopedWithheld = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+            Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
+        ))
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
@@ -702,11 +917,16 @@ final class EncryptedHistoryStore: ObservableObject {
             messagesByPeerID: messagesByPeerID,
             timersByPeerID: timersByPeerID,
             unreadPeerIDs: unreadPeerIDs,
+            firstUnreadMessageIDByPeerID: firstUnreadMessageIDByPeerID,
             nostrKeyMapping: mappedKeys,
             geoDMGeohashByPeerID: mappedGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: retainedReadReceipts,
+            withheldReadReceipts: retainedWithheldReceipts,
+            scopedReadReceipts: retainedScopedReceipts,
+            scopedWithheldReadReceipts: retainedScopedWithheld,
             deletedMessageIDs: deletedMessageIDs,
+            deletedThreadMessages: deletedThreadMessages,
             deletedBeforeByKey: activeDeletedBefore
         )
     }
@@ -735,6 +955,8 @@ final class EncryptedHistoryStore: ObservableObject {
         loadUnavailable = false
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
+        deletedThreadMessages.removeAll()
+        deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
     }
@@ -751,12 +973,18 @@ final class EncryptedHistoryStore: ObservableObject {
         timers.removeAll()
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
+        deletedThreadMessages.removeAll()
+        deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         fileStore.removeIgnoringErrors()
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
     }
 
-    private func applyLoadedTombstones(messageIDs: [String], beforeByKey: [String: Date]) {
+    private func applyLoadedTombstones(
+        messageIDs: [String],
+        threadMessages: [ThreadTombstone],
+        beforeByKey: [String: Date]
+    ) {
         for id in messageIDs where !id.isEmpty {
             if deletedMessageIDSet.insert(id).inserted {
                 deletedMessageIDs.append(id)
@@ -770,6 +998,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 deletedMessageIDSet.remove(id)
             }
         }
+        recordDeletedThreadMessages(threadMessages)
         for (key, date) in beforeByKey {
             let normalized = key.lowercased()
             if let existing = deletedBeforeByKey[normalized] {
@@ -808,6 +1037,7 @@ final class EncryptedHistoryStore: ObservableObject {
     ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
+        var validFirstUnread: [String: String] = [:]
         let unreadSet = Set(snapshot.unreadPeerIDs)
         var droppedMessages: [BitchatMessage] = []
 
@@ -834,25 +1064,30 @@ final class EncryptedHistoryStore: ObservableObject {
             prunedMessages[rawPeerID] = bounded
             if unreadSet.contains(rawPeerID) {
                 validUnread.append(rawPeerID)
+                if let savedAnchorID = snapshot.firstUnreadMessageIDByPeerID[rawPeerID],
+                   bounded.contains(where: { $0.id == savedAnchorID }) {
+                    validFirstUnread[rawPeerID] = savedAnchorID
+                }
             }
         }
 
         var orphanedDescriptors: [EncryptedRemoteMediaDescriptor] = []
         if !droppedMessages.isEmpty {
-            var survivingPlainHashes = Set<String>()
+            var survivingCacheKeys = Set<String>()
             for messages in prunedMessages.values {
                 for message in messages {
-                    if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                        survivingPlainHashes.insert(descriptor.p.lowercased())
+                    if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
+                       let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                        survivingCacheKeys.insert(cacheKey)
                     }
                 }
             }
-            var seenRemovedHashes = Set<String>()
+            var seenRemovedKeys = Set<String>()
             for message in droppedMessages {
-                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                    let hashKey = descriptor.p.lowercased()
-                    if !survivingPlainHashes.contains(hashKey),
-                       seenRemovedHashes.insert(hashKey).inserted {
+                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                    if !survivingCacheKeys.contains(cacheKey),
+                       seenRemovedKeys.insert(cacheKey).inserted {
                         orphanedDescriptors.append(descriptor)
                     }
                 }
@@ -864,24 +1099,39 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptGeohashes = snapshot.geoDMGeohashByPeerID.filter { prunedMessages[$0.key] != nil }
         let keptPubkeys = Set(keptKeys.values.map { $0.lowercased() })
         let keptWireModes = snapshot.nostrWireModesByPubkey.filter { keptPubkeys.contains($0.key.lowercased()) }
-        let retainedIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
-        let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedIDs.contains($0) }
+        // Plain records belong to mesh and Noise-key threads only.
+        let retainedPlainIDs = ScopedReadReceipt.plainThreadMessageIDs(prunedMessages)
+        let keptReadReceipts = snapshot.sentReadReceipts.filter { retainedPlainIDs.contains($0) }
+        let keptWithheldReceipts = snapshot.withheldReadReceipts.filter { retainedPlainIDs.contains($0) }
+        let retainedIDsByThreadID = prunedMessages.mapValues { Set($0.map(\.id)) }
+        let keptScopedReceipts = ScopedReadReceipt.retained(
+            snapshot.scopedReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
+        )
+        let keptScopedWithheld = ScopedReadReceipt.retained(
+            snapshot.scopedWithheldReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
+        )
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
         let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
             ? Array(snapshot.deletedMessageIDs.suffix(maxDeletedMessageIDs))
             : snapshot.deletedMessageIDs
+        let keptDeletedThreadMessages = Array(snapshot.deletedThreadMessages.suffix(maxDeletedMessageIDs))
 
         let pruned = Snapshot(
             version: Snapshot.currentVersion,
             messagesByPeerID: prunedMessages,
             timersByPeerID: activeTimers,
             unreadPeerIDs: validUnread,
+            firstUnreadMessageIDByPeerID: validFirstUnread,
             nostrKeyMapping: keptKeys,
             geoDMGeohashByPeerID: keptGeohashes,
             nostrWireModesByPubkey: keptWireModes,
             sentReadReceipts: keptReadReceipts,
+            withheldReadReceipts: keptWithheldReceipts,
+            scopedReadReceipts: keptScopedReceipts,
+            scopedWithheldReadReceipts: keptScopedWithheld,
             deletedMessageIDs: keptDeletedIDs,
+            deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
         return (pruned, orphanedDescriptors)
@@ -932,8 +1182,34 @@ final class EncryptedHistoryStore: ObservableObject {
         for (k, v) in live.nostrWireModesByPubkey { mergedModes[k] = v }
 
         let mergedUnread = Array(Set(disk.unreadPeerIDs).union(live.unreadPeerIDs))
+        var mergedFirstUnread: [String: String] = [:]
+        for rawID in mergedUnread {
+            let ordered = mergedMessages[rawID] ?? []
+            let diskAnchor = disk.firstUnreadMessageIDByPeerID[rawID]
+            let liveAnchor = live.firstUnreadMessageIDByPeerID[rawID]
+            let diskIdx = diskAnchor.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
+            let liveIdx = liveAnchor.flatMap { id in ordered.firstIndex(where: { $0.id == id }) }
+            switch (diskIdx, liveIdx) {
+            case let (d?, l?):
+                mergedFirstUnread[rawID] = d <= l ? diskAnchor : liveAnchor
+            case (_?, nil):
+                mergedFirstUnread[rawID] = diskAnchor
+            case (nil, _?):
+                mergedFirstUnread[rawID] = liveAnchor
+            case (nil, nil):
+                break
+            }
+        }
         let mergedReceipts = Array(Set(disk.sentReadReceipts).union(live.sentReadReceipts)).sorted()
+        let mergedWithheld = Array(Set(disk.withheldReadReceipts).union(live.withheldReadReceipts)).sorted()
+        let mergedScoped = ScopedReadReceipt.sorted(Set(disk.scopedReadReceipts).union(live.scopedReadReceipts))
+        let mergedScopedWithheld = ScopedReadReceipt.sorted(
+            Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
+        )
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
+        var seenThreadTombstones = Set<ThreadTombstone>()
+        let mergedDeletedThreadMessages = (disk.deletedThreadMessages + live.deletedThreadMessages)
+            .filter { seenThreadTombstones.insert($0).inserted }
         var mergedDeletedBefore = disk.deletedBeforeByKey
         for (k, v) in live.deletedBeforeByKey {
             mergedDeletedBefore[k] = max(mergedDeletedBefore[k] ?? .distantPast, v)
@@ -944,11 +1220,16 @@ final class EncryptedHistoryStore: ObservableObject {
                 messagesByPeerID: mergedMessages,
                 timersByPeerID: timersByPeerID,
                 unreadPeerIDs: mergedUnread,
+                firstUnreadMessageIDByPeerID: mergedFirstUnread,
                 nostrKeyMapping: mergedKeys,
                 geoDMGeohashByPeerID: mergedGeo,
                 nostrWireModesByPubkey: mergedModes,
                 sentReadReceipts: mergedReceipts,
+                withheldReadReceipts: mergedWithheld,
+                scopedReadReceipts: mergedScoped,
+                scopedWithheldReadReceipts: mergedScopedWithheld,
                 deletedMessageIDs: mergedDeletedIDs,
+                deletedThreadMessages: mergedDeletedThreadMessages,
                 deletedBeforeByKey: mergedDeletedBefore
             ),
             now: now
@@ -975,13 +1256,18 @@ final class EncryptedHistoryStore: ObservableObject {
     // MARK: - Internals
 
     private func applyLoadedTimers(_ stored: [String: DisappearingTimer]) {
+        var introducedEphemeral = false
         for (rawPeerID, timer) in stored where timer != .off {
             let peerID = PeerID(str: rawPeerID)
-            if let existing = timers[peerID] {
-                timers[peerID] = DisappearingTimer.stricter(existing, timer)
-            } else {
-                timers[peerID] = timer
+            let previous = timers[peerID] ?? .off
+            let next = previous == .off ? timer : DisappearingTimer.stricter(previous, timer)
+            timers[peerID] = next
+            if next == .ephemeral && previous != .ephemeral {
+                introducedEphemeral = true
             }
+        }
+        if introducedEphemeral {
+            onTimerBecameEphemeral()
         }
     }
 

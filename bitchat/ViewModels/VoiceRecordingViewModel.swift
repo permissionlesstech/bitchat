@@ -91,9 +91,12 @@ final class VoiceRecordingViewModel {
     /// Brief non-modal hint shown above the composer on a quick tap (e.g., "Hold to talk").
     private(set) var briefHint: String? = nil
 
-    /// Supplies the capture backend per press. `ChatViewModel` swaps in a
-    /// live push-to-talk session when the current DM peer can hear it now.
+    /// Supplies the capture backend per press when `targetSessionProvider` is nil.
     @ObservationIgnored var sessionProvider: () -> VoiceCaptureSession = { VoiceNoteCaptureSession() }
+    /// Target-aware capture backend provider so holds bound to an explicit
+    /// `VoiceNoteTarget` (such as Lock-Screen / Dynamic Island Push-to-Talk)
+    /// stream live frames to that pinned target rather than the UI's open chat.
+    @ObservationIgnored var targetSessionProvider: ((VoiceNoteTarget?) -> VoiceCaptureSession)?
     /// Clock for the recording start and the minimum-duration check.
     /// Tests set it to pass `VoiceRecorder.minRecordingDuration` without a sleep.
     @ObservationIgnored var now: () -> Date = Date.init
@@ -103,7 +106,7 @@ final class VoiceRecordingViewModel {
     /// Monotonic press identity. A slow permission/start/finalize task from an
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
-    @ObservationIgnored private var holdGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var holdGeneration: UInt64 = 0
     /// Monotonic panic-wipe epoch, separate from `holdGeneration` so starting
     /// a second press during finalize padding does not discard the just-released
     /// voice note, while a panic wipe blocks every in-flight delivery.
@@ -112,6 +115,10 @@ final class VoiceRecordingViewModel {
     /// (e.g. sheet dismissing during unfold) never cancels a newer hold started
     /// by another presenter.
     private(set) var holdOwner: AnyHashable? = nil
+    /// Sessions handed off to an asynchronous `cancel()` or `finish()` task
+    /// that have not settled yet, so `panicWipe()` still aborts capture
+    /// synchronously before media deletion proceeds.
+    @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
 
     func formattedDuration(for date: Date) -> String {
@@ -133,7 +140,7 @@ final class VoiceRecordingViewModel {
         clearBriefHint()
         holdGeneration &+= 1
         let generation = holdGeneration
-        let session = sessionProvider()
+        let session = targetSessionProvider?(target) ?? sessionProvider()
         session.onAudioLevel = { [weak self] level in
             Task { @MainActor [weak self] in
                 guard let self,
@@ -188,6 +195,7 @@ final class VoiceRecordingViewModel {
                 else { return }
                 activeSession = nil
                 holdOwner = nil
+                isLockedRecording = false
                 state = .idle
             } catch {
                 SecureLogger.error("Voice recording failed to start: \(error)", category: .voice)
@@ -225,13 +233,18 @@ final class VoiceRecordingViewModel {
                 }
                 activeSession = nil
                 holdOwner = nil
+                isLockedRecording = false
                 state = .error(message: String(localized: "voice.error.start_failed", defaultValue: "could not start recording.", comment: "Alert message when the recorder fails to start"))
             }
         }
     }
 
-    func lockRecording() {
-        guard state.isActive, !isLockedRecording else { return }
+    func isOwned(by owner: AnyHashable) -> Bool {
+        holdOwner == owner
+    }
+
+    func lockRecording(owner: AnyHashable? = nil) {
+        guard holdOwner == owner, state.isActive, !isLockedRecording else { return }
         isLockedRecording = true
         WalkieFeedback.detent()
     }
@@ -240,7 +253,7 @@ final class VoiceRecordingViewModel {
         owner: AnyHashable? = nil,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        if let owner, let holdOwner, holdOwner != owner { return }
+        guard holdOwner == owner else { return }
         isLockedRecording = false
         finish(owner: owner, completion: completion)
     }
@@ -249,7 +262,7 @@ final class VoiceRecordingViewModel {
         owner: AnyHashable? = nil,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        if let owner, let holdOwner, holdOwner != owner { return }
+        guard holdOwner == owner else { return }
         let previousState = state
         let wasLive = isLiveStreaming
 
@@ -286,40 +299,39 @@ final class VoiceRecordingViewModel {
             } else if completion == nil, case .recording = previousState {
                 WalkieFeedback.canceled()
             }
-            Task { await session?.cancel() }
+            if let session {
+                scheduleSessionShutdown(session) {
+                    await session.cancel()
+                }
+            }
             return
         }
 
         WalkieFeedback.micReleased(isLive: wasLive)
 
-        Task {
-            let finalDuration = now().timeIntervalSince(startDate)
+        scheduleSessionShutdown(session) {
+            let finalDuration = self.now().timeIntervalSince(startDate)
             if let url = await session.finish() {
                 // Only panic wipes discard a released note; a newer press
                 // started during finalize padding lets the finished note deliver.
-                guard epoch == panicEpoch else {
+                guard epoch == self.panicEpoch else {
                     try? FileManager.default.removeItem(at: url)
                     return
                 }
-                guard isValidRecording(
-                    at: url,
-                    duration: finalDuration
-                ) else {
-                    guard generation == holdGeneration, state == .idle else { return }
-                    state = .error(
-                        message: finalDuration < VoiceRecorder.minRecordingDuration
-                        ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")
-                        : String(localized: "voice.error.save_failed", defaultValue: "recording failed to save.", comment: "Alert message when a finished voice note cannot be saved")
+                guard self.isValidRecording(at: url, duration: finalDuration) else {
+                    self.presentInvalidRecordingError(
+                        duration: finalDuration,
+                        generation: generation,
+                        epoch: epoch
                     )
                     return
                 }
                 completion(url, target)
             } else {
-                guard generation == holdGeneration, state == .idle else { return }
-                state = .error(
-                    message: finalDuration < VoiceRecorder.minRecordingDuration
-                    ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")
-                    : String(localized: "voice.error.save_failed", defaultValue: "recording failed to save.", comment: "Alert message when a finished voice note cannot be saved")
+                self.presentInvalidRecordingError(
+                    duration: finalDuration,
+                    generation: generation,
+                    epoch: epoch
                 )
             }
         }
@@ -330,20 +342,25 @@ final class VoiceRecordingViewModel {
     }
 
     /// Called when a mic control disappears (sheet dismissal, layout change,
-    /// tab switch). Only cancels a hold owned by `owner`.
-    func controlRemoved(owner: AnyHashable) {
+    /// tab switch). Only cancels a hold owned by `owner` (and matching
+    /// `expectedGeneration`, when supplied, so a stale disappearing view never
+    /// cancels a newer hold started after remount).
+    func controlRemoved(owner: AnyHashable, expectedGeneration: UInt64? = nil) {
         guard holdOwner == owner else { return }
+        if let expectedGeneration, holdGeneration != expectedGeneration { return }
         finish(owner: owner, completion: nil)
     }
 
     /// Invalidates in-flight permission/start/finalize callbacks and tears
-    /// down an active microphone before the panic transaction continues.
+    /// down active or finalizing capture before the panic transaction continues.
     func panicWipe() {
         panicEpoch &+= 1
         holdGeneration &+= 1
         clearBriefHint()
         let session = activeSession
+        let pendingSessions = Array(pendingShutdownSessions.values)
         activeSession = nil
+        pendingShutdownSessions.removeAll()
         capturedTarget = nil
         holdOwner = nil
         state = .idle
@@ -351,6 +368,34 @@ final class VoiceRecordingViewModel {
         isLockedRecording = false
         audioLevel = 0
         session?.panicCancelSynchronously()
+        for pending in pendingSessions {
+            pending.panicCancelSynchronously()
+        }
+    }
+
+    private func scheduleSessionShutdown(
+        _ session: VoiceCaptureSession,
+        operation: @escaping @MainActor () async -> Void
+    ) {
+        let shutdownID = UUID()
+        pendingShutdownSessions[shutdownID] = session
+        Task {
+            defer { pendingShutdownSessions.removeValue(forKey: shutdownID) }
+            await operation()
+        }
+    }
+
+    private func presentInvalidRecordingError(
+        duration: TimeInterval,
+        generation: UInt64,
+        epoch: UInt64
+    ) {
+        guard epoch == panicEpoch, generation == holdGeneration, state == .idle else { return }
+        state = .error(
+            message: duration < VoiceRecorder.minRecordingDuration
+            ? String(localized: "voice.error.too_short", defaultValue: "recording is too short.", comment: "Alert message when a voice note is released too quickly to save")
+            : String(localized: "voice.error.save_failed", defaultValue: "recording failed to save.", comment: "Alert message when a finished voice note cannot be saved")
+        )
     }
 
     private func showBriefHint(_ message: String) {

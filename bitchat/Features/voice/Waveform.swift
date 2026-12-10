@@ -23,20 +23,38 @@ final class WaveformCache: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.bitchat.waveform-cache", attributes: .concurrent)
     private var cache: [URL: CacheEntry] = [:]
     private var inFlightCompletions: [URL: [@MainActor @Sendable ([Float], TimeInterval) -> Void]] = [:]
+    private var inFlightTokenByURL: [URL: UInt64] = [:]
+    private var nextInFlightToken: UInt64 = 0
     private var wipeGeneration: UInt64 = 0
     private let maxCacheSize = 256  // ~120 KB total at 120 bins/entry
+    private let computeWaveformAndDurationHandler: @Sendable (URL, Int) -> (waveform: [Float], duration: TimeInterval)?
+    private let onPostComputeBarrier: (@Sendable () -> Void)?
 
-    init() {}
+    private static func canonicalURL(_ url: URL) -> URL {
+        ImageDownsampler.canonicalFileURL(for: url)
+    }
+
+    init(
+        computeHandler: (@Sendable (URL, Int) -> (waveform: [Float], duration: TimeInterval)?)? = nil,
+        onPostComputeBarrier: (@Sendable () -> Void)? = nil
+    ) {
+        self.computeWaveformAndDurationHandler = computeHandler ?? { url, bins in
+            WaveformCache.computeWaveformAndDuration(url: url, bins: bins)
+        }
+        self.onPostComputeBarrier = onPostComputeBarrier
+    }
 
     func cachedWaveform(for url: URL) -> [Float]? {
-        queue.sync {
-            cache[url]?.waveform
+        let key = Self.canonicalURL(url)
+        return queue.sync {
+            cache[key]?.waveform
         }
     }
 
     func cachedDuration(for url: URL) -> TimeInterval? {
-        queue.sync {
-            cache[url]?.duration
+        let key = Self.canonicalURL(url)
+        return queue.sync {
+            cache[key]?.duration
         }
     }
 
@@ -51,13 +69,14 @@ final class WaveformCache: @unchecked Sendable {
         bins: Int = 120,
         completion: @escaping @MainActor @Sendable ([Float], TimeInterval) -> Void
     ) {
+        let key = Self.canonicalURL(url)
         queue.async(flags: .barrier) { [weak self] in
             guard let self = self else { return }
             let generation = self.wipeGeneration
 
-            if var entry = self.cache[url] {
+            if var entry = self.cache[key] {
                 entry.lastAccess = CFAbsoluteTimeGetCurrent()
-                self.cache[url] = entry
+                self.cache[key] = entry
                 let samples = entry.waveform
                 let duration = entry.duration
                 DispatchQueue.main.async { completion(samples, duration) }
@@ -65,20 +84,30 @@ final class WaveformCache: @unchecked Sendable {
             }
 
             // Coalesce concurrent requests for the same URL (e.g. fast scroll reuse).
-            if self.inFlightCompletions[url] != nil {
-                self.inFlightCompletions[url]?.append(completion)
+            if self.inFlightCompletions[key] != nil {
+                self.inFlightCompletions[key]?.append(completion)
                 return
             }
-            self.inFlightCompletions[url] = [completion]
+            self.nextInFlightToken &+= 1
+            let token = self.nextInFlightToken
+            self.inFlightTokenByURL[key] = token
+            self.inFlightCompletions[key] = [completion]
+            let handler = self.computeWaveformAndDurationHandler
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self = self else { return }
-                let computed = Self.computeWaveformAndDuration(url: url, bins: bins)
+                let computed = handler(url, bins)
 
                 self.queue.async(flags: .barrier) { [weak self] in
                     guard let self = self else { return }
-                    let waiters = self.inFlightCompletions.removeValue(forKey: url) ?? []
-                    guard self.wipeGeneration == generation, let computed else {
+                    defer { self.onPostComputeBarrier?() }
+                    guard self.wipeGeneration == generation,
+                          self.inFlightTokenByURL[key] == token else {
+                        return
+                    }
+                    self.inFlightTokenByURL.removeValue(forKey: key)
+                    let waiters = self.inFlightCompletions.removeValue(forKey: key) ?? []
+                    guard let computed else {
                         DispatchQueue.main.async {
                             for waiter in waiters { waiter([], 0) }
                         }
@@ -90,7 +119,7 @@ final class WaveformCache: @unchecked Sendable {
                         self.cache.removeValue(forKey: oldest.key)
                     }
 
-                    self.cache[url] = CacheEntry(
+                    self.cache[key] = CacheEntry(
                         waveform: computed.waveform,
                         duration: computed.duration,
                         lastAccess: CFAbsoluteTimeGetCurrent()
@@ -104,8 +133,16 @@ final class WaveformCache: @unchecked Sendable {
     }
 
     func purge(url: URL) {
-        queue.async(flags: .barrier) { [weak self] in
-            self?.cache.removeValue(forKey: url)
+        let key = Self.canonicalURL(url)
+        queue.sync(flags: .barrier) {
+            cache.removeValue(forKey: key)
+            inFlightTokenByURL.removeValue(forKey: key)
+            let waiters = inFlightCompletions.removeValue(forKey: key) ?? []
+            if !waiters.isEmpty {
+                DispatchQueue.main.async {
+                    for waiter in waiters { waiter([], 0) }
+                }
+            }
         }
     }
 
@@ -113,6 +150,7 @@ final class WaveformCache: @unchecked Sendable {
         queue.sync(flags: .barrier) {
             wipeGeneration &+= 1
             cache.removeAll(keepingCapacity: false)
+            inFlightTokenByURL.removeAll(keepingCapacity: false)
             let waiters = inFlightCompletions.values.flatMap { $0 }
             inFlightCompletions.removeAll(keepingCapacity: false)
             if !waiters.isEmpty {

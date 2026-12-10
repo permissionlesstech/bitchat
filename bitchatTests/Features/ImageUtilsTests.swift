@@ -243,6 +243,95 @@ struct ImageUtilsTests {
     }
 
     @Test
+    func imageDownsampler_purgeCanonicalizesSymlinksAndBlocksInFlightStore() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-race-\(UUID().uuidString)")
+        let aliasDir = makeTemporaryDirectoryURL("image-purge-alias-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: aliasDir)
+        }
+        try FileManager.default.createDirectory(at: aliasDir, withIntermediateDirectories: true)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+        let symlinkURL = aliasDir.appendingPathComponent(fileURL.lastPathComponent)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: fileURL)
+
+        let decoded = cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+            cache.purge(url: symlinkURL)
+        }
+        #expect(decoded != nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache.cachedImage(for: symlinkURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_purgeViaSymlinkedParentAfterUnlinkEvictsAndBlocksInFlightStore() throws {
+        let baseDir = makeTemporaryDirectoryURL("image-purge-parent-symlink-\(UUID().uuidString)")
+        let realDir = baseDir.appendingPathComponent("real", isDirectory: true)
+        let symlinkDir = baseDir.appendingPathComponent("alias", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let imageBytes = TestImageFixtures.makePNG(width: 128, height: 128)
+        let pinnedDate = Date(timeIntervalSince1970: 1_700_000_123)
+        let fileURL = realDir.appendingPathComponent("target.png")
+        let aliasURL = symlinkDir.appendingPathComponent("target.png")
+
+        try imageBytes.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+
+        let warmed = try #require(cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) === warmed)
+        #expect(cache._test_trackedKeyCount == 1)
+
+        // Unlink first, then purge via the symlinked parent path.
+        try FileManager.default.removeItem(at: fileURL)
+        cache.purge(url: aliasURL)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        // Re-create with identical size+mtime inside onDecodedBeforeStore after unlinking
+        // and purging via aliasURL so only the bumped per-path generation blocks store().
+        try imageBytes.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+
+        let decoded = cache.loadDownsampledImage(from: fileURL, maxPixelSize: 64) {
+            try? FileManager.default.removeItem(at: fileURL)
+            cache.purge(url: aliasURL)
+            try? imageBytes.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.modificationDate: pinnedDate], ofItemAtPath: fileURL.path)
+        }
+        #expect(decoded != nil)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        _ = try #require(ImageDownsampler.loadDownsampledImage(from: fileURL, maxPixelSize: 64))
+        try FileManager.default.removeItem(at: fileURL)
+        ImageDownsampler.purge(url: aliasURL)
+        #expect(ImageDownsampler.cachedImage(for: fileURL, maxPixelSize: 64) == nil)
+    }
+
+    @Test
+    func imageDownsampler_purgingOverCapUnrelatedPathsDoesNotBumpWipeGeneration() throws {
+        let dir = makeTemporaryDirectoryURL("image-purge-cap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let targetURL = try writeSourcePNG(size: CGSize(width: 128, height: 128), to: dir)
+
+        let decoded = cache.loadDownsampledImage(from: targetURL, maxPixelSize: 64) {
+            for i in 0..<1_050 {
+                cache.purge(url: dir.appendingPathComponent("unrelated-\(i).png"))
+            }
+        }
+        let image = try #require(decoded)
+        #expect(cache.cachedImage(for: targetURL, maxPixelSize: 64) === image)
+        #expect(cache._test_trackedPathCount == 1)
+    }
+
+    @Test
     func imageDownsampler_evictionCleansUpTrackedKeysWithoutOrphans() throws {
         let dir = makeTemporaryDirectoryURL("image-evict-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

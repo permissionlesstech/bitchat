@@ -1,4 +1,5 @@
 import BitFoundation
+import BitLogger
 import Combine
 import Foundation
 import Observation
@@ -7,6 +8,7 @@ import Tor
 import UserNotifications
 #if os(iOS)
 import BackgroundTasks
+import os
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -44,12 +46,18 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
+    var drainPushAuthenticatedHandoffs: (_ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> [PushAuthenticatedHandoff] = { expectedRecipient, nostrPrivateKey in
+        PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
+        )
+    }
     var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
-    #if os(iOS)
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
-    #endif
+    var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
+    var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
     var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
     var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
     var configurePushExtensionSyncProviders: (
@@ -75,25 +83,39 @@ struct AppRuntimeDependencies {
     }
     var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
     var syncPendingCashuWithMints: () async -> Void = {
-        await CashuWalletStore.shared.syncPendingWithMints()
+        await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
     }
-    #if os(iOS)
-    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping @MainActor @Sendable () async -> Int) async -> PushWakeupFetchOutcome = { budget, work in
+    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping @MainActor @Sendable () async -> Int?) async -> PushWakeupFetchOutcome = { budget, work in
         await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
     }
-    #endif
-    #if os(iOS)
     var torIsReady: () -> Bool = { TorManager.shared.isReady }
+    var torIsReadyOrStarting: () -> Bool = { TorManager.shared.isReadyOrStarting }
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
-    #endif
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var notificationCenter: NotificationCenter = .default
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
     }
     #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
     #endif
+    var isApplicationBackgrounded: () -> Bool = {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+    var isPushWakeupEnabled: () -> Bool = {
+        PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
+    }
+    var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
+    var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
+        guard duration > 0 else { return }
+        try? await Task.sleep(for: .seconds(duration))
+    }
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(
@@ -154,15 +176,27 @@ final class AppRuntime {
 
     private let idBridge: NostrIdentityBridge
     private let dependencies: AppRuntimeDependencies
+    private let userDefaults: UserDefaults
     private var cancellables = Set<AnyCancellable>()
     private var started = false
     private var lastNostrRelayConnectedState = false
     private var didHandleInitialNostrConnection = false
 
-    #if os(iOS)
-    private var didEnterBackground = false
-    #endif
+    private(set) var didEnterBackground = false
+    private var isTemporarilyInactiveFromForeground = false
+    private var backgroundWakeLifecycleGeneration: UInt64 = 0
+    private var hasDeferredBackgroundGeoWork = false
+    private var backgroundWakeLeaseCount = 0
+    private var backgroundWakeOwnsTorForeground = false
+    private var hasRebuiltTorSessionForBackgroundWake = false
     private var foregroundTorReconnectTask: Task<Void, Never>?
+    private var foregroundTorReconnectGeneration: UInt64 = 0
+
+    private func cancelForegroundTorReconnectTask() {
+        foregroundTorReconnectGeneration &+= 1
+        foregroundTorReconnectTask?.cancel()
+        foregroundTorReconnectTask = nil
+    }
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -170,18 +204,24 @@ final class AppRuntime {
         sharedContentStore: SharedContentStore? = nil,
         dependencies: AppRuntimeDependencies? = nil,
         transport: Transport? = nil,
+        nostrTransport: NostrTransport? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-            if PrivacyModeSettings.currentMode() == .stealth {
+            if PrivacyModeSettings.currentMode(in: userDefaults) == .stealth {
                 NotificationService.shared.clearNearbyNotificationsForStealth()
             }
             ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
+        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
+           !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            BlossomMediaService.clearEncryptedRemoteMediaCache()
+        }
         let dependencies = dependencies ?? .live()
         self.idBridge = idBridge
         self.dependencies = dependencies
+        self.userDefaults = userDefaults
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
         let locationPresenceStore = LocationPresenceStore()
@@ -200,6 +240,8 @@ final class AppRuntime {
                 locationManager: locationManager,
                 userDefaults: userDefaults,
                 readReceiptsDefaults: userDefaults,
+                nostrTransport: nostrTransport,
+                nostrActivationAllowed: dependencies.activationAllowed,
                 panicRecoveryOperations: .ephemeral(),
                 panicNetworkLifecycle: .noop
             )
@@ -211,8 +253,21 @@ final class AppRuntime {
                 conversations: conversations,
                 peerIdentityStore: peerIdentityStore,
                 locationPresenceStore: locationPresenceStore,
-                locationManager: locationManager
+                locationManager: locationManager,
+                userDefaults: userDefaults,
+                readReceiptsDefaults: userDefaults,
+                nostrTransport: nostrTransport,
+                nostrActivationAllowed: dependencies.activationAllowed
             )
+        }
+        if dependencies.isApplicationBackgrounded() {
+            // Seed background posture immediately on cold background launches so
+            // pre-SwiftUI silent pushes / BGAppRefreshTasks keep notifications
+            // enabled and mark background exit for the next foreground transition.
+            self.chatViewModel.setAppActive(false)
+            dependencies.setTorAppForeground(false)
+            self.didEnterBackground = true
+            self.isTemporarilyInactiveFromForeground = false
         }
         let chatVMForPush = self.chatViewModel
         dependencies.configurePushExtensionSyncProviders(
@@ -299,7 +354,7 @@ final class AppRuntime {
             boardAlertsModel: boardAlertsModel,
             sharedContentImportModel: sharedContentImportModel
         )
-        if chatViewModel.networkActivationAllowed {
+        if !dependencies.isApplicationBackgrounded() && chatViewModel.networkActivationAllowed {
             dependencies.prefetchGeoRelays()
         }
         bindRuntimeObservers()
@@ -308,6 +363,9 @@ final class AppRuntime {
     }
 
     func start() {
+        if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
+            restoreForegroundFromBackground(includeActiveNotifications: false)
+        }
         guard chatViewModel.networkActivationAllowed else { return }
         guard !started else {
             checkForSharedContent()
@@ -330,8 +388,9 @@ final class AppRuntime {
         }
 
         dependencies.startNetworkActivation()
-        announceInitialTorStatusIfNeeded()
+        syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
+        drainPendingPushAuthenticatedHandoffs()
         checkForSharedContent()
         dependencies.performMediaMaintenance()
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
@@ -369,15 +428,22 @@ final class AppRuntime {
             if Geohash.isValidGeohash(geohash) {
                 appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
+                appChromeModel.requestPlaceChatMode()
                 locationChannelsModel.teleport(to: geohash)
+                publicChatModel.requestLanding()
                 dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: geohash)])
             }
         }
     }
 
     func handleDidBecomeActiveNotification() {
+        if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
+            restoreForegroundFromBackground(includeActiveNotifications: false)
+        }
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
+        drainPendingPushAuthenticatedHandoffs()
+        flushDeferredBackgroundGeoWorkIfNeeded()
         checkForSharedContent()
         let hasLinked = dependencies.hasLinkedDevices
         chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
@@ -392,60 +458,193 @@ final class AppRuntime {
     #if os(macOS)
     func handleMacDidBecomeActiveNotification() {
         chatViewModel.setAppActive(true)
+        if chatViewModel.networkActivationAllowed {
+            chatViewModel.pruneAllExpiredPrivateMessages()
+        }
         handleDidBecomeActiveNotification()
+        flushPendingNostrDeliveries()
     }
     #endif
 
-    #if os(iOS)
-    /// Executes a privacy-preserving silent push wake-up fetch: briefly wakes
-    /// Nostr DM relays, lets inbound kind-1059 envelopes decrypt & post local
-    /// notifications, flushes encrypted history, and disconnects cleanly.
-    func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
-        let connectRelays = dependencies.connectNostrRelays
-        let disconnectRelays = dependencies.disconnectNostrRelays
-        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
-            guard let self else { return 0 }
-            // Ensure background relay connections are permitted while Tor wakes
-            // cleanly during a silent-push / BGAppRefresh window, then restore
-            // background dormancy on exit if the user has not foregrounded the app.
-            let wasBackgrounded = !self.chatViewModel.isAppActive
-            var temporarilyEnabledTorForeground = false
-            if wasBackgrounded && self.dependencies.torEnforced() && self.dependencies.torIsAutoStartAllowed() {
-                temporarilyEnabledTorForeground = true
-                self.dependencies.setTorAppForeground(true)
-                self.dependencies.torEnsureRunningOnForeground()
-                _ = await self.dependencies.torAwaitReady(6.0)
-            }
-            defer {
-                if !self.chatViewModel.isAppActive {
-                    disconnectRelays()
-                    if temporarilyEnabledTorForeground {
-                        self.dependencies.setTorAppForeground(false)
-                        self.dependencies.torGoDormantOnBackground()
-                    }
-                }
-            }
+    private var isBackgroundedForWork: Bool {
+        (!chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground)
+            || didEnterBackground
+            || dependencies.isApplicationBackgrounded()
+    }
 
-            await self.chatViewModel.deduplicationService.waitForPersistedNostrEventsLoaded()
-            let beforeMessageCount = self.chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
-            connectRelays()
-            self.chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
-            try? await Task.sleep(for: .seconds(6))
-            self.chatViewModel.flushPersistedPrivateHistorySynchronously()
-            let afterMessageCount = self.chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
-            return max(0, afterMessageCount - beforeMessageCount)
+    private func flushDeferredBackgroundGeoWorkIfNeeded() {
+        guard hasDeferredBackgroundGeoWork,
+              chatViewModel.networkActivationAllowed,
+              dependencies.activationAllowed() else { return }
+        hasDeferredBackgroundGeoWork = false
+        dependencies.prefetchGeoRelays()
+        chatViewModel.ensureCurrentGeohashSubscribed()
+    }
+
+    /// Executes a privacy-preserving silent push wake-up fetch: briefly wakes
+    /// Nostr DM relays (and Tor on demand when Tor is enabled), lets inbound
+    /// kind-1059 envelopes decrypt & post local notifications, flushes
+    /// encrypted history, and connects/restores dormancy cleanly on exit.
+    func handleSilentPushWakeup(userInfo _: [AnyHashable: Any]) async -> PushWakeupFetchOutcome {
+        guard dependencies.isPushWakeupEnabled(),
+              chatViewModel.networkActivationAllowed else {
+            return .noData
+        }
+
+        var didStartColdNetworkActivation = false
+        var didEnterRelaySync = false
+        defer {
+            if didStartColdNetworkActivation && !didEnterRelaySync && backgroundWakeLeaseCount == 0 && isBackgroundedForWork {
+                dependencies.disconnectNostrRelays()
+                didEnterBackground = true
+            }
+        }
+
+        if !dependencies.activationAllowed() {
+            // On cold background launches `runtime.start()` has not run yet, so
+            // settle persisted stores before enabling network activation.
+            await chatViewModel.waitForBackgroundWakeStoresReady()
+            await Task.yield()
+            guard !Task.isCancelled else { return .failed }
+            guard dependencies.isPushWakeupEnabled(),
+                  chatViewModel.networkActivationAllowed else {
+                return .noData
+            }
+            didStartColdNetworkActivation = true
+            dependencies.startNetworkActivation()
+        }
+
+        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
+            guard let self, !Task.isCancelled else { return nil }
+            didEnterRelaySync = true
+            return await self.performBackgroundWakeRelaySync()
         }
     }
 
+    private func performBackgroundWakeRelaySync() async -> Int? {
+        backgroundWakeLeaseCount += 1
+        defer {
+            backgroundWakeLeaseCount = max(0, backgroundWakeLeaseCount - 1)
+            if backgroundWakeLeaseCount == 0 && !chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground {
+                dependencies.disconnectNostrRelays()
+                didEnterBackground = true
+                if backgroundWakeOwnsTorForeground {
+                    backgroundWakeOwnsTorForeground = false
+                    dependencies.setTorAppForeground(false)
+                    dependencies.torGoDormantOnBackground()
+                    chatViewModel.handleTorDidStop()
+                }
+                hasRebuiltTorSessionForBackgroundWake = false
+            }
+        }
+
+        await chatViewModel.waitForBackgroundWakeStoresReady()
+        guard !Task.isCancelled else { return nil }
+        guard dependencies.isPushWakeupEnabled(),
+              chatViewModel.networkActivationAllowed else {
+            return 0
+        }
+        guard dependencies.activationAllowed() else { return nil }
+
+        var didRebuildTorSession = false
+        let wasBackgrounded = !chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground
+        if wasBackgrounded && dependencies.torEnforced() && dependencies.torIsAutoStartAllowed() {
+            let wakeLifecycleGen = backgroundWakeLifecycleGeneration
+            let torWasAlreadyReady = dependencies.torIsReady()
+            if !backgroundWakeOwnsTorForeground {
+                backgroundWakeOwnsTorForeground = true
+                dependencies.setTorAppForeground(true)
+                if !torWasAlreadyReady {
+                    dependencies.torEnsureRunningOnForeground()
+                }
+            }
+            let ready = await dependencies.torAwaitReady(dependencies.torWakeReadyTimeoutSeconds)
+            guard !Task.isCancelled else { return nil }
+            guard dependencies.isPushWakeupEnabled(),
+                  chatViewModel.networkActivationAllowed else {
+                return 0
+            }
+            guard dependencies.activationAllowed() else { return nil }
+            if backgroundWakeLifecycleGeneration != wakeLifecycleGen {
+                // Lifecycle transitioned while waiting on Tor. Fail closed if
+                // Tor is not ready or the app moved back to background; when
+                // foreground took over and Tor is ready, yield connection
+                // management to `foregroundTorReconnectTask`.
+                guard ready || dependencies.torIsReady(),
+                      !isBackgroundedForWork else {
+                    return nil
+                }
+                return 0
+            }
+            guard backgroundWakeOwnsTorForeground,
+                  ready || dependencies.torIsReady() else {
+                return nil
+            }
+            if !torWasAlreadyReady && !hasRebuiltTorSessionForBackgroundWake {
+                hasRebuiltTorSessionForBackgroundWake = true
+                didRebuildTorSession = true
+                dependencies.rebuildTorURLSession()
+            }
+        }
+
+        let beforeMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
+        if didRebuildTorSession {
+            dependencies.resetAllNostrConnections()
+        } else {
+            dependencies.connectNostrRelays()
+        }
+        chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
+        await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
+        chatViewModel.flushPersistedPrivateHistorySynchronously()
+        guard !Task.isCancelled else { return nil }
+        let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
+        return max(0, afterMessageCount - beforeMessageCount)
+    }
+
+    #if os(iOS)
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
-        let outcome = await handleSilentPushWakeup(userInfo: [:])
-        task.setTaskCompleted(success: outcome != .failed)
+        let stateLock = OSAllocatedUnfairLock(initialState: (completed: false, expired: false))
+        nonisolated(unsafe) let refreshTask = task
+        let completeOnce: @Sendable (Bool) -> Void = { success in
+            let shouldComplete = stateLock.withLock { state -> Bool in
+                guard !state.completed else { return false }
+                state.completed = true
+                return true
+            }
+            guard shouldComplete else { return }
+            refreshTask.setTaskCompleted(success: success)
+        }
+        let workTask = Task { @MainActor [weak self] in
+            guard let self else { return PushWakeupFetchOutcome.failed }
+            return await self.handleSilentPushWakeup(userInfo: [:])
+        }
+        let expirationFallbackLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+        let expirationHandler: @Sendable () -> Void = {
+            stateLock.withLock { $0.expired = true }
+            workTask.cancel()
+            let fallback = Task.detached {
+                try? await Task.sleep(for: .seconds(1))
+                completeOnce(false)
+            }
+            let previous = expirationFallbackLock.withLock { slot -> Task<Void, Never>? in
+                let prev = slot
+                slot = fallback
+                return prev
+            }
+            previous?.cancel()
+        }
+        task.expirationHandler = expirationHandler
+        let outcome = await workTask.value
+        task.expirationHandler = nil
+        expirationFallbackLock.withLock { $0 }?.cancel()
+        let didExpire = stateLock.withLock { $0.expired }
+        completeOnce(!didExpire && outcome != .failed)
     }
 
     func scheduleBackgroundRefreshIfNeeded() {
         guard PushWakeupSettings.isEnabled(),
-              PrivacyModeSettings.mode != .stealth else {
+              PrivacyModeSettings.currentMode(in: userDefaults) != .stealth else {
             return
         }
         let request = BGAppRefreshTaskRequest(identifier: PushWakeupSettings.bgRefreshTaskIdentifier)
@@ -454,19 +653,106 @@ final class AppRuntime {
     }
     #endif
 
+    private func restoreForegroundFromBackground(includeActiveNotifications: Bool) {
+        chatViewModel.setAppActive(true)
+        backgroundWakeLifecycleGeneration &+= 1
+        isTemporarilyInactiveFromForeground = false
+        backgroundWakeOwnsTorForeground = false
+        hasRebuiltTorSessionForBackgroundWake = false
+        // Always restore foreground state and BLE mesh before checking the
+        // internet activation gate: returning from background while offline
+        // must never trap `TorManager.isAppForeground == false` or leave
+        // offline BLE mesh stopped.
+        dependencies.setTorAppForeground(true)
+        chatViewModel.meshService.startServices()
+        let wasInBackground = didEnterBackground
+        didEnterBackground = false
+        guard chatViewModel.networkActivationAllowed else { return }
+
+        flushDeferredBackgroundGeoWorkIfNeeded()
+
+        let activationAllowed = dependencies.activationAllowed()
+        let userTorEnabled = dependencies.userTorEnabled()
+        let torAutoStartAllowed = dependencies.torIsAutoStartAllowed()
+        let needsDormantTorRecovery = !wasInBackground
+            && foregroundTorReconnectTask == nil
+            && activationAllowed
+            && userTorEnabled
+            && torAutoStartAllowed
+            && !dependencies.torIsReadyOrStarting()
+
+        let reconnectAction = Self.resolveForegroundNostrReconnectAction(
+            didEnterBackground: wasInBackground || needsDormantTorRecovery,
+            activationAllowed: activationAllowed,
+            userTorEnabled: userTorEnabled,
+            torAutoStartAllowed: torAutoStartAllowed
+        )
+
+        switch reconnectAction {
+        case .none:
+            if foregroundTorReconnectTask == nil,
+               activationAllowed,
+               !dependencies.isNostrDMRelayConnected(),
+               (!userTorEnabled || dependencies.torIsReady()) {
+                dependencies.recoverFailedNostrRelays()
+                dependencies.connectNostrRelays()
+            }
+        case .reconnectDirect:
+            cancelForegroundTorReconnectTask()
+            dependencies.rebuildTorURLSession()
+            dependencies.resetAllNostrConnections()
+        case .awaitTorAndReconnect:
+            cancelForegroundTorReconnectTask()
+            let reconnectGen = foregroundTorReconnectGeneration
+            dependencies.rebuildTorURLSession()
+            if !dependencies.torIsReady() {
+                dependencies.torEnsureRunningOnForeground()
+            }
+            foregroundTorReconnectTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.foregroundTorReconnectGeneration == reconnectGen {
+                        self.foregroundTorReconnectTask = nil
+                    }
+                }
+                let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
+                guard !Task.isCancelled,
+                      ready,
+                      !self.didEnterBackground,
+                      self.chatViewModel.networkActivationAllowed,
+                      self.dependencies.activationAllowed(),
+                      self.dependencies.userTorEnabled() else { return }
+                self.dependencies.resetAllNostrConnections()
+            }
+        }
+
+        if includeActiveNotifications {
+            chatViewModel.pruneAllExpiredPrivateMessages()
+            chatViewModel.handleDidBecomeActive()
+            drainPendingPushAuthenticatedHandoffs()
+            flushPendingNostrDeliveries()
+            checkForSharedContent()
+        }
+    }
+
     #if os(iOS)
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
-            foregroundTorReconnectTask?.cancel()
-            foregroundTorReconnectTask = nil
+            cancelForegroundTorReconnectTask()
+            backgroundWakeLifecycleGeneration &+= 1
+            isTemporarilyInactiveFromForeground = false
+            backgroundWakeOwnsTorForeground = false
+            hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
-            if !PrivacyModeSettings.persistPrivateHistory {
+            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
+               !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
             }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidStop()
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
@@ -474,60 +760,10 @@ final class AppRuntime {
             didEnterBackground = true
 
         case .active:
-            chatViewModel.setAppActive(true)
-            // Always restore foreground state and BLE mesh before checking the
-            // internet activation gate: returning from background while offline
-            // must never trap `TorManager.isAppForeground == false` or leave
-            // offline BLE mesh stopped.
-            dependencies.setTorAppForeground(true)
-            chatViewModel.meshService.startServices()
-            let wasInBackground = didEnterBackground
-            didEnterBackground = false
-            guard chatViewModel.networkActivationAllowed else { return }
-
-            let reconnectAction = Self.resolveForegroundNostrReconnectAction(
-                didEnterBackground: wasInBackground,
-                activationAllowed: dependencies.activationAllowed(),
-                userTorEnabled: dependencies.userTorEnabled(),
-                torAutoStartAllowed: dependencies.torIsAutoStartAllowed()
-            )
-
-            foregroundTorReconnectTask?.cancel()
-            foregroundTorReconnectTask = nil
-
-            switch reconnectAction {
-            case .none:
-                break
-            case .reconnectDirect:
-                dependencies.rebuildTorURLSession()
-                dependencies.resetAllNostrConnections()
-            case .awaitTorAndReconnect:
-                dependencies.rebuildTorURLSession()
-                if !dependencies.torIsReady() {
-                    dependencies.torEnsureRunningOnForeground()
-                }
-                foregroundTorReconnectTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
-                    guard !Task.isCancelled,
-                          ready,
-                          !self.didEnterBackground,
-                          self.chatViewModel.networkActivationAllowed,
-                          self.dependencies.activationAllowed(),
-                          self.dependencies.userTorEnabled() else { return }
-                    self.foregroundTorReconnectTask = nil
-                    self.dependencies.resetAllNostrConnections()
-                }
-            }
-
-            chatViewModel.pruneAllExpiredPrivateMessages()
-            chatViewModel.handleDidBecomeActive()
-            chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
-            chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
-            chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-            checkForSharedContent()
+            restoreForegroundFromBackground(includeActiveNotifications: true)
 
         case .inactive:
+            isTemporarilyInactiveFromForeground = !didEnterBackground && !dependencies.isApplicationBackgrounded()
             chatViewModel.setAppActive(false)
 
         @unknown default:
@@ -536,24 +772,30 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed,
-              dependencies.activationAllowed() else { return }
-        foregroundTorReconnectTask?.cancel()
-        foregroundTorReconnectTask = nil
+        guard chatViewModel.networkActivationAllowed else { return }
+        chatViewModel.pruneAllExpiredPrivateMessages()
+        guard dependencies.activationAllowed() else { return }
+        cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()
         if dependencies.userTorEnabled() && dependencies.torIsAutoStartAllowed() {
+            let reconnectGen = foregroundTorReconnectGeneration
             dependencies.rebuildTorURLSession()
             dependencies.torGoDormantOnBackground()
+            chatViewModel.handleTorDidStop()
             dependencies.torEnsureRunningOnForeground()
             foregroundTorReconnectTask = Task { @MainActor [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.foregroundTorReconnectGeneration == reconnectGen {
+                        self.foregroundTorReconnectTask = nil
+                    }
+                }
                 let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
                 guard !Task.isCancelled,
                       ready,
                       self.chatViewModel.networkActivationAllowed,
                       self.dependencies.activationAllowed(),
                       self.dependencies.userTorEnabled() else { return }
-                self.foregroundTorReconnectTask = nil
                 self.dependencies.resetAllNostrConnections()
             }
         } else {
@@ -563,17 +805,28 @@ final class AppRuntime {
     }
     #endif
 
+    private static func shouldManageEncryptedMediaCacheForCurrentRuntime() -> Bool {
+        !TestEnvironment.isRunningTests || BlossomMediaCacheTestScope.directoryOverride != nil
+    }
+
     func applicationWillTerminate() {
-        foregroundTorReconnectTask?.cancel()
-        foregroundTorReconnectTask = nil
+        cancelForegroundTorReconnectTask()
         chatViewModel.flushPersistedPrivateHistorySynchronously()
+        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
+            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            } else {
+                chatViewModel.invalidateUnpersistedEncryptedRemoteMedia()
+            }
+        }
         chatViewModel.applicationWillTerminate()
     }
 
     func handleNotificationResponse(
         identifier: String,
         actionIdentifier: String = UNNotificationDefaultActionIdentifier,
-        userInfo: [AnyHashable: Any]
+        userInfo: [AnyHashable: Any],
+        isRemote: Bool = false
     ) {
         guard chatViewModel.networkActivationAllowed else { return }
         if actionIdentifier == NotificationService.waveActionID {
@@ -588,6 +841,7 @@ final class AppRuntime {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
             chatViewModel.startPrivateChat(with: peerID)
+            conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
             return
         }
@@ -595,31 +849,51 @@ final class AppRuntime {
         if (userInfo["bitchat_wakeup"] as? Bool) == true || userInfo["bitchat_handoff_id"] != nil {
             appChromeModel.dismissWalkieTalkie()
             appChromeModel.requestRootTab(.chats)
-            if let handoffID = userInfo["bitchat_handoff_id"] as? String,
-               let currentIdentity = try? idBridge.getCurrentNostrIdentity(),
-               let handoff = dependencies.consumePushAuthenticatedHandoff(
-                   handoffID,
-                   currentIdentity.publicKeyHex.lowercased(),
-                   currentIdentity.privateKey
-               ) {
-                let senderHex = handoff.senderPubkeyHex.lowercased()
-                let targetPeerID = chatViewModel.accountDMConversationKey(
-                    for: senderHex, fallback: PeerID(str: handoff.peerID)
-                )
-                chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
-                chatViewModel.startPrivateChat(with: targetPeerID)
-                if let content = handoff.decryptedContent, !content.isEmpty {
-                    let rumorID = handoff.rumorID ?? UUID().uuidString
-                    let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
-                    chatViewModel.ingestPushDecryptedStandardNIP17Message(
-                        messageID: rumorID,
-                        content: content,
-                        senderPubkeyHex: senderHex,
-                        peerID: targetPeerID,
-                        timestamp: createdAt
-                    )
+            if let currentIdentity = try? idBridge.getCurrentNostrIdentity() {
+                let expectedRecipient = currentIdentity.publicKeyHex.lowercased()
+                var openedPeerID: PeerID?
+
+                if let handoffID = userInfo["bitchat_handoff_id"] as? String,
+                   let handoff = dependencies.consumePushAuthenticatedHandoff(
+                       handoffID,
+                       expectedRecipient,
+                       currentIdentity.privateKey
+                   ) {
+                    if handoff.isGroupMessage != true {
+                        let senderHex = handoff.senderPubkeyHex.lowercased()
+                        let targetPeerID = chatViewModel.accountDMConversationKey(
+                            for: senderHex, fallback: PeerID(str: handoff.peerID)
+                        )
+                        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+                        let resolvedPeerID = ingestPushAuthenticatedHandoff(
+                            handoff,
+                            currentIdentity: currentIdentity,
+                            preferredPeerID: targetPeerID,
+                            markAsRead: false
+                        ) ?? targetPeerID
+                        chatViewModel.startPrivateChat(with: resolvedPeerID)
+                        let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                        let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                        if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
+                           !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
+                            conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+                        }
+                        chatViewModel.markPrivateChatRead(resolvedPeerID)
+                        openedPeerID = resolvedPeerID
+                    }
                 }
-                clearDeliveredNotifications(forPrivatePeer: targetPeerID)
+
+                // Also drain any sibling push-decrypted messages that arrived
+                // while closed so multi-message bursts appear immediately.
+                drainPendingPushAuthenticatedHandoffs(
+                    activeIdentity: currentIdentity,
+                    explicitOpenPeerID: openedPeerID
+                )
+
+                if let openedPeerID {
+                    conversations.requestPrivateLanding()
+                    clearDeliveredNotifications(forPrivatePeer: openedPeerID)
+                }
             }
             return
         }
@@ -630,6 +904,7 @@ final class AppRuntime {
             chatViewModel.endPrivateChat()
             locationChannelsModel.select(.mesh)
             appChromeModel.requestRootTab(.nearby)
+            publicChatModel.requestLanding()
             dependencies.clearDeliveredNotifications([
                 NotificationService.nearbyThreadID,
                 NotificationService.meshMentionsThreadID
@@ -637,7 +912,9 @@ final class AppRuntime {
             return
         }
 
-        if let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
+        // Only the app's own local notifications carry a deep link. A remote push
+        // must not accept invites, add favorites or open URLs on tap.
+        if !isRemote, let deepLink = userInfo["deeplink"] as? String, let url = URL(string: deepLink) {
             if url.scheme?.lowercased() == "bitchat" {
                 handleOpenURL(url)
             } else {
@@ -733,6 +1010,94 @@ final class AppRuntime {
         }
         dependencies.clearDeliveredNotifications(threads)
     }
+
+    @discardableResult
+    private func ingestPushAuthenticatedHandoff(
+        _ handoff: PushAuthenticatedHandoff,
+        currentIdentity: NostrIdentity,
+        preferredPeerID: PeerID? = nil,
+        markAsRead: Bool
+    ) -> PeerID? {
+        guard handoff.isGroupMessage != true else { return nil }
+        let senderHex = handoff.senderPubkeyHex.lowercased()
+        let targetPeerID = preferredPeerID ?? chatViewModel.accountDMConversationKey(
+            for: senderHex, fallback: PeerID(str: handoff.peerID)
+        )
+        chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
+        guard let content = handoff.decryptedContent, !content.isEmpty else {
+            return targetPeerID
+        }
+        let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+        if handoff.isBitChatEmbedded == true {
+            let messageID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? UUID().uuidString
+            return chatViewModel.ingestPushDecryptedBitChatMessage(
+                messageID: messageID,
+                content: content,
+                senderPubkeyHex: senderHex,
+                peerID: targetPeerID,
+                timestamp: createdAt,
+                isLegacyV2: handoff.isLegacyV2 ?? true,
+                markAsRead: markAsRead
+            )
+        } else {
+            let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+            chatViewModel.ingestPushDecryptedStandardNIP17Message(
+                messageID: rumorID,
+                content: content,
+                senderPubkeyHex: senderHex,
+                peerID: targetPeerID,
+                recipientPubkeyHex: currentIdentity.publicKeyHex,
+                timestamp: createdAt,
+                markAsRead: markAsRead
+            )
+            return targetPeerID
+        }
+    }
+
+    private func drainPendingPushAuthenticatedHandoffs(
+        activeIdentity: NostrIdentity? = nil,
+        explicitOpenPeerID: PeerID? = nil
+    ) {
+        guard chatViewModel.networkActivationAllowed,
+              let identity = activeIdentity ?? (try? idBridge.getCurrentNostrIdentity()) else {
+            return
+        }
+        let expectedRecipient = identity.publicKeyHex.lowercased()
+        let pending = dependencies.drainPushAuthenticatedHandoffs(expectedRecipient, identity.privateKey)
+        guard !pending.isEmpty else { return }
+
+        let openPeerID = explicitOpenPeerID ?? (chatViewModel.isAppActive ? conversations.selectedPrivatePeerID : nil)
+        var landedOpenPeer = false
+        for handoff in pending {
+            guard handoff.isGroupMessage != true else { continue }
+            let senderHex = handoff.senderPubkeyHex.lowercased()
+            let targetPeerID = chatViewModel.accountDMConversationKey(
+                for: senderHex, fallback: PeerID(str: handoff.peerID)
+            )
+            let isViewingTarget: Bool = {
+                guard let openPeerID else { return false }
+                if openPeerID == targetPeerID { return true }
+                if !openPeerID.isGroup, !targetPeerID.isGroup {
+                    return chatViewModel.canonicalMuteKey(for: openPeerID) == chatViewModel.canonicalMuteKey(for: targetPeerID)
+                }
+                return false
+            }()
+            _ = ingestPushAuthenticatedHandoff(
+                handoff,
+                currentIdentity: identity,
+                preferredPeerID: targetPeerID,
+                markAsRead: isViewingTarget
+            )
+            if isViewingTarget {
+                landedOpenPeer = true
+            }
+        }
+        if landedOpenPeer {
+            conversations.requestPrivateLanding()
+        }
+    }
 }
 
 private extension AppRuntime {
@@ -741,12 +1106,24 @@ private extension AppRuntime {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] allowed in
-                guard allowed, let self, self.chatViewModel.networkActivationAllowed else { return }
+                guard let self else { return }
+                if !allowed {
+                    if !self.dependencies.activationAllowed() {
+                        self.chatViewModel.handleTorDidStop()
+                    }
+                    return
+                }
+                guard self.chatViewModel.networkActivationAllowed else { return }
+                self.chatViewModel.ensureNostrMessageHandlingSubscribed()
+                if self.isBackgroundedForWork {
+                    self.hasDeferredBackgroundGeoWork = true
+                    return
+                }
+                self.hasDeferredBackgroundGeoWork = false
                 self.dependencies.prefetchGeoRelays()
                 // Recover any active location channel or DM inbox subscription
                 // whose subscribe() was dropped while offline or before default
                 // relays were permitted.
-                self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
             }
             .store(in: &cancellables)
@@ -758,7 +1135,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorWillRestart)
+        dependencies.notificationCenter.publisher(for: .TorWillRestart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -767,7 +1144,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorDidBecomeReady)
+        dependencies.notificationCenter.publisher(for: .TorDidBecomeReady)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -776,7 +1153,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorWillStart)
+        dependencies.notificationCenter.publisher(for: .TorWillStart)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -785,7 +1162,16 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorBootstrapDidStall)
+        dependencies.notificationCenter.publisher(for: .TorDidStop)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard self?.chatViewModel.networkActivationAllowed == true
+                else { return }
+                self?.chatViewModel.handleTorDidStop()
+            }
+            .store(in: &cancellables)
+
+        dependencies.notificationCenter.publisher(for: .TorBootstrapDidStall)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -794,7 +1180,7 @@ private extension AppRuntime {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .TorUserPreferenceChanged)
+        dependencies.notificationCenter.publisher(for: .TorUserPreferenceChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard self?.chatViewModel.networkActivationAllowed == true
@@ -871,6 +1257,10 @@ private extension AppRuntime {
         didHandleInitialNostrConnection = true
 
         chatViewModel.ensureNostrMessageHandlingSubscribed()
+        // Retry any pending/failed push gateway registration once Tor/relays
+        // come online instead of waiting for the next foreground transition.
+        let refreshPush = dependencies.refreshPushRegistrationIfNeeded
+        Task { await refreshPush() }
 
         if isInitialConnection {
             // If the app launched offline (or teleported before activation
@@ -889,20 +1279,14 @@ private extension AppRuntime {
         chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
-    func announceInitialTorStatusIfNeeded() {
+    func syncInitialTorStatusIfNeeded() {
         if dependencies.torEnforced() &&
             dependencies.userTorEnabled() &&
-            !chatViewModel.torStatusAnnounced &&
-            dependencies.torIsAutoStartAllowed() {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.starting", comment: "System message when Tor is starting")
-            )
-        } else if !dependencies.torEnforced() && !chatViewModel.torStatusAnnounced {
-            chatViewModel.torStatusAnnounced = true
-            chatViewModel.addGeohashOnlySystemMessage(
-                String(localized: "system.tor.dev_bypass", comment: "System message when Tor bypass is enabled in development")
-            )
+            dependencies.torIsAutoStartAllowed() &&
+            !dependencies.torIsReady() {
+            chatViewModel.handleTorWillStart(torEnabled: true)
+        } else if !dependencies.torEnforced() {
+            SecureLogger.info("Development build: Tor bypass enabled.", category: .tor)
         }
     }
 
@@ -934,6 +1318,16 @@ private extension AppRuntime {
         case .forwardToChat:
             chatViewModel.handleScreenshotCaptured()
         }
+    }
+
+    func flushPendingNostrDeliveries() {
+        // Group and GeoDM coordinators prune expired offline entries and retry
+        // mesh deliveries before checking `isNostrDMRelayConnected()`, while
+        // `retryUnconfirmedNostrMessages()` checks `isNostrDeliveryAllowed`.
+        guard chatViewModel.networkActivationAllowed else { return }
+        chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+        chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
+        chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
     }
 
     func openExternalURL(_ url: URL) {

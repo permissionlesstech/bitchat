@@ -413,7 +413,10 @@ struct PushExtensionsMediaFixTests {
     @Test("L14: SystemPTTChannelManager clears cached channel display names on leaveCurrentChannel")
     @MainActor
     func systemPTTChannelManagerClearsCacheOnLeave() {
-        let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false }
+        )
         let info = SystemPTTChannelInfo(
             channelKey: "group:secret-ops",
             displayName: "Secret Ops Crew",
@@ -423,7 +426,7 @@ struct PushExtensionsMediaFixTests {
         manager.leaveCurrentChannel()
         #expect(manager.activeChannel == nil)
         #expect(manager.status == .idle)
-        #expect(manager.cachedChannelName(for: info.channelUUID) == "bitchat")
+        #expect(manager.restoredChannelDescriptorName(for: info.channelUUID) == "bitchat")
     }
     #endif
 }

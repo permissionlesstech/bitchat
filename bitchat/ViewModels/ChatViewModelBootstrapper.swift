@@ -18,7 +18,8 @@ struct ChatViewModelServiceBundle {
         idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol,
         meshService: Transport,
-        outboxStore: MessageOutboxStore? = nil
+        outboxStore: MessageOutboxStore? = nil,
+        nostrTransport: NostrTransport? = nil
     ) {
         let commandProcessor = CommandProcessor(identityManager: identityManager)
         let privateChatManager = PrivateChatManager(meshService: meshService)
@@ -30,7 +31,7 @@ struct ChatViewModelServiceBundle {
             weak var value: Transport?
         }
         let meshBox = WeakTransportBox(value: meshService)
-        let nostrTransport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        let nostrTransport = nostrTransport ?? NostrTransport(keychain: keychain, idBridge: idBridge)
         nostrTransport.senderPeerIDProvider = {
             meshBox.value?.myPeerID ?? PeerID(str: "")
         }
@@ -38,6 +39,27 @@ struct ChatViewModelServiceBundle {
             transports: [meshService, nostrTransport],
             outboxStore: outboxStore
         )
+        messageRouter.isFavoriteRecipientBlocked = { [weak unifiedPeerService] peerID, nostrNpub in
+            if let noiseKey = peerID.noiseKey,
+               identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) {
+                return true
+            }
+            if let fingerprint = unifiedPeerService?.getFingerprint(for: peerID),
+               identityManager.isBlocked(fingerprint: fingerprint) {
+                return true
+            }
+            if identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).contains(where: {
+                identityManager.isBlocked(fingerprint: $0.fingerprint)
+            }) {
+                return true
+            }
+            if let nostrNpub,
+               let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub),
+               identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex) {
+                return true
+            }
+            return false
+        }
 
         self.commandProcessor = commandProcessor
         self.messageRouter = messageRouter
@@ -106,6 +128,7 @@ final class ChatViewModelBootstrapper {
         configureGateway()
         configureBridge()
         configureBridgeCourier()
+        configureTriBandRadio()
         bindTeleportState()
         registerObservers()
     }
@@ -139,11 +162,17 @@ private extension ChatViewModelBootstrapper {
             }
             return nil
         }
+        viewModel.privateChatManager.resolveAccountNostrPeerID = { [weak viewModel] peerID in
+            viewModel?.peerIdentityCoordinator.accountNostrPeerID(for: peerID)
+        }
         viewModel.privateChatManager.migrateDisappearingTimer = { [weak viewModel] sourcePeerID, targetPeerID in
             guard let viewModel else { return }
             viewModel.encryptedHistoryStore.migrateTimer(from: sourcePeerID, to: targetPeerID)
             viewModel.pruneExpiredPrivateMessages(for: targetPeerID)
             viewModel.scheduleNextExpirationSweep()
+        }
+        viewModel.privateChatManager.carryReadRecords = { [weak viewModel] sourcePeerID, targetPeerID in
+            viewModel?.carryReadRecords(from: sourcePeerID, to: targetPeerID)
         }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
@@ -174,14 +203,14 @@ private extension ChatViewModelBootstrapper {
                 )
             }
         }
-        // A message with no reachable transport that was handed to a courier
-        // shows a distinct "carried" state instead of sitting in "sending"
-        // forever. Never downgrade a confirmed receipt: the courier copy can
-        // race direct delivery when the peer reappears.
+        // A message with no reachable transport that was handed to a physical
+        // BLE courier shows a distinct "carried" state instead of sitting in
+        // "sending" forever. Never downgrade a live send or confirmed receipt:
+        // a courier copy can race direct/Nostr delivery.
         viewModel.messageRouter.onMessageCarried = { [weak viewModel] messageID, peerID in
             guard let viewModel else { return }
             switch viewModel.conversations.deliveryStatus(forMessageID: messageID) {
-            case .delivered, .read:
+            case .sent, .delivered, .read:
                 break
             default:
                 SecureLogger.debug(
@@ -192,8 +221,9 @@ private extension ChatViewModelBootstrapper {
             }
         }
         // When a queued/offline DM flushes onto a newly available transport
-        // (BLE reconnect or Nostr relay recovery), advance `.sending` → `.sent`
-        // (ConversationStore's no-downgrade rule protects `.carried`/`.delivered`/`.read`).
+        // (BLE reconnect, Nostr relay recovery, or bridge drop relay OK),
+        // advance `.sending`/`.carried` → `.sent` (ConversationStore's
+        // no-downgrade rule protects `.delivered`/`.read`).
         viewModel.messageRouter.onMessageSent = { [weak viewModel] messageID, _ in
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
@@ -750,7 +780,7 @@ private extension ChatViewModelBootstrapper {
             )
         }
         // The completion flows back only after a default relay accepts the
-        // event, so a rejected or unacknowledged write never becomes carried.
+        // event, so a rejected or unacknowledged write never becomes sent.
         viewModel.messageRouter.startBridgeDepositSweep()
         bleService.onVerifiedPeerAnnounce = { _ in
             Task { @MainActor in
@@ -791,6 +821,31 @@ private extension ChatViewModelBootstrapper {
         courier.refresh()
     }
 
+    /// Wires the Tri-Band Radio Fabric (`UWBRangingService`, `WiFiBulkTransferService`,
+    /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
+    /// capability announces, private media delivery, and LoRa packet injection.
+    func configureTriBandRadio() {
+        guard let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
+        TriBandRadioCoordinator.shared.configure(
+            transport: triBandTransport,
+            localFingerprint: { [weak viewModel] in
+                viewModel?.meshService.noiseIdentityFingerprint()
+            },
+            isPeerBlocked: { [weak viewModel] peerID in
+                viewModel?.isPeerBlocked(peerID) ?? false
+            },
+            hasEstablishedNoiseSession: { [weak viewModel] peerID in
+                viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
+            },
+            peerFingerprint: { [weak viewModel] peerID in
+                viewModel?.getFingerprint(for: peerID)
+            },
+            onPeerVerifiedByUWB: { [weak viewModel] peerID in
+                viewModel?.verifyFingerprint(for: peerID)
+            }
+        )
+    }
+
     @MainActor
     private static func flushNostrConnectivityRecovery(
         for viewModel: ChatViewModel,
@@ -805,7 +860,9 @@ private extension ChatViewModelBootstrapper {
         }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()
         viewModel.privateConversationCoordinator.flushPendingGeohashDMs()
-        if viewModel.isAppActive, let selectedPeer = viewModel.selectedPrivateChatPeer {
+        if viewModel.networkActivationAllowed,
+           viewModel.isAppActive,
+           let selectedPeer = viewModel.selectedPrivateChatPeer {
             viewModel.markPrivateMessagesAsRead(from: selectedPeer)
         }
     }

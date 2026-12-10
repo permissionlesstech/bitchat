@@ -11,12 +11,7 @@ enum AppLanguageSettings {
 
     /// Normalizes legacy locale identifiers persisted by older builds.
     static func canonicalCode(_ code: String) -> String {
-        switch code {
-        case "pt":
-            return "pt-PT"
-        default:
-            return code
-        }
+        code == "pt" ? "pt-PT" : code
     }
 
     /// Language codes the app ships translations for, straight from the
@@ -40,28 +35,65 @@ enum AppLanguageSettings {
         return String(first).capitalized(with: locale) + name.dropFirst()
     }
 
+    /// Explicit language preferences persisted for this app (either via the
+    /// in-app picker or via iOS/macOS per-app system Settings), normalized so
+    /// first-launch lookup after an upgrade sees `pt-PT` even before the next
+    /// process start refreshes CoreFoundation's cached `AppleLanguages`.
+    static func preferredLookupLanguages(
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) -> [String]? {
+        guard let languages = persistedAppLanguages(in: defaults, domainName: domainName),
+              !languages.isEmpty else { return nil }
+        return languages.map(canonicalCode)
+    }
+
     /// Migrates persisted legacy locale overrides (such as `pt` → `pt-PT`)
-    /// so upgrading users keep their chosen language.
-    static func migrateLegacyOverrideIfNeeded(defaults: UserDefaults = .standard) {
-        guard let stored = defaults.string(forKey: overrideKey), !stored.isEmpty else {
+    /// across both the in-app override key and per-app `AppleLanguages` so
+    /// upgrading users keep European Portuguese instead of falling back to
+    /// `pt-BR`.
+    static func migrateLegacyOverrideIfNeeded(
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) {
+        let languages = persistedAppLanguages(in: defaults, domainName: domainName) ?? []
+        let canonical = languages.map(canonicalCode)
+        if languages != canonical {
+            defaults.set(canonical, forKey: appleLanguagesKey)
+        }
+        guard let stored = defaults.string(forKey: overrideKey), !stored.isEmpty else { return }
+        // Both keys are written by our picker. If Settings changed or removed
+        // AppleLanguages afterwards, follow that choice rather than restoring ours.
+        guard canonicalCode(stored) == canonical.first else {
+            defaults.removeObject(forKey: overrideKey)
             return
         }
-        let canonical = canonicalCode(stored)
-        if canonical != stored {
-            setOverride(canonical, defaults: defaults)
+        if stored != canonical.first {
+            defaults.set(canonicalCode(stored), forKey: overrideKey)
         }
     }
 
-    /// Persists the override (nil clears it). AppleLanguages drives the
-    /// actual localization lookup on next launch.
+    /// Persists the override (nil clears an existing in-app override without
+    /// clobbering a system per-app `AppleLanguages` choice).
     static func setOverride(_ code: String?, defaults: UserDefaults = .standard) {
         if let code, !code.isEmpty {
             let canonical = canonicalCode(code)
             defaults.set(canonical, forKey: overrideKey)
             defaults.set([canonical], forKey: appleLanguagesKey)
-        } else {
+        } else if let stored = defaults.string(forKey: overrideKey), !stored.isEmpty {
             defaults.removeObject(forKey: overrideKey)
             defaults.removeObject(forKey: appleLanguagesKey)
         }
+    }
+
+    /// Reads `AppleLanguages` strictly from the app's (or test suite's) own
+    /// persistent domain so OS-wide `NSGlobalDomain` languages are never
+    /// mistaken for or pinned as a per-app override.
+    private static func persistedAppLanguages(
+        in defaults: UserDefaults,
+        domainName: String?
+    ) -> [String]? {
+        guard let domain = domainName ?? Bundle.main.bundleIdentifier else { return nil }
+        return defaults.persistentDomain(forName: domain)?[appleLanguagesKey] as? [String]
     }
 }

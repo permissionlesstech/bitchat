@@ -200,6 +200,28 @@ final class NostrTransport: Transport, @unchecked Sendable {
         case deliveredDirect(messageID: String, peerID: PeerID)
         case deliveredGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
         case readGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
+
+        /// A READ is recorded as sent when it is queued, so the next read scan
+        /// never retries it. DELIVERED acks are dropped first.
+        var isEvictable: Bool {
+            switch self {
+            case .readDirect, .readGeohash: return false
+            case .deliveredDirect, .deliveredGeohash: return true
+            }
+        }
+
+        /// The pacing lane: one per sending identity. Direct acks go out from
+        /// the account identity on the `.nostrDM` stream; geohash acks from
+        /// the identity they carry, on that identity's `.nostrGeo` stream. So
+        /// each relay stream still sees at most one paced lane.
+        var paceLane: String {
+            switch self {
+            case .readDirect, .deliveredDirect:
+                return AckPacer.directLane
+            case .deliveredGeohash(_, _, let identity), .readGeohash(_, _, let identity):
+                return identity.publicKeyHex.lowercased()
+            }
+        }
     }
 
     /// Ack pacing shared across transport instances. Geohash acks are sent
@@ -208,17 +230,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// ever hold one item and never pace a burst (flagged by Codex on
     /// #1398). Production wires `sharedAckPacer` via `Dependencies.live`;
     /// tests get an isolated instance per `Dependencies` by default.
-    /// @unchecked Sendable: all mutable state (`pending`, `isSending`) is
+    /// Each sending identity has its own lane with its own pacing and caps:
+    /// a burst of acks for one identity never delays or drops the acks of
+    /// another, so ack timing cannot show that two identities share a device.
+    /// @unchecked Sendable: all mutable state (`lanes`, `generation`) is
     /// confined to the serial `queue`; the class is only touched via
     /// `enqueue` and the scheduler callback, both of which hop onto it.
     final class AckPacer: @unchecked Sendable {
         typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
+        /// Lane of acks sent from the account identity over direct routes.
+        static let directLane = "direct"
+
+        private struct PendingAck {
+            let send: () -> Void
+            let evictable: Bool
+        }
+
+        private struct Lane {
+            var pending: [PendingAck] = []
+            var pendingHead = 0
+            var isSending = false
+        }
+
         private static let maxPendingAcks = 256
+        /// Above `TransportConfig.privateChatCap`, so one full chat of READs fits.
+        private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
-        private var pending: [() -> Void] = []
-        private var pendingHead: Int = 0
-        private var isSending = false
+        private var lanes: [String: Lane] = [:]
         private var generation: UInt64 = 0
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
@@ -229,14 +268,25 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.scheduleAfter = scheduleAfter
         }
 
-        func enqueue(_ send: @escaping @Sendable () -> Void) {
+        /// At the cap, the oldest evictable ack in the lane is dropped. With
+        /// none queued, a new evictable ack is dropped, and READs wait up to a
+        /// higher limit.
+        func enqueue(lane laneKey: String = directLane, evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
             queue.async {
-                if self.pending.count - self.pendingHead >= Self.maxPendingAcks {
-                    self.pendingHead += 1
-                    self.compactIfNeeded()
+                var lane = self.lanes[laneKey] ?? Lane()
+                let waiting = lane.pending.count - lane.pendingHead
+                if waiting >= Self.maxPendingAcks {
+                    if let index = lane.pending[lane.pendingHead...].firstIndex(where: \.evictable) {
+                        lane.pending.remove(at: index)
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped the oldest DELIVERED ack", category: .nostr)
+                    } else if evictable || waiting >= Self.maxPendingReadAcks {
+                        SecureLogger.warning("NostrTransport: ack queue full; dropped a new ack", category: .nostr)
+                        return
+                    }
                 }
-                self.pending.append(send)
-                self.processNext()
+                lane.pending.append(PendingAck(send: send, evictable: evictable))
+                self.lanes[laneKey] = lane
+                self.processNext(laneKey)
             }
         }
 
@@ -252,37 +302,40 @@ final class NostrTransport: Transport, @unchecked Sendable {
         func resetForPanic() {
             queue.sync {
                 self.generation &+= 1
-                self.pending.removeAll(keepingCapacity: false)
-                self.pendingHead = 0
-                self.isSending = false
+                self.lanes.removeAll(keepingCapacity: false)
             }
         }
 
-        private func compactIfNeeded() {
-            if pendingHead == pending.count {
-                pending.removeAll(keepingCapacity: true)
-                pendingHead = 0
-            } else if pendingHead >= 32 && pendingHead * 2 >= pending.count {
-                pending.removeFirst(pendingHead)
-                pendingHead = 0
+        private static func compactIfNeeded(_ lane: inout Lane) {
+            if lane.pendingHead == lane.pending.count {
+                lane.pending.removeAll(keepingCapacity: true)
+                lane.pendingHead = 0
+            } else if lane.pendingHead >= 32 && lane.pendingHead * 2 >= lane.pending.count {
+                lane.pending.removeFirst(lane.pendingHead)
+                lane.pendingHead = 0
             }
         }
 
-        /// Must be called on `queue`.
-        private func processNext() {
-            guard !isSending, pendingHead < pending.count else { return }
-            isSending = true
+        /// Must be called on `queue`. An idle, empty lane is dropped.
+        private func processNext(_ laneKey: String) {
+            guard var lane = lanes[laneKey], !lane.isSending else { return }
+            guard lane.pendingHead < lane.pending.count else {
+                lanes.removeValue(forKey: laneKey)
+                return
+            }
+            lane.isSending = true
             let currentGeneration = generation
-            let send = pending[pendingHead]
-            pendingHead += 1
-            compactIfNeeded()
+            let send = lane.pending[lane.pendingHead].send
+            lane.pendingHead += 1
+            Self.compactIfNeeded(&lane)
+            lanes[laneKey] = lane
             send()
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
                     guard self.generation == currentGeneration else { return }
-                    self.isSending = false
-                    self.processNext()
+                    self.lanes[laneKey]?.isSending = false
+                    self.processNext(laneKey)
                 }
             }
         }
@@ -459,13 +512,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
     }
 
-    /// True when we know a valid Nostr npub for `peerID` (even if one-sided)
-    /// so `[FAVORITED]`/`[UNFAVORITED]` notifications can still be delivered.
-    func canSendFavoriteNotification(to peerID: PeerID) -> Bool {
+    private func cachedFavoriteNotificationNpub(for peerID: PeerID) -> String? {
         let short = peerID.toShort()
         return queue.sync {
-            favoriteNotificationNpubs[peerID] != nil || favoriteNotificationNpubs[short] != nil
+            let favoriteNpub = favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
+            let isMutualFavorite = reachablePeers.contains(peerID) || reachableShortPeers.contains(short)
+            if isMutualFavorite, let favoriteNpub {
+                return favoriteNpub
+            }
+            // Prefer verified supplemental routes over a one-sided favorite entry,
+            // matching `resolveRecipientNpub(for:)`.
+            let additionalNpub = additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
+            return additionalNpub ?? favoriteNpub
         }
+    }
+
+    /// True when we know a valid Nostr npub for `peerID` (even if one-sided
+    /// or learned via supplemental 1:1 routes) so `[FAVORITED]`/`[UNFAVORITED]`
+    /// notifications can still be delivered.
+    func canSendFavoriteNotification(to peerID: PeerID) -> Bool {
+        cachedFavoriteNotificationNpub(for: peerID) != nil
+    }
+
+    /// Returns a normalized Bech32 `npub1...` for `peerID` when currently
+    /// resolvable from favorites or supplemental 1:1 Nostr routes, so callers
+    /// queuing favorite toggles while offline can snapshot it before removal.
+    @MainActor
+    func favoriteNotificationNpub(for peerID: PeerID) -> String? {
+        cachedFavoriteNotificationNpub(for: peerID) ?? resolveRecipientNpub(for: peerID)
     }
 
     var hasConnectedDMRelay: Bool {
@@ -577,24 +651,65 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue { self.sendAckItem(ack, generation: generation) }
+        dependencies.ackPacer.enqueue(lane: ack.paceLane, evictable: ack.isEvictable) {
+            self.sendAckItem(ack, generation: generation)
+        }
+    }
+
+    /// Returns the active Nostr sender public key (lowercased hex), used to bind
+    /// queued offline favorite notifications to the identity that created them.
+    @MainActor
+    func currentFavoriteNotificationSenderPubkeyHex() -> String? {
+        (try? dependencies.currentIdentity())?.publicKeyHex.lowercased()
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        sendFavoriteNotification(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubOverride: nil,
+            expectedSenderPubkeyHex: nil
+        )
+    }
+
+    /// Sends `[FAVORITED]` or `[UNFAVORITED]` over Nostr, using
+    /// `recipientNpubOverride` when a queued offline toggle flushes after the
+    /// peer's favorite or route entry was removed from persistence. When
+    /// `expectedSenderPubkeyHex` is provided, the send is dropped if the active
+    /// Nostr identity changed before signing.
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubOverride: String?,
+        expectedSenderPubkeyHex: String? = nil
+    ) {
         let generation = dependencies.ackPacer.currentGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
         // the favorite entry from persistence (e.g. unfavoriting a one-sided
         // favorite deletes the record on the very next line).
-        let short = peerID.toShort()
-        let cachedNpub = queue.sync {
-            favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
+        let cachedNpub = cachedFavoriteNotificationNpub(for: peerID)
+        let overrideNpub: String?
+        if let recipientNpubOverride {
+            guard let normalized = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubOverride) else {
+                SecureLogger.error("NostrTransport: invalid favorite notification npub override", category: .nostr)
+                return
+            }
+            overrideNpub = normalized
+        } else {
+            overrideNpub = nil
         }
+        let expectedSenderHex = expectedSenderPubkeyHex?.lowercased()
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
-            guard let recipientNpub = cachedNpub ?? resolveRecipientNpub(for: peerID),
+            guard let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
+            if let expectedSenderHex,
+               senderIdentity.publicKeyHex.lowercased() != expectedSenderHex {
+                SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
+                return
+            }
             let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
@@ -828,7 +943,13 @@ extension NostrTransport {
         if let geohash = dependencies.geohashForIdentity(identity), !geohash.isEmpty {
             return .nostrGeo(geohash)
         }
-        return .nostrGeo("dm-\(identity.publicKeyHex.lowercased().prefix(12))")
+        let pubkeyHex = identity.publicKeyHex.lowercased()
+        if !pubkeyHex.isEmpty,
+           let currentIdentity = try? dependencies.currentIdentity(),
+           pubkeyHex == currentIdentity.publicKeyHex.lowercased() {
+            return .nostrDM
+        }
+        return .nostrGeo("dm-\(pubkeyHex.prefix(12))")
     }
 
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {

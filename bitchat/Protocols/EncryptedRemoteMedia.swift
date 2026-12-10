@@ -18,25 +18,30 @@
 import BitFoundation
 import CryptoKit
 import Foundation
-import Security
 
 enum EncryptedRemoteMediaError: Error, LocalizedError, Equatable {
     case emptyPayload
+    case payloadTooLarge
     case invalidKey
     case invalidCiphertext
     case cipherHashMismatch
+    case sizeMismatch
     case plainHashMismatch
 
     var errorDescription: String? {
         switch self {
         case .emptyPayload:
             return "Media payload is empty."
+        case .payloadTooLarge:
+            return "Media payload exceeds the maximum allowed size."
         case .invalidKey:
             return "Invalid media decryption key."
         case .invalidCiphertext:
             return "Encrypted media could not be decrypted."
         case .cipherHashMismatch:
             return "Encrypted media failed integrity check."
+        case .sizeMismatch:
+            return "Decrypted media failed size check."
         case .plainHashMismatch:
             return "Decrypted media failed integrity check."
         }
@@ -45,6 +50,9 @@ enum EncryptedRemoteMediaError: Error, LocalizedError, Equatable {
 
 struct EncryptedRemoteMediaDescriptor: Codable, Equatable, Sendable {
     static let currentVersion = 1
+    private static let allowedFileExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "m4a", "aac", "mp3", "ogg"
+    ]
 
     /// Schema version.
     let v: Int
@@ -73,8 +81,7 @@ struct EncryptedRemoteMediaDescriptor: Codable, Equatable, Sendable {
 
     var safeFileExtension: String {
         let ext = URL(fileURLWithPath: n).pathExtension.lowercased()
-        let allowed = Set(["jpg", "jpeg", "png", "webp", "m4a", "aac", "mp3", "ogg"])
-        if allowed.contains(ext) {
+        if Self.allowedFileExtensions.contains(ext) {
             return ext == "jpeg" ? "jpg" : ext
         }
         if isImage { return "jpg" }
@@ -86,6 +93,7 @@ struct EncryptedRemoteMediaDescriptor: Codable, Equatable, Sendable {
 enum EncryptedRemoteMedia {
     static let markerPrefix = "[bitchat-media:v1:"
     static let markerSuffix = "]"
+    static let maxPlaintextBytes = 2 * 1024 * 1024
 
     struct SealedBlob: Equatable, Sendable {
         let ciphertext: Data
@@ -101,17 +109,11 @@ enum EncryptedRemoteMedia {
         guard !plaintext.isEmpty else {
             throw EncryptedRemoteMediaError.emptyPayload
         }
-        var keyBytes = [UInt8](repeating: 0, count: 32)
-        defer {
-            keyBytes.withUnsafeMutableBytes { raw in
-                if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
-            }
+        guard plaintext.count <= maxPlaintextBytes else {
+            throw EncryptedRemoteMediaError.payloadTooLarge
         }
-        guard SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes) == errSecSuccess else {
-            throw EncryptedRemoteMediaError.invalidKey
-        }
-        let keyData = Data(keyBytes)
-        let symmetricKey = SymmetricKey(data: keyData)
+        let symmetricKey = SymmetricKey(size: .bits256)
+        let keyData = symmetricKey.withUnsafeBytes { Data($0) }
         let sealedBox = try AES.GCM.seal(plaintext, using: symmetricKey)
         guard let combined = sealedBox.combined else {
             throw EncryptedRemoteMediaError.invalidCiphertext
@@ -125,7 +127,7 @@ enum EncryptedRemoteMedia {
     }
 
     /// Verifies ciphertext SHA-256, decrypts with AES-256-GCM, and verifies
-    /// plaintext SHA-256 before returning the decrypted media bytes.
+    /// plaintext byte count and SHA-256 before returning the decrypted bytes.
     static func open(
         ciphertext: Data,
         descriptor: EncryptedRemoteMediaDescriptor
@@ -133,11 +135,22 @@ enum EncryptedRemoteMedia {
         guard !ciphertext.isEmpty else {
             throw EncryptedRemoteMediaError.invalidCiphertext
         }
+        guard descriptor.s > 0 else {
+            throw EncryptedRemoteMediaError.sizeMismatch
+        }
+        guard descriptor.s <= maxPlaintextBytes else {
+            throw EncryptedRemoteMediaError.payloadTooLarge
+        }
         guard ciphertext.sha256Fingerprint() == descriptor.h.lowercased() else {
             throw EncryptedRemoteMediaError.cipherHashMismatch
         }
-        guard let keyData = Base64URLCoding.decode(descriptor.k), keyData.count == 32 else {
+        guard var keyData = Base64URLCoding.decode(descriptor.k), keyData.count == 32 else {
             throw EncryptedRemoteMediaError.invalidKey
+        }
+        defer {
+            keyData.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+            }
         }
         let plaintext: Data
         do {
@@ -145,6 +158,9 @@ enum EncryptedRemoteMedia {
             plaintext = try AES.GCM.open(box, using: SymmetricKey(data: keyData))
         } catch {
             throw EncryptedRemoteMediaError.invalidCiphertext
+        }
+        guard plaintext.count == descriptor.s else {
+            throw EncryptedRemoteMediaError.sizeMismatch
         }
         guard plaintext.sha256Fingerprint() == descriptor.p.lowercased() else {
             throw EncryptedRemoteMediaError.plainHashMismatch
@@ -173,14 +189,26 @@ enum EncryptedRemoteMedia {
               let descriptor = try? JSONDecoder().decode(EncryptedRemoteMediaDescriptor.self, from: data),
               descriptor.v == EncryptedRemoteMediaDescriptor.currentVersion,
               NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) != nil,
-              let keyData = Base64URLCoding.decode(descriptor.k),
-              keyData.count == 32,
-              descriptor.h.count == 64,
-              descriptor.p.count == 64,
-              descriptor.s > 0 else {
+              var keyData = Base64URLCoding.decode(descriptor.k) else {
+            return nil
+        }
+        defer {
+            keyData.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+            }
+        }
+        guard keyData.count == 32,
+              isValidSHA256Hex(descriptor.h),
+              isValidSHA256Hex(descriptor.p),
+              descriptor.s > 0,
+              descriptor.s <= maxPlaintextBytes else {
             return nil
         }
         return descriptor
+    }
+
+    private static func isValidSHA256Hex(_ value: String) -> Bool {
+        value.count == 64 && value.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     /// Remote encrypted media markers may only render inside private 1:1 DMs

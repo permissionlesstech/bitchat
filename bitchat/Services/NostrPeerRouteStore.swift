@@ -46,6 +46,10 @@ final class NostrPeerRouteStore: ObservableObject {
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
 
+    var isInitialLoadSettled: Bool {
+        !isInitialLoadPending
+    }
+
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
@@ -78,7 +82,9 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     func route(forPeerID peerID: PeerID) -> Route? {
-        if let noiseKey = peerID.noiseKey {
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey {
             return routes[noiseKey]
         }
         guard peerID.prefix == .empty else { return nil }

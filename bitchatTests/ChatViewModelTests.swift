@@ -958,17 +958,6 @@ struct ChatViewModelPublicConversationTests {
         #expect(viewModel.messages.isEmpty)
         #expect(viewModel.publicMessages(for: .mesh).isEmpty)
     }
-
-    @Test @MainActor
-    func queuedGeohashSystemMessages_drainOnce() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        viewModel.queueGeohashSystemMessage("first")
-        viewModel.queueGeohashSystemMessage("second")
-
-        #expect(viewModel.drainPendingGeohashSystemMessages() == ["first", "second"])
-        #expect(viewModel.drainPendingGeohashSystemMessages().isEmpty)
-    }
 }
 
 // MARK: - Peer Connection Tests
@@ -1342,6 +1331,186 @@ struct ChatViewModelPrivateChatTests {
         #expect(!viewModel.unreadPrivateMessages.contains(peerID))
         #expect(transport.sentReadReceipts.isEmpty)
         #expect(defaults.object(forKey: "sentReadReceipts") == nil)
+    }
+
+    @Test @MainActor
+    func leavingStealthMode_doesNotSendReadForMessagesReadInStealth() async throws {
+        let suiteName = "read-receipt-leave-stealth-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "0011223344556699")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "read-in-stealth",
+                sender: "Alice",
+                content: "secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // Read in Stealth Mode: no READ goes out.
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+
+        // Back in Everyday Mode in the same run, the next read pass must not
+        // send READ for the message that was read in Stealth Mode.
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        #expect(viewModel.sendReadReceiptsEnabled)
+        viewModel.markPrivateMessagesAsRead(from: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func bleDisconnect_keepsWithheldReadSoReceiptsOnNeverSendsIt() async throws {
+        let suiteName = "read-receipt-withheld-disconnect-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        let transport = MockTransport()
+        let peerID = PeerID(str: "00112233445566aa")
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+
+        let keychain = MockKeychain()
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "read-with-receipts-off",
+                sender: "Alice",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+        #expect(viewModel.hasWithheldReadReceipt("read-with-receipts-off"))
+
+        // A BLE disconnect unmarks recent reads so a lost READ is sent again.
+        // No READ was sent for a withheld read, so it stays recorded.
+        viewModel.didReceiveTransportEvent(.peerDisconnected(peerID))
+        #expect(viewModel.hasSentReadReceipt("read-with-receipts-off"))
+
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        viewModel.didReceiveTransportEvent(.peerConnected(peerID))
+        viewModel.markPrivateMessagesAsRead(from: peerID)
+        await Task.yield()
+        #expect(transport.sentReadReceipts.isEmpty)
+    }
+
+    @Test @MainActor
+    func withheldRead_staysWithheldAfterRestartAndDisconnect() async throws {
+        let suiteName = "read-receipt-withheld-restart-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rr-withheld-\(UUID().uuidString).sealed")
+        defer { try? FileManager.default.removeItem(at: historyURL) }
+
+        let keychain = MockKeychain()
+        let peerID = PeerID(str: "00112233445566bb")
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerID)
+        transport.reachablePeers.insert(peerID)
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+        )
+        viewModel.seedPrivateChat([
+            BitchatMessage(
+                id: "withheld-before-restart",
+                sender: "Alice",
+                content: "hi",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "me",
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+        viewModel.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(viewModel.hasWithheldReadReceipt("withheld-before-restart"))
+        #expect(await TestHelpers.waitUntil({
+            viewModel.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: historyURL.path)
+        }))
+
+        // Relaunch with receipts on. The sealed history restores the read as
+        // withheld, so a disconnect does not make it eligible for a READ.
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        let transport2 = MockTransport()
+        transport2.connectedPeers.insert(peerID)
+        transport2.reachablePeers.insert(peerID)
+        let viewModel2 = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: transport2,
+            readReceiptsDefaults: defaults,
+            encryptedHistoryStore: EncryptedHistoryStore(
+                keychain: keychain,
+                persistsToDisk: true,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+        )
+        #expect(await TestHelpers.waitUntil({ viewModel2.hasSentReadReceipt("withheld-before-restart") }))
+        #expect(viewModel2.hasWithheldReadReceipt("withheld-before-restart"))
+        viewModel2.didReceiveTransportEvent(.peerDisconnected(peerID))
+        viewModel2.didReceiveTransportEvent(.peerConnected(peerID))
+        viewModel2.startPrivateChat(with: peerID)
+        await Task.yield()
+        #expect(transport2.sentReadReceipts.isEmpty)
     }
 
     @Test @MainActor
@@ -2880,6 +3049,40 @@ struct ChatViewModelPanicTests {
             }
         }
     }
+
+    @Test @MainActor
+    func panicClearAllData_resetsLifecycleScreenshotCooldown() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let fixedTime = Date(timeIntervalSince1970: 1_700_000_000)
+            viewModel.lifecycleCoordinator = ChatLifecycleCoordinator(
+                context: viewModel,
+                now: { fixedTime }
+            )
+            let peerID = PeerID(str: "1122334455667788")
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            // Sanity-check that the frozen clock still blocks a second notice pre-wipe.
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            viewModel.panicClearAllData()
+
+            // Reconnect at the exact same frozen timestamp: without
+            // `lifecycleCoordinator.resetForPanic()`, the pre-wipe PeerID entry
+            // would still suppress the post-wipe screenshot notice.
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 2)
+        }
+    }
 }
 
 // MARK: - Service Lifecycle Tests
@@ -2918,5 +3121,85 @@ struct ChatViewModelLiveVoiceGateTests {
         // The same hold goes live once the switch is on, so the test above
         // fails if the gate is removed instead of passing vacuously.
         #expect(viewModel.makeVoiceCaptureSession().isLive)
+    }
+}
+
+// MARK: - Own Nickname NFC Storage Tests
+
+struct ChatViewModelOwnNicknameNormalizationTests {
+
+    @Test @MainActor
+    func nicknameAssignment_canonicalizesDecomposedUTF8BytesAndFitsAnnouncementTLV() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        viewModel.nickname = decomposed
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(transport.myNickname.utf8) == Array(precomposed.utf8))
+
+        // 100 decomposed "e + U+0301" graphemes occupy 300 UTF-8 bytes (> 255 TLV cap),
+        // whereas their NFC form occupies 200 UTF-8 bytes and must encode cleanly.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        #expect(viewModel.nickname.utf8.count == 200)
+        #expect(transport.myNickname.utf8.count == 200)
+
+        let packet = AnnouncementPacket(
+            nickname: transport.myNickname,
+            noisePublicKey: Data(repeating: 0x11, count: 32),
+            signingPublicKey: Data(repeating: 0x22, count: 32),
+            directNeighbors: nil
+        )
+        #expect(packet.encode() != nil)
+    }
+
+    @Test @MainActor
+    func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
+        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let locationManager = LocationChannelManager(storage: locDefaults)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
+        let inbox = PrivateInboxModel(conversations: viewModel.conversations)
+        let chrome = AppChromeModel(chatViewModel: viewModel, privateInboxModel: inbox)
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verification = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        let conversationUI = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        // 1. Direct `setNickname` canonicalizes immediately without waiting for `validateAndSaveNickname`.
+        viewModel.nickname = precomposed
+        chrome.setNickname(decomposed)
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(chrome.nickname.utf8) == Array(precomposed.utf8))
+
+        // 2. Direct assignment on `ChatViewModel.nickname` (300-byte NFD -> 200-byte NFC)
+        // publishes canonical NFC bytes once to every downstream model (`AppChromeModel`,
+        // `VerificationModel`, `ConversationUIModel`) without ever emitting raw NFD.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        let mirrored = await TestHelpers.waitUntil({
+            chrome.nickname.utf8.count == 200
+                && verification.currentNickname.utf8.count == 200
+                && conversationUI.currentNickname.utf8.count == 200
+        }, timeout: TestConstants.settleTimeout)
+        #expect(mirrored)
+        #expect(Array(chrome.nickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(verification.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(conversationUI.currentNickname.utf8) == Array(viewModel.nickname.utf8))
     }
 }

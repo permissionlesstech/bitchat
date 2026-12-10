@@ -499,85 +499,87 @@ struct IdentityPrekeyBLERoutingFixTests {
 
     @Test("reloadIdentityAfterRestore clears cachedGeohashIdentity and resubscribes geoDmSubscriptionID under restored seed")
     @MainActor
-    func reloadIdentityAfterRestoreRefreshesCachedGeohashIdentityAndGeoDMSubscription() throws {
-        let suiteName = "audit.geohash.reload.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func reloadIdentityAfterRestoreRefreshesCachedGeohashIdentityAndGeoDMSubscription() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "audit.geohash.reload.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let keychain = MockKeychain()
-        let bridge = NostrIdentityBridge(keychain: keychain)
-        let identityManager = MockIdentityManager(keychain)
-        let transport = MockTransport()
-        let locationManager = LocationChannelManager(storage: defaults)
+            let keychain = MockKeychain()
+            let bridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let transport = MockTransport()
+            let locationManager = LocationChannelManager(storage: defaults)
 
-        let seedA = Data(repeating: 0xA1, count: 32)
-        let nostrA = try NostrIdentity.generate()
-        _ = try bridge.importNostrIdentity(nostrA, deviceSeed: seedA)
+            let seedA = Data(repeating: 0xA1, count: 32)
+            let nostrA = try NostrIdentity.generate()
+            _ = try bridge.importNostrIdentity(nostrA, deviceSeed: seedA)
 
-        let viewModel = ChatViewModel(
-            keychain: keychain,
-            idBridge: bridge,
-            identityManager: identityManager,
-            transport: transport,
-            locationManager: locationManager,
-            userDefaults: defaults,
-            panicNetworkLifecycle: .noop
-        )
-        let conversationModel = PrivateConversationModel(
-            chatViewModel: viewModel,
-            conversations: viewModel.conversations,
-            hasLinkedDevicesProvider: { false }
-        )
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: bridge,
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: defaults,
+                panicNetworkLifecycle: .noop
+            )
+            let conversationModel = PrivateConversationModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                hasLinkedDevicesProvider: { false }
+            )
 
-        let geohash = "9q8yyk"
-        let channel = GeohashChannel(level: .neighborhood, geohash: geohash)
-        viewModel.nostrCoordinator.subscriptions.switchLocationChannel(to: .location(channel))
+            let geohash = "9q8yyk"
+            let channel = GeohashChannel(level: .neighborhood, geohash: geohash)
+            viewModel.nostrCoordinator.subscriptions.switchLocationChannel(to: .location(channel))
 
-        let preRestoreIdentity = try viewModel.deriveNostrIdentity(forGeohash: geohash)
-        let preRestoreDmSub = try #require(viewModel.geoDmSubscriptionID)
-        #expect(viewModel.cachedGeohashIdentity?.identity.publicKeyHex == preRestoreIdentity.publicKeyHex)
+            let preRestoreIdentity = try viewModel.deriveNostrIdentity(forGeohash: geohash)
+            let preRestoreDmSub = try #require(viewModel.geoDmSubscriptionID)
+            #expect(viewModel.cachedGeohashIdentity?.identity.publicKeyHex == preRestoreIdentity.publicKeyHex)
 
-        // Restore a second identity with a distinct `nostrDeviceSeed` while remaining in `.location(channel)`.
-        let seedB = Data(repeating: 0xB2, count: 32)
-        let nostrB = try NostrIdentity.generate()
-        let noiseB = Curve25519.KeyAgreement.PrivateKey()
-        let signingB = Curve25519.Signing.PrivateKey()
-        let previous = try IdentityRecoveryKit.restore(
-            payload: IdentityBackupPayload(
-                nickname: "bob",
-                noiseStaticPrivateKey: noiseB.rawRepresentation,
-                ed25519SigningPrivateKey: signingB.rawRepresentation,
-                nostrPrivateKey: nostrB.privateKey,
-                nostrDeviceSeed: seedB
-            ),
-            keychain: keychain,
-            idBridge: bridge,
-            favorites: FavoritesPersistenceService(keychain: keychain),
-            groupStore: viewModel.groupStore
-        )
-        conversationModel.reloadIdentityAfterRestore(previousNostrIdentity: previous)
+            // Restore a second identity with a distinct `nostrDeviceSeed` while remaining in `.location(channel)`.
+            let seedB = Data(repeating: 0xB2, count: 32)
+            let nostrB = try NostrIdentity.generate()
+            let noiseB = Curve25519.KeyAgreement.PrivateKey()
+            let signingB = Curve25519.Signing.PrivateKey()
+            let previous = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "bob",
+                    noiseStaticPrivateKey: noiseB.rawRepresentation,
+                    ed25519SigningPrivateKey: signingB.rawRepresentation,
+                    nostrPrivateKey: nostrB.privateKey,
+                    nostrDeviceSeed: seedB
+                ),
+                keychain: keychain,
+                idBridge: bridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: viewModel.groupStore
+            )
+            conversationModel.reloadIdentityAfterRestore(previousNostrIdentity: previous)
 
-        let postRestoreIdentity = try viewModel.deriveNostrIdentity(forGeohash: geohash)
-        let expectedSeedBGeoIdentity = try bridge.deriveIdentity(forGeohash: geohash)
-        let postRestoreDmSub = try #require(viewModel.geoDmSubscriptionID)
+            let postRestoreIdentity = try viewModel.deriveNostrIdentity(forGeohash: geohash)
+            let expectedSeedBGeoIdentity = try bridge.deriveIdentity(forGeohash: geohash)
+            let postRestoreDmSub = try #require(viewModel.geoDmSubscriptionID)
 
-        #expect(postRestoreIdentity.publicKeyHex == expectedSeedBGeoIdentity.publicKeyHex)
-        #expect(postRestoreIdentity.publicKeyHex != preRestoreIdentity.publicKeyHex)
-        #expect(viewModel.cachedGeohashIdentity?.identity.publicKeyHex == expectedSeedBGeoIdentity.publicKeyHex)
-        #expect(postRestoreDmSub != preRestoreDmSub)
+            #expect(postRestoreIdentity.publicKeyHex == expectedSeedBGeoIdentity.publicKeyHex)
+            #expect(postRestoreIdentity.publicKeyHex != preRestoreIdentity.publicKeyHex)
+            #expect(viewModel.cachedGeohashIdentity?.identity.publicKeyHex == expectedSeedBGeoIdentity.publicKeyHex)
+            #expect(postRestoreDmSub != preRestoreDmSub)
 
-        // Also verify that when on `.mesh` with a warm `cachedGeohashIdentity`, reload clears it to nil.
-        viewModel.nostrCoordinator.subscriptions.switchLocationChannel(to: .mesh)
-        _ = try viewModel.deriveNostrIdentity(forGeohash: geohash)
-        #expect(viewModel.cachedGeohashIdentity != nil)
+            // Also verify that when on `.mesh` with a warm `cachedGeohashIdentity`, reload clears it to nil.
+            viewModel.nostrCoordinator.subscriptions.switchLocationChannel(to: .mesh)
+            _ = try viewModel.deriveNostrIdentity(forGeohash: geohash)
+            #expect(viewModel.cachedGeohashIdentity != nil)
 
-        let seedC = Data(repeating: 0xC3, count: 32)
-        let nostrC = try NostrIdentity.generate()
-        _ = try bridge.importNostrIdentity(nostrC, deviceSeed: seedC)
-        conversationModel.reloadIdentityAfterRestore(previousNostrIdentity: nostrB)
-        #expect(viewModel.cachedGeohashIdentity == nil)
-        let derivedAfterMeshReload = try viewModel.deriveNostrIdentity(forGeohash: geohash)
-        #expect(derivedAfterMeshReload.publicKeyHex != postRestoreIdentity.publicKeyHex)
+            let seedC = Data(repeating: 0xC3, count: 32)
+            let nostrC = try NostrIdentity.generate()
+            _ = try bridge.importNostrIdentity(nostrC, deviceSeed: seedC)
+            conversationModel.reloadIdentityAfterRestore(previousNostrIdentity: nostrB)
+            #expect(viewModel.cachedGeohashIdentity == nil)
+            let derivedAfterMeshReload = try viewModel.deriveNostrIdentity(forGeohash: geohash)
+            #expect(derivedAfterMeshReload.publicKeyHex != postRestoreIdentity.publicKeyHex)
+        }
     }
 
     // MARK: - 4. [M1 — #14-M1] .onion ATS Exception & Bare .onion Default Scheme
@@ -773,10 +775,9 @@ struct IdentityPrekeyBLERoutingFixTests {
         // 3. Attacker injects oversized duplicate chunk 0 (`limit + 1`) — must reject as .oversized WITHOUT evicting assembly.
         let oversizedDup0 = Data(repeating: 0xEE, count: limit + 1)
         let rOverDup = buffer.append(try makeHeader(index: 0, total: 2, data: oversizedDup0), maxInFlightAssemblies: 8)
-        if case let .oversized(_, projected, reportedLimit, started) = rOverDup {
+        if case let .oversized(_, projected, reportedLimit) = rOverDup {
             #expect(projected == limit + 1)
             #expect(reportedLimit == limit)
-            #expect(!started)
         } else {
             Issue.record("Expected oversized duplicate chunk to return .oversized")
         }
@@ -786,10 +787,9 @@ struct IdentityPrekeyBLERoutingFixTests {
         // 4. Attacker injects oversized subsequent chunk 1 (`limit - 64 + 1` -> `projectedSize = limit + 1`) — must NOT evict assembly.
         let oversizedChunk1 = Data(repeating: 0xDD, count: limit - 64 + 1)
         let rOverSub = buffer.append(try makeHeader(index: 1, total: 2, data: oversizedChunk1), maxInFlightAssemblies: 8)
-        if case let .oversized(_, projected, reportedLimit, started) = rOverSub {
+        if case let .oversized(_, projected, reportedLimit) = rOverSub {
             #expect(projected == limit + 1)
             #expect(reportedLimit == limit)
-            #expect(!started)
         } else {
             Issue.record("Expected oversized subsequent chunk to return .oversized")
         }

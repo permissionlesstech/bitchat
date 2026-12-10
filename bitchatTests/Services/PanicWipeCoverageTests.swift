@@ -419,9 +419,12 @@ final class PanicWipeCoverageTests: XCTestCase {
             from: conversations,
             nostrKeyMapping: [:],
             sentReadReceipts: ["msg-1"],
+            withheldReadReceipts: ["msg-1", "msg-not-persisted"],
             synchronous: true
         )
         XCTAssertEqual(historyStore.load()?.sentReadReceipts, ["msg-1"])
+        // Only IDs of persisted messages are sealed.
+        XCTAssertEqual(historyStore.load()?.withheldReadReceipts, ["msg-1"])
 
         historyStore.wipe()
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))

@@ -25,7 +25,7 @@ struct MessageRateLimiterTests {
 
     @Test func senderBucketBlocksAfterCapacity() {
         var limiter = makeLimiter()
-        let now = Date()
+        let now = ContinuousClock.now
 
         let first = limiter.allow(senderKey: "s", contentKey: "c1", now: now)
         let second = limiter.allow(senderKey: "s", contentKey: "c2", now: now)
@@ -40,7 +40,7 @@ struct MessageRateLimiterTests {
 
     @Test func contentFloodBucketBlocksRepeatedContentAcrossSenders() {
         var limiter = makeLimiter(senderCapacity: 100, contentCapacity: 1)
-        let now = Date()
+        let now = ContinuousClock.now
 
         let first = limiter.allow(senderKey: "a", contentKey: "same", now: now)
         let sameContent = limiter.allow(senderKey: "b", contentKey: "same", now: now)
@@ -62,7 +62,7 @@ struct MessageRateLimiterTests {
             maxContentBuckets: 10,
             bucketIdleTTL: 60
         )
-        let now = Date()
+        let now = ContinuousClock.now
 
         let first = limiter.allow(senderKey: "sender", contentKey: "content-0", now: now)
         var rejected = true
@@ -90,17 +90,84 @@ struct MessageRateLimiterTests {
             maxContentBuckets: maxEntries,
             bucketIdleTTL: 60
         )
-        let now = Date()
+        let now = ContinuousClock.now
 
         for index in 0..<25 {
             _ = limiter.allow(
                 senderKey: "sender-\(index)",
                 contentKey: "content-\(index)",
-                now: now.addingTimeInterval(TimeInterval(index))
+                now: now.advanced(by: .seconds(TimeInterval(index)))
             )
         }
 
         #expect(limiter.bucketCountsForTesting.sender == maxEntries)
         #expect(limiter.bucketCountsForTesting.content == maxEntries)
+    }
+
+    @Test func aBackwardInstantDoesNotTreatLiveBucketsAsIdle() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 1,
+            senderRefillPerSec: 0,
+            contentCapacity: 1,
+            contentRefillPerSec: 0,
+            maxSenderBuckets: 2,
+            maxContentBuckets: 2,
+            bucketIdleTTL: 60
+        )
+        let now = ContinuousClock.now
+        _ = limiter.allow(senderKey: "a", contentKey: "a", now: now)
+        _ = limiter.allow(senderKey: "b", contentKey: "b", now: now)
+        _ = limiter.allow(senderKey: "c", contentKey: "c", now: now.advanced(by: .milliseconds(-1)))
+        #expect(limiter.bucketCountsForTesting.sender == 2)
+        #expect(limiter.bucketCountsForTesting.content == 2)
+    }
+
+    @Test func fractionalRefillRestoresATokenAndIdleTTLDropsTheBucket() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 1,
+            senderRefillPerSec: 2,
+            contentCapacity: 10,
+            contentRefillPerSec: 10,
+            maxSenderBuckets: 2,
+            maxContentBuckets: 2,
+            bucketIdleTTL: 1
+        )
+        let t0 = ContinuousClock.now
+        let first = limiter.allow(senderKey: "a", contentKey: "a", now: t0)
+        let tooSoon = limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(100)))
+        let refilled = limiter.allow(senderKey: "a", contentKey: "a", now: t0.advanced(by: .milliseconds(600)))
+        #expect(first)
+        #expect(!tooSoon)
+        #expect(refilled)
+        _ = limiter.allow(senderKey: "b", contentKey: "b", now: t0.advanced(by: .milliseconds(600)))
+        #expect(limiter.bucketCountsForTesting.sender == 2)
+        _ = limiter.allow(senderKey: "c", contentKey: "c", now: t0.advanced(by: .seconds(2)))
+        #expect(limiter.bucketCountsForTesting.sender == 1)
+    }
+
+    @Test("Nil content key enforces sender limit without touching content buckets")
+    func nilContentKeyEnforcesSenderLimitWithoutContentBuckets() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 2,
+            senderRefillPerSec: 0,
+            contentCapacity: 1,
+            contentRefillPerSec: 0,
+            maxSenderBuckets: 16,
+            maxContentBuckets: 16,
+            bucketIdleTTL: 60
+        )
+        let now = ContinuousClock.now
+
+        for peerIndex in 0..<5 {
+            let allowed = limiter.allow(senderKey: "peer-\(peerIndex)", contentKey: nil, now: now)
+            #expect(allowed)
+        }
+        #expect(limiter.bucketCountsForTesting.content == 0)
+
+        let secondAllowed = limiter.allow(senderKey: "peer-0", contentKey: nil, now: now)
+        let thirdAllowed = limiter.allow(senderKey: "peer-0", contentKey: nil, now: now)
+        #expect(secondAllowed)
+        #expect(!thirdAllowed)
+        #expect(limiter.bucketCountsForTesting.content == 0)
     }
 }

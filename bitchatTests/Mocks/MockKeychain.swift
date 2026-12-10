@@ -19,8 +19,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedReadError: KeychainReadResult?
     private var _simulatedReadErrorKeys: Set<String>?
     private var _simulatedSaveError: KeychainSaveResult?
+    private var _blockedIdentitySaveKeys: Set<String> = []
     private var _simulatedGenericReadError: KeychainReadResult?
     private var _simulatedDeleteAllResult = true
+    private var _simulatedIdentityDeleteFailure = false
     private var _deleteAllCallCount = 0
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
@@ -38,6 +40,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         get { lock.withLock { _simulatedReadErrorKeys } }
         set { lock.withLock { _simulatedReadErrorKeys = newValue } }
     }
+    var blockedIdentitySaveKeys: Set<String> {
+        get { lock.withLock { _blockedIdentitySaveKeys } }
+        set { lock.withLock { _blockedIdentitySaveKeys = newValue } }
+    }
     var simulatedSaveError: KeychainSaveResult? {
         get { lock.withLock { _simulatedSaveError } }
         set { lock.withLock { _simulatedSaveError = newValue } }
@@ -50,6 +56,11 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         get { lock.withLock { _simulatedDeleteAllResult } }
         set { lock.withLock { _simulatedDeleteAllResult = newValue } }
     }
+    /// When true, identity key deletes fail and delete nothing, as with a locked keychain.
+    var simulatedIdentityDeleteFailure: Bool {
+        get { lock.withLock { _simulatedIdentityDeleteFailure } }
+        set { lock.withLock { _simulatedIdentityDeleteFailure = newValue } }
+    }
     var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
     // periphery:ignore - test double call-count inspection API
     var saveIdentityKeyCallCount: Int { lock.withLock { _saveIdentityKeyCallCount } }
@@ -59,6 +70,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
         lock.withLock {
             _saveIdentityKeyCallCount += 1
+            guard !_blockedIdentitySaveKeys.contains(key) else { return false }
             storage[key] = keyData
             return true
         }
@@ -82,7 +94,16 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func deleteIdentityKey(forKey key: String) -> Bool {
         lock.withLock {
+            guard !_simulatedIdentityDeleteFailure else { return false }
             storage.removeValue(forKey: key)
+            return true
+        }
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        lock.withLock {
+            guard !_simulatedIdentityDeleteFailure else { return false }
+            storage = storage.filter { !$0.key.hasPrefix(prefix) }
             return true
         }
     }

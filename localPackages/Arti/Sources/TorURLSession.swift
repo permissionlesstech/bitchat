@@ -127,6 +127,7 @@ public final class TorURLSession: @unchecked Sendable {
     // down live subscriptions when >`maxCachedGeoSessions` geohashes are open.
     private var activeGeoContextCounts: [IsolationContext: Int] = [:]
     private var isolationEpochNonce: String = UUID().uuidString
+    private var contextCircuitGenerations: [IsolationContext: UInt64] = [:]
     private var useTorProxy: Bool = true
 
     // periphery:ignore - public convenience accessor on Tor package
@@ -138,6 +139,21 @@ public final class TorURLSession: @unchecked Sendable {
     public var currentEpochNonce: String {
         lock.lock()
         defer { lock.unlock() }
+        return isolationEpochNonce
+    }
+
+    /// Current SOCKS5 RFC 1929 password for `context`, combining the session
+    /// epoch nonce with any per-context circuit rotation generation.
+    public func currentPassword(for context: IsolationContext) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return socksPasswordLocked(for: context)
+    }
+
+    private func socksPasswordLocked(for context: IsolationContext) -> String {
+        if let gen = contextCircuitGenerations[context], gen > 0 {
+            return "\(isolationEpochNonce)-\(gen)"
+        }
         return isolationEpochNonce
     }
 
@@ -209,7 +225,7 @@ public final class TorURLSession: @unchecked Sendable {
                     host: socksHost,
                     port: socksPort,
                     context: context,
-                    epochNonce: isolationEpochNonce
+                    epochNonce: socksPasswordLocked(for: context)
                 )
                 geoTorSessions[context] = created
                 geoLRUOrder.append(context)
@@ -222,7 +238,7 @@ public final class TorURLSession: @unchecked Sendable {
                 host: socksHost,
                 port: socksPort,
                 context: context,
-                epochNonce: isolationEpochNonce
+                epochNonce: socksPasswordLocked(for: context)
             )
             torSessions[context] = created
             return created
@@ -232,6 +248,25 @@ public final class TorURLSession: @unchecked Sendable {
             defaultSession = created
             return created
         }
+    }
+
+    /// Rotates the SOCKS5 circuit isolation credential for `context` so the
+    /// next connection gets a fresh Tor circuit/exit node in Arti without
+    /// abruptly cancelling any already-running tasks on the previous session.
+    public func rotateSession(for context: IsolationContext) {
+        let retired: URLSession? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let next = (contextCircuitGenerations[context] ?? 0) &+ 1
+            contextCircuitGenerations[context] = next == 0 ? 1 : next
+            guard useTorProxy else { return nil }
+            if context.isDynamicGeohash {
+                geoLRUOrder.removeAll { $0 == context }
+                return geoTorSessions.removeValue(forKey: context)
+            }
+            return torSessions.removeValue(forKey: context)
+        }()
+        retired?.finishTasksAndInvalidate()
     }
 
     /// Evicts and invalidates the cached session for a specific isolation context
@@ -282,6 +317,7 @@ public final class TorURLSession: @unchecked Sendable {
         torSessions.removeAll()
         geoTorSessions.removeAll()
         geoLRUOrder.removeAll()
+        contextCircuitGenerations.removeAll()
         isolationEpochNonce = UUID().uuidString
         lock.unlock()
 
