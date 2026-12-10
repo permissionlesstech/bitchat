@@ -94,15 +94,17 @@ final class AppChromeModel {
     }
 
     func setNickname(_ nickname: String) {
-        self.nickname = nickname
-        if chatViewModel.nickname != nickname {
+        if !chatViewModel.nickname.utf8.elementsEqual(nickname.utf8) {
             chatViewModel.nickname = nickname
+        }
+        if !self.nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
+            self.nickname = chatViewModel.nickname
         }
     }
 
     func validateAndSaveNickname() {
         chatViewModel.validateAndSaveNickname()
-        if nickname != chatViewModel.nickname {
+        if !nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
             nickname = chatViewModel.nickname
         }
     }
@@ -253,7 +255,15 @@ final class AppChromeModel {
             }
             .store(in: &cancellables)
 
-        mirror(chatViewModel.$nickname, to: \.nickname)
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] canonical in
+                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+                self.nickname = canonical
+            }
+            .store(in: &cancellables)
         // Omit upstream `.removeDuplicates()` because alert dismissal clears
         // `showBluetoothAlert` locally; consecutive alertable radio states
         // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.
