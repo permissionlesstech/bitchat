@@ -20,11 +20,21 @@ enum RepetitionDetector {
     /// are dropped, whitespace runs become one space and the result is
     /// lowercased and capped to `maxLength` scalars.
     static func normalize(_ text: String, maxLength: Int) -> [Int] {
+        guard maxLength > 0, !text.isEmpty else { return [] }
         // Disguises add at most a few scalars per visible character; bound the work up front.
-        let scalars = text.unicodeScalars
-        let head = scalars.count > maxLength * 4
-            ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
-            : text
+        let scalarLimit = maxLength * 4
+        if let ascii = normalizeASCIIIfPossible(text, maxLength: maxLength, scalarLimit: scalarLimit) {
+            return ascii
+        }
+        let head: String
+        if text.utf8.count <= scalarLimit {
+            head = text
+        } else {
+            let scalars = text.unicodeScalars
+            head = scalars.count > scalarLimit
+                ? String(String.UnicodeScalarView(scalars.prefix(scalarLimit)))
+                : text
+        }
         var out: [Int] = []
         out.reserveCapacity(min(maxLength, head.unicodeScalars.count))
         var pendingSpace = false
@@ -40,6 +50,44 @@ enum RepetitionDetector {
             out.append(lowercase(scalar))
         }
         return out
+    }
+
+    /// Single-pass UTF-8 fast path for ASCII prefixes: NFKD is the identity
+    /// on U+0000..U+007F, so pure-ASCII chat avoids Foundation NFKD allocation
+    /// and per-scalar `Unicode.Scalar.Properties` lookups. Returns `nil` when
+    /// any byte `>= 0x80` appears in the analyzed prefix.
+    private static func normalizeASCIIIfPossible(
+        _ text: String,
+        maxLength: Int,
+        scalarLimit: Int
+    ) -> [Int]? {
+        text.utf8.withContiguousStorageIfAvailable { buf -> [Int]? in
+            let limit = min(buf.count, scalarLimit)
+            var out: [Int] = []
+            out.reserveCapacity(min(maxLength, limit))
+            var pendingSpace = false
+            var i = 0
+            while i < limit {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                i &+= 1
+                if out.count >= maxLength { break }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                    pendingSpace = !out.isEmpty
+                    continue
+                }
+                if b < 0x20 || b == 0x7F {
+                    continue
+                }
+                if pendingSpace && out.count < maxLength &- 1 {
+                    out.append(0x20)
+                }
+                pendingSpace = false
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+                out.append(Int(lower))
+            }
+            return out
+        } ?? nil
     }
 
     private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
@@ -92,23 +140,33 @@ enum RepetitionDetector {
     static func selfSimilarity(_ text: [Int], reaches threshold: Double) -> Bool {
         let n = text.count
         guard n >= 2 else { return threshold <= 0 }
+        if threshold <= 0 { return true }
+        if threshold > 1 { return false }
         // Runs for every incoming message, so it reads the buffer directly.
-        return text.withUnsafeBufferPointer { text in
+        return text.withUnsafeBufferPointer { buf in
+            let ptr = buf.baseAddress!
             for lag in 1...(n / 2) {
-                let overlap = n - lag
+                let overlap = n &- lag
+                // Largest mismatch count `m` such that `Double(overlap - m) / Double(overlap) >= threshold`.
+                // Precomputed once per lag so the inner loop does only integer compares.
+                var maxMismatches = min(overlap, Int((1.0 - threshold) * Double(overlap)) + 1)
+                while maxMismatches >= 0 && Double(overlap &- maxMismatches) / Double(overlap) < threshold {
+                    maxMismatches -= 1
+                }
+                if maxMismatches < 0 { continue }
+
                 var mismatches = 0
                 var possible = true
                 var i = 0
                 while i < overlap {
-                    if text[i] != text[i + lag] {
-                        mismatches += 1
-                        // The best this shift can still score, compared as the score itself is.
-                        if Double(overlap - mismatches) / Double(overlap) < threshold {
+                    if ptr[i] != ptr[i &+ lag] {
+                        mismatches &+= 1
+                        if mismatches > maxMismatches {
                             possible = false
                             break
                         }
                     }
-                    i += 1
+                    i &+= 1
                 }
                 if possible { return true }
             }
