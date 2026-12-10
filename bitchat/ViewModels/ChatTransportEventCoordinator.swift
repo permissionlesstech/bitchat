@@ -300,6 +300,7 @@ final class ChatTransportEventCoordinator {
         if let peerNoiseKey = stablePeerID?.noiseKey {
             context.clearNostrRouteExchangeSent(for: peerNoiseKey)
         }
+        TriBandRadioCoordinator.shared.handlePeerDisconnected(peerID)
         context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
         context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
@@ -448,6 +449,15 @@ private extension ChatTransportEventCoordinator {
 
         case .nostrRouteExchange:
             context.handleNostrRouteExchangePayload(from: peerID, payload: payload)
+
+        case .uwbHandshake:
+            TriBandRadioCoordinator.shared.handleUWBHandshakePayload(payload, from: peerID)
+
+        case .wifiBulkOffer:
+            TriBandRadioCoordinator.shared.handleWiFiBulkOfferPayload(payload, from: peerID)
+
+        case .wifiBulkAccept:
+            TriBandRadioCoordinator.shared.handleWiFiBulkAcceptPayload(payload, from: peerID)
         }
     }
 

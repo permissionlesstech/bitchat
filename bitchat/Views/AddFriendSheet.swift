@@ -75,6 +75,7 @@ struct AddFriendSheet: View {
                     addFriendContent
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -96,10 +97,12 @@ struct AddFriendSheet: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let invite, let urlString = invite.universalURL?.absoluteString ?? invite.deepLinkURL?.absoluteString {
+            if let invite,
+               let qrString = invite.qrCodeURL?.absoluteString,
+               let shareURLString = invite.universalURL?.absoluteString ?? invite.deepLinkURL?.absoluteString {
                 ThemedCard(padding: 16, spacing: 12) {
                     VStack(spacing: 12) {
-                        QRCodeImage(data: urlString, size: 220)
+                        QRCodeImage(data: qrString, size: 220)
                             .padding(12)
                             .background(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
@@ -129,7 +132,7 @@ struct AddFriendSheet: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        ClipboardHelper.copy(urlString)
+                        ClipboardHelper.copy(shareURLString)
                         copiedLink = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                             copiedLink = false
@@ -268,9 +271,8 @@ struct PendingFriendInviteSheet: ViewModifier {
     }
 
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(\.friendInviteSceneID) private var sceneID
     #if os(macOS)
-    // All windows share one pending link. Only the key window takes it, so the
-    // sheet opens in the window the user is looking at.
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
     @State private var invite: Invite?
@@ -280,7 +282,7 @@ struct PendingFriendInviteSheet: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: appChromeModel.pendingFriendInviteLink, initial: true) { _, _ in
+            .onChange(of: appChromeModel.pendingFriendInvite, initial: true) { _, _ in
                 takePendingLink()
             }
             .onChange(of: isActive) { _, _ in
@@ -316,7 +318,9 @@ struct PendingFriendInviteSheet: ViewModifier {
     }
 
     private func takePendingLink() {
-        guard isActive, isKeyWindow, let link = appChromeModel.consumePendingFriendInviteLink() else { return }
+        guard isActive,
+              let link = appChromeModel.consumePendingFriendInviteLink(sceneID: sceneID, isKeyWindow: isKeyWindow)
+        else { return }
         // Set before the sheet appears: consuming the link must not let the
         // Bluetooth alert in.
         appChromeModel.isConfirmingFriendInvite = true

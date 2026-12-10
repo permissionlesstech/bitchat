@@ -32,7 +32,7 @@ struct PreviewKeychainManagerTests {
         ) == .clearStaleKeys)
     }
 
-    @Test("Accessibility migration covers custom services and retries after any incomplete update")
+    @Test("Accessibility migration covers custom services, excludes sharedContent, and retries after any incomplete update")
     func accessibilityMigrationCoversEveryApplicationOwnedService() {
         let primaryService = "chat.bitchat.test-primary"
         var visitedServices: [String] = []
@@ -50,10 +50,14 @@ struct PreviewKeychainManagerTests {
         #expect(!completed)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))
+        #expect(!visitedServices.contains("\(primaryService).sharedContent"))
+        #expect(!visitedServices.contains("chat.bitchat.sharedContent"))
         #expect(Set(visitedServices).count == visitedServices.count)
 
         let retryCompleted = KeychainManager
@@ -81,7 +85,11 @@ struct PreviewKeychainManagerTests {
         #expect(!partialCleanup)
         #expect(visitedServices.first == primaryService)
         #expect(Set(visitedServices).isSuperset(of: [
+            "\(primaryService).pushExt",
+            "\(primaryService).sharedContent",
             "chat.bitchat.nostr",
+            "chat.bitchat.pushExt",
+            "chat.bitchat.sharedContent",
             "chat.bitchat.favorites",
             "chat.bitchat.outbox"
         ]))
@@ -96,6 +104,26 @@ struct PreviewKeychainManagerTests {
         #expect(!KeychainManager.completedApplicationGroupDelete(
             status: errSecInteractionNotAllowed
         ))
+    }
+
+    @Test("Prefix deletion matches only identity keys whose name has the prefix")
+    func identityKeyPrefixDeletionMatchesOnlyThePrefix() {
+        let items: [[String: Any]] = [
+            [kSecAttrAccount as String: "identity_groupKey-aa"],
+            [kSecAttrAccount as String: "identity_groupKey-bb"],
+            [kSecAttrAccount as String: "identity_groupStoreEncryptionKey"],
+            [kSecAttrAccount as String: "groupKey-cc"],
+            [kSecAttrService as String: "chat.bitchat"]
+        ]
+        #expect(KeychainManager.identityAccounts(in: items, withPrefix: "groupKey-")
+            == ["identity_groupKey-aa", "identity_groupKey-bb"])
+
+        let manager = PreviewKeychainManager()
+        #expect(manager.saveIdentityKey(Data([1]), forKey: "groupKey-aa"))
+        #expect(manager.saveIdentityKey(Data([2]), forKey: "noiseStaticKey"))
+        #expect(manager.deleteIdentityKeys(withPrefix: "groupKey-"))
+        #expect(manager.getIdentityKey(forKey: "groupKey-aa") == nil)
+        #expect(manager.getIdentityKey(forKey: "noiseStaticKey") == Data([2]))
     }
 
     @Test("Preview keychain manager stores identity and service-scoped data in memory")

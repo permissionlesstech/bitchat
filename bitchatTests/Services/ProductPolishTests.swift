@@ -98,6 +98,166 @@ struct ProductPolishTests {
         #expect(summary.reactionsByMessageID[archivedEcho.id]?.first?.emoji == "👍")
     }
 
+    // MARK: - Reaction Cache Parity
+
+    @Test @MainActor func reactionCacheMatchesAggregateForInOrderTimeline() {
+        let first = parityLine("aaaa0001-first", from: "alice", "lunch?")
+        let second = parityLine("bbbb0002-second", from: "bob", "sure")
+        let timeline = [
+            first,
+            parityLine("r1", from: "bob", reactionText("👍", to: first)),
+            parityLine("r2", from: "me", reactionText("❤️", to: first)),
+            second,
+            parityLine("r3", from: "carol", reactionText("👍", to: second))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[first.id] == [
+            AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: false),
+            AggregatedReaction(emoji: "❤️", count: 1, includesCurrentUser: true)
+        ])
+        #expect(summary.reactionsByMessageID[second.id]?.map(\.emoji) == ["👍"])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenReactionArrivesBeforeTarget() {
+        let anchor = parityLine("cccc0003-anchor", from: "alice", "first")
+        let late = parityLine("dddd0004-late", from: "carol", "late target")
+        let timeline = [
+            anchor,
+            parityLine("r1", from: "bob", reactionText("🔥", to: late)),
+            late,
+            parityLine("r2", from: "me", reactionText("🔥", to: late))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[late.id] == [
+            AggregatedReaction(emoji: "🔥", count: 2, includesCurrentUser: true)
+        ])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenReactionTogglesOff() {
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+        let target = parityLine("abcd1234-full-id", from: "alice", "Dinner at 7?", peer: alice)
+        let second = parityLine("eeee0005-second", from: "alice", "Or at 8?", peer: alice)
+        // r1-r5 copy the Phase1FeaturesTests toggle timeline.
+        // r6 and r7 add and then remove the only reaction on the second line.
+        let timeline = [
+            target,
+            parityLine("r1", from: "bob", reactionText("👍", to: target), peer: bob),
+            parityLine("r2", from: "me", reactionText("👍", to: target), peer: alice),
+            parityLine("r3", from: "me", reactionText("❤️", to: target), peer: alice),
+            parityLine("r4", from: "me", reactionText("❤️", to: target), peer: alice),
+            parityLine("r5", from: "bob", "[react:deadbeef:🔥]", peer: bob),
+            second,
+            parityLine("r6", from: "bob", reactionText("🔥", to: second), peer: bob),
+            parityLine("r7", from: "bob", reactionText("🔥", to: second), peer: bob)
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[target.id] == [
+            AggregatedReaction(emoji: "👍", count: 2, includesCurrentUser: true)
+        ])
+        #expect(summary.reactionsByMessageID[second.id] == nil)
+        #expect(summary.consumedControlMessageIDs == ["r1", "r2", "r3", "r4", "r5", "r6", "r7"])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateForManyUsersWithOneEmoji() {
+        let target = parityLine("ffff0006-party", from: "alice", "party at 9")
+        let timeline = [
+            target,
+            parityLine("r1", from: "bob", reactionText("👍", to: target)),
+            parityLine("r2", from: "carol", reactionText("👍", to: target)),
+            parityLine("r3", from: "me", reactionText("👍", to: target)),
+            parityLine("r4", from: "dave", reactionText("👍", to: target)),
+            parityLine("r5", from: "carol", reactionText("👍", to: target))
+        ]
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+
+        #expect(summary.reactionsByMessageID[target.id] == [
+            AggregatedReaction(emoji: "👍", count: 3, includesCurrentUser: true)
+        ])
+    }
+
+    @Test @MainActor func reactionCacheMatchesAggregateWhenOldestMessagesDropOut() {
+        let oldest = parityLine("1111aaaa-oldest", from: "alice", "old news")
+        let reacted = parityLine("2222bbbb-reacted", from: "bob", "still here")
+        let newer = parityLine("3333cccc-newer", from: "carol", "new message")
+        let newest = parityLine("4444dddd-newest", from: "alice", "last message")
+        let carolThumbs = parityLine("r1", from: "carol", reactionText("👍", to: reacted))
+        let fireOnOldest = parityLine("r2", from: "dave", reactionText("🔥", to: oldest))
+        let myThumbs = parityLine("r3", from: "me", reactionText("👍", to: newer))
+
+        // A fixed window of 4: each render drops the oldest line and adds one.
+        // Step 1 drops a line with no reactions; steps 2 and 3 drop a reacted target and a reaction.
+        let summary = expectReactionCacheParity([
+            [oldest, reacted, carolThumbs, newer],
+            [reacted, carolThumbs, newer, fireOnOldest],
+            [carolThumbs, newer, fireOnOldest, myThumbs],
+            [newer, fireOnOldest, myThumbs, newest]
+        ])
+
+        #expect(summary.reactionsByMessageID == [
+            newer.id: [AggregatedReaction(emoji: "👍", count: 1, includesCurrentUser: true)]
+        ])
+        #expect(summary.consumedControlMessageIDs == [fireOnOldest.id, myThumbs.id])
+    }
+
+    /// Gives the snapshots to one cache in order, as MessageListView does on each render.
+    /// Each result must equal aggregateReactions on the same messages.
+    private func expectReactionCacheParity(
+        _ snapshots: [[BitchatMessage]],
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) -> MessageInteractionCodec.ReactionSummary {
+        let isMe: (BitchatMessage) -> Bool = { $0.sender == "me" }
+        let cache = MessageReactionSummaryCache()
+        var latest = MessageInteractionCodec.ReactionSummary(reactionsByMessageID: [:], consumedControlMessageIDs: [])
+        for (step, messages) in snapshots.enumerated() {
+            latest = cache.summary(contextKey: "parity", messages: messages, isCurrentUser: isMe)
+            let expected = MessageInteractionCodec.aggregateReactions(in: messages, isCurrentUser: isMe)
+            #expect(latest.reactionsByMessageID == expected.reactionsByMessageID, "step \(step)", sourceLocation: sourceLocation)
+            #expect(latest.consumedControlMessageIDs == expected.consumedControlMessageIDs, "step \(step)", sourceLocation: sourceLocation)
+        }
+        // A new cache sees only the last snapshot, so it takes the full-build path.
+        if let messages = snapshots.last {
+            let fresh = MessageReactionSummaryCache().summary(contextKey: "parity", messages: messages, isCurrentUser: isMe)
+            let expected = MessageInteractionCodec.aggregateReactions(in: messages, isCurrentUser: isMe)
+            #expect(fresh.reactionsByMessageID == expected.reactionsByMessageID, "full build", sourceLocation: sourceLocation)
+            #expect(fresh.consumedControlMessageIDs == expected.consumedControlMessageIDs, "full build", sourceLocation: sourceLocation)
+        }
+        return latest
+    }
+
+    private func growingPrefixes(of timeline: [BitchatMessage]) -> [[BitchatMessage]] {
+        timeline.indices.map { Array(timeline[...$0]) }
+    }
+
+    /// Private lines have no mesh-ID aliases, so each target has one short ID.
+    private func parityLine(
+        _ id: String,
+        from sender: String,
+        _ content: String,
+        peer: PeerID? = nil
+    ) -> BitchatMessage {
+        BitchatMessage(
+            id: id,
+            sender: sender,
+            content: content,
+            timestamp: Date(timeIntervalSince1970: 1_730_000_300),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+    }
+
+    private func reactionText(_ emoji: String, to target: BitchatMessage) -> String {
+        MessageInteractionCodec.encodeReaction(emoji: emoji, toMessageID: target.id)
+    }
+
     // MARK: - Encrypted Remote Media
 
     @Test func encryptedRemoteMediaRoundTripAndTamperRejection() throws {
@@ -727,6 +887,226 @@ struct ProductPolishTests {
                 }
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) == nil)
                 #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == nil)
+            }
+        }
+    }
+
+    @Test @MainActor func pruneEncryptedRemoteMediaCacheKeepsRetainedPurgesDecodedCachesAndFencesDownloads() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-prune-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: isolatedDir) }
+
+            let suite = "ProductPolishTests.Prune.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedDir) {
+                let keptPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let keptSealed = try EncryptedRemoteMedia.seal(plaintext: keptPlain)
+                let keptDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(keptSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(keptSealed.keyData),
+                    h: keptSealed.cipherSha256Hex,
+                    p: keptSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "kept.jpg",
+                    s: keptPlain.count
+                )
+                let keptFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: keptDesc))
+                let keptURL = isolatedDir.appendingPathComponent(keptFileName)
+                try keptPlain.write(to: keptURL, options: .atomic)
+
+                // Valid minimal 16-bit mono PCM WAV so WaveformCache.shared decodes and caches it.
+                var wav = Data()
+                let sampleCount: UInt32 = 800
+                let dataSize = sampleCount * 2
+                let riffSize = 36 + dataSize
+                wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+                withUnsafeBytes(of: riffSize.littleEndian) { wav.append(contentsOf: $0) }
+                wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+                wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+                withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) } // PCM
+                withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) } // mono
+                withUnsafeBytes(of: UInt32(16_000).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt32(32_000).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(2).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(16).littleEndian) { wav.append(contentsOf: $0) }
+                wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+                withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
+                for i in 0..<Int(sampleCount) {
+                    let sample = Int16(sin(Double(i) * 0.2) * 16_000)
+                    withUnsafeBytes(of: sample.littleEndian) { wav.append(contentsOf: $0) }
+                }
+                let orphanSealed = try EncryptedRemoteMedia.seal(plaintext: wav)
+                let orphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(orphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(orphanSealed.keyData),
+                    h: orphanSealed.cipherSha256Hex,
+                    p: orphanSealed.plainSha256Hex,
+                    m: "audio/wav",
+                    n: "orphan.wav",
+                    s: wav.count
+                )
+                let orphanFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: orphanDesc))
+                let orphanURL = isolatedDir.appendingPathComponent(orphanFileName)
+                try wav.write(to: orphanURL, options: .atomic)
+                defer { WaveformCache.shared.purge(url: orphanURL) }
+
+                let waveformLoaded = await withCheckedContinuation { continuation in
+                    WaveformCache.shared.waveformAndDuration(for: orphanURL, bins: 16) { samples, duration in
+                        continuation.resume(returning: !samples.isEmpty && duration > 0)
+                    }
+                }
+                #expect(waveformLoaded)
+                #expect(WaveformCache.shared.cachedWaveform(for: orphanURL) != nil)
+
+                // Uncached in-flight orphan + RAM-only orphan to exercise mid-flight download fencing
+                // and in-memory eviction alongside on-disk + WaveformCache cleanup.
+                let inFlightOrphanPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let inFlightOrphanSealed = try EncryptedRemoteMedia.seal(plaintext: inFlightOrphanPlain)
+                let inFlightOrphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(inFlightOrphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(inFlightOrphanSealed.keyData),
+                    h: inFlightOrphanSealed.cipherSha256Hex,
+                    p: inFlightOrphanSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "in-flight-orphan.jpg",
+                    s: inFlightOrphanPlain.count
+                )
+                let ramOrphanPlain = Data("ram-only-orphan-\(UUID().uuidString)".utf8)
+                let ramOrphanSealed = try EncryptedRemoteMedia.seal(plaintext: ramOrphanPlain)
+                let ramOrphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(ramOrphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(ramOrphanSealed.keyData),
+                    h: ramOrphanSealed.cipherSha256Hex,
+                    p: ramOrphanSealed.plainSha256Hex,
+                    m: "audio/wav",
+                    n: "ram-orphan.wav",
+                    s: ramOrphanPlain.count
+                )
+                _ = BlossomMediaService.precacheDecryptedFile(
+                    plaintext: ramOrphanPlain,
+                    descriptor: ramOrphanDesc,
+                    defaults: defaults,
+                    allowDiskCache: false
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: ramOrphanDesc) }
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: ramOrphanDesc) == ramOrphanPlain)
+
+                // Pruning mid-flight must fence an orphan download while letting a retained download complete.
+                let orphanService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.pruneEncryptedRemoteMediaCache(
+                                retaining: [keptDesc]
+                            )
+                            return (inFlightOrphanSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                await #expect(throws: CancellationError.self) {
+                    _ = try await orphanService.downloadAndDecryptData(inFlightOrphanDesc, allowDiskCache: true)
+                }
+
+                #expect(FileManager.default.fileExists(atPath: keptURL.path))
+                #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
+                #expect(WaveformCache.shared.cachedWaveform(for: orphanURL) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: inFlightOrphanDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: inFlightOrphanDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: ramOrphanDesc) == nil)
+
+                // A retained hash download still succeeds when unrelated v2 and legacy orphans are pruned concurrently.
+                try FileManager.default.removeItem(at: keptURL)
+                let extraOrphanV2URL = isolatedDir.appendingPathComponent(
+                    "\(BlossomMediaService.decryptedCacheFilenamePrefix)\(String(repeating: "a", count: 64)).jpg"
+                )
+                let legacyOrphanURL = isolatedDir.appendingPathComponent("\(String(repeating: "b", count: 64)).jpg")
+                try keptPlain.write(to: extraOrphanV2URL, options: .atomic)
+                try keptPlain.write(to: legacyOrphanURL, options: .atomic)
+                let retainedService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.pruneEncryptedRemoteMediaCache(
+                                retaining: [keptDesc]
+                            )
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                let downloaded = try await retainedService.downloadAndDecryptData(keptDesc, allowDiskCache: true)
+                #expect(downloaded.plaintext == keptPlain)
+                #expect(downloaded.cachedFileURL != nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keptDesc) != nil)
+                #expect(!FileManager.default.fileExists(atPath: extraOrphanV2URL.path))
+                #expect(!FileManager.default.fileExists(atPath: legacyOrphanURL.path))
+
+                // An extension-colliding descriptor (same cache key, different extension) must be fenced independently
+                // without invalidating a surviving file or in-flight download under the kept extension.
+                let collidingPNGDesc = EncryptedRemoteMediaDescriptor(
+                    v: keptDesc.v,
+                    u: keptDesc.u,
+                    k: keptDesc.k,
+                    h: keptDesc.h,
+                    p: keptDesc.p,
+                    m: "image/png",
+                    n: "kept.png",
+                    s: keptDesc.s
+                )
+                let collidingFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: collidingPNGDesc))
+                let collidingURL = isolatedDir.appendingPathComponent(collidingFileName)
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: collidingPNGDesc) }
+
+                let collidingService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                await #expect(throws: CancellationError.self) {
+                    _ = try await collidingService.downloadAndDecryptData(collidingPNGDesc, allowDiskCache: true)
+                }
+                #expect(!FileManager.default.fileExists(atPath: collidingURL.path))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keptDesc) != nil)
+
+                try FileManager.default.removeItem(at: keptURL)
+                let keptWhileCollidingRemoved = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                let keptAfterCollision = try await keptWhileCollidingRemoved.downloadAndDecryptData(keptDesc, allowDiskCache: true)
+                #expect(keptAfterCollision.plaintext == keptPlain)
+                #expect(keptAfterCollision.cachedFileURL != nil)
             }
         }
     }

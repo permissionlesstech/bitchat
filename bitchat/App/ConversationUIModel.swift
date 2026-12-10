@@ -280,10 +280,11 @@ final class ConversationUIModel {
         )
     }
 
-    /// Capture backend for the mic gesture: live PTT when the current DM
-    /// peer can hear it now, classic voice note otherwise.
-    func makeVoiceCaptureSession() -> VoiceCaptureSession {
-        chatViewModel.makeVoiceCaptureSession()
+    /// Capture backend for the mic gesture: live PTT when `target` (or the
+    /// active conversation when `target` is nil) can hear it now, classic
+    /// voice note otherwise.
+    func makeVoiceCaptureSession(for target: VoiceNoteTarget? = nil) -> VoiceCaptureSession {
+        chatViewModel.makeVoiceCaptureSession(for: target)
     }
 
     /// Whether this message is a live voice burst still streaming in.
@@ -342,12 +343,12 @@ final class ConversationUIModel {
     private func bind() {
         // Every message row observes this model, so each republish re-renders
         // all of them: forward only real changes, never a re-sent equal value.
-        chatViewModel.$nickname
-            .removeDuplicates()
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] value in
-                guard let self, self.currentNickname != value else { return }
+                guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
                 self.currentNickname = value
             }
             .store(in: &cancellables)

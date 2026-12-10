@@ -179,6 +179,59 @@ struct PTTAudioTests {
         #expect(PTTCaptureEngine.copyPCMBuffer(source) == nil)
     }
 
+    #if os(iOS)
+    private final class RecordingPTTFileManager: FileManager, @unchecked Sendable {
+        private let lock = NSLock()
+        private var attributesByPath: [String: [FileAttributeKey: Any]] = [:]
+
+        override func setAttributes(
+            _ attributes: [FileAttributeKey: Any],
+            ofItemAtPath path: String
+        ) throws {
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+            lock.withLock {
+                attributesByPath[standardized] = attributes
+            }
+            try super.setAttributes(attributes, ofItemAtPath: path)
+        }
+
+        func recordedAttributes(for url: URL) -> [FileAttributeKey: Any]? {
+            lock.withLock {
+                attributesByPath[url.standardizedFileURL.path]
+            }
+        }
+    }
+    #endif
+
+    @Test func makeCaptureOutputFileExcludesFromBackupAndAppliesProtection() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ptt-output-protection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let outputURL = directory.appendingPathComponent("voice_test.m4a", isDirectory: false)
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        #if os(iOS)
+        let fileManager = RecordingPTTFileManager()
+        #else
+        let fileManager = FileManager.default
+        #endif
+
+        _ = try PTTCaptureEngine.makeCaptureOutputFile(
+            at: outputURL,
+            pcmFormat: format,
+            fileManager: fileManager
+        )
+
+        #expect(FileManager.default.fileExists(atPath: outputURL.path))
+        let excluded = try outputURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(excluded == true)
+        #if os(iOS)
+        let protection = fileManager.recordedAttributes(for: outputURL)?[.protectionKey] as? FileProtectionType
+        #expect(protection == .completeUntilFirstUserAuthentication)
+        #endif
+    }
+
     // MARK: - Helpers
 
     private func encodeSineFrames(seconds: Double) throws -> [Data] {

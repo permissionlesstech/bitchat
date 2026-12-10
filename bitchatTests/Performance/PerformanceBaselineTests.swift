@@ -365,7 +365,7 @@ final class PerformanceBaselineTests: XCTestCase {
     func testPipelinePrivateIngest() {
         let messageCount = 200
         // 64-hex (stable Noise key) peer ID: skips the short-ID consolidation
-        // and ephemeral-mirror paths so every pass does identical work.
+        // path so every pass does identical work.
         let peerID = PeerID(str: String(repeating: "ab", count: 32))
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let messages: [BitchatMessage] = (0..<messageCount).map { i in
@@ -698,7 +698,6 @@ private final class PerfNostrContext: ChatNostrContext {
     func flushPublicMessagePipeline() {}
     func refreshVisibleMessages(from channel: ChannelID?) {}
     func addPublicSystemMessage(_ content: String) {}
-    func drainPendingGeohashSystemMessages() -> [String] { [] }
     func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool { true }
 
     private(set) var handledPublicMessageCount = 0

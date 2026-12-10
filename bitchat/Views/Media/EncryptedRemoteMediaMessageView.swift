@@ -103,8 +103,7 @@ struct EncryptedRemoteMediaMessageView: View {
             return true
         }
         if let privatePeer,
-           let timer = privateConversationModel?.disappearingTimer(for: privatePeer),
-           timer.duration == 0 {
+           privateConversationModel?.allowsEncryptedMediaDiskCache(for: privatePeer) == false {
             return true
         }
         return false
@@ -439,7 +438,8 @@ struct EncryptedRemoteMediaMessageView: View {
         do {
             let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
                 descriptor,
-                allowDiskCache: !ramOnly
+                allowDiskCache: !ramOnly,
+                mayWriteDisk: { !isRAMOnlyConversation }
             )
             guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
             if ramOnly || cachedURL == nil {

@@ -49,7 +49,6 @@ struct BitchatApp: App {
     @State private var runtime: AppRuntime
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
-    @Environment(\.scenePhase) var scenePhase
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     #elseif os(macOS)
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) var appDelegate
@@ -71,33 +70,10 @@ struct BitchatApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
-                .installAppEnvironment(runtime.environmentModels)
-                .onAppear {
-                    appDelegate.runtime = runtime
-                    runtime.start()
-                }
-                .onOpenURL { url in
-                    runtime.handleOpenURL(url)
-                }
-                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
-                    if let url = activity.webpageURL {
-                        runtime.handleOpenURL(url)
-                    }
-                }
-                #if os(iOS)
-                .onChange(of: scenePhase) { _, newPhase in
-                    runtime.handleScenePhaseChange(newPhase)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleDidBecomeActiveNotification()
-                }
-                #elseif os(macOS)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleMacDidBecomeActiveNotification()
-                }
-                #endif
+            AppWindowContent(runtime: runtime, appThemeRawValue: appThemeRawValue) {
+                appDelegate.runtime = runtime
+                runtime.start()
+            }
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
@@ -252,6 +228,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             identifier: response.notification.request.identifier,
             actionIdentifier: response.actionIdentifier,
             userInfo: response.notification.request.content.userInfo,
+            isRemote: response.notification.request.trigger is UNPushNotificationTrigger,
             completionHandler: completionHandler
         )
     }
@@ -272,6 +249,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         identifier: String,
         actionIdentifier: String,
         userInfo: [AnyHashable: Any],
+        isRemote: Bool = false,
         completionHandler: @escaping () -> Void
     ) {
         nonisolated(unsafe) let userInfo = userInfo
@@ -286,7 +264,8 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
-                userInfo: userInfo
+                userInfo: userInfo,
+                isRemote: isRemote
             )
             if actionIdentifier == NotificationService.waveActionID {
                 // Give CoreBluetooth a brief window to flush the queued GATT
@@ -312,5 +291,56 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             ) ?? [.banner, .sound]
             finish(options)
         }
+    }
+}
+
+private struct FriendInviteSceneIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var friendInviteSceneID: UUID? {
+        get { self[FriendInviteSceneIDKey.self] }
+        set { self[FriendInviteSceneIDKey.self] = newValue }
+    }
+}
+
+private struct AppWindowContent: View {
+    let runtime: AppRuntime
+    let appThemeRawValue: String
+    let onAppear: () -> Void
+    @State private var sceneID = UUID()
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    var body: some View {
+        ContentView()
+            .environment(\.friendInviteSceneID, sceneID)
+            .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
+            .installAppEnvironment(runtime.environmentModels)
+            .onAppear {
+                onAppear()
+            }
+            .onOpenURL { url in
+                runtime.handleOpenURL(url, inviteSceneID: sceneID)
+            }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL {
+                    runtime.handleOpenURL(url, inviteSceneID: sceneID)
+                }
+            }
+            #if os(iOS)
+            .onChange(of: scenePhase) { _, newPhase in
+                runtime.handleScenePhaseChange(newPhase)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleDidBecomeActiveNotification()
+            }
+            #elseif os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleMacDidBecomeActiveNotification()
+            }
+            #endif
     }
 }

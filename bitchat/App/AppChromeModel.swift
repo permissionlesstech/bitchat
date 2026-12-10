@@ -21,6 +21,10 @@ final class AppChromeModel {
     /// Tor bootstrap has stalled (network likely blocks it); drives the
     /// connectivity banner. Mirrored from `ChatViewModel.torBlocked`.
     private(set) var torBlocked = false
+    /// Debounced live Tor starting/restarting state for the subtle transient
+    /// banner on internet-dependent views. Mirrored from
+    /// `ChatViewModel.torTransientStatus`.
+    private(set) var torTransientStatus: TorTransientStatus? = nil
     var showScreenshotPrivacyWarning = false
     /// Triple-tapping the logo asks first; the dialog lives on the header.
     var showPanicConfirmation = false
@@ -33,18 +37,25 @@ final class AppChromeModel {
     /// One-shot friend invite link opened from a URL (consumed by
     /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
     /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
-    var pendingFriendInviteLink: String?
+    struct PendingFriendInvite: Equatable {
+        let link: String
+        let sceneID: UUID?
+    }
+    private(set) var pendingFriendInvite: PendingFriendInvite?
     /// True while that confirmation sheet is open.
     var isConfirmingFriendInvite = false
     /// The Bluetooth alert does not open while an invite link waits or its sheet
     /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
     /// the sheet while the alert closes. Either way the link is lost.
     var isFriendInviteHoldingAlerts: Bool {
-        pendingFriendInviteLink != nil || isConfirmingFriendInvite
+        pendingFriendInvite != nil || isConfirmingFriendInvite
     }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
+    /// Monotonic token incremented when a geohash notification/deep link needs
+    /// to ensure an already-open Place room switches from Feed back to Chat.
+    private(set) var requestPlaceChatModeToken: UInt = 0
     /// Lowercased geohash of the Places Chat currently visible on screen
     /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
@@ -89,21 +100,24 @@ final class AppChromeModel {
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
         self.bluetoothState = chatViewModel.bluetoothState
         self.torBlocked = chatViewModel.torBlocked
+        self.torTransientStatus = chatViewModel.torTransientStatus
         self.panicWipeBlocked = chatViewModel.panicRecoveryBlocked
 
         bind(privateInboxModel: privateInboxModel)
     }
 
     func setNickname(_ nickname: String) {
-        self.nickname = nickname
-        if chatViewModel.nickname != nickname {
+        if !chatViewModel.nickname.utf8.elementsEqual(nickname.utf8) {
             chatViewModel.nickname = nickname
+        }
+        if !self.nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
+            self.nickname = chatViewModel.nickname
         }
     }
 
     func validateAndSaveNickname() {
         chatViewModel.validateAndSaveNickname()
-        if nickname != chatViewModel.nickname {
+        if !nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
             nickname = chatViewModel.nickname
         }
     }
@@ -147,17 +161,28 @@ final class AppChromeModel {
         return requestedRootTab
     }
 
-    func requestFriendInviteConfirmation(_ link: String) {
-        pendingFriendInviteLink = link
+    func requestFriendInviteConfirmation(_ link: String, sceneID: UUID? = nil) {
+        pendingFriendInvite = PendingFriendInvite(link: link, sceneID: sceneID)
     }
 
-    func consumePendingFriendInviteLink() -> String? {
-        defer { pendingFriendInviteLink = nil }
-        return pendingFriendInviteLink
+    func consumePendingFriendInviteLink(sceneID: UUID? = nil, isKeyWindow: Bool = true) -> String? {
+        guard let pendingFriendInvite else { return nil }
+        if let target = pendingFriendInvite.sceneID {
+            guard target == sceneID else { return nil }
+        } else {
+            // Notification links have no receiving scene; use the focused window.
+            guard isKeyWindow else { return nil }
+        }
+        self.pendingFriendInvite = nil
+        return pendingFriendInvite.link
     }
 
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
+    }
+
+    func requestPlaceChatMode() {
+        requestPlaceChatModeToken &+= 1
     }
 
     /// Builds the mesh topology map model from the transport's gossiped
@@ -226,7 +251,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
-        pendingFriendInviteLink = nil
+        pendingFriendInvite = nil
 
         for preparation in panicPreparations.values {
             preparation()
@@ -252,7 +277,15 @@ final class AppChromeModel {
             }
             .store(in: &cancellables)
 
-        mirror(chatViewModel.$nickname, to: \.nickname)
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] canonical in
+                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+                self.nickname = canonical
+            }
+            .store(in: &cancellables)
         // Omit upstream `.removeDuplicates()` because alert dismissal clears
         // `showBluetoothAlert` locally; consecutive alertable radio states
         // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.
@@ -267,6 +300,7 @@ final class AppChromeModel {
         mirror(chatViewModel.$bluetoothAlertMessage, to: \.bluetoothAlertMessage)
         mirror(chatViewModel.$bluetoothState, to: \.bluetoothState)
         mirror(chatViewModel.$torBlocked, to: \.torBlocked)
+        mirror(chatViewModel.$torTransientStatus, to: \.torTransientStatus)
         mirror(chatViewModel.$panicRecoveryBlocked, to: \.panicWipeBlocked)
     }
 
