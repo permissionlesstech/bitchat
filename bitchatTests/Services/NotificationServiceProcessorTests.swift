@@ -691,6 +691,13 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.containsCashuBearerToken(proseThenToken))
         #expect(NotificationServiceProcessor.sanitizePreviewText(proseThenToken) == "Cashu ecash")
 
+        for wrapped in ["**\(realV4)**", "_\(realV4)_", "~~\(realV4)~~", "`\(realV4)`", "“\(realV4)”", "—\(realV4)", "word:—\(realV4)"] {
+            #expect(NotificationServiceProcessor.sanitizePreviewText(wrapped) == "Cashu ecash")
+            #expect(MessageInteractionCodec.matchesFormattedPreview(content: wrapped, sender: nil, trimmedQuery: "Cashu ecash"))
+        }
+        #expect(!NotificationServiceProcessor.containsCashuBearerToken("**https://example.com/\(realV4)**"))
+        #expect(!NotificationServiceProcessor.containsCashuBearerToken("example.com/\(realV4)"))
+
         // Ordinary repository/documentation URLs with `cashuA`/`cashuB` path segments must NOT be redacted
         let docsURL = "https://github.com/cashuBTC/nuts/blob/main/00.md"
         let bareDocsPath = "See github.com/cashuBTC/nuts/blob/main/00.md for NUT-00"

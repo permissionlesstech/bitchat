@@ -849,9 +849,8 @@ enum NotificationServiceProcessor {
         return false
     }
 
-    private static let leadingTokenPunctuation = Set("\"'([{<>")
-    private static let trailingTokenPunctuation = Set("\"'.,;:!?)]}>")
-    private static let bareTokenLeadingDelimiters = Set("=:\"'([{<,;")
+    private static let leadingTokenPunctuation = Set("\"'([{<>*_~`“‘«—–")
+    private static let trailingTokenPunctuation = Set("\"'.,;:!?)]}>*~`”’»")
     private static let maxCashuPercentDecodeBytes = 160_000
 
     static func containsCashuBearerToken(_ text: String) -> Bool {
@@ -944,7 +943,11 @@ enum NotificationServiceProcessor {
                     atValidBoundary = true
                 } else {
                     let prev = slice[slice.index(before: range.lowerBound)]
-                    atValidBoundary = bareTokenLeadingDelimiters.contains(prev)
+                    // Markdown, typographic quotes and Unicode dashes can
+                    // wrap a token; URL/path separators and token characters
+                    // do not start a bare token.
+                    atValidBoundary = prev == "`" || prev == "=" ||
+                        (prev.isPunctuation && !"/\\_.-".contains(prev))
                 }
                 if atValidBoundary, startsWithCashuPayload(slice[range.lowerBound...]) {
                     return true
