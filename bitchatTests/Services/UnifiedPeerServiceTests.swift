@@ -8,6 +8,7 @@
 import Testing
 import Combine
 import Foundation
+import os
 import BitFoundation
 @testable import bitchat
 
@@ -377,6 +378,278 @@ struct UnifiedPeerServiceTests {
         }
     }
 
+    @Test(arguments: [true, false])
+    @MainActor
+    func setBlocked_clearsMutualAndIncomingFavoriteRelationshipWithoutResurrection(
+        mutual: Bool
+    ) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let favoritesService = FavoritesPersistenceService.shared
+            let transport = MockTransport()
+            let identity = TestIdentityManager()
+            let service = UnifiedPeerService(meshService: transport, identityManager: identity)
+
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let nostrIdentity = try NostrIdentity.generate()
+            let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+            let nickname = mutual ? "ui-mutual-fav" : "ui-incoming-fav"
+
+            if mutual {
+                favoritesService.establishMutualFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: nostrIdentity.npub,
+                    peerNickname: nickname
+                )
+            } else {
+                favoritesService.updatePeerFavoritedUs(
+                    peerNoisePublicKey: noiseKey,
+                    favorited: true,
+                    peerNickname: nickname,
+                    peerNostrPublicKey: nostrIdentity.npub
+                )
+            }
+            defer {
+                favoritesService.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
+            }
+
+            let snapshots = [TransportPeerSnapshot(
+                peerID: shortPeerID,
+                nickname: nickname,
+                isConnected: true,
+                noisePublicKey: noiseKey,
+                lastSeen: Date()
+            )]
+            transport.updatePeerSnapshots(snapshots)
+            service.didUpdatePeerSnapshots(snapshots)
+
+            let fp = service.setBlocked(shortPeerID, blocked: true)
+            #expect(fp == noiseKey.sha256Fingerprint())
+            #expect(favoritesService.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(!favoritesService.isFavorite(noiseKey))
+            #expect(!favoritesService.isMutualFavorite(noiseKey))
+            #expect(!favoritesService.mutualFavorites.contains(noiseKey))
+            #expect(favoritesService.noisePublicKey(forNostrPubkey: nostrIdentity.npub) == nil)
+            #expect(identity.isBlocked(fingerprint: noiseKey.sha256Fingerprint()))
+            #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+            let blockedPeer = service.getPeer(by: shortPeerID)
+            #expect(blockedPeer?.favoriteStatus == nil)
+            #expect(blockedPeer?.theyFavoritedUs != true)
+            #expect(blockedPeer?.isMutualFavorite != true)
+
+            let unblockNotifications = OSAllocatedUnfairLock(initialState: 0)
+            let token = NotificationCenter.default.addObserver(
+                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                unblockNotifications.withLock { $0 += 1 }
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            _ = service.setBlocked(shortPeerID, blocked: false)
+            #expect(!identity.isBlocked(fingerprint: noiseKey.sha256Fingerprint()))
+            #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+            #expect(unblockNotifications.withLock { $0 } == 1)
+
+            // Re-favoriting after unblock must not resurrect stale theyFavoritedUs / mutual state.
+            #expect(favoritesService.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostrIdentity.npub,
+                peerNickname: nickname
+            ))
+            let refav = favoritesService.getFavoriteStatus(for: noiseKey)
+            #expect(refav?.isFavorite == true)
+            #expect(refav?.theyFavoritedUs == false)
+            #expect(!favoritesService.isMutualFavorite(noiseKey))
+        }
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func setBlocked_duringLockedBootQueuesClearFavoriteRelationshipWithoutResurrection(
+        mutual: Bool
+    ) throws {
+        let keychain = MockKeychain()
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let nostrIdentity = try NostrIdentity.generate()
+        let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: mutual ? "ui-locked-mutual" : "ui-locked-incoming",
+            isFavorite: mutual,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let encoded = try JSONEncoder().encode([relationship])
+        keychain.save(
+            key: "chat.bitchat.favorites",
+            data: encoded,
+            service: "chat.bitchat.favorites",
+            accessible: nil
+        )
+
+        keychain.simulatedGenericReadError = .deviceLocked
+        let lockedFavorites = FavoritesPersistenceService(keychain: keychain)
+        #expect(lockedFavorites.favorites.isEmpty)
+
+        let transport = MockTransport()
+        let identity = TestIdentityManager()
+        let service = UnifiedPeerService(
+            meshService: transport,
+            identityManager: identity,
+            favoritesService: lockedFavorites
+        )
+        let snapshots = [TransportPeerSnapshot(
+            peerID: shortPeerID,
+            nickname: relationship.peerNickname,
+            isConnected: true,
+            noisePublicKey: noiseKey,
+            lastSeen: Date()
+        )]
+        transport.updatePeerSnapshots(snapshots)
+        service.didUpdatePeerSnapshots(snapshots)
+
+        let fp = service.setBlocked(shortPeerID, blocked: true)
+        #expect(fp == fingerprint)
+        #expect(identity.isBlocked(fingerprint: fingerprint))
+        #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+        let blockNotifications = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            blockNotifications.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        keychain.simulatedGenericReadError = nil
+        lockedFavorites.retryDeferredLoad()
+
+        #expect(lockedFavorites.getFavoriteStatus(for: noiseKey) == nil)
+        #expect(!lockedFavorites.isMutualFavorite(noiseKey))
+        #expect(identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        #expect(blockNotifications.withLock { $0 } == 1)
+        #expect(identity.getSocialIdentity(for: fingerprint)?.claimedNickname == relationship.peerNickname)
+        #expect(identity.getCryptoIdentitiesByPeerIDPrefix(shortPeerID).contains(where: { $0.fingerprint == fingerprint }))
+        let reloaded = FavoritesPersistenceService(keychain: keychain)
+        #expect(reloaded.getFavoriteStatus(for: noiseKey) == nil)
+
+        // Unblocking after unlock clears both the Noise block and the recovered Nostr block.
+        _ = service.setBlocked(shortPeerID, blocked: false)
+        #expect(!identity.isBlocked(fingerprint: fingerprint))
+        #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    @Test("Unblocking before locked-boot recovery does not re-block recovered Nostr key")
+    @MainActor
+    func setBlockedThenUnblocked_duringLockedBootDoesNotBlockNostrOnUnlock() throws {
+        let keychain = MockKeychain()
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let nostrIdentity = try NostrIdentity.generate()
+        let nostrHex = nostrIdentity.publicKeyHex.lowercased()
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrIdentity.npub,
+            peerNickname: "ui-locked-unblocked",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 100),
+            lastUpdated: Date(timeIntervalSince1970: 100)
+        )
+        let encoded = try JSONEncoder().encode([relationship])
+        keychain.save(
+            key: "chat.bitchat.favorites",
+            data: encoded,
+            service: "chat.bitchat.favorites",
+            accessible: nil
+        )
+
+        keychain.simulatedGenericReadError = .deviceLocked
+        let lockedFavorites = FavoritesPersistenceService(keychain: keychain)
+        let transport = MockTransport()
+        let identity = TestIdentityManager()
+        let service = UnifiedPeerService(
+            meshService: transport,
+            identityManager: identity,
+            favoritesService: lockedFavorites
+        )
+        let snapshots = [TransportPeerSnapshot(
+            peerID: shortPeerID,
+            nickname: relationship.peerNickname,
+            isConnected: true,
+            noisePublicKey: noiseKey,
+            lastSeen: Date()
+        )]
+        transport.updatePeerSnapshots(snapshots)
+        service.didUpdatePeerSnapshots(snapshots)
+
+        #expect(service.setBlocked(shortPeerID, blocked: true) == fingerprint)
+        #expect(service.setBlocked(shortPeerID, blocked: false) == fingerprint)
+        #expect(!identity.isBlocked(fingerprint: fingerprint))
+
+        keychain.simulatedGenericReadError = nil
+        lockedFavorites.retryDeferredLoad()
+
+        #expect(lockedFavorites.getFavoriteStatus(for: noiseKey) == nil)
+        #expect(!identity.isBlocked(fingerprint: fingerprint))
+        #expect(!identity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    @Test("isBlocked remains true across cold relaunch for both 64-hex and 16-hex peer IDs after favorite and route deletion")
+    @MainActor
+    func isBlocked_persistsAcrossColdRelaunchFor64HexAnd16HexPeerIDs() throws {
+        let keychain = MockKeychain()
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let npub = try NostrIdentity.generate().npub
+        let nostrHex = try #require(FavoritesPersistenceService.nostrPubkeyHex(from: npub))
+
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        #expect(favorites.establishMutualFavorite(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: npub,
+            peerNickname: "OfflineRelaunchPeer"
+        ))
+
+        let identity1 = SecureIdentityStateManager(keychain)
+        let service1 = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: identity1,
+            favoritesService: favorites
+        )
+        #expect(service1.setBlocked(fullPeerID, blocked: true) == fingerprint)
+        #expect(favorites.getFavoriteStatus(for: noiseKey) == nil)
+        #expect(identity1.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+
+        // Simulate cold relaunch with fresh services over the same Keychain and no mesh snapshots.
+        let reloadedFavorites = FavoritesPersistenceService(keychain: keychain)
+        let reloadedIdentity = SecureIdentityStateManager(keychain)
+        let service2 = UnifiedPeerService(
+            meshService: MockTransport(),
+            identityManager: reloadedIdentity,
+            favoritesService: reloadedFavorites
+        )
+
+        #expect(service2.isBlocked(fullPeerID))
+        #expect(service2.isBlocked(shortPeerID))
+        #expect(service2.setBlocked(fullPeerID, blocked: false) == fingerprint)
+        #expect(!service2.isBlocked(fullPeerID))
+        #expect(!service2.isBlocked(shortPeerID))
+        #expect(!reloadedIdentity.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
     @Test("Blocking a one-sided favorite cancels queued offline favorite notifications")
     @MainActor
     func setBlocked_cancelsQueuedOfflineFavoriteNotification() async throws {
@@ -663,7 +936,7 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     private var cryptoIdentities: [String: CryptographicIdentity] = [:]
     private var favorites: Set<String> = []
     private var blockedNostr: Set<String> = []
-    private var blockedNostrByFingerprint: [String: String] = [:]
+    private var blockedNostrByFingerprint: [String: Set<String>] = [:]
     private var verified: Set<String> = []
 
     func forceSave() {}
@@ -672,12 +945,17 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         socialIdentities[fingerprint]
     }
 
+    func getBlockedSocialIdentities() -> [SocialIdentity] {
+        socialIdentities.values.filter(\.isBlocked)
+    }
+
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {
+        let existing = cryptoIdentities[fingerprint]
         cryptoIdentities[fingerprint] = CryptographicIdentity(
             fingerprint: fingerprint,
             publicKey: noisePublicKey,
-            signingPublicKey: signingPublicKey,
-            firstSeen: cryptoIdentities[fingerprint]?.firstSeen ?? Date()
+            signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
+            firstSeen: existing?.firstSeen ?? Date()
         )
     }
 
@@ -706,10 +984,10 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         )
         identity.isBlocked = isBlocked
         socialIdentities[fingerprint] = identity
-        if !isBlocked,
-           let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint),
-           !blockedNostrByFingerprint.values.contains(associated) {
-            blockedNostr.remove(associated)
+        if !isBlocked, let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint) {
+            for hex in associated where !blockedNostrByFingerprint.values.contains(where: { $0.contains(hex) }) {
+                blockedNostr.remove(hex)
+            }
         }
     }
 
@@ -723,14 +1001,20 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
             blockedNostr.insert(key)
         } else {
             blockedNostr.remove(key)
-            blockedNostrByFingerprint = blockedNostrByFingerprint.filter { $0.value != key }
+            for (fp, var keys) in blockedNostrByFingerprint where keys.remove(key) != nil {
+                if keys.isEmpty {
+                    blockedNostrByFingerprint.removeValue(forKey: fp)
+                } else {
+                    blockedNostrByFingerprint[fp] = keys
+                }
+            }
         }
     }
 
     func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
         let key = nostrPubkeyHex.lowercased()
         blockedNostr.insert(key)
-        blockedNostrByFingerprint[fingerprint] = key
+        blockedNostrByFingerprint[fingerprint, default: []].insert(key)
     }
 
     func getBlockedNostrPubkeys() -> Set<String> {
@@ -739,8 +1023,10 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
 
     func clearAllIdentityData() {
         socialIdentities.removeAll()
+        cryptoIdentities.removeAll()
         favorites.removeAll()
         blockedNostr.removeAll()
+        blockedNostrByFingerprint.removeAll()
         verified.removeAll()
     }
 
