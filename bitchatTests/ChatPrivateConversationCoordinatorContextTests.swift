@@ -2457,19 +2457,26 @@ struct ChatPrivateConversationCoordinatorContextTests {
 
         // 4. Multi-device NIP-17 self-copy resolves peer pubkey from `nostrKeyMapping` and formats in second person.
         let alicePubkey = String(repeating: "e", count: 60) + "9999"
-        coordinator.handleStandardNIP17Message(
-            messageID: "nip17-self-hug",
-            content: "* 🫂 oldAlice hugs you *",
-            senderPubkey: alicePubkey,
-            convKey: bobConvKey,
-            messageTimestamp: Date(),
-            isSelfCopy: true
-        )
-        let storedSelfHug = try #require(context.privateChats[bobConvKey]?.first(where: { $0.id == "nip17-self-hug" }))
-        #expect(storedSelfHug.sender == "system")
-        #expect(storedSelfHug.content == "🫂 you hugged bob#abcd")
-        #expect(storedSelfHug.recipientNickname == "bob#abcd")
-        #expect(storedSelfHug.deliveryStatus == .sent)
+        let selfActions = [
+            ("nip17-self-hug", "* 🫂 oldAlice hugs you *", "🫂 you hugged bob#abcd"),
+            ("nip17-self-slap", "* 🐟 oldAlice slaps you around a bit with a large trout *", "🐟 you slapped bob#abcd around a bit with a large trout"),
+            ("nip17-self-screenshot", "* oldAlice took a screenshot *", "you took a screenshot")
+        ]
+        for (messageID, content, expected) in selfActions {
+            coordinator.handleStandardNIP17Message(
+                messageID: messageID,
+                content: content,
+                senderPubkey: alicePubkey,
+                convKey: bobConvKey,
+                messageTimestamp: Date(),
+                isSelfCopy: true
+            )
+            let stored = try #require(context.privateChats[bobConvKey]?.first(where: { $0.id == messageID }))
+            #expect(stored.sender == "system")
+            #expect(stored.content == expected)
+            #expect(stored.recipientNickname == "bob#abcd")
+            #expect(stored.deliveryStatus == .sent)
+        }
 
         // Regular text self-copy stays attributed to `alice` with `.sent` status and peer `recipientNickname`.
         coordinator.handleStandardNIP17Message(
