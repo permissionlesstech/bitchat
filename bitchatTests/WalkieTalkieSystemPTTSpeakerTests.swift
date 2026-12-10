@@ -38,6 +38,8 @@ extension WalkieTalkieTests {
             ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: pttManager)
         }
 
+        func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+        func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
         func reportSystemPTTRemoteSpeaker(_ nickname: String?) {
             reportedSpeakers.append(nickname)
         }
