@@ -7,10 +7,7 @@
 //
 
 import BitFoundation
-import Combine
-import Observation
-import SwiftUI
-
+import Foundation
 
 struct MeshPeerRow: Identifiable, Equatable {
     let peerID: PeerID

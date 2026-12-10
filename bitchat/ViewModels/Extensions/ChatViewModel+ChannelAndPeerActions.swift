@@ -6,18 +6,9 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitLogger
 import BitFoundation
-import Foundation
-import SwiftUI
-import Combine
-import CommonCrypto
 import CoreBluetooth
-#if os(iOS)
-import UIKit
-#endif
-import UniformTypeIdentifiers
-
+import Foundation
 
 @MainActor
 extension ChatViewModel {
