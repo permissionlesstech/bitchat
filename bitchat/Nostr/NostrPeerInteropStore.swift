@@ -38,11 +38,15 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     static let shared = NostrPeerInteropStore()
 
     private let lock = NSLock()
-    /// Not capped. Any key can send to the account inbox, so a cap lets new
-    /// senders remove a contact's mode. Without it, replies to that contact
-    /// use the wrong wire format, and the account thread stops being an
-    /// account DM. Saved history keeps only the modes of kept chats.
-    private var modesByPubkey: [String: NostrPeerWireMode] = [:]
+    private struct RetainedMode {
+        var mode: NostrPeerWireMode?
+        var conversations: Set<PeerID>
+    }
+
+    /// Temporary modes are bounded independently of modes owned by real
+    /// conversations. Learning a sender's format does not give it a pin.
+    private var recentModes = BoundedCache<String, NostrPeerWireMode>(capacity: maxTrackedPeers)
+    private var retainedModes: [String: RetainedMode] = [:]
     private var dmRelaysByPubkey: [String: [String]] = [:]
     private static let maxTrackedPeers = 1024
     private static let maxRelaysPerPeer = 8
@@ -52,12 +56,35 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     func recordMode(_ mode: NostrPeerWireMode, forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
-        lock.withLock { modesByPubkey[normalized] = mode }
+        lock.withLock {
+            if retainedModes[normalized] != nil {
+                retainedModes[normalized]?.mode = mode
+            } else {
+                recentModes.set(normalized, value: mode)
+            }
+        }
+    }
+
+    func setModeRetained(_ retained: Bool, forPubkeyHex pubkeyHex: String, by peerID: PeerID) {
+        let normalized = pubkeyHex.lowercased()
+        lock.withLock {
+            if retained {
+                if retainedModes[normalized] != nil {
+                    retainedModes[normalized]?.conversations.insert(peerID)
+                } else {
+                    retainedModes[normalized] = RetainedMode(mode: recentModes.remove(normalized), conversations: [peerID])
+                }
+            } else if retainedModes[normalized]?.conversations.remove(peerID) != nil,
+                      retainedModes[normalized]?.conversations.isEmpty == true,
+                      let mode = retainedModes.removeValue(forKey: normalized)?.mode {
+                recentModes.set(normalized, value: mode)
+            }
+        }
     }
 
     func mode(forPubkeyHex pubkeyHex: String) -> NostrPeerWireMode? {
         let normalized = pubkeyHex.lowercased()
-        return lock.withLock { modesByPubkey[normalized] }
+        return lock.withLock { retainedModes[normalized]?.mode ?? recentModes.value(for: normalized) }
     }
 
     /// A virtual peer is an account DM when its full key was learned on the
@@ -68,7 +95,7 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     }
 
     func allModes() -> [String: NostrPeerWireMode] {
-        lock.withLock { modesByPubkey }
+        lock.withLock { recentModes.allValues.merging(retainedModes.compactMapValues(\.mode)) { _, retained in retained } }
     }
 
     func recordDMRelays(_ relays: [String], forPubkeyHex pubkeyHex: String) {
@@ -96,7 +123,8 @@ final class NostrPeerInteropStore: @unchecked Sendable {
 
     func resetForPanic() {
         lock.withLock {
-            modesByPubkey.removeAll(keepingCapacity: false)
+            recentModes.removeAll()
+            retainedModes.removeAll()
             dmRelaysByPubkey.removeAll(keepingCapacity: false)
         }
     }

@@ -13,9 +13,7 @@ import Testing
 
 struct NostrPeerInteropStoreTests {
 
-    /// The store used to hold at most this many modes and dropped an
-    /// arbitrary one to add a new key.
-    private static let oldModeLimit = 1024
+    private static let recentModeLimit = 1024
 
     /// A 64-character lowercase hex key that differs for each index.
     private static func floodKey(_ index: Int) -> String {
@@ -46,22 +44,22 @@ struct NostrPeerInteropStoreTests {
         #expect(store.mode(forPubkeyHex: lower.uppercased()) == .bitchatNIP44v2)
     }
 
-    @Test func newKeysPastTheOldLimitKeepEveryEarlierMode() {
+    @Test func unreferencedModesStayBounded() {
         let store = NostrPeerInteropStore()
-        let total = Self.oldModeLimit * 2
+        let total = Self.recentModeLimit * 2
 
         for index in 0..<total {
             store.recordMode(.standardNIP17Plaintext, forPubkeyHex: Self.floodKey(index))
         }
 
-        #expect(store.allModes().count == total)
-        let missing = (0..<total).filter { store.mode(forPubkeyHex: Self.floodKey($0)) == nil }
-        #expect(missing.isEmpty, "\(missing.count) of \(total) modes are missing")
+        #expect(store.allModes().count == Self.recentModeLimit)
+        #expect(store.mode(forPubkeyHex: Self.floodKey(0)) == nil)
+        #expect(store.mode(forPubkeyHex: Self.floodKey(total - 1)) == .standardNIP17Plaintext)
     }
 
     @Test func recordingAKnownKeyAgainReplacesItsMode() {
         let store = NostrPeerInteropStore()
-        for index in 0..<Self.oldModeLimit {
+        for index in 0..<Self.recentModeLimit {
             store.recordMode(.bitchatLegacyV2, forPubkeyHex: Self.floodKey(index))
         }
         let known = Self.floodKey(7)
@@ -69,7 +67,7 @@ struct NostrPeerInteropStoreTests {
         store.recordMode(.standardNIP17Plaintext, forPubkeyHex: known.uppercased())
 
         #expect(store.mode(forPubkeyHex: known) == .standardNIP17Plaintext)
-        #expect(store.allModes().count == Self.oldModeLimit)
+        #expect(store.allModes().count == Self.recentModeLimit)
     }
 
     /// Any key can send to the account inbox, and each new sender records a
@@ -79,9 +77,14 @@ struct NostrPeerInteropStoreTests {
         let store = NostrPeerInteropStore()
         let contact = try NostrIdentity.generate().publicKeyHex.lowercased()
         let accountThread = PeerID(nostr_: contact)
+        let otherAlias = PeerID(str: "1234567890abcdef")
+        // A retained chat can learn its mode after the timeline is created.
+        store.setModeRetained(true, forPubkeyHex: contact, by: accountThread)
         store.recordMode(.standardNIP17Plaintext, forPubkeyHex: contact)
+        store.setModeRetained(true, forPubkeyHex: contact, by: otherAlias)
+        store.setModeRetained(false, forPubkeyHex: contact, by: accountThread)
 
-        for index in 0...Self.oldModeLimit {
+        for index in 0...Self.recentModeLimit {
             store.recordMode(.bitchatNIP44v2, forPubkeyHex: Self.floodKey(index))
         }
 
@@ -90,12 +93,18 @@ struct NostrPeerInteropStoreTests {
             store.accountDMMode(for: accountThread, mappedPubkey: contact, geohash: nil)
                 == .standardNIP17Plaintext
         )
-        #expect(store.allModes().count == Self.oldModeLimit + 2)
+        #expect(store.allModes().count == Self.recentModeLimit + 1)
+
+        store.setModeRetained(false, forPubkeyHex: contact, by: otherAlias)
+        for index in 0..<Self.recentModeLimit {
+            store.recordMode(.bitchatNIP44v2, forPubkeyHex: Self.floodKey(index + Self.recentModeLimit + 1))
+        }
+        #expect(store.mode(forPubkeyHex: contact) == nil)
     }
 
     @Test func panicResetRemovesEveryMode() {
         let store = NostrPeerInteropStore()
-        let total = Self.oldModeLimit + 1
+        let total = Self.recentModeLimit + 1
         for index in 0..<total {
             store.recordMode(.standardNIP17Plaintext, forPubkeyHex: Self.floodKey(index))
         }
