@@ -1547,4 +1547,78 @@ struct ChatGroupCoordinatorContextTests {
         coord.sendGroupMessage("hello?", to: unknownGroupPeer)
         #expect(ctx.appendedMessages.count >= messagesBefore)
     }
+
+    @Test
+    func leaveGroup_syncsCrewCoordinateCaptureAcrossMultiAndLastGroupTeardown() throws {
+        let suiteName = "ChatGroupCoordinatorLeaveCapture-\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suiteName))
+        storage.removePersistentDomain(forName: suiteName)
+        defer { storage.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = LocationStateManager(storage: storage)
+        let radarStore = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            locationManager.setCrewCoordinateCaptureEnabled(enabled)
+        })
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx, crewRadarStore: radarStore)
+
+        let groupA = try #require(ctx.groupStore.createGroup(named: "alpha", creator: me.member))
+        let groupB = try #require(ctx.groupStore.createGroup(named: "beta", creator: me.member))
+        radarStore.setLocationSharing(true, for: groupA.groupID)
+        radarStore.setLocationSharing(true, for: groupB.groupID)
+        #expect(locationManager.isCrewCoordinateCaptureEnabled)
+
+        if case .success = coord.leaveGroup(peerID: groupA.peerID) {
+            #expect(radarStore.sharingGroupIDs == [groupB.groupID])
+            #expect(locationManager.isCrewCoordinateCaptureEnabled)
+        } else {
+            Issue.record("Expected leaveGroup(peerID:) for groupA to succeed")
+        }
+
+        ctx.selectedPrivateChatPeer = groupB.peerID
+        if case .success = coord.leaveGroup() {
+            #expect(radarStore.sharingGroupIDs.isEmpty)
+            #expect(!locationManager.isCrewCoordinateCaptureEnabled)
+        } else {
+            Issue.record("Expected leaveGroup() for last sharing groupB to succeed")
+        }
+    }
+
+    @Test
+    func creatorRemoval_disablesCrewCoordinateCaptureWhenLastSharingGroupRemoved() throws {
+        let suiteName = "ChatGroupCoordinatorRemovalCapture-\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suiteName))
+        storage.removePersistentDomain(forName: suiteName)
+        defer { storage.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = LocationStateManager(storage: storage)
+        let radarStore = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            locationManager.setCrewCoordinateCaptureEnabled(enabled)
+        })
+        let ctx = MockChatGroupContext(identity: me)
+        let coord = ChatGroupCoordinator(context: ctx, crewRadarStore: radarStore)
+        ctx.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+
+        let invite = try creatorState(
+            epoch: joinedEpoch,
+            members: [creator.member, member.member, me.member],
+            key: groupKey
+        )
+        coord.handleGroupInvitePayload(from: creator.peerID, payload: invite)
+        #expect(ctx.groupStore.group(withID: groupID) != nil)
+
+        radarStore.setLocationSharing(true, for: groupID)
+        #expect(locationManager.isCrewCoordinateCaptureEnabled)
+
+        let removal = try creatorState(
+            epoch: joinedEpoch + 1,
+            members: [creator.member, member.member],
+            key: Data(count: BitchatGroup.keyLength)
+        )
+        coord.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+
+        #expect(ctx.groupStore.group(withID: groupID) == nil)
+        #expect(radarStore.sharingGroupIDs.isEmpty)
+        #expect(!locationManager.isCrewCoordinateCaptureEnabled)
+    }
 }

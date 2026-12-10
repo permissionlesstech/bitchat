@@ -38,6 +38,18 @@ struct CrewRadarSheetView: View {
         status == .sos || status == .needHelp
     }
 
+    /// Updates per-group location sharing while keeping coordinate capture enabled
+    /// whenever at least one other group remains sharing.
+    static func applyLocationSharingToggle(
+        _ enabled: Bool,
+        for groupID: Data,
+        radarStore: CrewRadarStore,
+        locationManager: LocationStateManager
+    ) {
+        radarStore.setLocationSharing(enabled, for: groupID)
+        locationManager.setCrewCoordinateCaptureEnabled(!radarStore.sharingGroupIDs.isEmpty)
+    }
+
     static func radarAccessibilitySummary(
         pins: [CrewMemberPin],
         ownCoordinate: CLLocationCoordinate2D?
@@ -289,8 +301,12 @@ struct CrewRadarSheetView: View {
                 Toggle(isOn: Binding(
                     get: { radarStore.isSharingLocation(for: group.groupID) },
                     set: { enabled in
-                        radarStore.setLocationSharing(enabled, for: group.groupID)
-                        locationManager.setCrewCoordinateCaptureEnabled(enabled)
+                        Self.applyLocationSharingToggle(
+                            enabled,
+                            for: group.groupID,
+                            radarStore: radarStore,
+                            locationManager: locationManager
+                        )
                         if enabled {
                             locationManager.enableLocationChannels()
                             locationManager.beginLiveRefresh(owner: "crewRadar")
