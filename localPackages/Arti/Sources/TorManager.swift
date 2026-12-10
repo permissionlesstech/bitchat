@@ -1016,18 +1016,20 @@ public final class TorManager: ObservableObject {
             self.lastRestartAt = Date()
             self.runtime.rebuildURLSession()
             self.notificationCenter.post(name: .TorWillRestart, object: nil)
-            if self.deferredRestartRemediation != .clearAll, let remediation {
-                self.deferredRestartRemediation = remediation
-            }
-            return (self.artiExecutor, self.bootstrapGeneration, self.deferredRestartRemediation)
+            let pendingRemediation = self.deferredRestartRemediation == .clearAll
+                ? StorageRemediation.clearAll
+                : remediation ?? self.deferredRestartRemediation
+            return (self.artiExecutor, self.bootstrapGeneration, pendingRemediation)
         }
         guard let (executor, generation, pendingRemediation) = state else { return }
 
         let targetCleanupURL = pendingRemediation.flatMap { remediation in
             dataDirectoryURL().map { remediation.targetDirectory(in: $0) }
         }
+        // Give the old runtime the combined stop + pre-start reap allowance
+        // before reporting a stall. Cleanup must still happen before any start.
         let stopped = await executor.stop(
-            maxPolls: 40,
+            maxPolls: 100,
             clearDirectoryAt: targetCleanupURL,
             ifCurrentGeneration: generation
         )
@@ -1053,6 +1055,9 @@ public final class TorManager: ObservableObject {
             self.bootstrapMonitorStarted = false
             self.didStart = false
             guard canRestart else {
+                // Only a still-current attempt can hand cleanup off to a retry.
+                // A restart superseded during stop must not wipe a later run's state.
+                self.deferredRestartRemediation = pendingRemediation
                 self.bootstrapSummary = "Error [RestartDeferred]: prior Arti runtime or storage cleanup unavailable"
                 self.bootstrapDidStall = true
                 self.notificationCenter.post(name: .TorBootstrapDidStall, object: nil)

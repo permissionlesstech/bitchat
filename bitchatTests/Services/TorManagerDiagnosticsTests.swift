@@ -1551,8 +1551,8 @@ struct TorManagerDiagnosticsTests {
                 stopCalls += 1
                 running = false
                 progress = 0
-                // Exceed `restartArti`'s 40-poll stop budget so `executor.start`
-                // encounters `isRunning() == 1` (simulating `IS_REAPING`).
+                // Simulate a runtime that needs more than the original 40 stop
+                // polls but exits within the combined restart reaping budget.
                 reapingPollsRemaining = 45
                 return 0
             }
