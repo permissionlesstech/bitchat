@@ -136,6 +136,8 @@ final class ChatLifecycleCoordinator {
     private unowned let context: any ChatLifecycleContext
     private let now: () -> Date
     private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
+    private var activeReadPassGeneration: UInt64 = 0
+    private var pendingActiveReadPeer: PeerID?
 
     init(
         context: any ChatLifecycleContext,
@@ -147,6 +149,8 @@ final class ChatLifecycleCoordinator {
 
     func handleDidBecomeActive() {
         context.refreshBluetoothState()
+        activeReadPassGeneration &+= 1
+        pendingActiveReadPeer = nil
 
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
@@ -155,16 +159,31 @@ final class ChatLifecycleCoordinator {
         // Group chats have no wire read receipts; local unread was cleared above.
         guard !peerID.isGroup else { return }
 
+        pendingActiveReadPeer = peerID
+        let generation = activeReadPassGeneration
         let context = self.context
-        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak context] in
+        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self, weak context] in
+            guard let self,
+                  self.activeReadPassGeneration == generation,
+                  let scheduledPeerID = self.pendingActiveReadPeer else { return }
+            self.pendingActiveReadPeer = nil
             guard let context,
                   context.isAppActive,
-                  context.selectedPrivateChatPeer == peerID else { return }
-            context.markPrivateMessagesAsRead(from: peerID)
+                  context.selectedPrivateChatPeer == scheduledPeerID else { return }
+            context.markPrivateMessagesAsRead(from: scheduledPeerID)
         }
     }
 
+    func resetForPanic() {
+        activeReadPassGeneration &+= 1
+        pendingActiveReadPeer = nil
+        lastScreenshotNotificationAtByPeer.removeAll(keepingCapacity: false)
+    }
+
     func handleScreenshotCaptured() {
+        let currentTime = now()
+        pruneExpiredScreenshotNotifications(at: currentTime)
+
         // Public channels never announce screenshots. The old broadcast told
         // everyone in radio range — and, on geohash channels, public Nostr
         // relays, permanently — that this nickname was present and active
@@ -173,10 +192,11 @@ final class ChatLifecycleCoordinator {
         // notices remain a DM-only courtesy between the two people involved.
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
-        let currentTime = now()
-        if let lastSent = lastScreenshotNotificationAtByPeer[peerID],
-           currentTime.timeIntervalSince(lastSent) < Self.screenshotDebounceSeconds {
-            return
+        if let lastSent = lastScreenshotNotificationAtByPeer[peerID] {
+            let elapsed = currentTime.timeIntervalSince(lastSent)
+            if elapsed >= 0, elapsed < Self.screenshotDebounceSeconds {
+                return
+            }
         }
 
         let screenshotMessage = "* \(context.nickname) took a screenshot *"
@@ -184,11 +204,26 @@ final class ChatLifecycleCoordinator {
         // notified — the unconditional echo used to imply a notice that
         // frequently was never sent (no established session).
         if sendPrivateScreenshotNotificationIfPossible(screenshotMessage, to: peerID) {
-            lastScreenshotNotificationAtByPeer = lastScreenshotNotificationAtByPeer.filter {
-                currentTime.timeIntervalSince($0.value) < Self.screenshotDebounceSeconds
-            }
             lastScreenshotNotificationAtByPeer[peerID] = currentTime
             appendPrivateScreenshotNotice(for: peerID)
+        }
+    }
+
+    private func pruneExpiredScreenshotNotifications(at currentTime: Date) {
+        guard !lastScreenshotNotificationAtByPeer.isEmpty else { return }
+        var expiredPeers: [PeerID] = []
+        for (peer, sentAt) in lastScreenshotNotificationAtByPeer {
+            let elapsed = currentTime.timeIntervalSince(sentAt)
+            if elapsed < 0 || elapsed >= Self.screenshotDebounceSeconds {
+                expiredPeers.append(peer)
+            }
+        }
+        if expiredPeers.count == lastScreenshotNotificationAtByPeer.count {
+            lastScreenshotNotificationAtByPeer.removeAll(keepingCapacity: true)
+        } else {
+            for peer in expiredPeers {
+                lastScreenshotNotificationAtByPeer.removeValue(forKey: peer)
+            }
         }
     }
 
