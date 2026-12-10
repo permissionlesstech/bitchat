@@ -432,6 +432,13 @@ final class BridgeService: ObservableObject {
         SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
     }
 
+    /// Discovery can create the bridge's first socket. Open before flushing,
+    /// which remains gated on a live relay connection.
+    func handleRelayDirectoryRefresh() {
+        ensureSubscriptionOpen()
+        flushQueuedUplinks()
+    }
+
     /// The rendezvous cell: our own location when we have it, else the cell
     /// a reachable bridge gateway advertises in its announce.
     private func resolveCell() -> (cell: String, fromOwnLocation: Bool)? {

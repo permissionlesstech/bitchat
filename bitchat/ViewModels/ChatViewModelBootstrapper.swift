@@ -568,11 +568,8 @@ private extension ChatViewModelBootstrapper {
             .receive(on: DispatchQueue.main)
             .sink { _ in
                 MainActor.assumeIsolated {
-                    if NostrRelayManager.shared.isConnected {
-                        GatewayService.shared.flushQueuedUplinks()
-                        BridgeService.shared.ensureSubscriptionOpen()
-                        BridgeService.shared.flushQueuedUplinks()
-                    }
+                    BridgeService.shared.handleRelayDirectoryRefresh()
+                    GatewayService.shared.flushQueuedUplinks()
                 }
             }
             .store(in: &viewModel.cancellables)
