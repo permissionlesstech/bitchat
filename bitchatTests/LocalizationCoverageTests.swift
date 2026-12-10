@@ -1358,7 +1358,7 @@ struct LocalizationCoverageTests {
 
         defaults.set("pt", forKey: AppLanguageSettings.overrideKey)
         defaults.set(["pt"], forKey: "AppleLanguages")
-        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults)
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults, domainName: suiteName)
 
         #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == "pt-PT")
         #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-PT"])
@@ -1413,6 +1413,24 @@ struct LocalizationCoverageTests {
                     "fr": ["stringUnit": ["value": "Bonjour"]]
                 ]
             ],
+            "dropped_dynamic_width": [
+                "localizations": [
+                    "en": ["stringUnit": ["value": "%*d %@"]],
+                    "fr": ["stringUnit": ["value": "%@"]]
+                ]
+            ],
+            "dynamic_precision_replaced_by_constant": [
+                "localizations": [
+                    "en": ["stringUnit": ["value": "%2$.*1$f"]],
+                    "fr": ["stringUnit": ["value": "%2$.2f"]]
+                ]
+            ],
+            "valid_reordering": [
+                "localizations": [
+                    "en": ["stringUnit": ["value": "%*.*f %@ %%"]],
+                    "fr": ["stringUnit": ["value": "%4$@ %3$*1$.*2$f %%"]]
+                ]
+            ],
             "swapped_type": [
                 "localizations": [
                     "en": ["stringUnit": ["value": "Sent %1$@ to %2$lld peers"]],
@@ -1421,12 +1439,14 @@ struct LocalizationCoverageTests {
             ]
         ]
         let issues = try Self.plainFormatSpecifierIssues(in: malformed)
-        #expect(issues.count == 2)
+        #expect(issues.map { $0.prefix(while: { $0 != "[" }) } == [
+            "dropped_dynamic_width", "dropped_specifier", "dynamic_precision_replaced_by_constant", "swapped_type"
+        ])
     }
 
     private static func plainFormatSpecifierIssues(in strings: [String: Any]) throws -> [String] {
         let pattern = try NSRegularExpression(
-            pattern: #"%(?:(\d+)\$)?[-+0 #]*\d*(?:\.\d+)?(hh|h|ll|l|q|L|z|t|j)?([@dDiuUxXoOfFeEgGcCsSpaA])|%%"#
+            pattern: #"%(?:(\d+)\$)?[-+0 #]*(?:(\*(?:(\d+)\$)?)|\d+)?(?:\.(?:(\*(?:(\d+)\$)?)|\d*))?(hh|h|ll|l|q|L|z|t|j)?([@dDiuUxXoOfFeEgGcCsSpaA])|%%"#
         )
 
         func normalizedSpecifiers(in text: String) -> [String] {
@@ -1436,16 +1456,24 @@ struct LocalizationCoverageTests {
             pattern.enumerateMatches(in: text, range: nsRange) { match, _, _ in
                 guard let match, let wholeRange = Range(match.range, in: text) else { return }
                 if text[wholeRange] == "%%" { return }
-                let index: Int
-                if let indexRange = Range(match.range(at: 1), in: text),
-                   let parsed = Int(text[indexRange]) {
-                    index = parsed
-                } else {
-                    index = nextImplicitIndex
-                    nextImplicitIndex += 1
+                func argumentIndex(_ positionGroup: Int) -> Int {
+                    if let range = Range(match.range(at: positionGroup), in: text),
+                       let parsed = Int(text[range]) {
+                        return parsed
+                    }
+                    defer { nextImplicitIndex += 1 }
+                    return nextImplicitIndex
                 }
-                let length = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
-                var conversion = Range(match.range(at: 3), in: text).map { String(text[$0]) } ?? ""
+                // Width and precision stars are C int arguments, consumed before the value.
+                if match.range(at: 2).location != NSNotFound {
+                    result.append("\(argumentIndex(3)):d")
+                }
+                if match.range(at: 4).location != NSNotFound {
+                    result.append("\(argumentIndex(5)):d")
+                }
+                let index = argumentIndex(1)
+                let length = Range(match.range(at: 6), in: text).map { String(text[$0]) } ?? ""
+                var conversion = Range(match.range(at: 7), in: text).map { String(text[$0]) } ?? ""
                 if conversion == "i" { conversion = "d" }
                 result.append("\(index):\(length)\(conversion)")
             }

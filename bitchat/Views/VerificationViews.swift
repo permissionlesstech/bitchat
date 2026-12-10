@@ -711,7 +711,11 @@ struct VerificationSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "dot.radiowaves.right")
-                        Text(verbatim: "Point to Verify (UWB)")
+                        Text(String(
+                            localized: "verification.uwb.action.point_to_verify",
+                            defaultValue: "Point to Verify (UWB)",
+                            comment: "Button to start Ultra Wideband physical proximity verification"
+                        ))
                     }
                     .bitchatFont(size: 13, weight: .semibold)
                 }
@@ -728,14 +732,22 @@ struct VerificationSheetView: View {
             case .awaitingToken:
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(verbatim: "Exchanging encrypted UWB token…")
+                    Text(String(
+                        localized: "verification.uwb.status.exchanging_token",
+                        defaultValue: "Exchanging encrypted UWB token…",
+                        comment: "Status shown while exchanging Noise-encrypted UWB discovery tokens"
+                    ))
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.secondary)
                 }
                 Button {
                     uwbService.cancelProximityVerification()
                 } label: {
-                    Text(verbatim: "Cancel UWB")
+                    Text(String(
+                        localized: "verification.uwb.action.cancel",
+                        defaultValue: "Cancel UWB",
+                        comment: "Button to cancel an in-progress UWB proximity verification"
+                    ))
                         .bitchatFont(size: 11)
                 }
                 .buttonStyle(.plain)
@@ -744,19 +756,44 @@ struct VerificationSheetView: View {
             case let .ranging(_, distanceMeters, closeCount, required):
                 VStack(spacing: 4) {
                     let distLabel: String = distanceMeters.map { d in
-                        d < 1.0 ? "\(max(1, Int((d * 100.0).rounded()))) cm" : String(format: "%.2f m", d)
-                    } ?? "Locating…"
-                    Text(verbatim: "Hold phones within 35 cm · \(distLabel)")
+                        d < 1.0 ? "\(max(1, Int((d * 100.0).rounded()))) cm" : String(format: "%.2f m", locale: .current, d)
+                    } ?? String(
+                        localized: "verification.uwb.status.locating",
+                        defaultValue: "Locating…",
+                        comment: "Placeholder distance label while UWB ranging is acquiring a fix"
+                    )
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.hold_within",
+                            defaultValue: "Hold phones within 35 cm · %@",
+                            comment: "Instruction during UWB proximity verification with live distance placeholder"
+                        ),
+                        locale: .current,
+                        distLabel
+                    ))
                         .bitchatFont(size: 12, weight: .semibold)
                         .foregroundColor(.cyan)
-                    Text(verbatim: "Time-of-flight lock: \(closeCount)/\(required)")
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.tof_lock",
+                            defaultValue: "Time-of-flight lock: %1$lld/%2$lld",
+                            comment: "Progress indicator for consecutive close UWB readings: 1=current count, 2=required count"
+                        ),
+                        locale: .current,
+                        closeCount,
+                        required
+                    ))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                 }
                 Button {
                     uwbService.cancelProximityVerification()
                 } label: {
-                    Text(verbatim: "Cancel UWB")
+                    Text(String(
+                        localized: "verification.uwb.action.cancel",
+                        defaultValue: "Cancel UWB",
+                        comment: "Button to cancel an in-progress UWB proximity verification"
+                    ))
                         .bitchatFont(size: 11)
                 }
                 .buttonStyle(.plain)
@@ -765,10 +802,22 @@ struct VerificationSheetView: View {
             case let .readyToConfirm(_, fingerprint, distanceMeters, sasCode):
                 let cm = max(1, Int((distanceMeters * 100.0).rounded()))
                 VStack(spacing: 6) {
-                    Text(verbatim: "Physical Proximity Proven (\(cm) cm)")
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.proximity_proven",
+                            defaultValue: "Physical Proximity Proven (%lld cm)",
+                            comment: "Header shown after UWB verifies physical proximity at the given distance in centimeters"
+                        ),
+                        locale: .current,
+                        cm
+                    ))
                         .bitchatFont(size: 12, weight: .bold)
                         .foregroundColor(.green)
-                    Text(verbatim: "Confirm both screens show:")
+                    Text(String(
+                        localized: "verification.uwb.status.confirm_both_screens",
+                        defaultValue: "Confirm both screens show:",
+                        comment: "Prompt asking users to compare the 6-digit SAS code on both phones"
+                    ))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                     Text(verbatim: sasCode)
@@ -778,14 +827,26 @@ struct VerificationSheetView: View {
                         .padding(.vertical, 4)
                         .background(Color.green.opacity(0.14))
                         .cornerRadius(8)
-                    Text(verbatim: "Key: \(fingerprint.prefix(16))…")
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.key_prefix",
+                            defaultValue: "Key: %@…",
+                            comment: "Label showing the peer's truncated cryptographic fingerprint prefix"
+                        ),
+                        locale: .current,
+                        String(fingerprint.prefix(16))
+                    ))
                         .bitchatFont(size: 10)
                         .foregroundColor(palette.secondary)
                     HStack(spacing: 10) {
                         Button {
                             uwbService.cancelProximityVerification()
                         } label: {
-                            Text(verbatim: "Mismatch")
+                            Text(String(
+                                localized: "verification.uwb.action.mismatch",
+                                defaultValue: "Mismatch",
+                                comment: "Button to reject UWB proximity verification when SAS codes do not match"
+                            ))
                                 .bitchatFont(size: 12)
                         }
                         .buttonStyle(.bordered)
@@ -795,7 +856,11 @@ struct VerificationSheetView: View {
                                 isPresented = false
                             }
                         } label: {
-                            Text(verbatim: "Codes Match · Verify")
+                            Text(String(
+                                localized: "verification.uwb.action.codes_match",
+                                defaultValue: "Codes Match · Verify",
+                                comment: "Button to confirm matching SAS codes and mark the peer verified"
+                            ))
                                 .bitchatFont(size: 13, weight: .semibold)
                         }
                         .buttonStyle(.borderedProminent)

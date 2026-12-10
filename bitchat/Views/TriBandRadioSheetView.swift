@@ -45,7 +45,11 @@ struct TriBandRadioSheetView: View {
     var body: some View {
         VStack(spacing: 0) {
             ThemedSheetHeader(
-                title: "Tri-Band Radio",
+                title: String(
+                    localized: "tri_band.title",
+                    defaultValue: "Tri-Band Radio",
+                    comment: "Settings row and sheet title for Tri-Band Radio Fabric controls"
+                ),
                 subtitle: Self.activeBandsSummary(for: coordinator),
                 onClose: { dismiss() }
             )
@@ -82,21 +86,60 @@ struct TriBandRadioSheetView: View {
                     Image(systemName: "antenna.radiowaves.left.and.right")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
-                    Text(verbatim: "Tiered Off-Grid Radio Fabric")
+                    Text(String(
+                        localized: "tri_band.overview.title",
+                        defaultValue: "Tiered Off-Grid Radio Fabric",
+                        comment: "Overview card title in the Tri-Band Radio sheet"
+                    ))
                         .bitchatFont(size: 13, weight: .bold)
                     Spacer()
-                    statusPill(text: "BLE Core", tint: .green)
+                    statusPill(
+                        text: String(
+                            localized: "tri_band.status.ble_core",
+                            defaultValue: "BLE Core",
+                            comment: "Status pill indicating Bluetooth LE core mesh is always active"
+                        ),
+                        tint: .green
+                    )
                 }
 
-                Text(verbatim: "Bluetooth LE stays the universal discovery and Noise control plane. UWB adds indoor centimeter ranging, P2P Wi-Fi accelerates local media bursts, and a paired LoRa radio bridges isolated meshes across 10–40 km.")
+                Text(String(
+                    localized: "tri_band.overview.description",
+                    defaultValue: "Bluetooth LE stays the universal discovery and Noise control plane. UWB adds indoor centimeter ranging, P2P Wi-Fi accelerates local media bursts, and a paired LoRa radio bridges isolated meshes across 10–40 km.",
+                    comment: "Overview description explaining the four radio layers in bitchat"
+                ))
                     .bitchatFont(size: 11)
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
-                    peerCountChip(label: "UWB peers", count: peerSummary.uwbPeers.count, tint: .cyan)
-                    peerCountChip(label: "Wi-Fi peers", count: peerSummary.wifiBulkPeers.count, tint: palette.accentBlue)
-                    peerCountChip(label: "LoRa bridges", count: peerSummary.loraBridgePeers.count, tint: .orange)
+                    peerCountChip(
+                        label: String(
+                            localized: "tri_band.peers.uwb",
+                            defaultValue: "UWB peers",
+                            comment: "Chip label for reachable peers advertising UWB ranging"
+                        ),
+                        count: peerSummary.uwbPeers.count,
+                        tint: .cyan
+                    )
+                    peerCountChip(
+                        label: String(
+                            localized: "tri_band.peers.wifi",
+                            defaultValue: "Wi-Fi peers",
+                            comment: "Chip label for reachable peers advertising P2P Wi-Fi media bursts"
+                        ),
+                        count: peerSummary.wifiBulkPeers.count,
+                        tint: palette.accentBlue
+                    )
+                    peerCountChip(
+                        label: String(
+                            localized: "tri_band.peers.lora",
+                            defaultValue: "LoRa bridges",
+                            comment: "Chip label for reachable peers advertising a LoRa bridge"
+                        ),
+                        count: peerSummary.loraBridgePeers.count,
+                        tint: .orange
+                    )
                 }
             }
         }
@@ -112,9 +155,17 @@ struct TriBandRadioSheetView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.cyan)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: "Band 1 · Ultra Wideband (cm)")
+                        Text(String(
+                            localized: "tri_band.uwb.title",
+                            defaultValue: "Band 1 · Ultra Wideband (cm)",
+                            comment: "Card title for Ultra Wideband centimeter ranging band"
+                        ))
                             .bitchatFont(size: 13, weight: .bold)
-                        Text(verbatim: "Indoor GPS-free Crew Radar & speed-of-light Point-to-Verify.")
+                        Text(String(
+                            localized: "tri_band.uwb.subtitle",
+                            defaultValue: "Indoor GPS-free Crew Radar & speed-of-light Point-to-Verify.",
+                            comment: "Subtitle describing Ultra Wideband features in bitchat"
+                        ))
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
                     }
@@ -132,20 +183,46 @@ struct TriBandRadioSheetView: View {
                 HStack(spacing: 8) {
                     statusPill(
                         text: uwb.isHardwareSupported
-                            ? (uwb.supportsDirectionMeasurement ? "U1/U2 Direction + Distance" : "Distance Ranging Ready")
-                            : "No UWB Chip on This Device",
+                            ? (uwb.supportsDirectionMeasurement
+                                ? String(
+                                    localized: "tri_band.uwb.cap.direction_distance",
+                                    defaultValue: "U1/U2 Direction + Distance",
+                                    comment: "Status pill when device UWB chip supports both direction and distance"
+                                )
+                                : String(
+                                    localized: "tri_band.uwb.cap.distance_ready",
+                                    defaultValue: "Distance Ranging Ready",
+                                    comment: "Status pill when device UWB chip supports distance ranging only"
+                                ))
+                            : String(
+                                localized: "tri_band.uwb.cap.no_chip",
+                                defaultValue: "No UWB Chip on This Device",
+                                comment: "Status pill when device lacks Ultra Wideband hardware"
+                            ),
                         tint: uwb.isHardwareSupported ? .cyan : .secondary
                     )
                     if !uwb.activeSessionPeers.isEmpty {
                         statusPill(
-                            text: "\(uwb.activeSessionPeers.count) active",
+                            text: String(
+                                format: String(
+                                    localized: "tri_band.uwb.active_count",
+                                    defaultValue: "%lld active",
+                                    comment: "Status pill showing the number of active UWB ranging sessions"
+                                ),
+                                locale: .current,
+                                uwb.activeSessionPeers.count
+                            ),
                             tint: .green
                         )
                     }
                 }
 
                 if isStealthMode {
-                    Text(verbatim: "Disabled automatically in Stealth Mode so no UWB ranging impulses leave the device.")
+                    Text(String(
+                        localized: "tri_band.uwb.stealth_disabled",
+                        defaultValue: "Disabled automatically in Stealth Mode so no UWB ranging impulses leave the device.",
+                        comment: "Notice explaining that UWB is automatically disabled in Stealth Mode"
+                    ))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -177,9 +254,17 @@ struct TriBandRadioSheetView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(palette.accentBlue)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: "Band 2 · P2P Wi-Fi Burst (Mbps)")
+                        Text(String(
+                            localized: "tri_band.wifi.title",
+                            defaultValue: "Band 2 · P2P Wi-Fi Burst (Mbps)",
+                            comment: "Card title for direct peer-to-peer Wi-Fi bulk media burst band"
+                        ))
                             .bitchatFont(size: 13, weight: .bold)
-                        Text(verbatim: "Upgrades private media ≥ 16 KiB to direct AEAD P2P Wi-Fi with automatic BLE fallback.")
+                        Text(String(
+                            localized: "tri_band.wifi.subtitle",
+                            defaultValue: "Upgrades private media ≥ 16 KiB to direct AEAD P2P Wi-Fi with automatic BLE fallback.",
+                            comment: "Subtitle describing P2P Wi-Fi bulk media bursts"
+                        ))
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -197,28 +282,83 @@ struct TriBandRadioSheetView: View {
 
                 HStack(spacing: 8) {
                     statusPill(
-                        text: wifiBulk.isWiFiAwareSupported ? "Wi-Fi Aware (NAN)" : "AWDL Peer-to-Peer",
+                        text: wifiBulk.isWiFiAwareSupported
+                            ? String(
+                                localized: "tri_band.wifi.cap.wifi_aware",
+                                defaultValue: "Wi-Fi Aware (NAN)",
+                                comment: "Status pill indicating hardware Wi-Fi Aware Neighbor Awareness Networking transport"
+                            )
+                            : String(
+                                localized: "tri_band.wifi.cap.awdl",
+                                defaultValue: "AWDL Peer-to-Peer",
+                                comment: "Status pill indicating Apple Wireless Direct Link peer-to-peer Wi-Fi transport"
+                            ),
                         tint: palette.accentBlue
                     )
                     statusPill(
-                        text: "Bursts: \(wifiBulk.completedBurstCount)",
+                        text: String(
+                            format: String(
+                                localized: "tri_band.wifi.bursts_count",
+                                defaultValue: "Bursts: %lld",
+                                comment: "Status pill showing completed P2P Wi-Fi burst transfers count"
+                            ),
+                            locale: .current,
+                            wifiBulk.completedBurstCount
+                        ),
                         tint: .secondary
                     )
                     if wifiBulk.activeTransferCount > 0 {
-                        statusPill(text: "\(wifiBulk.activeTransferCount) in flight", tint: .green)
+                        statusPill(
+                            text: String(
+                                format: String(
+                                    localized: "tri_band.wifi.in_flight",
+                                    defaultValue: "%lld in flight",
+                                    comment: "Status pill showing active in-flight P2P Wi-Fi transfers"
+                                ),
+                                locale: .current,
+                                wifiBulk.activeTransferCount
+                            ),
+                            tint: .green
+                        )
                     }
                 }
 
                 if isStealthMode {
-                    Text(verbatim: "Disabled automatically in Stealth Mode to suppress ephemeral P2P Wi-Fi advertisements.")
+                    Text(String(
+                        localized: "tri_band.wifi.stealth_disabled",
+                        defaultValue: "Disabled automatically in Stealth Mode to suppress ephemeral P2P Wi-Fi advertisements.",
+                        comment: "Notice explaining that P2P Wi-Fi bursts are automatically disabled in Stealth Mode"
+                    ))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if let stats = wifiBulk.lastTransferStats {
                     let kb = max(1, stats.byteCount / 1024)
-                    let mbps = String(format: "%.1f Mbps", stats.megabitsPerSecond)
+                    let mbps = String(format: "%.1f", locale: .current, stats.megabitsPerSecond)
                     let linkLabel = stats.transportKind == .wifiAware ? "Wi-Fi Aware" : "AWDL"
-                    Text(verbatim: "Last burst (\(stats.direction.rawValue), \(linkLabel)): \(kb) KiB @ \(mbps)")
+                    let directionLabel = stats.direction == .sent
+                        ? String(
+                            localized: "tri_band.wifi.direction.sent",
+                            defaultValue: "sent",
+                            comment: "Transfer direction label for an outbound P2P Wi-Fi burst"
+                        )
+                        : String(
+                            localized: "tri_band.wifi.direction.received",
+                            defaultValue: "received",
+                            comment: "Transfer direction label for an inbound P2P Wi-Fi burst"
+                        )
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "tri_band.wifi.last_burst",
+                            defaultValue: "Last burst (%1$@, %2$@): %3$lld KiB @ %4$@ Mbps",
+                            comment: "Telemetry summary for the last P2P Wi-Fi burst: 1=direction, 2=transport, 3=kilobytes, 4=speed"
+                        ),
+                        locale: .current,
+                        directionLabel,
+                        linkLabel,
+                        kb,
+                        mbps
+                    ))
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.accent)
                 }
@@ -236,9 +376,17 @@ struct TriBandRadioSheetView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: "Band 3 · LoRa Bridge (10–40 km)")
+                        Text(String(
+                            localized: "tri_band.lora.title",
+                            defaultValue: "Band 3 · LoRa Bridge (10–40 km)",
+                            comment: "Card title for BLE-attached LoRa long-range bridge band"
+                        ))
                             .bitchatFont(size: 13, weight: .bold)
-                        Text(verbatim: "Pair a BLE Meshtastic or RNode KISS radio to relay SOS, Crew pins, couriers, and compact messages off-grid.")
+                        Text(String(
+                            localized: "tri_band.lora.subtitle",
+                            defaultValue: "Pair a BLE Meshtastic or RNode KISS radio to relay SOS, Crew pins, couriers, and compact messages off-grid.",
+                            comment: "Subtitle describing the BLE-attached LoRa bridge"
+                        ))
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -286,7 +434,11 @@ struct TriBandRadioSheetView: View {
                             Button {
                                 lora.disconnectRadio()
                             } label: {
-                                Text(verbatim: "Disconnect")
+                                Text(String(
+                                    localized: "tri_band.lora.action.disconnect",
+                                    defaultValue: "Disconnect",
+                                    comment: "Button to disconnect the paired LoRa BLE radio"
+                                ))
                                     .bitchatFont(size: 11, weight: .semibold)
                                     .foregroundColor(.red)
                             }
@@ -295,7 +447,11 @@ struct TriBandRadioSheetView: View {
                             Button {
                                 lora.stopScanningForRadios()
                             } label: {
-                                Text(verbatim: "Stop Scan")
+                                Text(String(
+                                    localized: "tri_band.lora.action.stop_scan",
+                                    defaultValue: "Stop Scan",
+                                    comment: "Button to stop scanning for nearby LoRa BLE radios"
+                                ))
                                     .bitchatFont(size: 11, weight: .semibold)
                                     .foregroundColor(palette.secondary)
                             }
@@ -304,7 +460,11 @@ struct TriBandRadioSheetView: View {
                             Button {
                                 lora.startScanningForRadios()
                             } label: {
-                                Text(verbatim: "Scan BLE Radios")
+                                Text(String(
+                                    localized: "tri_band.lora.action.scan",
+                                    defaultValue: "Scan BLE Radios",
+                                    comment: "Button to scan for nearby Meshtastic or RNode BLE radios"
+                                ))
                                     .bitchatFont(size: 11, weight: .semibold)
                                     .foregroundColor(.orange)
                             }
@@ -317,11 +477,30 @@ struct TriBandRadioSheetView: View {
                         let used = lora.recentFramesInLastMinute
                         let limit = lora.regionPreset.maxFramesPerMinute
                         HStack {
-                            Text(verbatim: "Airtime budget (60s): \(used)/\(limit) frames")
+                            Text(verbatim: String(
+                                format: String(
+                                    localized: "tri_band.lora.airtime_budget",
+                                    defaultValue: "Airtime budget (60s): %1$lld/%2$lld frames",
+                                    comment: "LoRa rolling 60-second duty-cycle airtime usage: 1=used frames, 2=max frames"
+                                ),
+                                locale: .current,
+                                used,
+                                limit
+                            ))
                                 .bitchatFont(size: 11)
                                 .foregroundColor(palette.secondary)
                             Spacer()
-                            let queueNote = lora.pendingOutboundCount > 0 ? " · \(lora.pendingOutboundCount) queued" : ""
+                            let queueNote = lora.pendingOutboundCount > 0
+                                ? String(
+                                    format: String(
+                                        localized: "tri_band.lora.queued_suffix",
+                                        defaultValue: " · %lld queued",
+                                        comment: "Suffix showing how many outbound LoRa frames are queued"
+                                    ),
+                                    locale: .current,
+                                    lora.pendingOutboundCount
+                                )
+                                : ""
                             Text(verbatim: "TX \(lora.packetsBridgedOutbound) · RX \(lora.packetsBridgedInbound)\(queueNote)")
                                 .bitchatFont(size: 11, weight: .medium)
                                 .foregroundColor(palette.secondary)
@@ -332,7 +511,11 @@ struct TriBandRadioSheetView: View {
 
                     if !lora.discoveredDevices.isEmpty && !lora.connectionState.isConnected {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: "Nearby LoRa Radios")
+                            Text(String(
+                                localized: "tri_band.lora.nearby_radios",
+                                defaultValue: "Nearby LoRa Radios",
+                                comment: "Section heading above discovered LoRa BLE radios"
+                            ))
                                 .bitchatFont(size: 11, weight: .semibold)
                                 .foregroundColor(palette.secondary)
                             ForEach(lora.discoveredDevices) { device in
@@ -348,7 +531,11 @@ struct TriBandRadioSheetView: View {
                                     Button {
                                         lora.connectToRadio(deviceID: device.id)
                                     } label: {
-                                        Text(verbatim: "Pair")
+                                        Text(String(
+                                            localized: "tri_band.lora.action.pair",
+                                            defaultValue: "Pair",
+                                            comment: "Button to connect to a discovered LoRa BLE radio"
+                                        ))
                                             .bitchatFont(size: 11, weight: .semibold)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
@@ -370,13 +557,49 @@ struct TriBandRadioSheetView: View {
     private var loraConnectionBadge: some View {
         switch lora.connectionState {
         case .disconnected:
-            statusPill(text: "Disconnected", tint: .secondary)
+            statusPill(
+                text: String(
+                    localized: "tri_band.lora.status.disconnected",
+                    defaultValue: "Disconnected",
+                    comment: "Status badge when no LoRa radio is connected"
+                ),
+                tint: .secondary
+            )
         case .scanning:
-            statusPill(text: "Scanning…", tint: .orange)
+            statusPill(
+                text: String(
+                    localized: "tri_band.lora.status.scanning",
+                    defaultValue: "Scanning…",
+                    comment: "Status badge while scanning for nearby LoRa BLE radios"
+                ),
+                tint: .orange
+            )
         case .connecting(let name):
-            statusPill(text: "Connecting \(name)…", tint: .orange)
+            statusPill(
+                text: String(
+                    format: String(
+                        localized: "tri_band.lora.status.connecting",
+                        defaultValue: "Connecting %@…",
+                        comment: "Status badge while connecting to a named LoRa BLE radio"
+                    ),
+                    locale: .current,
+                    name
+                ),
+                tint: .orange
+            )
         case .connected(let device):
-            statusPill(text: "Connected · \(device.name)", tint: .green)
+            statusPill(
+                text: String(
+                    format: String(
+                        localized: "tri_band.lora.status.connected",
+                        defaultValue: "Connected · %@",
+                        comment: "Status badge when connected to a named LoRa BLE radio"
+                    ),
+                    locale: .current,
+                    device.name
+                ),
+                tint: .green
+            )
         case .unavailable(let reason):
             statusPill(text: reason, tint: .red)
         }

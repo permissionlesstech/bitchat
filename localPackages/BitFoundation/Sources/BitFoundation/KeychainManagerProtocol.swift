@@ -14,6 +14,9 @@ public protocol KeychainManagerProtocol: Sendable {
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool
     func getIdentityKey(forKey key: String) -> Data?
     func deleteIdentityKey(forKey key: String) -> Bool
+    /// Deletes every identity key whose name starts with `prefix`.
+    /// Returns false if a matching key may remain.
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool
     func deleteAllKeychainData() -> Bool
 
     func secureClear(_ data: inout Data)
@@ -49,6 +52,12 @@ public extension KeychainManagerProtocol {
             return .success(data)
         }
         return .itemNotFound
+    }
+
+    /// Fallback for implementations that cannot list their keys: deletes
+    /// nothing and returns false.
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        false
     }
 }
 

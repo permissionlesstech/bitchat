@@ -651,7 +651,7 @@ struct ChatViewModelNostrExtensionTests {
         )
         #expect(didStore)
         #expect(viewModel.nostrKeyMapping[convKey] == sender.publicKeyHex)
-        #expect(viewModel.sentGeoDeliveryAcks.contains(messageID))
+        #expect(viewModel.hasSentGeoDeliveryAck(messageID, fromIdentity: recipient.publicKeyHex))
     }
 
     @Test @MainActor
@@ -686,7 +686,7 @@ struct ChatViewModelNostrExtensionTests {
         #expect(didProcess)
         #expect(viewModel.privateChats[convKey] == nil)
         // A blocked sender gets nothing back, not even a DELIVERED ack.
-        #expect(!viewModel.sentGeoDeliveryAcks.contains(messageID))
+        #expect(!viewModel.sentGeoDeliveryAcks.contains { $0.messageID == messageID })
     }
 
     @Test @MainActor
@@ -844,7 +844,9 @@ struct ChatViewModelGeoDMTests {
         viewModel.handlePrivateMessage(payload, senderPubkey: senderPubkey, convKey: convKey, id: identity, messageTimestamp: Date())
 
         #expect(viewModel.privateChats[convKey]?.count == 1)
-        #expect(viewModel.sentGeoDeliveryAcks.contains(messageID))
+        #expect(viewModel.sentGeoDeliveryAcks == [
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+        ])
     }
 
     @Test @MainActor
@@ -920,8 +922,10 @@ struct ChatViewModelGeoDMTests {
             messageTimestamp: Date()
         )
 
-        #expect(viewModel.sentGeoDeliveryAcks.contains(messageID))
-        #expect(viewModel.sentReadReceipts.contains(messageID))
+        #expect(viewModel.hasSentGeoDeliveryAck(messageID, fromIdentity: identity.publicKeyHex))
+        // A location thread's READ lives in its own scope, not the plain set.
+        #expect(viewModel.hasHandledRead(messageID, in: convKey))
+        #expect(!viewModel.sentReadReceipts.contains(messageID))
         #expect(!viewModel.unreadPrivateMessages.contains(convKey))
     }
 }
@@ -938,10 +942,22 @@ struct ChatViewModelIntentOperationTests {
     func markGeoDeliveryAckSent_returnsFalseOnSecondCall() async {
         let (viewModel, _) = makeTestableViewModel()
 
-        #expect(viewModel.markGeoDeliveryAckSent("geo-ack-1"))
-        #expect(!viewModel.markGeoDeliveryAckSent("geo-ack-1"))
-        #expect(viewModel.markGeoDeliveryAckSent("geo-ack-2"))
-        #expect(viewModel.sentGeoDeliveryAcks == ["geo-ack-1", "geo-ack-2"])
+        let location = String(repeating: "aa", count: 32)
+        let account = String(repeating: "bb", count: 32)
+        #expect(viewModel.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: location))
+        #expect(!viewModel.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: location))
+        // The key is lowercased, so case never splits one identity in two.
+        #expect(!viewModel.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: location.uppercased()))
+        #expect(viewModel.markGeoDeliveryAckSent("geo-ack-2", fromIdentity: location))
+        // The same message ID for another identity is its own ack.
+        #expect(viewModel.markGeoDeliveryAckSent("geo-ack-1", fromIdentity: account))
+        #expect(viewModel.sentGeoDeliveryAcks == [
+            NostrInboundDMKey(messageID: "geo-ack-1", recipientPubkeyHex: location),
+            NostrInboundDMKey(messageID: "geo-ack-2", recipientPubkeyHex: location),
+            NostrInboundDMKey(messageID: "geo-ack-1", recipientPubkeyHex: account)
+        ])
+        #expect(viewModel.hasSentGeoDeliveryAck("geo-ack-1", fromIdentity: account))
+        #expect(!viewModel.hasSentGeoDeliveryAck("geo-ack-2", fromIdentity: account))
     }
 
     @Test @MainActor
@@ -951,6 +967,121 @@ struct ChatViewModelIntentOperationTests {
         #expect(viewModel.markReadReceiptSent("read-1"))
         #expect(!viewModel.markReadReceiptSent("read-1"))
         #expect(viewModel.sentReadReceipts.contains("read-1"))
+    }
+
+    /// Each `nostr_` thread (location or account) and the mesh threads keep
+    /// separate read records for one message ID.
+    @Test @MainActor
+    func readRecords_areKeptPerNostrThread() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let mesh = PeerID(str: "0011223344556677")
+        let firstLocation = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let secondLocation = PeerID(nostr_: String(repeating: "b2", count: 32))
+        let accountHex = String(repeating: "f6", count: 32)
+        let account = PeerID(nostr_: accountHex)
+        viewModel.registerGeoDMGeohash("u4pruy", for: firstLocation)
+        viewModel.registerGeoDMGeohash("9q8yy", for: secondLocation)
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: accountHex)
+        viewModel.registerNostrKeyMapping(accountHex, for: account)
+        func message(_ id: String, in thread: PeerID) {
+            _ = viewModel.conversations.append(
+                BitchatMessage(id: id, sender: "alice", content: id, timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: thread),
+                to: .directPeer(thread)
+            )
+        }
+
+        #expect(viewModel.markReadReceiptSent("x", in: firstLocation))
+        #expect(!viewModel.markReadReceiptSent("x", in: firstLocation))
+        #expect(!viewModel.hasHandledRead("x", in: secondLocation))
+        #expect(!viewModel.hasHandledRead("x", in: account))
+        #expect(!viewModel.hasHandledRead("x", in: mesh))
+
+        #expect(viewModel.markReadReceiptWithheld("x", in: account))
+        #expect(viewModel.markReadReceiptSent("y", in: account))
+        #expect(viewModel.markReadReceiptSent("x", in: mesh))
+        #expect(viewModel.sentReadReceipts == ["x"])
+        #expect(viewModel.scopedReadReceipts == [
+            ScopedReadReceipt(threadID: firstLocation.id, messageID: "x"),
+            ScopedReadReceipt(threadID: account.id, messageID: "x"),
+            ScopedReadReceipt(threadID: account.id, messageID: "y")
+        ])
+        #expect(viewModel.scopedWithheldReadReceipts == [ScopedReadReceipt(threadID: account.id, messageID: "x")])
+
+        // A mesh retry (disconnect or queue drop) forgets plain records only.
+        // A `nostr_` thread's READ never goes out again because of a mesh event.
+        viewModel.unmarkReadReceiptsSent(["x", "y"])
+        #expect(viewModel.sentReadReceipts.isEmpty)
+        #expect(viewModel.scopedReadReceipts.count == 3)
+
+        // Pruning keeps a record only while its own thread holds the message.
+        message("x", in: firstLocation)
+        message("x", in: mesh)
+        #expect(viewModel.pruneSentReadReceipts(keeping: ["x"]) == 2)
+        #expect(viewModel.scopedReadReceipts == [ScopedReadReceipt(threadID: firstLocation.id, messageID: "x")])
+        #expect(viewModel.scopedWithheldReadReceipts.isEmpty)
+
+        #expect(viewModel.markReadReceiptSent("z", in: secondLocation))
+        viewModel.clearReadReceiptsForPanic()
+        #expect(viewModel.scopedReadReceipts.isEmpty)
+    }
+
+    /// A plain read record belongs to mesh and Noise-key threads. When only a
+    /// `nostr_` thread still holds the ID, the plain record goes, so a later
+    /// mesh copy of that ID still gets its READ.
+    @Test @MainActor
+    func plainReadRecord_isPrunedWhenOnlyANostrThreadHoldsTheMessage() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let mesh = PeerID(str: "0011223344556677")
+        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
+        for peer in [mesh, location] {
+            _ = viewModel.conversations.append(
+                BitchatMessage(id: "m", sender: "alice", content: "hi", timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: peer),
+                to: .directPeer(peer)
+            )
+        }
+        viewModel.markReadReceiptSent("m", in: mesh)
+        #expect(viewModel.pruneStaleSentReadReceipts() == 0)
+
+        _ = viewModel.conversations.removeMessage(withID: "m", from: .directPeer(mesh))
+        #expect(viewModel.pruneStaleSentReadReceipts() == 1)
+        #expect(!viewModel.hasHandledRead("m", in: mesh))
+        #expect(!viewModel.hasHandledRead("m", in: location))
+
+        // The prune after a chat delete uses the same rule.
+        viewModel.markReadReceiptSent("m", in: mesh)
+        #expect(viewModel.pruneSentReadReceipts(keeping: viewModel.privateMessageIDs()) == 1)
+        #expect(viewModel.sentReadReceipts.isEmpty)
+    }
+
+    /// An account Nostr alias that joins its Noise-key thread keeps its
+    /// handled reads, so opening the joined thread sends no READ twice.
+    @Test @MainActor
+    func migrateAccountConversation_carriesReadRecordsIntoTheJoinedThread() async {
+        let (viewModel, _) = makeTestableViewModel()
+        let accountHex = String(repeating: "f7", count: 32)
+        let account = PeerID(nostr_: accountHex)
+        let stable = PeerID(hexData: Data(repeating: 0xF7, count: 32))
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: accountHex)
+        viewModel.registerNostrKeyMapping(accountHex, for: account)
+        for id in ["read-1", "held-1", "unread-1"] {
+            _ = viewModel.conversations.append(
+                BitchatMessage(id: id, sender: "alice", content: id, timestamp: Date(),
+                               isRelay: false, isPrivate: true, senderPeerID: account),
+                to: .directPeer(account)
+            )
+        }
+        viewModel.markReadReceiptSent("read-1", in: account)
+        viewModel.markReadReceiptWithheld("held-1", in: account)
+
+        viewModel.migrateAccountConversation(from: account, to: stable)
+
+        #expect(viewModel.hasHandledRead("read-1", in: stable))
+        #expect(viewModel.hasHandledRead("held-1", in: stable))
+        #expect(viewModel.hasWithheldReadReceipt("held-1"))
+        #expect(!viewModel.hasWithheldReadReceipt("read-1"))
+        #expect(!viewModel.hasHandledRead("unread-1", in: stable))
     }
 
     @Test @MainActor
@@ -1810,7 +1941,7 @@ struct ConversationUIBlockIdentityTests {
             { viewModel.nostrKeyMapping[geo] == sender.publicKeyHex }, timeout: TestConstants.settleTimeout)
         #expect(processed)
         #expect(viewModel.privateChats[geo]?.contains { $0.id == messageID || $0.id == nextID } != true)
-        #expect(!viewModel.sentGeoDeliveryAcks.contains(nextID))
+        #expect(!viewModel.sentGeoDeliveryAcks.contains { $0.messageID == nextID })
         #expect(!viewModel.identityManager.isBlocked(fingerprint: meshKey.sha256Fingerprint()))
     }
 

@@ -264,6 +264,17 @@ enum BLEIngressPacketGuard {
         }
     }
 
+    static func isPermittedRSRPacket(_ packet: BitchatPacket) -> Bool {
+        if packet.type == MessageType.fragment.rawValue {
+            guard let originalType = BLEFragmentHeader.originalType(in: packet.payload) else {
+                return false
+            }
+            return SyncTypeFlags.isGossipServedPayloadType(originalType)
+        }
+        return SyncTypeFlags.isGossipServedPayloadType(packet.type)
+            && BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+    }
+
     static func validatePayload(
         _ packet: BitchatPacket,
         from peerID: PeerID,
@@ -273,7 +284,8 @@ enum BLEIngressPacketGuard {
     ) -> Result<Void, Rejection> {
         let packetTime = packet.timestamp
         if packet.isRSR {
-            guard isValidSyncResponse(peerID) else {
+            guard isPermittedRSRPacket(packet),
+                  isValidSyncResponse(peerID) else {
                 return .failure(.invalidRSR(peerID: peerID))
             }
             guard packetTime <= nowMs || packetTime - nowMs <= maxTimestampSkewMs else {

@@ -8,6 +8,8 @@
 //
 
 import BitFoundation
+import Combine
+import Compression
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -1602,6 +1604,891 @@ struct NotificationServiceProcessorTests {
         let hex = NotificationServiceProcessor.lowercaseHex(bytes)
         #expect(hex.count == 512)
         #expect(hex == bytes.map { String(format: "%02x", $0) }.joined())
+    }
+
+    @Test func nseDecryptsCompressedExtendedTLVEncryptedRemoteMediaPush() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let imageBytes = Data(repeating: 0xCD, count: 1024)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: imageBytes)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.primal.net/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: "photo.jpg",
+            s: imageBytes.count
+        )
+        let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
+        let messageID = "remote-photo-nse-1"
+        let embedded = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: marker,
+                messageID: messageID,
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: embedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+
+        let decrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: wrap.pubkey,
+                ciphertext: wrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(!decrypted.isSilentControl)
+        #expect(decrypted.embeddedMessageID == messageID)
+        #expect(decrypted.fullContent == marker)
+        #expect(decrypted.isBitChatEmbedded)
+        #expect(decrypted.isLegacyV2)
+        #expect(!decrypted.isGroupMessage)
+        #expect(decrypted.previewText == NotificationServiceProcessor.localized(
+            "push.preview.encrypted_media",
+            fallback: "Encrypted media"
+        ))
+    }
+
+    @Test func processPopulatesBitChatHandoffContentRespectsRAMOnlyModeAndFlagsGroupMessages() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-bitchat-handoff-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set([sender.publicKeyHex.lowercased(): "Lulu"], forKey: NotificationServiceProcessor.peerNamesKey)
+
+        // 1. Everyday mode (persistPrivateHistory = true) seals BitChat legacy v2 content + embeddedMessageID.
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let embeddedLegacy = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "Can u get my message?",
+                messageID: "bc-legacy-msg-1",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let legacyWrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedLegacy,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            peerWireMode: .bitchatLegacyV2,
+            rumorCreatedAt: now
+        )
+        let legacyContent = UNMutableNotificationContent()
+        legacyContent.userInfo = ["event_id": legacyWrap.id, "gw": ["p": legacyWrap.pubkey, "c": legacyWrap.content]]
+        let legacyDecrypted = try #require(
+            NotificationServiceProcessor.process(
+                content: legacyContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(legacyDecrypted.fullContent == "Can u get my message?")
+        #expect(legacyDecrypted.embeddedMessageID == "bc-legacy-msg-1")
+        #expect(legacyDecrypted.isBitChatEmbedded)
+        #expect(legacyDecrypted.isLegacyV2)
+        #expect(!legacyDecrypted.isGroupMessage)
+        #expect(legacyContent.title == "Lulu")
+        #expect(legacyContent.body == "Can u get my message?")
+
+        let legacyHandoffID = try #require(legacyContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedLegacy = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: legacyHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedLegacy.decryptedContent == "Can u get my message?")
+        #expect(consumedLegacy.embeddedMessageID == "bc-legacy-msg-1")
+        #expect(consumedLegacy.isBitChatEmbedded == true)
+        #expect(consumedLegacy.isLegacyV2 == true)
+        #expect(consumedLegacy.isGroupMessage != true)
+
+        // 2. NIP-44 v2 BitChat DM records isLegacyV2 == false.
+        let embeddedV2 = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "Modern NIP-44 v2 hello",
+                messageID: "bc-nip44-msg-2",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let nip44Wrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedV2,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            peerWireMode: .bitchatNIP44v2,
+            rumorCreatedAt: now
+        )
+        let nip44Content = UNMutableNotificationContent()
+        nip44Content.userInfo = ["event_id": nip44Wrap.id, "gw": ["p": nip44Wrap.pubkey, "c": nip44Wrap.content]]
+        _ = try #require(
+            NotificationServiceProcessor.process(
+                content: nip44Content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let nip44HandoffID = try #require(nip44Content.userInfo["bitchat_handoff_id"] as? String)
+        let consumedV2 = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: nip44HandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedV2.decryptedContent == "Modern NIP-44 v2 hello")
+        #expect(consumedV2.embeddedMessageID == "bc-nip44-msg-2")
+        #expect(consumedV2.isBitChatEmbedded == true)
+        #expect(consumedV2.isLegacyV2 == false)
+        #expect(consumedV2.isGroupMessage != true)
+
+        // 3. RAM-only mode (persistPrivateHistory = false) MUST omit decryptedContent from sealed handoff.
+        defaults.set(false, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let embeddedRAM = try #require(
+            NostrEmbeddedBitChat.encodePMForNostr(
+                content: "RAM-only secret",
+                messageID: "bc-ram-msg-3",
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201"),
+                timestamp: now
+            )
+        )
+        let ramWrap = try NostrProtocol.createPrivateMessage(
+            content: embeddedRAM,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let ramContent = UNMutableNotificationContent()
+        ramContent.userInfo = ["event_id": ramWrap.id, "gw": ["p": ramWrap.pubkey, "c": ramWrap.content]]
+        _ = try #require(
+            NotificationServiceProcessor.process(
+                content: ramContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let ramHandoffID = try #require(ramContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedRAM = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: ramHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedRAM.decryptedContent == nil)
+        #expect(consumedRAM.embeddedMessageID == "bc-ram-msg-3")
+        #expect(consumedRAM.isBitChatEmbedded == true)
+
+        // 4. Group message packet (0x25) flags isGroupMessage == true and never stores DM plaintext.
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+        let groupEmbedded = try #require(
+            NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+                payload: Data(repeating: 0xAB, count: 48),
+                recipientPeerID: PeerID(str: "0102030405060708"),
+                senderPeerID: PeerID(str: "0807060504030201")
+            )
+        )
+        let groupWrap = try NostrProtocol.createPrivateMessage(
+            content: groupEmbedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let groupContent = UNMutableNotificationContent()
+        groupContent.userInfo = ["event_id": groupWrap.id, "gw": ["p": groupWrap.pubkey, "c": groupWrap.content]]
+        let groupDecrypted = try #require(
+            NotificationServiceProcessor.process(
+                content: groupContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(groupDecrypted.isGroupMessage)
+        #expect(groupDecrypted.fullContent == nil)
+        let groupHandoffID = try #require(groupContent.userInfo["bitchat_handoff_id"] as? String)
+        let consumedGroup = try #require(
+            PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                id: groupHandoffID,
+                expectedRecipientPubkeyHex: recipient.publicKeyHex,
+                nostrPrivateKey: recipient.privateKey,
+                now: now,
+                in: defaults
+            )
+        )
+        #expect(consumedGroup.isGroupMessage == true)
+        #expect(consumedGroup.decryptedContent == nil)
+    }
+
+    private func makeCustomNIP17GiftWrap(
+        rumorDict: [String: Any],
+        sender: NostrIdentity,
+        recipient: NostrIdentity
+    ) throws -> NostrEvent {
+        let rumorData = try JSONSerialization.data(
+            withJSONObject: rumorDict,
+            options: [.withoutEscapingSlashes]
+        )
+        let rumorJSON = try #require(String(data: rumorData, encoding: .utf8))
+        let senderKey = try sender.schnorrSigningKey()
+        let recipientPubData = try #require(Data(hexString: recipient.publicKeyHex))
+        let sealConvKey = try NIP44v2.conversationKey(
+            privateKey: senderKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let sealCiphertext = try NIP44v2.encrypt(plaintext: rumorJSON, conversationKey: sealConvKey)
+        let seal = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: Date(),
+            kind: .seal,
+            tags: [],
+            content: sealCiphertext
+        ).sign(with: senderKey)
+
+        let wrapKey = try NostrIdentity.generate().schnorrSigningKey()
+        let wrapConvKey = try NIP44v2.conversationKey(
+            privateKey: wrapKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let wrapCiphertext = try NIP44v2.encrypt(plaintext: try seal.jsonString(), conversationKey: wrapConvKey)
+        return try NostrEvent(
+            pubkey: wrapKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: Date(),
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: wrapCiphertext
+        ).sign(with: wrapKey)
+    }
+
+    @Test @MainActor func pushHandoffAndRelayReplayDeduplicateOmittedAndEmptyRumorIDs() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let sender = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let now = Date()
+            let nowUnix = Int(now.timeIntervalSince1970)
+            let tags = [["p", recipient.publicKeyHex]]
+
+            let suiteName = "nse-rumor-id-dedup-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                in: defaults
+            )
+
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            try idBridge.importNostrIdentity(recipient)
+            var deps = AppRuntimeDependencies.live()
+            deps.attachNotificationDelegate = { _ in }
+            deps.prefetchGeoRelays = {}
+            deps.configureVerification = { _ in }
+            deps.startNetworkActivation = {}
+            deps.startGeohashPresence = {}
+            deps.activationAllowedPublisher = { Just(true).eraseToAnyPublisher() }
+            deps.nostrIsConnectedPublisher = { Just(false).eraseToAnyPublisher() }
+            deps.performMediaMaintenance = {}
+            deps.registerNotificationCategories = {}
+            deps.requestNotificationAuthorization = {}
+            deps.shouldRequestNotificationsAtStart = { false }
+            deps.clearDeliveredNotifications = { _ in }
+            deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, nostrPrivateKey in
+                PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+                    id: id,
+                    expectedRecipientPubkeyHex: expectedRecipient,
+                    nostrPrivateKey: nostrPrivateKey,
+                    now: now,
+                    in: defaults
+                )
+            }
+            deps.drainPushAuthenticatedHandoffs = { expectedRecipient, nostrPrivateKey in
+                PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+                    expectedRecipientPubkeyHex: expectedRecipient,
+                    nostrPrivateKey: nostrPrivateKey,
+                    now: now,
+                    in: defaults
+                )
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: idBridge,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            runtime.start()
+
+            let peerID = PeerID(nostr_: sender.publicKeyHex)
+
+            let omittedContent = "hello without rumor id"
+            let omittedCanonical = try NostrEvent(
+                from: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix,
+                    "kind": NostrProtocol.EventKind.dm.rawValue,
+                    "tags": tags,
+                    "content": omittedContent
+                ]
+            ).withComputedEventId()
+            let omittedWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix,
+                    "kind": 14,
+                    "tags": tags,
+                    "content": omittedContent
+                ],
+                sender: sender,
+                recipient: recipient
+            )
+
+            let emptyContent = "hello with empty rumor id"
+            let emptyCanonical = try NostrEvent(
+                from: [
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix + 1,
+                    "kind": NostrProtocol.EventKind.dm.rawValue,
+                    "tags": tags,
+                    "content": emptyContent
+                ]
+            ).withComputedEventId()
+            let emptyWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: [
+                    "id": "",
+                    "pubkey": sender.publicKeyHex,
+                    "created_at": nowUnix + 1,
+                    "kind": 14,
+                    "tags": tags,
+                    "content": emptyContent
+                ],
+                sender: sender,
+                recipient: recipient
+            )
+
+            for (wrap, expectedID) in [(omittedWrap, omittedCanonical.id), (emptyWrap, emptyCanonical.id)] {
+                let pushContent = UNMutableNotificationContent()
+                pushContent.userInfo = [
+                    "event_id": wrap.id,
+                    "gw": ["p": wrap.pubkey, "c": wrap.content]
+                ]
+                let decrypted = try #require(
+                    NotificationServiceProcessor.process(
+                        content: pushContent,
+                        sharedDefaults: defaults,
+                        recipientPrivateKey: recipient.privateKey,
+                        now: now
+                    )
+                )
+                #expect(decrypted.rumorID == expectedID)
+
+                runtime.handleNotificationResponse(
+                    identifier: UUID().uuidString,
+                    userInfo: pushContent.userInfo
+                )
+                runtime.chatViewModel.endPrivateChat()
+
+                await runtime.chatViewModel.nostrCoordinator.inbound.processNostrMessage(wrap)
+            }
+
+            let storedIDs = runtime.chatViewModel.privateMessages(for: peerID).map(\.id)
+            #expect(storedIDs == [omittedCanonical.id, emptyCanonical.id])
+            #expect(!runtime.conversations.unreadConversations.contains(.directPeer(peerID)))
+        }
+    }
+
+    @Test func decryptGiftWrapComputesCanonicalRumorIDForMalformedOrForgedIDsAndSuppressesRewrapDuplicates() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+        let nowUnix = Int(now.timeIntervalSince1970)
+        let tags = [["p", recipient.publicKeyHex, "wss://relay.example.com"]]
+        // Leading/trailing whitespace + slashes + quotes + emoji must hash raw untrimmed content.
+        let rawContent = "  check https://bitchat.free/a\"b 🌐  "
+
+        let expectedCanonical = try NostrEvent(
+            from: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": NostrProtocol.EventKind.dm.rawValue,
+                "tags": tags,
+                "content": rawContent
+            ]
+        ).withComputedEventId()
+
+        let malformedWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": "not-64-hex",
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        let forgedWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": String(repeating: "f", count: 64),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+
+        let malformedDecrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: malformedWrap.pubkey,
+                ciphertext: malformedWrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        let forgedDecrypted = try #require(
+            NotificationServiceProcessor.decryptGiftWrap(
+                ephemeralPubkeyHex: forgedWrap.pubkey,
+                ciphertext: forgedWrap.content,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+        )
+        #expect(malformedDecrypted.rumorID == expectedCanonical.id)
+        #expect(forgedDecrypted.rumorID == expectedCanonical.id)
+
+        // Late push carrying a different outer gift-wrap ID is suppressed once main app records canonical rumorID.
+        let suiteName = "nse-canonical-seen-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+        PushNotificationExtensionBridge.recordSeenEventIDs([expectedCanonical.id], in: defaults)
+
+        let latePush = UNMutableNotificationContent()
+        latePush.userInfo = [
+            "event_id": malformedWrap.id,
+            "gw": ["p": malformedWrap.pubkey, "c": malformedWrap.content]
+        ]
+        _ = NotificationServiceProcessor.process(
+            content: latePush,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(latePush))
+        #expect(latePush.userInfo["bitchat_handoff_id"] == nil)
+    }
+
+    @Test func processSuppressesBareAndColonFavoriteControlsAndFallsBackOnOversizedOrInvalidCompressedFrames() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-fav-compressed-controls-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+            blockedPubkeys: [],
+            mutedPubkeys: [],
+            in: defaults
+        )
+
+        func makeWrappedNotification(embeddedContent: String) throws -> (content: UNMutableNotificationContent, decrypted: NotificationServiceProcessor.DecryptedPushDM?) {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: embeddedContent,
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.userInfo = [
+                "event_id": wrap.id,
+                "gw": ["p": wrap.pubkey, "c": wrap.content]
+            ]
+            let decrypted = NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+            return (content, decrypted)
+        }
+
+        func makeRawCompressedEmbeddedPacket(
+            version: UInt8,
+            compressedPayloadWithHeader: Data,
+            route: [Data]? = nil
+        ) -> String {
+            let hasRoute = version == 2 && !(route?.isEmpty ?? true)
+            var flags = BinaryProtocol.Flags.hasRecipient | BinaryProtocol.Flags.isCompressed
+            if hasRoute {
+                flags |= BinaryProtocol.Flags.hasRoute
+            }
+            var data = Data()
+            data.append(version)
+            data.append(MessageType.noiseEncrypted.rawValue)
+            data.append(7)
+            var tsBE = UInt64(1_750_000_000_000).bigEndian
+            withUnsafeBytes(of: &tsBE) { data.append(contentsOf: $0) }
+            data.append(flags)
+            if version == 2 {
+                var lenBE = UInt32(compressedPayloadWithHeader.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+            } else {
+                var lenBE = UInt16(compressedPayloadWithHeader.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+            }
+            data.append(Data(repeating: 0x11, count: 8))
+            data.append(Data(repeating: 0x22, count: 8))
+            if hasRoute, let route {
+                data.append(UInt8(route.count))
+                for hop in route {
+                    data.append(hop.prefix(8))
+                }
+            }
+            data.append(compressedPayloadWithHeader)
+            return "bitchat1:" + Base64URLCoding.encode(data)
+        }
+
+        // 1. Bare and colon-delimited [FAVORITED]/[UNFAVORITED] (uncompressed) -> suppressed
+        let controlPayloads = [
+            "[FAVORITED]",
+            "[UNFAVORITED]",
+            "  [FAVORITED] \n",
+            "  [UNFAVORITED]  ",
+            "[FAVORITED]:\(sender.npub)",
+            "[UNFAVORITED]:\(sender.npub)"
+        ]
+        for (idx, body) in controlPayloads.enumerated() {
+            let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: body,
+                messageID: "fav-ctrl-\(idx)",
+                timestamp: now
+            ))
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            let unwrapped = try #require(decrypted)
+            #expect(unwrapped.isSilentControl)
+            #expect(unwrapped.embeddedMessageID == "fav-ctrl-\(idx)")
+            #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
+            #expect(NotificationServiceProcessor.deliveryContent(for: content).userInfo.isEmpty)
+        }
+
+        // 2. Compressed signed invite acceptance ([FAVORITED]:npub:k:s:b) -> suppressed
+        let friendInvite = try #require(FriendInvite.makeSigned(
+            nickname: "Alice",
+            noisePublicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nostrIdentity: sender
+        ))
+        let acceptancePM = PrivateMessagePacket(
+            messageID: "compressed-invite-fav",
+            content: friendInvite.favoriteAcceptancePayload()
+        )
+        var acceptanceNoise = Data([NoisePayloadType.privateMessage.rawValue])
+        acceptanceNoise.append(try #require(acceptancePM.encode()))
+        let acceptanceWire = try #require(BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: Data(repeating: 0x11, count: 8),
+            recipientID: Data(repeating: 0x22, count: 8),
+            timestamp: 1_750_000_000_000,
+            payload: acceptanceNoise,
+            signature: nil,
+            ttl: 7,
+            version: 1
+        ).toBinaryData(padding: true))
+        #expect((acceptanceWire[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed) != 0)
+        let (accContent, accDecrypted) = try makeWrappedNotification(
+            embeddedContent: "bitchat1:" + Base64URLCoding.encode(acceptanceWire)
+        )
+        #expect(accDecrypted?.isSilentControl == true)
+        #expect(accDecrypted?.embeddedMessageID == "compressed-invite-fav")
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(accContent))
+
+        // 3. Explicitly compressed bare [FAVORITED] / [UNFAVORITED] (v2 routed frame) -> suppressed
+        for (idx, body) in ["[FAVORITED]", "[UNFAVORITED]"].enumerated() {
+            let pm = PrivateMessagePacket(messageID: "comp-bare-fav-\(idx)", content: body)
+            var rawNoise = Data([NoisePayloadType.privateMessage.rawValue])
+            rawNoise.append(try #require(pm.encode()))
+            let compressed = try #require(Self.zlibCompressForTest(rawNoise))
+            var v2Payload = Data()
+            var origLenBE = UInt32(rawNoise.count).bigEndian
+            withUnsafeBytes(of: &origLenBE) { v2Payload.append(contentsOf: $0) }
+            v2Payload.append(compressed)
+
+            let embedded = makeRawCompressedEmbeddedPacket(
+                version: 2,
+                compressedPayloadWithHeader: v2Payload,
+                route: [Data(repeating: 0x33, count: 8)]
+            )
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            #expect(decrypted?.isSilentControl == true)
+            #expect(decrypted?.embeddedMessageID == "comp-bare-fav-\(idx)")
+            #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 4. Normal user prose mentioning [FAVORITED] is NOT suppressed
+        for (idx, body) in ["I [FAVORITED] your message", "[FAVORITED] looks awesome"].enumerated() {
+            let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: body,
+                messageID: "fav-prose-\(idx)",
+                timestamp: now
+            ))
+            let (content, decrypted) = try makeWrappedNotification(embeddedContent: embedded)
+            #expect(decrypted?.isSilentControl == false)
+            #expect(content.body == body)
+            #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 5. Valid compressed v1 & v2 DMs still decode and notify normally
+        let longDM = "Hello Alice, compressed status update: "
+            + String(repeating: "all mesh links nominal! ", count: 5)
+        for version: UInt8 in [1, 2] {
+            let pm = PrivateMessagePacket(messageID: "comp-dm-v\(version)", content: longDM)
+            var rawNoise = Data([NoisePayloadType.privateMessage.rawValue])
+            rawNoise.append(try #require(pm.encode()))
+            let wire = try #require(BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: Data(repeating: 0x22, count: 8),
+                timestamp: 1_750_000_000_000,
+                payload: rawNoise,
+                signature: nil,
+                ttl: 7,
+                version: version
+            ).toBinaryData(padding: true))
+            #expect((wire[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed) != 0)
+            let (content, decrypted) = try makeWrappedNotification(
+                embeddedContent: "bitchat1:" + Base64URLCoding.encode(wire)
+            )
+            #expect(decrypted?.isSilentControl == false)
+            #expect(decrypted?.embeddedMessageID == "comp-dm-v\(version)")
+            #expect(content.title == "Alice")
+            #expect(content.body == NotificationServiceProcessor.sanitizePreviewText(longDM))
+            #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        }
+
+        // 6. Oversized/high-ratio and corrupt/under-declared compressed frames fall back safely
+        //    to a generic alert (isSilentControl == false, nil fullContent/previewText, no silent drop)
+        let bombRaw = Data(repeating: 0x00, count: 4_096)
+        let bombCompressed = try #require(Self.zlibCompressForTest(bombRaw))
+        var bombPayload = Data()
+        var bombLenBE = UInt32(4_096).bigEndian
+        withUnsafeBytes(of: &bombLenBE) { bombPayload.append(contentsOf: $0) }
+        bombPayload.append(bombCompressed)
+        let (bombContent, bombDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 2, compressedPayloadWithHeader: bombPayload)
+        )
+        #expect(bombDecrypted?.isSilentControl == false)
+        #expect(bombDecrypted?.fullContent == nil)
+        #expect(bombDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(bombContent))
+        #expect(bombContent.title == "Alice")
+        #expect(bombContent.body == NotificationServiceProcessor.fallbackBody)
+
+        var corruptPayload = Data([0x00, 0x20])
+        corruptPayload.append(Data([0xFF, 0xFE, 0xFD, 0xFC, 0xFB]))
+        let (corruptContent, corruptDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: corruptPayload)
+        )
+        #expect(corruptDecrypted?.isSilentControl == false)
+        #expect(corruptDecrypted?.fullContent == nil)
+        #expect(corruptDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(corruptContent))
+        #expect(corruptContent.title == "Alice")
+        #expect(corruptContent.body == NotificationServiceProcessor.fallbackBody)
+
+        // Under-declared compressed frame must reject truncation and fall back cleanly
+        let sampleDM = PrivateMessagePacket(
+            messageID: "under-declared-dm",
+            content: "Secret text that must not be silently truncated on under-declared length"
+        )
+        var sampleNoise = Data([NoisePayloadType.privateMessage.rawValue])
+        sampleNoise.append(try #require(sampleDM.encode()))
+        let sampleCompressed = try #require(Self.zlibCompressForTest(sampleNoise))
+        var underDeclaredPayload = Data()
+        var underDeclaredLenBE = UInt16(sampleNoise.count - 12).bigEndian
+        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclaredPayload.append(contentsOf: $0) }
+        underDeclaredPayload.append(sampleCompressed)
+        let (underContent, underDecrypted) = try makeWrappedNotification(
+            embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: underDeclaredPayload)
+        )
+        #expect(underDecrypted?.isSilentControl == false)
+        #expect(underDecrypted?.fullContent == nil)
+        #expect(underDecrypted?.previewText == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(underContent))
+        #expect(underContent.body == NotificationServiceProcessor.fallbackBody)
+    }
+
+    @Test func decompressEmbeddedPayloadRejectsBombsRatioUnderDeclaredAndInvalidHeaders() throws {
+        // 1. Valid v1 & v2 payloads including non-zero startIndex Data slices
+        let sample = Data("Hello compressed BitChat Noise payload! ".utf8) + Data(repeating: 0x5A, count: 120)
+        let compressedSample = try #require(Self.zlibCompressForTest(sample))
+
+        var v1Payload = Data([0xAA, 0xBB, 0xCC])
+        var v1LenBE = UInt16(sample.count).bigEndian
+        withUnsafeBytes(of: &v1LenBE) { v1Payload.append(contentsOf: $0) }
+        v1Payload.append(compressedSample)
+        let v1Slice = v1Payload.dropFirst(3)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 1) == sample)
+
+        var v2Payload = Data([0xDD, 0xEE])
+        var v2LenBE = UInt32(sample.count).bigEndian
+        withUnsafeBytes(of: &v2LenBE) { v2Payload.append(contentsOf: $0) }
+        v2Payload.append(compressedSample)
+        let v2Slice = v2Payload.dropFirst(2)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v2Slice, version: 2) == sample)
+
+        // 2. Unsupported version or truncated headers / missing compressed stream
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 0) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 3) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data(), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00]), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x10]), version: 1) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x00, 0x10]), version: 2) == nil)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(Data([0x00, 0x00, 0x00, 0x10]), version: 2) == nil)
+
+        // 3. Zero original size
+        var zeroV1 = Data([0x00, 0x00])
+        zeroV1.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(zeroV1, version: 1) == nil)
+
+        var zeroV2 = Data([0x00, 0x00, 0x00, 0x00])
+        zeroV2.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(zeroV2, version: 2) == nil)
+
+        // 4. Max original size boundary (maxPlaintextBytes + 512 succeeds; +513 fails)
+        let maxDecompressedBytes = NotificationServiceProcessor.maxPlaintextBytes + 512
+        var pattern = Data(capacity: 3_072)
+        var lcg: UInt32 = 0x1234_5678
+        for _ in 0..<3_072 {
+            lcg = lcg &* 1_664_525 &+ 1_013_904_223
+            pattern.append(UInt8((lcg >> 24) & 0xFF))
+        }
+        var maxSizedInput = Data()
+        while maxSizedInput.count < maxDecompressedBytes {
+            maxSizedInput.append(pattern)
+        }
+        maxSizedInput = Data(maxSizedInput.prefix(maxDecompressedBytes))
+        let maxCompressed = try #require(Self.zlibCompressForTest(maxSizedInput))
+        #expect(maxCompressed.count * 32 >= maxSizedInput.count)
+
+        var atCap = Data()
+        var capLenBE = UInt32(maxDecompressedBytes).bigEndian
+        withUnsafeBytes(of: &capLenBE) { atCap.append(contentsOf: $0) }
+        atCap.append(maxCompressed)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(atCap, version: 2) == maxSizedInput)
+
+        var overCap = Data()
+        var overCapLenBE = UInt32(maxDecompressedBytes + 1).bigEndian
+        withUnsafeBytes(of: &overCapLenBE) { overCap.append(contentsOf: $0) }
+        overCap.append(maxCompressed)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overCap, version: 2) == nil)
+
+        // 5. Deflate ratio bomb (>32x) rejected before decompression
+        let bombZeros = Data(repeating: 0x00, count: 4_096)
+        let compressedZeros = try #require(Self.zlibCompressForTest(bombZeros))
+        #expect(compressedZeros.count * 32 < bombZeros.count)
+        var ratioBombV2 = Data()
+        var bombLenBE = UInt32(bombZeros.count).bigEndian
+        withUnsafeBytes(of: &bombLenBE) { ratioBombV2.append(contentsOf: $0) }
+        ratioBombV2.append(compressedZeros)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(ratioBombV2, version: 2) == nil)
+
+        var overRatioBoundary = Data()
+        var overRatioLenBE = UInt16(compressedSample.count * 32 + 1).bigEndian
+        withUnsafeBytes(of: &overRatioLenBE) { overRatioBoundary.append(contentsOf: $0) }
+        overRatioBoundary.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overRatioBoundary, version: 1) == nil)
+
+        // 6. Length mismatch: shorter actual output AND larger actual output (under-declared) than declared
+        var overDeclared = Data()
+        var overDeclaredLenBE = UInt16(sample.count + 20).bigEndian
+        withUnsafeBytes(of: &overDeclaredLenBE) { overDeclared.append(contentsOf: $0) }
+        overDeclared.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overDeclared, version: 1) == nil)
+
+        var underDeclared = Data()
+        var underDeclaredLenBE = UInt16(sample.count - 20).bigEndian
+        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclared.append(contentsOf: $0) }
+        underDeclared.append(compressedSample)
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(underDeclared, version: 1) == nil)
+
+        // 7. Corrupt or mid-stream truncated compressed stream
+        var corrupt = Data([0x00, 0x20])
+        corrupt.append(Data([0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA]))
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(corrupt, version: 1) == nil)
+
+        var truncatedStream = Data()
+        withUnsafeBytes(of: &v1LenBE) { truncatedStream.append(contentsOf: $0) }
+        truncatedStream.append(compressedSample.dropLast(2))
+        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(truncatedStream, version: 1) == nil)
+    }
+
+    private static func zlibCompressForTest(_ data: Data) -> Data? {
+        let capacity = max(data.count + 64, 128)
+        var output = Data(count: capacity)
+        let compressedSize = data.withUnsafeBytes { srcBuf in
+            output.withUnsafeMutableBytes { dstBuf in
+                guard let srcPtr = srcBuf.bindMemory(to: UInt8.self).baseAddress,
+                      let dstPtr = dstBuf.bindMemory(to: UInt8.self).baseAddress else {
+                    return 0
+                }
+                return compression_encode_buffer(dstPtr, capacity, srcPtr, data.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard compressedSize > 0 else { return nil }
+        output.count = compressedSize
+        return output
     }
 }
 

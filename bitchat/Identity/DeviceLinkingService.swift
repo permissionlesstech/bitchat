@@ -84,9 +84,15 @@ final class DeviceLinkingService: ObservableObject {
     /// untrusted paste/QR inputs remain bounded before URL/Base64URL decoding.
     static let maxLinkCodeUTF8Bytes = 512 * 1024
     static let linkedDevicesKey = "linkedDevicesV1"
+    /// Set when the user removes a linked device, so a later self-copy from a device
+    /// that still holds the keys does not silently link it again.
+    static let implicitRelinkBlockedKey = "linkedDevicesImplicitRelinkBlockedV1"
 
     @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
     @Published private(set) var pendingOffers: [PendingLinkOffer] = []
+    /// The unlink block for this process, so it holds even when the Keychain
+    /// write of `implicitRelinkBlockedKey` fails.
+    private var implicitRelinkBlockedInProcess = false
 
     /// True only when at least one secondary/primary device has completed pairing
     /// (pending offers never activate permanent NIP-17 self-copy fanout).
@@ -323,6 +329,8 @@ final class DeviceLinkingService: ObservableObject {
         let currentDate = now()
         pruneExpiredPendingOffers(at: currentDate)
         if let index = pendingOffers.firstIndex(where: { $0.id == id }) {
+            // A deliberate pairing lifts the block set by an earlier unlink.
+            clearImplicitRelinkBlock()
             let pending = pendingOffers.remove(at: index)
             addLinkedDevice(LinkedDeviceRecord(
                 id: pending.id,
@@ -335,6 +343,7 @@ final class DeviceLinkingService: ObservableObject {
         guard let deviceName, let platform else {
             return linkedDevices.contains(where: { $0.id == id })
         }
+        clearImplicitRelinkBlock()
         addLinkedDevice(LinkedDeviceRecord(
             id: id,
             name: deviceName,
@@ -362,6 +371,10 @@ final class DeviceLinkingService: ObservableObject {
     func recordImplicitLinkedDeviceIfNeeded() -> Bool {
         let currentDate = now()
         pruneExpiredPendingOffers(at: currentDate)
+        // After an unlink, a self-copy can come from the removed device, which
+        // still holds the keys. It must not confirm a pending offer or link a
+        // device; the user confirms a new link in the linking sheet.
+        guard !isImplicitRelinkBlocked else { return false }
         if let oldest = pendingOffers.min(by: { $0.createdAt < $1.createdAt }) {
             return confirmLinkOffer(id: oldest.id)
         }
@@ -386,6 +399,8 @@ final class DeviceLinkingService: ObservableObject {
         linkedDevices.removeAll { $0.id == id }
         if hadLinked {
             persistLinkedDevices()
+            implicitRelinkBlockedInProcess = true
+            _ = keychain.saveIdentityKey(Data([1]), forKey: Self.implicitRelinkBlockedKey)
         }
         if hadLinked || hadPending {
             notificationCenter.post(name: Self.didChangeNotification, object: self)
@@ -397,9 +412,26 @@ final class DeviceLinkingService: ObservableObject {
         pendingOffers.removeAll(keepingCapacity: false)
         linkedDevices.removeAll(keepingCapacity: false)
         _ = keychain.deleteIdentityKey(forKey: Self.linkedDevicesKey)
+        clearImplicitRelinkBlock()
         if hadState {
             notificationCenter.post(name: Self.didChangeNotification, object: self)
         }
+    }
+
+    /// True after the user removed a linked device and has not confirmed a new
+    /// link since. A Keychain read that fails (for example on a locked device)
+    /// also counts as blocked.
+    private var isImplicitRelinkBlocked: Bool {
+        if implicitRelinkBlockedInProcess { return true }
+        if case .itemNotFound = keychain.getIdentityKeyWithResult(forKey: Self.implicitRelinkBlockedKey) {
+            return false
+        }
+        return true
+    }
+
+    private func clearImplicitRelinkBlock() {
+        implicitRelinkBlockedInProcess = false
+        _ = keychain.deleteIdentityKey(forKey: Self.implicitRelinkBlockedKey)
     }
 
     private func pruneExpiredPendingOffers(at currentDate: Date) {
