@@ -122,12 +122,55 @@ struct NostrInboundPipelineTests {
             senderIdentity: recipient
         )
 
-        for wrap in [blankWrap, oversizedWrap, verifyWrap, staleWrap, wrongKeyWrap, orphanSelfWrap] {
+        for wrap in [blankWrap, oversizedWrap, verifyWrap, staleWrap, orphanSelfWrap] {
             await pipeline.processNostrMessage(wrap)
             #expect(ctx.processedEventIDs.contains(wrap.id))
         }
+        // A wrap addressed to another key is dropped before it is recorded,
+        // so it never uses up the event for the identity it does address.
+        await pipeline.processNostrMessage(wrongKeyWrap)
+        #expect(!ctx.processedEventIDs.contains(wrongKeyWrap.id))
         #expect(ctx.standardNIP17Messages.isEmpty)
         #expect(ctx.privateMessages.isEmpty)
+    }
+
+    /// A relay can send a wrap on a subscription it does not match. An
+    /// account wrap that reaches the location subscription first must still
+    /// reach the account (and get its ack). A wrap that names two of our
+    /// identities is dropped by both, so neither handles it before the other.
+    @Test("A gift wrap is only handled, and recorded, by the identity its p tag names")
+    func giftWrapForAnotherIdentityDoesNotUseUpTheEvent() async throws {
+        let sender = try NostrIdentity.generate()
+        let account = try NostrIdentity.generate()
+        let location = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: account)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+        let encoded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "hi", messageID: "m-1"))
+        let accountWrap = try NostrProtocol.createPrivateMessage(
+            content: encoded, recipientPubkey: account.publicKeyHex, senderIdentity: sender
+        )
+
+        pipeline.handleGiftWrap(accountWrap, id: location, geohash: "u4pruy")
+        #expect(!ctx.processedEventIDs.contains(accountWrap.id))
+
+        await pipeline.processNostrMessage(accountWrap)
+        #expect(await TestHelpers.waitUntil({ ctx.privateMessages.count == 1 }, timeout: TestConstants.longTimeout))
+        #expect(ctx.privateMessages.first?.isGeohashDM == false)
+        #expect(ctx.processedEventIDs.contains(accountWrap.id))
+
+        let twoTagWrap = try NostrEvent(from: [
+            "id": String(repeating: "9", count: 64),
+            "pubkey": accountWrap.pubkey,
+            "created_at": accountWrap.created_at,
+            "kind": accountWrap.kind,
+            "tags": [["p", location.publicKeyHex], ["p", account.publicKeyHex]],
+            "content": accountWrap.content,
+            "sig": accountWrap.sig ?? ""
+        ])
+        pipeline.handleGiftWrap(twoTagWrap, id: location, geohash: "u4pruy")
+        await pipeline.processNostrMessage(twoTagWrap)
+        #expect(!ctx.processedEventIDs.contains(twoTagWrap.id))
+        #expect(ctx.privateMessages.count == 1)
     }
 
     @Test("Hybrid group message, invite, and key update route on account DM and stay blocked on GeoDM")

@@ -694,6 +694,37 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: nostrHex))
     }
 
+    func test_associatedNostrBlock_preservesMultipleKeysAcrossReloadAndClearsAllOnUnblock() {
+        let keychain = MockKeychain()
+        let fingerprint = String(repeating: "ef", count: 32)
+        let firstHex = String(repeating: "11", count: 32)
+        let secondHex = String(repeating: "22", count: 32)
+
+        let manager = SecureIdentityStateManager(keychain)
+        manager.setBlocked(fingerprint, isBlocked: true)
+        manager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: firstHex)
+        manager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: secondHex)
+        manager.forceSave()
+
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertTrue(reloaded.isBlocked(fingerprint: fingerprint))
+        XCTAssertTrue(reloaded.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertTrue(reloaded.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        reloaded.setBlocked(fingerprint, isBlocked: false)
+        XCTAssertFalse(reloaded.isBlocked(fingerprint: fingerprint))
+        XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        let afterUnblock = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(afterUnblock.isBlocked(fingerprint: fingerprint))
+        XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: secondHex))
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool

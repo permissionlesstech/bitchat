@@ -38,6 +38,9 @@ final class PrivateChatManager {
     /// Optional hook to reconcile disappearing-message timers when folding an
     /// authenticated alias conversation into the target peer ID.
     var migrateDisappearingTimer: ((_ from: PeerID, _ to: PeerID) -> Void)?
+    /// Keeps handled reads handled when an alias thread with another READ
+    /// scope (an account Nostr alias) folds into the target thread.
+    var carryReadRecords: ((_ from: PeerID, _ to: PeerID) -> Void)?
 
     init(meshService: Transport? = nil, conversationStore: ConversationStore? = nil) {
         self.meshService = meshService
@@ -147,6 +150,7 @@ final class PrivateChatManager {
                 }
             }
             migrateDisappearingTimer?(sourcePeerID, peerID)
+            carryReadRecords?(sourcePeerID, peerID)
             if hasNewIncoming || sourceWasUnread {
                 hasUnreadMessages = true
                 store.markUnread(destination)

@@ -168,26 +168,28 @@ final class LocationChannelsModel {
         select(.location(channel))
     }
 
-    func openLocationChannel(for geohash: String) {
+    @discardableResult
+    func openLocationChannel(for geohash: String) -> GeohashChannel? {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard (2...12).contains(normalized.count),
-              Geohash.isValidGeohash(normalized) else {
-            return
+        guard Geohash.isValidGeohash(normalized) else {
+            return nil
         }
 
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         selectPlaceChannel(channel)
+        return channel
     }
 
-    func teleport(to geohash: String) {
+    @discardableResult
+    func teleport(to geohash: String) -> GeohashChannel? {
         let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard (2...12).contains(normalized.count),
-              Geohash.isValidGeohash(normalized) else {
-            return
+        guard Geohash.isValidGeohash(normalized) else {
+            return nil
         }
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
         markTeleported(for: normalized, true)
         select(.location(channel))
+        return channel
     }
 
     private func bind() {
