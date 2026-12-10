@@ -1367,7 +1367,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "සේතුව හරහා පුද්ගලයන් %d"
+                      "value": "සේතුව හරහා %d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
@@ -3140,7 +3140,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
@@ -4920,7 +4920,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙකු"
                     }
                   },
                   "other": {
@@ -6693,7 +6693,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
