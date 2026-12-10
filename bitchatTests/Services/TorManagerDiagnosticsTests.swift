@@ -1952,11 +1952,17 @@ struct TorManagerDiagnosticsTests {
 
         // Restart while reaper stays wedged past both stop (40) and start (60) polls -> start #2 fails (-1).
         manager.ensureRunningOnForeground(forceRestart: true)
-        let startedWait = Date()
-        let firstWaitResult = await manager.awaitReady(timeout: 30.0)
-        let elapsed = Date().timeIntervalSince(startedWait)
-        #expect(!firstWaitResult)
-        #expect(elapsed < 3.0)
+        // The waiter's own timeout is far beyond the settle deadline, so a
+        // `false` inside that deadline can only come from the failed start
+        // draining the waiter, not from the waiter timing out.
+        let firstWaitResult = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let firstWait = Task {
+            let ready = await manager.awaitReady(timeout: 600.0)
+            firstWaitResult.withLock { $0 = ready }
+        }
+        defer { firstWait.cancel() }
+        #expect(await waitForCondition { firstWaitResult.withLock { $0 } == false })
+        #expect(manager.readyWaiterCount == 0)
         #expect(box.snapshot().startCalls == 2)
 
         // Next `awaitReady()` arrives while reaper is STILL unwinding (`isRunning() == 1`),
@@ -2074,12 +2080,10 @@ struct TorManagerDiagnosticsTests {
             try? await Task.sleep(nanoseconds: 15_000_000)
             status.withLock { $0 = 0 }
         }
-        let t0 = Date()
         manager.startIfNeeded()
         #expect(await waitForCondition(timeout: 3.0) {
             startCalls.withLock { $0 == 1 } && manager.bootstrapDidStall && !manager.isStarting
         })
-        #expect(Date().timeIntervalSince(t0) < 3.0)
         #expect(manager.bootstrapSummary.contains("[SocksBind]"))
     }
 }
