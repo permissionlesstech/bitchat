@@ -26,6 +26,9 @@ final class PublicChatModel {
     /// reading `messages` re-render without invalidating observers of
     /// `unreadMeshMessageCount` or `latestUnreadMeshPreview`.
     private(set) var timelineRevision: UInt64 = 0
+    /// Monotonic token incremented when a notification or deep link targets
+    /// the active public timeline so an already-mounted list re-lands at bottom.
+    private(set) var landingRequestToken: UInt64 = 0
 
     /// The active public conversation's timeline.
     var messages: [BitchatMessage] {
@@ -110,6 +113,10 @@ final class PublicChatModel {
         guard unreadMeshMessageCount != 0 || latestUnreadMeshPreview != nil else { return }
         unreadMeshMessageCount = 0
         latestUnreadMeshPreview = nil
+    }
+
+    func requestLanding() {
+        landingRequestToken &+= 1
     }
 
     private func bind() {

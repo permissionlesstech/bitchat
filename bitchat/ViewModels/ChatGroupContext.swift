@@ -78,6 +78,7 @@ protocol ChatGroupContext: AnyObject {
     func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
     func markPrivateChatUnread(_ peerID: PeerID)
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?)
     func removePrivateChat(_ peerID: PeerID)
     func startPrivateChat(with peerID: PeerID)
     func endPrivateChat()
@@ -92,6 +93,9 @@ protocol ChatGroupContext: AnyObject {
 }
 
 extension ChatGroupContext {
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
+        markPrivateChatUnread(peerID)
+    }
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
     func notifyGroupMessage(from senderName: String, groupName: String, message: String, groupPeerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
@@ -151,13 +155,14 @@ extension ChatViewModel: ChatGroupContext {
         groupPeerID: PeerID,
         isCatchUp: Bool
     ) {
-        guard !isConversationMuted(for: groupPeerID) else { return }
-        NotificationService.shared.sendGroupMessageNotification(
+        guard !isConversationMuted(for: groupPeerID, in: userDefaults) else { return }
+        notificationService.sendGroupMessageNotification(
             from: senderName,
             groupName: groupName,
             message: message,
             groupPeerID: groupPeerID,
-            isCatchUp: isCatchUp
+            isCatchUp: isCatchUp,
+            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }
 
@@ -167,11 +172,12 @@ extension ChatViewModel: ChatGroupContext {
         notice: String,
         groupPeerID: PeerID
     ) {
-        guard !isConversationMuted(for: groupPeerID) else { return }
-        NotificationService.shared.sendGroupInviteNotification(
+        guard !isConversationMuted(for: groupPeerID, in: userDefaults) else { return }
+        notificationService.sendGroupInviteNotification(
             groupName: groupName,
             notice: notice,
-            groupPeerID: groupPeerID
+            groupPeerID: groupPeerID,
+            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }
 
@@ -270,7 +276,7 @@ extension ChatViewModel: ChatGroupContext {
 
     func isNostrDMRelayConnected() -> Bool {
         networkActivationAllowed
-            && NetworkActivationService.shared.activationAllowed
+            && isNostrActivationAllowed()
             && (messageRouter.nostrTransport?.hasConnectedDMRelay ?? NostrRelayManager.shared.isDMRelayConnected)
     }
 

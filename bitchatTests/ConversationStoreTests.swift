@@ -1419,4 +1419,61 @@ struct ConversationStoreTests {
         store.removeMessage(withID: "dm-1", from: destination)
         #expect(store.appendCount == 4)
     }
+
+    @Test("firstUnreadMessageID tracks earliest unread across arrivals, removals, migration, and session open")
+    @MainActor
+    func firstUnreadMessageIDAndSessionAnchorLifecycle() {
+        let store = ConversationStore()
+        let peerA = PeerID(str: "0102030405060708")
+        let stableA = PeerID(str: String(repeating: "aa", count: 32))
+        let idA = ConversationID.directPeer(peerA)
+        let idStableA = ConversationID.directPeer(stableA)
+
+        store.append(makeMessage(id: "m1", timestamp: 1, isPrivate: true), to: idA)
+        store.append(makeMessage(id: "m2", timestamp: 2, isPrivate: true), to: idA)
+        store.append(makeMessage(id: "m3", timestamp: 3, isPrivate: true), to: idA)
+        store.append(makeMessage(id: "m4", timestamp: 4, isPrivate: true), to: idA)
+
+        // Marking unread records earliest unread; newer arrival keeps earlier anchor.
+        store.markUnread(idA, firstUnreadMessageID: "m3")
+        #expect(store.conversation(for: idA).firstUnreadMessageID == "m3")
+        store.markUnread(idA, firstUnreadMessageID: "m4")
+        #expect(store.conversation(for: idA).firstUnreadMessageID == "m3")
+
+        // Out-of-order earlier unread message pulls the anchor earlier.
+        store.markUnread(idA, firstUnreadMessageID: "m2")
+        #expect(store.conversation(for: idA).firstUnreadMessageID == "m2")
+
+        // Removing the anchor message advances it to the next message in the timeline.
+        _ = store.removeMessage(withID: "m2", from: idA)
+        #expect(store.conversation(for: idA).firstUnreadMessageID == "m3")
+        #expect(store.auditInvariants().isEmpty)
+
+        // Migrating ephemeral -> stable preserves the earliest unread boundary.
+        store.append(makeMessage(id: "m0", timestamp: 0, isPrivate: true), to: idStableA)
+        store.migrateConversation(from: idA, to: idStableA)
+        #expect(store.conversation(for: idStableA).isUnread)
+        #expect(store.conversation(for: idStableA).firstUnreadMessageID == "m3")
+        #expect(store.auditInvariants().isEmpty)
+
+        // Opening the DM snapshots the unread boundary into activeSessionUnreadAnchor
+        // before markRead clears the inbox badge.
+        store.setSelectedPrivatePeer(stableA)
+        store.markRead(idStableA)
+        #expect(!store.conversation(for: idStableA).isUnread)
+        #expect(store.conversation(for: idStableA).firstUnreadMessageID == nil)
+        #expect(store.activeSessionUnreadAnchor == ConversationStore.SessionUnreadAnchor(
+            conversationID: idStableA,
+            firstUnreadMessageID: "m3"
+        ))
+
+        // Restoring an earlier unread anchor refines the session anchor to the earlier message.
+        store.recordSessionUnreadAnchor("m1", for: idStableA)
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m1")
+
+        // Sending a reply or leaving the chat clears the session anchor.
+        store.clearSessionUnreadAnchor(for: idStableA)
+        #expect(store.activeSessionUnreadAnchor == nil)
+        #expect(store.auditInvariants().isEmpty)
+    }
 }
