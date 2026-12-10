@@ -469,9 +469,14 @@ final class SystemPTTChannelManager: ObservableObject {
                       self.activeChannel?.channelUUID == uuid,
                       !self.pendingLeaveUUIDs.contains(uuid) else { return }
             }
-            do {
-                try await manager.setActiveRemoteParticipant(participant, channelUUID: uuid)
-            } catch {
+            // Keep the Objective-C completion-handler API used by warmup;
+            // only the ordering of these updates is handled by Swift tasks.
+            let error: Error? = await withCheckedContinuation { continuation in
+                manager.setActiveRemoteParticipant(participant, channelUUID: uuid) { @Sendable error in
+                    continuation.resume(returning: error)
+                }
+            }
+            if let error {
                 self?.recordRemoteParticipantFailure(error, requestID: request.id)
             }
         }
