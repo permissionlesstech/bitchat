@@ -282,6 +282,9 @@ extension ChatViewModel {
             _ = groupCoordinator.leaveGroup(peerID: peerID)
             invalidateEncryptedRemoteMedia(in: groupMessages)
             encryptedHistoryStore.setTimer(.off, for: peerID)
+            PTTSettings.clearChatAutoListenPolicies(
+                forKeys: [autoListenPolicyKey(for: peerID), pinKey, peerID.id] + autoListenPolicyFallbackKeys(for: peerID)
+            )
             flushPersistedPrivateHistorySynchronously()
             return
         }
@@ -367,6 +370,9 @@ extension ChatViewModel {
             InboxPinnedChats.unpin(key)
             InboxMutedChats.unmute(key)
         }
+        PTTSettings.clearChatAutoListenPolicies(
+            forKeys: Array(keysToClearPrefs) + [autoListenPolicyKey(for: peerID)] + autoListenPolicyFallbackKeys(for: peerID)
+        )
 
         if let selected = selectedPrivateChatPeer, peerIDsToRemove.contains(selected) {
             endPrivateChat()

@@ -107,6 +107,8 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         appendedGroupMessages.append((message, groupPeerID))
     }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
 }
 
 @Suite("Walkie-Talkie Ergonomics", .serialized)
