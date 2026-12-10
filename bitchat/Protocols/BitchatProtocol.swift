@@ -121,6 +121,13 @@ enum NoisePayloadType: UInt8 {
         return rawValue == privateFile.rawValue || rawValue == prereleasePrivateFileRawValue
     }
 
+    static func isTriBandControl(rawValue: UInt8?) -> Bool {
+        guard let rawValue else { return false }
+        return rawValue == uwbHandshake.rawValue
+            || rawValue == wifiBulkOffer.rawValue
+            || rawValue == wifiBulkAccept.rawValue
+    }
+
     var description: String {
         switch self {
         case .privateMessage: return "privateMessage"

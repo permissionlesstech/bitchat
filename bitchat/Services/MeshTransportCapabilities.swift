@@ -166,6 +166,8 @@ protocol MeshTriBandTransporting: AnyObject {
     func sendUWBHandshake(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID)
+    /// Drops any queued pre-handshake Tri-Band control payloads for a blocked peer.
+    func cancelPendingTriBandPayloads(for peerID: PeerID)
 
     /// Delivers a verified private file received over P2P Wi-Fi directly into
     /// the mesh transport's private media admission & receipt pipeline.
