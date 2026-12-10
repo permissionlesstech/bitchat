@@ -312,15 +312,8 @@ struct NostrProtocol {
             throw NostrError.invalidCiphertext
         }
         let outerFormat: EnvelopeFormat = giftWrap.content.hasPrefix("v2:") ? .legacyV2 : .nip44v2
-        let validOuterTags: Bool
-        switch outerFormat {
-        case .legacyV2:
-            validOuterTags = giftWrap.tags == [["p", recipientIdentity.publicKeyHex]]
-        case .nip44v2:
-            validOuterTags = validNIP59OuterTags(giftWrap.tags, recipientPubkey: recipientIdentity.publicKeyHex)
-        }
         guard giftWrap.kind == EventKind.giftWrap.rawValue,
-              validOuterTags,
+              isGiftWrapAddressed(giftWrap, to: recipientIdentity.publicKeyHex),
               (outerSignatureAlreadyVerified || giftWrap.isValidSignature()) else {
             SecureLogger.error("❌ Rejecting DM: malformed or misbound outer envelope", category: .nostr)
             throw NostrError.invalidEvent
@@ -407,6 +400,17 @@ struct NostrProtocol {
         recipientPubkey: String
     ) -> Bool {
         tags.isEmpty || tags == [["p", recipientPubkey]]
+    }
+
+    /// Whether the outer tags of `giftWrap` address `recipientPubkey` and no
+    /// other key. Inbound handling checks this before it records the event
+    /// as processed, so a wrap that names another of our identities (or two
+    /// of them) never uses up the event for the identity it does address.
+    static func isGiftWrapAddressed(_ giftWrap: NostrEvent, to recipientPubkey: String) -> Bool {
+        if giftWrap.content.hasPrefix("v2:") {
+            return giftWrap.tags == [["p", recipientPubkey]]
+        }
+        return validNIP59OuterTags(giftWrap.tags, recipientPubkey: recipientPubkey)
     }
 
     /// Standard NIP-59 outer gift-wrap tags must address `recipientPubkey` via a

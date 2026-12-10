@@ -1352,7 +1352,7 @@ struct LocalizationCoverageTests {
 
         defaults.set("pt", forKey: AppLanguageSettings.overrideKey)
         defaults.set(["pt"], forKey: "AppleLanguages")
-        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults)
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded(defaults: defaults, domainName: suiteName)
 
         #expect(defaults.string(forKey: AppLanguageSettings.overrideKey) == "pt-PT")
         #expect(defaults.stringArray(forKey: "AppleLanguages") == ["pt-PT"])
