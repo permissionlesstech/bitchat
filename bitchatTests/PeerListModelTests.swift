@@ -817,6 +817,319 @@ struct PeerListModelTests {
         }
     }
 
+    @Test func groupInviteCandidatesAndInboxFilterNostrAndFingerprintBlockedContacts() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let now = Date()
+
+            // 1. Connected live mesh peer whose Nostr key is blocked (via route) must stay
+            // out of groupInviteCandidates and show isNostrAvailable == false in meshRows.
+            let meshNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let meshSigningKey = TestHelpers.generateRandomData(length: 32)
+            let meshFP = meshNoiseKey.sha256Fingerprint()
+            let meshPeerID = PeerID(publicKey: meshNoiseKey)
+            let meshNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: meshFP,
+                noisePublicKey: meshNoiseKey,
+                signingPublicKey: meshSigningKey,
+                claimedNickname: "MeshBlockedNostr"
+            )
+            _ = viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: meshNoiseKey,
+                nostrPubkey: meshNostr.publicKeyHex,
+                nickname: "MeshBlockedNostr"
+            )
+            transport.connectedPeers.insert(meshPeerID)
+            transport.reachablePeers.insert(meshPeerID)
+            transport.peerNicknames[meshPeerID] = "MeshBlockedNostr"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: meshPeerID,
+                    nickname: "MeshBlockedNostr",
+                    isConnected: true,
+                    noisePublicKey: meshNoiseKey,
+                    lastSeen: now
+                )
+            ])
+
+            // 2. Mutual favorite whose npub is Nostr-blocked (with an existing DM under 64-hex).
+            let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let favSigningKey = TestHelpers.generateRandomData(length: 32)
+            let favFP = favNoiseKey.sha256Fingerprint()
+            let favPeerID = PeerID(hexData: favNoiseKey)
+            let favNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: favFP,
+                noisePublicKey: favNoiseKey,
+                signingPublicKey: favSigningKey,
+                claimedNickname: "FavNostrBlocked"
+            )
+            let blockedFavRel = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favNostr.npub,
+                peerNickname: "FavNostrBlocked",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "nostr-blocked-fav-dm",
+                    sender: "FavNostrBlocked",
+                    content: "should stay hidden",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: favPeerID
+                ),
+                to: .directPeer(favPeerID)
+            )
+
+            // 3. Learned Nostr route whose pubkey is Nostr-blocked (with a DM under 16-hex short ID).
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routeSigningKey = TestHelpers.generateRandomData(length: 32)
+            let routeFP = routeNoiseKey.sha256Fingerprint()
+            let routeShortID = PeerID(publicKey: routeNoiseKey)
+            let routeNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: routeFP,
+                noisePublicKey: routeNoiseKey,
+                signingPublicKey: routeSigningKey,
+                claimedNickname: "RouteNostrBlocked"
+            )
+            _ = viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeNostr.publicKeyHex,
+                nickname: "RouteNostrBlocked"
+            )
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "nostr-blocked-route-dm",
+                    sender: "RouteNostrBlocked",
+                    content: "route dm hidden too",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: routeShortID
+                ),
+                to: .directPeer(routeShortID)
+            )
+
+            // 4. Fingerprint-blocked favorite (not in UnifiedPeerService.peerIndex) stays filtered.
+            let fpNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let fpSigningKey = TestHelpers.generateRandomData(length: 32)
+            let fpBlocked = fpNoiseKey.sha256Fingerprint()
+            let fpNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: fpBlocked,
+                noisePublicKey: fpNoiseKey,
+                signingPublicKey: fpSigningKey,
+                claimedNickname: "FingerprintBlocked"
+            )
+            let fpBlockedRel = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: fpNoiseKey,
+                peerNostrPublicKey: fpNostr.npub,
+                peerNickname: "FingerprintBlocked",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+
+            // 5. Unblocked control favorite stays visible.
+            let okNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let okSigningKey = TestHelpers.generateRandomData(length: 32)
+            let okFP = okNoiseKey.sha256Fingerprint()
+            let okNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: okFP,
+                noisePublicKey: okNoiseKey,
+                signingPublicKey: okSigningKey,
+                claimedNickname: "AllowedFriend"
+            )
+            let okRel = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: okNoiseKey,
+                peerNostrPublicKey: okNostr.npub,
+                peerNickname: "AllowedFriend",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: {
+                    [
+                        favNoiseKey: blockedFavRel,
+                        fpNoiseKey: fpBlockedRel,
+                        okNoiseKey: okRel
+                    ]
+                }
+            )
+
+            let ready = await TestHelpers.waitUntil({
+                model.meshRows.contains { $0.peerID == meshPeerID }
+                    && model.inboxRows.contains { $0.pinKey == okFP }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(ready)
+
+            // Initially unblocked Nostr contacts appear before blocking.
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == meshFP }))
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == favFP }))
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == routeFP }))
+            #expect(model.inboxRows.contains(where: { $0.pinKey == favFP }))
+            #expect(model.inboxRows.contains(where: { $0.pinKey == routeFP }))
+
+            // Block mesh peer, favorite, and route by Nostr pubkey, and fourth peer by fingerprint.
+            identityManager.setNostrBlocked(meshNostr.publicKeyHex, isBlocked: true)
+            identityManager.setNostrBlocked(favNostr.publicKeyHex, isBlocked: true)
+            identityManager.setNostrBlocked(routeNostr.publicKeyHex, isBlocked: true)
+            identityManager.setBlocked(fpBlocked, isBlocked: true)
+
+            let filtered = await TestHelpers.waitUntil({
+                !model.inboxRows.contains { $0.pinKey == favFP || $0.pinKey == routeFP || $0.pinKey == fpBlocked }
+                    && model.meshRows.first(where: { $0.peerID == meshPeerID })?.isNostrAvailable == false
+            }, timeout: TestConstants.settleTimeout)
+            #expect(filtered)
+
+            let candidatesAfterBlock = model.groupInviteCandidates()
+            #expect(!candidatesAfterBlock.contains(where: { $0.fingerprint == meshFP }))
+            #expect(!candidatesAfterBlock.contains(where: { $0.fingerprint == favFP }))
+            #expect(!candidatesAfterBlock.contains(where: { $0.fingerprint == routeFP }))
+            #expect(!candidatesAfterBlock.contains(where: { $0.fingerprint == fpBlocked }))
+            #expect(candidatesAfterBlock.contains(where: { $0.fingerprint == okFP }))
+
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == favFP || $0.peerID == favPeerID }))
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == routeFP || $0.peerID == routeShortID }))
+            #expect(!model.inboxRows.contains(where: { $0.pinKey == fpBlocked }))
+            #expect(model.inboxRows.contains(where: { $0.pinKey == okFP }))
+            #expect(!model.recentChatRows.contains(where: { $0.peerID == favPeerID || $0.peerID == routeShortID }))
+
+            // Connected mesh peer stays listed in meshRows while Nostr-blocked, with Nostr disabled.
+            #expect(model.meshRows.first(where: { $0.peerID == meshPeerID })?.isNostrAvailable == false)
+
+            // Unblocking restores the Nostr contact via notification without manual refresh.
+            identityManager.setNostrBlocked(favNostr.publicKeyHex, isBlocked: false)
+            let restored = await TestHelpers.waitUntil({
+                model.inboxRows.contains { $0.pinKey == favFP }
+                    && model.groupInviteCandidates().contains { $0.fingerprint == favFP }
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restored)
+        }
+    }
+
+    @Test func lateRouteOrFavoriteAssociationToBlockedNostrKeyHidesRecentChatRow() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let now = Date()
+
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routePeerID = PeerID(hexData: routeNoiseKey)
+            let routeBlockedNostr = try NostrIdentity.generate()
+
+            let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let favPeerID = PeerID(hexData: favNoiseKey)
+            let favBlockedNostr = try NostrIdentity.generate()
+
+            // Block both Nostr pubkeys BEFORE either offline Noise conversation acquires an association.
+            identityManager.setNostrBlocked(routeBlockedNostr.publicKeyHex, isBlocked: true)
+            identityManager.setNostrBlocked(favBlockedNostr.publicKeyHex, isBlocked: true)
+
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "late-route-dm",
+                    sender: "LateRoutePeer",
+                    content: "offline dm before route",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: routePeerID
+                ),
+                to: .directPeer(routePeerID)
+            )
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "late-fav-dm",
+                    sender: "LateFavPeer",
+                    content: "offline dm before favorite",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: favPeerID
+                ),
+                to: .directPeer(favPeerID)
+            )
+
+            var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { favorites }
+            )
+            model.refreshNow()
+
+            #expect(model.recentChatRows.contains(where: { $0.peerID == routePeerID }))
+            #expect(model.recentChatRows.contains(where: { $0.peerID == favPeerID }))
+
+            // 1. Late route association to an already-blocked Nostr key invalidates `.recent`.
+            _ = viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeBlockedNostr.publicKeyHex,
+                nickname: "LateRoutePeer"
+            )
+            let routeHidden = await TestHelpers.waitUntil({
+                !model.recentChatRows.contains { $0.peerID == routePeerID }
+            }, timeout: TestConstants.settleTimeout)
+            #expect(routeHidden)
+
+            // 2. Late favorite association to an already-blocked Nostr key invalidates `.recent`.
+            favorites[favNoiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favBlockedNostr.npub,
+                peerNickname: "LateFavPeer",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+            NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+            let favHidden = await TestHelpers.waitUntil({
+                !model.recentChatRows.contains { $0.peerID == favPeerID }
+            }, timeout: TestConstants.settleTimeout)
+            #expect(favHidden)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {

@@ -1082,9 +1082,10 @@ public final class TorManager: ObservableObject {
 private final class ArtiLifecycleFence: @unchecked Sendable {
     private let lock = NSLock()
     /// Serializes `ArtiLifecycleExecutor.start` (fence check, directory setup,
-    /// and `runtime.start`) against synchronous `wipeStateDirectoryForPanic`
-    /// (panic epoch bump, `runtime.stop`, bounded stop wait, and directory
-    /// removal). Lock order is strictly `transactionLock -> lock`.
+    /// and `runtime.start`) and the executor's directory removals against
+    /// synchronous `wipeStateDirectoryForPanic` (panic epoch bump,
+    /// `runtime.stop`, bounded stop wait, and directory removal). Lock order
+    /// is strictly `transactionLock -> lock`.
     private let transactionLock = NSLock()
     private var generation = 0
     private var panicEpoch = 0
@@ -1143,6 +1144,17 @@ private final class ArtiLifecycleFence: @unchecked Sendable {
         defer { transactionLock.unlock() }
         bumpPanicEpoch()
         return body()
+    }
+
+    /// Runs an executor-side directory removal under `transactionLock`.
+    /// Without the lock it can overlap the panic wipe's removal of the same
+    /// directory. The slower `removeItem` then fails with "No such file", and
+    /// `wipeStateDirectoryForPanic` reports a failure although the directory
+    /// is gone.
+    func withDirectoryRemovalTransaction(_ body: () -> Void) {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        body()
     }
 }
 
@@ -1227,8 +1239,10 @@ private actor ArtiLifecycleExecutor {
                     await pollUntilStopped(maxPolls: 40)
                 }
             }
-            if lifecycleFence.shouldWipeDirectoryAfterSupersede(since: panicEpoch) {
-                removeDataDirectory(at: dirURL)
+            lifecycleFence.withDirectoryRemovalTransaction {
+                if lifecycleFence.shouldWipeDirectoryAfterSupersede(since: panicEpoch) {
+                    removeDataDirectory(at: dirURL)
+                }
             }
             return .superseded
         }
@@ -1246,10 +1260,12 @@ private actor ArtiLifecycleExecutor {
         if runtime.isRunning() != 0 {
             await pollUntilStopped(maxPolls: maxPolls)
         }
-        if let dirURL,
-           let expectedGeneration,
-           lifecycleFence.isCurrent(generation: expectedGeneration) {
-            removeDataDirectory(at: dirURL)
+        if let dirURL, let expectedGeneration {
+            lifecycleFence.withDirectoryRemovalTransaction {
+                if lifecycleFence.isCurrent(generation: expectedGeneration) {
+                    removeDataDirectory(at: dirURL)
+                }
+            }
         }
     }
 

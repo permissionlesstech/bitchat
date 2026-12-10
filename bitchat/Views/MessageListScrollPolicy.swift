@@ -32,6 +32,9 @@ enum MessageListScrollPolicy {
     struct Appended: Equatable {
         /// Every such message: rows the window has to make room for.
         var total = 0
+        /// Messages that render a row (excluding whitespace-only and consumed
+        /// reaction control messages).
+        var rendered = 0
         /// Those the jump-to-latest pill counts.
         var unseen = 0
     }
@@ -66,12 +69,15 @@ enum MessageListScrollPolicy {
 
     /// The reaction to a timeline change. `mark` is the mark taken in this
     /// timeline's context, if any; `appendedCount` what `appended(since:in:)`
-    /// counted after it; `windowCount` the window size the list renders.
+    /// counted after it; `renderedAppendedCount` the subset that actually
+    /// rendered a row (defaults to `appendedCount`); `windowCount` the window
+    /// size the list renders.
     static func reaction(
         mark: TimelineMark?,
         messages: [BitchatMessage],
         newestIsOwn: Bool,
         appendedCount: Int,
+        renderedAppendedCount: Int? = nil,
         windowCount: Int,
         isAtBottom: Bool
     ) -> TimelineReaction {
@@ -88,10 +94,10 @@ enum MessageListScrollPolicy {
             return .land
         }
         // A new message of mine takes the reader to it from anywhere. New
-        // means appended since the mark (the newest message is then the last
-        // one counted): an older message of mine that a removal left newest
-        // (a retracted bridge alias, a dropped empty voice burst) is not.
-        if newestIsOwn && appendedCount > 0 {
+        // means a rendered message appended since the mark (the newest
+        // rendered message is then the last one counted): an older message of
+        // mine that a removal or hidden control message left newest is not.
+        if newestIsOwn && (renderedAppendedCount ?? appendedCount) > 0 {
             return .follow
         }
         if !isAtBottom {
@@ -235,17 +241,27 @@ enum MessageListScrollPolicy {
     }
 
     /// Messages the unseen counters may book as "new": rows that render as
-    /// human messages. System lines render as narration and whitespace-only
-    /// content never renders at all, so neither belongs in the pill count.
-    static func isUnseenEligible(_ message: BitchatMessage) -> Bool {
-        message.sender != "system" && message.content.hasNonWhitespaceContent
+    /// human messages. System lines render as narration, whitespace-only
+    /// content never renders, and consumed reaction control messages fold
+    /// into their target row, so none belong in the pill count.
+    static func isUnseenEligible(
+        _ message: BitchatMessage,
+        consumedControlMessageIDs: Set<String> = []
+    ) -> Bool {
+        message.sender != "system"
+            && message.content.hasNonWhitespaceContent
+            && !consumedControlMessageIDs.contains(message.id)
     }
 
     /// Messages after `mark`'s newest one. Located by ID, not by count: at
     /// the store cap every append evicts the oldest message, so the count
     /// stops moving. If that message is gone (evicted by a burst larger than
     /// the cap, or removed), everything newer than its timestamp counts.
-    static func appended(since mark: TimelineMark, in messages: [BitchatMessage]) -> Appended {
+    static func appended(
+        since mark: TimelineMark,
+        in messages: [BitchatMessage],
+        consumedControlMessageIDs: Set<String> = []
+    ) -> Appended {
         let start: Int
         if let newestID = mark.newestMessageID, let newestTimestamp = mark.newestTimestamp {
             if let index = messages.lastIndex(where: { $0.id == newestID }) {
@@ -261,7 +277,10 @@ enum MessageListScrollPolicy {
         var appended = Appended()
         for message in messages[start...] {
             appended.total += 1
-            if isUnseenEligible(message) {
+            if message.content.hasNonWhitespaceContent && !consumedControlMessageIDs.contains(message.id) {
+                appended.rendered += 1
+            }
+            if isUnseenEligible(message, consumedControlMessageIDs: consumedControlMessageIDs) {
                 appended.unseen += 1
             }
         }
