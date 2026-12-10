@@ -305,17 +305,10 @@ struct ContentView: View {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
                 SystemPTTChannelManager.shared.warmUpIfNeeded()
-                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM] target in
-                    guard let voiceRecordingVM else { return }
-                    Self.handleSystemPTTTransmitBegan(
-                        target: target,
-                        voiceRecordingVM: voiceRecordingVM
-                    )
-                }
-                SystemPTTChannelManager.shared.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
-                    guard let voiceRecordingVM, let uiModel else { return }
-                    voiceRecordingVM.finish(completion: uiModel.sendVoiceNote(at:target:))
-                }
+                Self.bindSystemPTTCallbacks(
+                    voiceRecordingVM: voiceRecordingVM,
+                    uiModel: uiModel
+                )
                 #endif
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
                     Self.prepareForPanic(
@@ -1600,6 +1593,34 @@ struct ContentView: View {
         }
     }
 
+    enum SystemPTTOwner: Hashable, Sendable {
+        case channel
+    }
+
+    #if os(iOS)
+    @MainActor
+    static func bindSystemPTTCallbacks(
+        on manager: SystemPTTChannelManager = .shared,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        uiModel: ConversationUIModel?
+    ) {
+        manager.onSystemTransmitBegan = { [weak voiceRecordingVM] target in
+            guard let voiceRecordingVM else { return }
+            Self.handleSystemPTTTransmitBegan(
+                target: target,
+                voiceRecordingVM: voiceRecordingVM
+            )
+        }
+        manager.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
+            guard let voiceRecordingVM, let uiModel else { return }
+            Self.handleSystemPTTTransmitEnded(
+                voiceRecordingVM: voiceRecordingVM,
+                completion: uiModel.sendVoiceNote(at:target:)
+            )
+        }
+    }
+    #endif
+
     @MainActor
     static func handleSystemPTTTransmitBegan(
         target: VoiceNoteTarget?,
@@ -1611,7 +1632,22 @@ struct ContentView: View {
         if case .error = voiceRecordingVM.state {
             voiceRecordingVM.showAlert = false
         }
-        voiceRecordingVM.start(shouldShow: true, target: target)
+        voiceRecordingVM.start(
+            shouldShow: true,
+            target: target,
+            owner: SystemPTTOwner.channel
+        )
+    }
+
+    @MainActor
+    static func handleSystemPTTTransmitEnded(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        voiceRecordingVM.finish(
+            owner: SystemPTTOwner.channel,
+            completion: completion
+        )
     }
 
     @MainActor

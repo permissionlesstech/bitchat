@@ -106,7 +106,7 @@ final class VoiceRecordingViewModel {
     /// Monotonic press identity. A slow permission/start/finalize task from an
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
-    @ObservationIgnored private var holdGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var holdGeneration: UInt64 = 0
     /// Monotonic panic-wipe epoch, separate from `holdGeneration` so starting
     /// a second press during finalize padding does not discard the just-released
     /// voice note, while a panic wipe blocks every in-flight delivery.
@@ -195,6 +195,7 @@ final class VoiceRecordingViewModel {
                 else { return }
                 activeSession = nil
                 holdOwner = nil
+                isLockedRecording = false
                 state = .idle
             } catch {
                 SecureLogger.error("Voice recording failed to start: \(error)", category: .voice)
@@ -232,19 +233,19 @@ final class VoiceRecordingViewModel {
                 }
                 activeSession = nil
                 holdOwner = nil
+                isLockedRecording = false
                 state = .error(message: String(localized: "voice.error.start_failed", defaultValue: "could not start recording.", comment: "Alert message when the recorder fails to start"))
             }
         }
     }
 
-    func lockRecording() {
-        guard state.isActive, !isLockedRecording else { return }
+    func isOwned(by owner: AnyHashable) -> Bool {
+        holdOwner == owner
+    }
+
+    func lockRecording(owner: AnyHashable? = nil) {
+        guard holdOwner == owner, state.isActive, !isLockedRecording else { return }
         isLockedRecording = true
-        // Locked hands-free capture outlives the press and its presenter
-        // (e.g. unfolding into the embedded cockpit or reopening the sheet),
-        // so release view-instance hold ownership to let any presenter stop
-        // or cancel it while keeping `controlRemoved(owner:)` inert.
-        holdOwner = nil
         WalkieFeedback.detent()
     }
 
@@ -252,7 +253,7 @@ final class VoiceRecordingViewModel {
         owner: AnyHashable? = nil,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        if let owner, let holdOwner, holdOwner != owner { return }
+        guard holdOwner == owner else { return }
         isLockedRecording = false
         finish(owner: owner, completion: completion)
     }
@@ -261,7 +262,7 @@ final class VoiceRecordingViewModel {
         owner: AnyHashable? = nil,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        if let owner, let holdOwner, holdOwner != owner { return }
+        guard holdOwner == owner else { return }
         let previousState = state
         let wasLive = isLiveStreaming
 
@@ -341,9 +342,12 @@ final class VoiceRecordingViewModel {
     }
 
     /// Called when a mic control disappears (sheet dismissal, layout change,
-    /// tab switch). Only cancels a hold owned by `owner`.
-    func controlRemoved(owner: AnyHashable) {
+    /// tab switch). Only cancels a hold owned by `owner` (and matching
+    /// `expectedGeneration`, when supplied, so a stale disappearing view never
+    /// cancels a newer hold started after remount).
+    func controlRemoved(owner: AnyHashable, expectedGeneration: UInt64? = nil) {
         guard holdOwner == owner else { return }
+        if let expectedGeneration, holdGeneration != expectedGeneration { return }
         finish(owner: owner, completion: nil)
     }
 
