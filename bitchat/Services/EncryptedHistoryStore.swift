@@ -644,6 +644,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     return
                 }
                 guard self.persistenceEnabledProvider() else {
+                    self.isLoadInFlight = false
                     completion(nil, false)
                     return
                 }
@@ -661,6 +662,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 switch outcome {
                 case .empty:
                     self.loadUnavailable = false
+                    self.isLoadInFlight = false
                     runWithTestCacheScope {
                         completion(nil, true)
                     }
@@ -673,6 +675,8 @@ final class EncryptedHistoryStore: ObservableObject {
                         threadMessages: pruned.deletedThreadMessages,
                         beforeByKey: pruned.deletedBeforeByKey
                     )
+                    // Publish readiness only after installing persisted timers.
+                    self.isLoadInFlight = false
                     runWithTestCacheScope {
                         for descriptor in orphanedMedia {
                             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
@@ -690,6 +694,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
                 case .failed:
+                    self.isLoadInFlight = false
                     completion(nil, false)
                 }
             }
