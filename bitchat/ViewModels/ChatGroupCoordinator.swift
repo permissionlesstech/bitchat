@@ -21,16 +21,19 @@ final class ChatGroupCoordinator {
     private let now: () -> Date
     private let scheduleRetry: RetryScheduler
     private let keyDelivery: GroupKeyDelivery
+    private let crewRadarStore: CrewRadarStore
     private var wipeGeneration: UInt64 = 0
 
     private lazy var messages = GroupMessageDelivery(
         context: context,
         scheduleRetry: scheduleRetry,
+        crewRadarStore: crewRadarStore,
         requestFlush: { [weak self] now in self?.flushPendingNostrDeliveries(now: now) }
     )
     private lazy var inbox = GroupMessageInbox(
         context: context,
         now: now,
+        crewRadarStore: crewRadarStore,
         onRouteLearned: { [weak self] in self?.flushPendingNostrDeliveries() }
     )
 
@@ -43,12 +46,14 @@ final class ChatGroupCoordinator {
                 guard !Task.isCancelled else { return }
                 action()
             }
-        }
+        },
+        crewRadarStore: CrewRadarStore? = nil
     ) {
         self.context = context
         self.now = now
         self.scheduleRetry = scheduleRetry
         self.keyDelivery = GroupKeyDelivery(context: context, now: now, scheduleRetry: scheduleRetry)
+        self.crewRadarStore = crewRadarStore ?? .shared
     }
 
     func didDisconnectNostrRelay() {
@@ -445,7 +450,7 @@ final class ChatGroupCoordinator {
         }
         keyDelivery.removeGroup(group.groupID)
         inbox.removeGroup(group.groupID)
-        CrewRadarStore.shared.removeGroup(group.groupID)
+        crewRadarStore.removeGroup(group.groupID)
         PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
     }
 
