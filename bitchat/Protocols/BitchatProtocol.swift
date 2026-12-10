@@ -94,6 +94,13 @@ enum NoisePayloadType: UInt8 {
     // Noise session once both sides have exchanged a 1:1 DM (mutual consent),
     // enabling seamless mesh ↔ Nostr 1:1 DM handoff without manual starring.
     case nostrRouteExchange = 0x22
+    // Tri-Band Radio signaling (authenticated inside an established Noise XX session):
+    // UWB NearbyInteraction discovery token + proximity-verify challenge exchange.
+    case uwbHandshake = 0x23
+    // P2P Wi-Fi bulk transfer offer (ephemeral Bonjour/Wi-Fi Aware rendezvous + ChaChaPoly key).
+    case wifiBulkOffer = 0x24
+    // P2P Wi-Fi bulk transfer accept/decline response.
+    case wifiBulkAccept = 0x25
     // Verification (QR-based OOB binding)
     case verifyChallenge = 0x10     // Verification challenge
     case verifyResponse  = 0x11     // Verification response
@@ -125,6 +132,9 @@ enum NoisePayloadType: UInt8 {
         case .privateFile: return "privateFile"
         case .authenticatedPeerState: return "authenticatedPeerState"
         case .nostrRouteExchange: return "nostrRouteExchange"
+        case .uwbHandshake: return "uwbHandshake"
+        case .wifiBulkOffer: return "wifiBulkOffer"
+        case .wifiBulkAccept: return "wifiBulkAccept"
         case .verifyChallenge: return "verifyChallenge"
         case .verifyResponse: return "verifyResponse"
         case .vouch: return "vouch"

@@ -11,16 +11,8 @@
             "comment": "Friend invite Universal Links"
           },
           {
-            "/": "/invite/*",
-            "comment": "Friend invite Universal Links (trailing path)"
-          },
-          {
             "/": "/crew",
             "comment": "Offline Crew invite Universal Links"
-          },
-          {
-            "/": "/crew/*",
-            "comment": "Offline Crew invite Universal Links (trailing path)"
           }
         ]
       }

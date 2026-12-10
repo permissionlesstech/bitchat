@@ -969,6 +969,112 @@ struct LocationNotesManagerTests {
         #expect(manager.notes.isEmpty)
     }
 
+    @Test
+    func pruneReactionState_dropsOwnReactionOnlyForEvictedNote() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let ownIdentity = try NostrIdentity.generate()
+        let author = try NostrIdentity.generate()
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in ownIdentity },
+            now: { now }
+        )
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+
+        let evictedEvent = try NostrProtocol.createGeohashTextNote(
+            content: "old note",
+            geohash: "u4pruydq",
+            senderIdentity: author,
+            createdAt: now.addingTimeInterval(-120)
+        )
+        let keptEvent = try NostrProtocol.createGeohashTextNote(
+            content: "new note",
+            geohash: "u4pruydq",
+            senderIdentity: author,
+            createdAt: now.addingTimeInterval(-60)
+        )
+        storedHandler?(evictedEvent)
+        storedHandler?(keptEvent)
+        let evicted = try #require(manager.notes.first { $0.id == evictedEvent.id.lowercased() })
+        let kept = try #require(manager.notes.first { $0.id == keptEvent.id.lowercased() })
+        #expect(manager.toggleReaction(emoji: "🔥", on: evicted))
+        #expect(manager.toggleReaction(emoji: "🔥", on: kept))
+
+        let evictedKey = LocationNotesManager.reactionTargetKey(targetID: evicted.id, emoji: "🔥")
+        let keptKey = LocationNotesManager.reactionTargetKey(targetID: kept.id, emoji: "🔥")
+        #expect(manager.ownReactionEventIDs.keys.sorted() == [evictedKey, keptKey].sorted())
+
+        manager.pruneReactionState(forEvictedTargetIDs: [evicted.id])
+
+        // Own-reaction keys are "target\u{0}emoji". A split on "|" kept the evicted key.
+        #expect(manager.ownReactionEventIDs.keys.sorted() == [keptKey])
+        #expect(manager.reactions(forNoteID: evicted.id).isEmpty)
+        #expect(manager.reactions(forNoteID: kept.id).map(\.emoji) == ["🔥"])
+    }
+
+    @Test
+    func onlineTransitions_skipsCurrentValueAndFiresWhenAFlagTurnsOn() {
+        // Like @Published, CurrentValueSubject sends its current value on subscribe.
+        let isConnected = CurrentValueSubject<Bool, Never>(true)
+        let activationAllowed = CurrentValueSubject<Bool, Never>(true)
+        var fired = 0
+        let cancellable = LocationNotesDependencies.onlineTransitions(
+            isConnected: isConnected.eraseToAnyPublisher(),
+            activationAllowed: activationAllowed.eraseToAnyPublisher()
+        ).sink { fired += 1 }
+
+        #expect(fired == 0)
+        isConnected.send(true)
+        #expect(fired == 0)
+        isConnected.send(false)
+        isConnected.send(true)
+        #expect(fired == 1)
+        activationAllowed.send(false)
+        activationAllowed.send(true)
+        #expect(fired == 2)
+        cancellable.cancel()
+    }
+
+    @Test @MainActor
+    func firstOpenWhileOnline_subscribesOnce_andStillRefreshesWhenNetworkReturns() async throws {
+        var subscribeCount = 0
+        var unsubscribeCount = 0
+        let isConnected = CurrentValueSubject<Bool, Never>(true)
+        let activationAllowed = CurrentValueSubject<Bool, Never>(true)
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.geo"] },
+            subscribe: { _, _, _, _, _ in subscribeCount += 1 },
+            unsubscribe: { _ in unsubscribeCount += 1 },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date() }
+        )
+        deps.networkBecameAvailable = {
+            LocationNotesDependencies.onlineTransitions(
+                isConnected: isConnected.eraseToAnyPublisher(),
+                activationAllowed: activationAllowed.eraseToAnyPublisher()
+            )
+        }
+
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        // Let any queued sink hop run before counting.
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(subscribeCount == 1)
+        #expect(unsubscribeCount == 0)
+        #expect(manager.state == .loading)
+
+        // Still loading (no EOSE yet) and the network drops and returns: refresh once.
+        isConnected.send(false)
+        isConnected.send(true)
+        #expect(await TestHelpers.waitUntil({ subscribeCount == 2 }))
+        #expect(unsubscribeCount == 1)
+        #expect(manager.state == .loading)
+    }
+
     private enum TestError: Error {
         case shouldNotDerive
     }

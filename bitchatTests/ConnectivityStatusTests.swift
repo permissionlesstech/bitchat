@@ -12,12 +12,14 @@ import Testing
 
 struct ConnectivityIssueTests {
 
-    @Test("Bluetooth problems outrank a tor stall; healthy state shows nothing")
+    @Test("Bluetooth problems outrank tor stall and transient tor states; healthy state shows nothing")
     func resolvePrioritizesBluetoothOverTor() {
-        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOff, torBlocked: true) == .bluetoothOff)
-        #expect(ConnectivityIssue.resolve(bluetoothState: .unauthorized, torBlocked: false) == .bluetoothDenied)
-        #expect(ConnectivityIssue.resolve(bluetoothState: .unsupported, torBlocked: false) == .bluetoothUnsupported)
-        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOn, torBlocked: true) == .torBlocked)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOff, torBlocked: true, torTransientStatus: .restarting) == .bluetoothOff)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .unauthorized, torBlocked: false, torTransientStatus: .starting) == .bluetoothDenied)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .unsupported, torBlocked: false, torTransientStatus: .restarting) == .bluetoothUnsupported)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOn, torBlocked: true, torTransientStatus: .restarting) == .torBlocked)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOn, torBlocked: false, torTransientStatus: .starting) == .torStarting)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOn, torBlocked: false, torTransientStatus: .restarting) == .torRestarting)
         #expect(ConnectivityIssue.resolve(bluetoothState: .poweredOn, torBlocked: false) == nil)
     }
 
@@ -25,15 +27,37 @@ struct ConnectivityIssueTests {
     func resolveStaysQuietWhileRadioIsStarting() {
         #expect(ConnectivityIssue.resolve(bluetoothState: .unknown, torBlocked: false) == nil)
         #expect(ConnectivityIssue.resolve(bluetoothState: .resetting, torBlocked: false) == nil)
-        // A tor stall still surfaces once known, even while the radio starts.
+        // A tor stall or active reconnect still surfaces once known, even while the radio starts.
         #expect(ConnectivityIssue.resolve(bluetoothState: .unknown, torBlocked: true) == .torBlocked)
+        #expect(ConnectivityIssue.resolve(bluetoothState: .unknown, torBlocked: false, torTransientStatus: .restarting) == .torRestarting)
     }
 
-    @Test("Banner actions route Bluetooth issues to Settings and Tor stalls to retry")
+    @Test("Tor-only resolution prefers blocked over transient connecting states")
+    func resolveTorOnlyPriority() {
+        #expect(ConnectivityIssue.resolveTorOnly(torBlocked: true, torTransientStatus: .restarting) == .torBlocked)
+        #expect(ConnectivityIssue.resolveTorOnly(torBlocked: false, torTransientStatus: .starting) == .torStarting)
+        #expect(ConnectivityIssue.resolveTorOnly(torBlocked: false, torTransientStatus: .restarting) == .torRestarting)
+        #expect(ConnectivityIssue.resolveTorOnly(torBlocked: false, torTransientStatus: nil) == nil)
+    }
+
+    @Test("Transient flag distinguishes informational progress states from degraded alerts")
+    func transientClassification() {
+        #expect(ConnectivityIssue.torStarting.isTransient)
+        #expect(ConnectivityIssue.torRestarting.isTransient)
+        #expect(!ConnectivityIssue.torBlocked.isTransient)
+        #expect(!ConnectivityIssue.bluetoothOff.isTransient)
+        #expect(!ConnectivityIssue.bluetoothDenied.isTransient)
+        #expect(!ConnectivityIssue.bluetoothUnsupported.isTransient)
+        #expect(!ConnectivityIssue.panicWipeBlocked.isTransient)
+    }
+
+    @Test("Banner actions route Bluetooth issues to Settings, Tor stalls to retry, and transient states to none")
     func resolveBannerActions() {
         #expect(ConnectivityBannerAction.resolve(for: .bluetoothOff) == .openSettings(.bluetoothPower))
         #expect(ConnectivityBannerAction.resolve(for: .bluetoothDenied) == .openSettings(.bluetooth))
         #expect(ConnectivityBannerAction.resolve(for: .torBlocked) == .retryTor)
+        #expect(ConnectivityBannerAction.resolve(for: .torStarting) == .none)
+        #expect(ConnectivityBannerAction.resolve(for: .torRestarting) == .none)
         #expect(ConnectivityBannerAction.resolve(for: .bluetoothUnsupported) == .none)
         #expect(ConnectivityBannerAction.resolve(for: .panicWipeBlocked) == .none)
     }

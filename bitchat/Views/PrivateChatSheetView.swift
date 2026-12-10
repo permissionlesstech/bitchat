@@ -30,6 +30,9 @@ struct ContentPrivateChatSheetView: View {
     @State private var searchMatchIndex: Int? = nil
     @State private var searchJumpNonce = 0
     @State private var searchTask: Task<Void, Never>?
+    /// Set by a query change and kept until a search task runs, so a
+    /// timeline refresh that replaces that task still jumps to the newest match.
+    @State private var searchPendingJump = false
 
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
@@ -57,12 +60,18 @@ struct ContentPrivateChatSheetView: View {
         guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
             privateSearchMatches = []
             searchMatchIndex = nil
+            searchPendingJump = false
             return
+        }
+        if jumpToLatest {
+            searchPendingJump = true
         }
         let previousActiveID = activePrivateSearchMessageID
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isSearchPresented else { return }
+            let shouldJump = searchPendingJump
+            searchPendingJump = false
             let latest = MessageInteractionCodec.matchingMessageIDs(
                 in: privateInboxModel.messages(for: peer),
                 query: query
@@ -70,7 +79,7 @@ struct ContentPrivateChatSheetView: View {
             privateSearchMatches = latest
             if latest.isEmpty {
                 searchMatchIndex = nil
-            } else if jumpToLatest {
+            } else if shouldJump {
                 searchMatchIndex = latest.count - 1
                 searchJumpNonce &+= 1
             } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
@@ -173,6 +182,7 @@ struct ContentPrivateChatSheetView: View {
             isSearchPresented = false
             searchQuery = ""
             searchMatchIndex = nil
+            searchPendingJump = false
         }
         .onDisappear {
             pendingOpenWalkieTalkieAfterCrewRadar = false
@@ -188,6 +198,7 @@ struct ContentPrivateChatSheetView: View {
                 searchQuery = ""
                 privateSearchMatches = []
                 searchMatchIndex = nil
+                searchPendingJump = false
             } else {
                 withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
                     privateConversationModel.endConversation()
@@ -266,6 +277,7 @@ struct ContentPrivateChatSheetView: View {
                                 searchQuery = ""
                                 privateSearchMatches = []
                                 searchMatchIndex = nil
+                                searchPendingJump = false
                             }
                         }
                     }
@@ -305,13 +317,24 @@ struct ContentPrivateChatSheetView: View {
         }
     }
 
-    @ViewBuilder
     private var privateConnectivityBanner: some View {
-        if appChromeModel.torBlocked,
-           let availability = privateConversationModel.selectedHeaderState?.availability,
-           availability == .nostrQueued || availability == .nostrAvailable {
-            ConnectivityStatusBanner(issue: .torBlocked)
+        let torIssue: ConnectivityIssue? = {
+            guard let availability = privateConversationModel.selectedHeaderState?.availability,
+                  availability == .nostrQueued || availability == .nostrAvailable else {
+                return nil
+            }
+            return ConnectivityIssue.resolveTorOnly(
+                torBlocked: appChromeModel.torBlocked,
+                torTransientStatus: appChromeModel.torTransientStatus
+            )
+        }()
+        return VStack(spacing: 0) {
+            if let torIssue {
+                ConnectivityStatusBanner(issue: torIssue)
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
     }
 
     @ViewBuilder
@@ -349,6 +372,7 @@ struct ContentPrivateChatSheetView: View {
                         searchQuery = ""
                         privateSearchMatches = []
                         searchMatchIndex = nil
+                        searchPendingJump = false
                     }
                 }
             )

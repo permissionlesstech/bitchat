@@ -154,3 +154,28 @@ protocol MeshBridgingTransport: AnyObject {
     /// Fired (off-main) when a signature-verified announce is processed.
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? { get set }
 }
+
+/// Tri-Band Radio Fabric transport surface (UWB, P2P Wi-Fi bulk, LoRa bridge).
+/// Keeps all three auxiliary radio bands decoupled from `BLEService`.
+protocol MeshTriBandTransporting: AnyObject {
+    func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool)
+    func peerAdvertisesCapability(_ capability: PeerCapabilities, peerID: PeerID) -> Bool
+    func reachablePeers(advertising capability: PeerCapabilities) -> [PeerID]
+
+    /// Authenticated Noise XX control-plane payloads for UWB and P2P Wi-Fi.
+    func sendUWBHandshake(_ payload: Data, to peerID: PeerID)
+    func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID)
+    func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID)
+
+    /// Delivers a verified private file received over P2P Wi-Fi directly into
+    /// the mesh transport's private media admission & receipt pipeline.
+    func deliverExternalPrivateFile(_ filePacket: BitchatFilePacket, from peerID: PeerID, transferID: String)
+
+    /// Injects an inbound `BitchatPacket` reassembled from LoRa into the mesh
+    /// receive/dedup/relay pipeline.
+    func injectExternalMeshPacket(_ packet: BitchatPacket)
+
+    /// Invoked on the main actor when an eligible local/relayed packet leaves
+    /// the mesh so an attached LoRa bridge can forward it long-range.
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? { get set }
+}

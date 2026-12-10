@@ -144,10 +144,11 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         return body(false)
         #endif
     }
-    /// Every generic-password service owned by this app, including names used
-    /// by older releases. Keep custom services here so one-time security
-    /// migrations and panic deletion cannot silently miss them.
-    private static let additionalApplicationOwnedServices = [
+    /// Generic-password services owned by this app that belong in
+    /// `AfterFirstUnlockThisDeviceOnly`, including names used by older
+    /// releases. Keep custom background-readable services here so one-time
+    /// accessibility migrations and panic deletion cannot silently miss them.
+    private static let additionalAccessibilityMigrationServices = [
         "chat.bitchat.nostr",
         "chat.bitchat.nostr.follows",
         "chat.bitchat.nostr.profile",
@@ -161,6 +162,12 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         "bitchat.keychain",
         "bitchat",
         "com.bitchat"
+    ]
+    /// Application-owned services that intentionally require stricter
+    /// accessibility (such as `WhenUnlockedThisDeviceOnly`). Included in
+    /// panic/reinstall cleanup only and excluded from accessibility migration.
+    private static let cleanupOnlyAdditionalServices = [
+        "chat.bitchat.sharedContent"
     ]
     // AfterFirstUnlock, not WhenUnlocked: the mesh keeps running with the
     // device locked (identity-cache saves failed with -25308 throughout
@@ -205,9 +212,25 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         }
     }
 
+    /// Services eligible for the one-time `AfterFirstUnlockThisDeviceOnly`
+    /// accessibility migration. Excludes services like `*.sharedContent` that
+    /// intentionally keep `WhenUnlockedThisDeviceOnly`.
+    static func accessibilityMigrationKeychainServices(primaryService: String) -> [String] {
+        var seen = Set<String>()
+        return ([primaryService, "\(primaryService).pushExt"] + additionalAccessibilityMigrationServices).filter {
+            seen.insert($0).inserted
+        }
+    }
+
+    /// Every generic-password service owned by this app for panic and reinstall
+    /// deletion, including stricter-accessibility services like `*.sharedContent`.
     static func applicationOwnedKeychainServices(primaryService: String) -> [String] {
         var seen = Set<String>()
-        return ([primaryService, "\(primaryService).pushExt"] + additionalApplicationOwnedServices).filter {
+        return (
+            accessibilityMigrationKeychainServices(primaryService: primaryService)
+                + ["\(primaryService).sharedContent"]
+                + cleanupOnlyAdditionalServices
+        ).filter {
             seen.insert($0).inserted
         }
     }
@@ -224,15 +247,16 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         return "\(prefix)\(primaryService).push"
     }
 
-    /// Runs every service update even after one failure. Successful updates
-    /// are idempotent, while returning false keeps the one-time flag unset so
-    /// a later unlocked launch retries the incomplete migration.
+    /// Runs every eligible service update even after one failure. Successful
+    /// updates are idempotent, while returning false keeps the one-time flag
+    /// unset so a later unlocked launch retries the incomplete migration.
+    /// Excludes cleanup-only stricter-accessibility services (`*.sharedContent`).
     static func migrateAccessibilityForApplicationOwnedServices(
         primaryService: String,
         updateService: (String) -> OSStatus
     ) -> Bool {
         var completed = true
-        for serviceName in applicationOwnedKeychainServices(
+        for serviceName in accessibilityMigrationKeychainServices(
             primaryService: primaryService
         ) {
             let status = updateService(serviceName)
@@ -278,6 +302,21 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
     private static let installMarkerDefaultsKey = "keychain.installLifecycleMarker.present"
     private static let installCleanupPendingDefaultsKey =
         "keychain.installLifecycleCleanup.pending"
+
+    /// Clears any staged Share Extension envelope and its sealing key during
+    /// iOS reinstall cleanup so stale handoff state cannot survive reinstall.
+    static func clearSharedContentForReinstall(
+        in defaults: UserDefaults? = nil,
+        keyStore: SharedContentKeyStore? = nil
+    ) {
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+        }
+        guard let storeDefaults = defaults ?? BitchatApp.sharedUserDefaults() else { return }
+        SharedContentStore(defaults: storeDefaults, keyStore: keyStore).discardAll()
+    }
 
     /// Keychain items can survive app removal while the app container and its
     /// UserDefaults do not. The first version carrying this marker bootstraps
@@ -336,6 +375,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                 return false
             }
             PushNotificationExtensionBridge.clearAll()
+            Self.clearSharedContentForReinstall()
 
             defaults.set(true, forKey: Self.installMarkerDefaultsKey)
             defaults.removeObject(
@@ -454,6 +494,42 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         let result = delete(forKey: "identity_\(key)")
         SecureLogger.logKeyOperation(.delete, keyType: key, success: result)
         return result
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard installAccessAllowed() else { return false }
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        let status = performSecItemWithAccessGroupFallback { withAccessGroup in
+            var q = base
+            if withAccessGroup { q[kSecAttrAccessGroup as String] = appGroup }
+            return SecItemCopyMatching(q as CFDictionary, &result)
+        }
+        if status == errSecItemNotFound { return true }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else {
+            SecureLogger.error(NSError(domain: "Keychain", code: Int(status)),
+                               context: "Unable to list identity keys for prefix deletion", category: .keychain)
+            return false
+        }
+
+        var allDeleted = true
+        for account in Self.identityAccounts(in: items, withPrefix: prefix) {
+            allDeleted = delete(forKey: account) && allDeleted
+        }
+        return allDeleted
+    }
+
+    /// Account names of the identity keys in `items` whose key name starts with `prefix`.
+    static func identityAccounts(in items: [[String: Any]], withPrefix prefix: String) -> [String] {
+        let fullPrefix = "identity_\(prefix)"
+        return items
+            .compactMap { $0[kSecAttrAccount as String] as? String }
+            .filter { $0.hasPrefix(fullPrefix) }
     }
 
     // MARK: - BCH-01-009: Methods with Proper Error Classification

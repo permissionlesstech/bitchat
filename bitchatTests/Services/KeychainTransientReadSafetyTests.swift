@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Security
 import XCTest
 @testable import bitchat
 
@@ -85,11 +86,32 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertTrue(services.contains("chat.bitchat.nostr.follows"))
         XCTAssertTrue(services.contains("chat.bitchat.nostr.profile"))
         XCTAssertTrue(services.contains("chat.bitchat.pushExt"))
+        XCTAssertTrue(services.contains("chat.bitchat.sharedContent"))
         XCTAssertTrue(services.contains("chat.bitchat.favorites"))
         XCTAssertTrue(services.contains("chat.bitchat.outbox"))
 
         let customServices = KeychainManager.applicationOwnedKeychainServices(primaryService: "chat.bitchat.debug")
         XCTAssertTrue(customServices.contains("chat.bitchat.debug.pushExt"))
+        XCTAssertTrue(customServices.contains("chat.bitchat.debug.sharedContent"))
+        XCTAssertTrue(customServices.contains("chat.bitchat.sharedContent"))
+
+        // Accessibility migration must exclude `*.sharedContent` so Share Extension
+        // sealing keys retain `WhenUnlockedThisDeviceOnly`.
+        let migrationServices = KeychainManager.accessibilityMigrationKeychainServices(primaryService: "chat.bitchat")
+        XCTAssertTrue(migrationServices.contains("chat.bitchat"))
+        XCTAssertTrue(migrationServices.contains("chat.bitchat.pushExt"))
+        XCTAssertFalse(migrationServices.contains("chat.bitchat.sharedContent"))
+
+        var migratedCustomServices: [String] = []
+        XCTAssertTrue(
+            KeychainManager.migrateAccessibilityForApplicationOwnedServices(primaryService: "chat.bitchat.debug") { service in
+                migratedCustomServices.append(service)
+                return errSecItemNotFound
+            }
+        )
+        XCTAssertTrue(migratedCustomServices.contains("chat.bitchat.debug.pushExt"))
+        XCTAssertFalse(migratedCustomServices.contains("chat.bitchat.debug.sharedContent"))
+        XCTAssertFalse(migratedCustomServices.contains("chat.bitchat.sharedContent"))
 
         XCTAssertEqual(
             KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "TEAM123456."),
@@ -101,7 +123,55 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertNil(
             KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "")
         )
+        #if os(iOS)
+        XCTAssertEqual(
+            PushNotificationExtensionBridge.resolvedKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: "TEAM123456."
+            ),
+            "TEAM123456.chat.bitchat.push"
+        )
+        XCTAssertNil(
+            PushNotificationExtensionBridge.resolvedKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: "$(AppIdentifierPrefix)"
+            )
+        )
+        XCTAssertNil(
+            PushNotificationExtensionBridge.resolvedKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: "   "
+            )
+        )
+        #endif
     }
+
+    #if os(iOS)
+    func test_keychainManager_clearSharedContentForReinstallDiscardsEnvelopeAndKey() throws {
+        let suiteName = "reinstall-shared-content-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keyStore = InMemorySharedContentKeyStore(scope: suiteName)
+        let store = SharedContentStore(defaults: defaults, keyStore: keyStore)
+        let payload = SharedContentPayload(
+            id: UUID(),
+            kind: .text,
+            content: "staged before uninstall",
+            createdAt: Date()
+        )
+        try store.stage(payload)
+        XCTAssertNotNil(defaults.data(forKey: SharedContentStore.storageKey))
+        XCTAssertNotNil(keyStore.loadKey())
+
+        KeychainManager.clearSharedContentForReinstall(in: defaults, keyStore: keyStore)
+
+        XCTAssertNil(defaults.data(forKey: SharedContentStore.storageKey))
+        XCTAssertNil(keyStore.loadKey())
+        XCTAssertNil(store.pending())
+    }
+    #endif
 
     func test_appSupportFileStore_marksWrittenFilesAndDirectoriesExcludedFromBackup() throws {
         let tempRoot = FileManager.default.temporaryDirectory

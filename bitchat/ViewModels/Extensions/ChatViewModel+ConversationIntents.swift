@@ -62,6 +62,13 @@ extension ChatViewModel {
         conversations.markUnread(.directPeer(peerID))
     }
 
+    /// Flags the peer's chat as unread while preserving the earliest unread
+    /// message boundary so opening the chat can land on the first unread row.
+    @MainActor
+    func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
+        conversations.markUnread(.directPeer(peerID), firstUnreadMessageID: firstUnreadMessageID)
+    }
+
     /// Clears the peer's unread flag (store unread state only; read-receipt
     /// sending stays in `PrivateChatManager.markAsRead`).
     @MainActor
@@ -371,16 +378,21 @@ extension ChatViewModel {
         }
         guard !descriptors.isEmpty else { return }
 
-        var survivingHashes = Set<String>()
+        var survivingCacheKeys = Set<String>()
         for conversation in conversations.conversationsByID.values {
             for message in conversation.messages {
-                if let surviving = EncryptedRemoteMedia.parseMarker(from: message.content) {
-                    survivingHashes.insert(surviving.p.lowercased())
+                if let surviving = EncryptedRemoteMedia.parseMarker(from: message.content),
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: surviving) {
+                    survivingCacheKeys.insert(cacheKey)
                 }
             }
         }
 
-        for descriptor in descriptors where !survivingHashes.contains(descriptor.p.lowercased()) {
+        for descriptor in descriptors {
+            guard let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                  !survivingCacheKeys.contains(cacheKey) else {
+                continue
+            }
             BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
         }
     }
@@ -416,11 +428,13 @@ extension ChatViewModel {
         conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
     }
 
-    /// `true` when any private chat contains a message with `messageID`
-    /// (O(1) per conversation via the store's ID indexes).
+    /// `true` when the private chat of one of `peerIDs` contains `messageID`
+    /// (O(1) per peer via the store's ID indexes).
     @MainActor
-    func privateChatsContainMessage(withID messageID: String) -> Bool {
-        conversations.directConversationsContainMessage(withID: messageID)
+    func privateChatsContainMessage(withID messageID: String, inAnyOf peerIDs: [PeerID]) -> Bool {
+        peerIDs.contains { peerID in
+            conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) == true
+        }
     }
 
     /// Removes a message by ID from every private chat that contains it,

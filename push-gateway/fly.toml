@@ -21,12 +21,18 @@ primary_region = "sjc"
 
 [env]
   PORT = "8787"
+  # Serves /internal/* on the private network only. Old and new nodes do not
+  # sync across this change: deploy it with `fly deploy --strategy immediate`.
+  INTERNAL_PORT = "8788"
   APNS_TEAM_ID = "L3N5LHJD5Y"
   APNS_BUNDLE_ID = "chat.bitchat"
   PUSH_DATA_PATH = "/data/registrations.json"
   PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
   CLUSTER_SYNC_INTERVAL_SECONDS = "15"
+  # Enable only after `fly secrets set CLUSTER_SECRET=...`. Until then the
+  # cluster secret still comes from the APNs .p8 key.
+  # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
 
 [mounts]
   source = "bitchat_push_data"

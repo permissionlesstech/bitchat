@@ -217,14 +217,11 @@ struct GossipSyncManagerTests {
             signature: nil,
             ttl: 1
         )
-        let fragmentPacket = BitchatPacket(
-            type: MessageType.fragment.rawValue,
-            senderID: sender,
-            recipientID: nil,
-            timestamp: now,
-            payload: Data([0xAA]),
-            signature: nil,
-            ttl: 1
+        let fragmentPacket = makeFragmentPacket(
+            sender: sender,
+            fragmentID: Data(repeating: 0xAA, count: 8),
+            index: 0,
+            timestamp: now
         )
         let filePacket = BitchatPacket(
             type: MessageType.fileTransfer.rawValue,
@@ -591,14 +588,11 @@ struct GossipSyncManagerTests {
             ttl: 1
         )
 
-        let fragmentPacket = BitchatPacket(
-            type: MessageType.fragment.rawValue,
-            senderID: sender,
-            recipientID: nil,
-            timestamp: now,
-            payload: Data([0x20]),
-            signature: nil,
-            ttl: 1
+        let fragmentPacket = makeFragmentPacket(
+            sender: sender,
+            fragmentID: Data(repeating: 0x20, count: 8),
+            index: 0,
+            timestamp: now
         )
 
         manager.onPublicPacketSeen(messagePacket)
@@ -1040,12 +1034,16 @@ struct GossipSyncManagerTests {
     private func makeBudgetPackets(type: MessageType) throws -> [BitchatPacket] {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         return try ["00000000000000a1", "00000000000000a2", "00000000000000a3"].enumerated().map { index, hex in
-            BitchatPacket(
+            var payload = Data(repeating: UInt8(index), count: 100)
+            if type == .fragment {
+                payload[12] = MessageType.fileTransfer.rawValue
+            }
+            return BitchatPacket(
                 type: type.rawValue,
                 senderID: try #require(Data(hexString: hex)),
                 recipientID: nil,
                 timestamp: nowMs + UInt64(index),
-                payload: Data(repeating: UInt8(index), count: 100),
+                payload: payload,
                 signature: nil,
                 ttl: 1
             )
@@ -1183,12 +1181,7 @@ struct GossipSyncManagerTests {
         #expect(!delegate.packets.isEmpty)
     }
 
-    @Test func groupMessagePacketsPersistInArchiveAndSurvivePublicClear() async throws {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-
-        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+    private func makeArchiveTestPackets(nowMs: UInt64) throws -> (publicPacket: BitchatPacket, groupPacket: BitchatPacket) {
         let senderID = try #require(Data(hexString: "1122334455667788"))
         let publicPacket = BitchatPacket(
             type: MessageType.message.rawValue,
@@ -1208,9 +1201,42 @@ struct GossipSyncManagerTests {
             signature: nil,
             ttl: 1
         )
+        return (publicPacket, groupPacket)
+    }
+
+    private func silentSyncConfig() -> GossipSyncManager.Config {
+        var config = GossipSyncManager.Config()
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+        return config
+    }
+
+    /// Sends one group-only sync request and reports whether the manager
+    /// answered with `groupPacket`. Responses run on the serial sync queue,
+    /// so the synchronous maintenance pass after the request flushes them.
+    private func servesGroupPacket(_ manager: GossipSyncManager, _ groupPacket: BitchatPacket, requester: String) -> Bool {
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
+        manager.handleRequestSync(from: PeerID(str: requester), request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+        return delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) }
+    }
+
+    /// Group packets can carry Crew Radar coordinates, which the privacy
+    /// policy keeps in RAM: they are served from memory but never archived.
+    @Test func groupMessagePacketsAreServedFromMemoryButNeverArchived() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (publicPacket, groupPacket) = try makeArchiveTestPackets(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
 
         let writer = GossipSyncManager(
             myPeerID: myPeerID,
+            config: silentSyncConfig(),
             requestSyncManager: RequestSyncManager(),
             archive: GossipMessageArchive(fileURL: fileURL)
         )
@@ -1218,35 +1244,47 @@ struct GossipSyncManagerTests {
         writer.onPublicPacketSeen(groupPacket)
         writer._performMaintenanceSynchronously(now: Date())
 
-        // Clearing public mesh history must NOT drop carried encrypted group packets.
+        let onDisk = GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0) }
+        #expect(onDisk.map(\.type) == [MessageType.message.rawValue])
+        #expect(servesGroupPacket(writer, groupPacket, requester: "AAAAAAAAAAAAAAAA"))
+
+        // Clearing public history wipes the file and keeps the carried group packet in memory.
         writer.removeAllPublicMessages()
         writer._performMaintenanceSynchronously(now: Date())
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(servesGroupPacket(writer, groupPacket, requester: "BBBBBBBBBBBBBBBB"))
 
-        var restoredConfig = GossipSyncManager.Config()
-        restoredConfig.messageSyncIntervalSeconds = 0
-        restoredConfig.fragmentSyncIntervalSeconds = 0
-        restoredConfig.fileTransferSyncIntervalSeconds = 0
-        restoredConfig.prekeyBundleSyncIntervalSeconds = 0
+        // A group packet alone never creates the file.
+        writer.onPublicPacketSeen(groupPacket)
+        writer._performMaintenanceSynchronously(now: Date())
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    /// An archive written by an older build can hold group packets. Restore
+    /// keeps the public messages, drops the group packets, and rewrites the
+    /// file without them.
+    @Test func archiveRestoreDropsAndPurgesGroupPacketsFromOlderBuilds() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gossip-group-archive-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (publicPacket, groupPacket) = try makeArchiveTestPackets(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+        let legacyArchive = GossipMessageArchive(fileURL: fileURL)
+        legacyArchive.save([
+            try #require(publicPacket.toBinaryData(padding: false)),
+            try #require(groupPacket.toBinaryData(padding: false))
+        ])
+
         let restored = GossipSyncManager(
             myPeerID: myPeerID,
-            config: restoredConfig,
+            config: silentSyncConfig(),
             requestSyncManager: RequestSyncManager(),
             archive: GossipMessageArchive(fileURL: fileURL)
         )
-        let delegate = RecordingDelegate()
-        restored.delegate = delegate
         restored._performMaintenanceSynchronously(now: Date())
 
-        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.groupMessage])
-        restored.handleRequestSync(from: PeerID(str: "FFFFFFFFFFFFFFFF"), request: request)
-        restored._performMaintenanceSynchronously(now: Date())
-
-        try await TestHelpers.waitFor({ delegate.packets.contains { $0.type == MessageType.groupMessage.rawValue } }, timeout: TestConstants.settleTimeout)
-        #expect(delegate.packets.contains { PacketIdUtil.computeId($0) == PacketIdUtil.computeId(groupPacket) })
-        let echoes = await withCheckedContinuation { continuation in
-            restored.collectPublicMessagePackets { continuation.resume(returning: $0) }
-        }
-        #expect(echoes.isEmpty)
+        let onDisk = legacyArchive.load().compactMap { BitchatPacket.from($0) }
+        #expect(onDisk.map(\.type) == [MessageType.message.rawValue])
+        #expect(!servesGroupPacket(restored, groupPacket, requester: "CCCCCCCCCCCCCCCC"))
     }
 
     @Test func onPublicPacketSeenIgnoresRequestSyncFragmentsAndTargetsRoutingDataForLongPeerID() async throws {
@@ -1422,6 +1460,91 @@ struct GossipSyncManagerTests {
         #expect(!restoredPackets[0].signingPreimagesForVerification().contains {
             signingKey.publicKey.isValidSignature(sig1, for: $0)
         })
+    }
+
+    @Test func onPublicPacketSeenStoresOnlyGossipServedBroadcastFragments() throws {
+        var config = GossipSyncManager.Config()
+        config.fragmentCapacity = 64
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager()
+        )
+        let delegate = RecordingDelegate()
+        manager.delegate = delegate
+
+        let senderData = try #require(myPeerID.routingData)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        func makeBroadcastFragment(streamByte: UInt8, originalType: UInt8) -> BitchatPacket {
+            var payload = Data(repeating: streamByte, count: 8)
+            payload.append(contentsOf: [0x00, 0x00, 0x00, 0x02, originalType, 0xCA, 0xFE])
+            return BitchatPacket(
+                type: MessageType.fragment.rawValue,
+                senderID: senderData,
+                recipientID: nil,
+                timestamp: nowMs,
+                payload: payload,
+                signature: nil,
+                ttl: 3
+            )
+        }
+
+        let nonGossipTypes: [UInt8] = [
+            MessageType.leave.rawValue,
+            MessageType.noiseHandshake.rawValue,
+            MessageType.noiseEncrypted.rawValue,
+            MessageType.fragment.rawValue,
+            MessageType.requestSync.rawValue,
+            MessageType.courierEnvelope.rawValue,
+            MessageType.ping.rawValue,
+            MessageType.pong.rawValue,
+            MessageType.nostrCarrier.rawValue,
+            MessageType.voiceFrame.rawValue,
+            MessageType.announceV2.rawValue,
+            0xEE
+        ]
+        for (offset, rawType) in nonGossipTypes.enumerated() {
+            manager.onPublicPacketSeen(makeBroadcastFragment(streamByte: UInt8(0x10 + offset), originalType: rawType))
+        }
+        // Truncated fragment header (< 13 bytes) has no valid `originalType` and must also be ignored.
+        manager.onPublicPacketSeen(BitchatPacket(
+            type: MessageType.fragment.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data(repeating: 0x99, count: 12),
+            signature: nil,
+            ttl: 3
+        ))
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let responder = PeerID(str: "1122334455667788")
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])
+        manager.handleRequestSync(from: responder, request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+        #expect(delegate.packets.isEmpty)
+
+        let gossipServedTypes: [MessageType] = [
+            .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage
+        ]
+        for (offset, type) in gossipServedTypes.enumerated() {
+            manager.onPublicPacketSeen(makeBroadcastFragment(streamByte: UInt8(0x80 + offset), originalType: type.rawValue))
+        }
+        manager._performMaintenanceSynchronously(now: Date())
+        manager.handleRequestSync(from: PeerID(str: "8877665544332211"), request: request)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        #expect(delegate.packets.count == gossipServedTypes.count)
+        let servedOriginalTypes = Set(delegate.packets.compactMap { BLEFragmentHeader.originalType(in: $0.payload) })
+        #expect(servedOriginalTypes == Set(gossipServedTypes.map(\.rawValue)))
+        #expect(delegate.packets.allSatisfy { $0.isRSR && BLEIngressPacketGuard.isPermittedRSRPacket($0) })
     }
 
 }
