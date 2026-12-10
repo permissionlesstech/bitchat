@@ -382,7 +382,7 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
-        chatViewModel.$nickname
+        chatViewModel.nicknamePublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.setNeedsRefresh(.mesh)

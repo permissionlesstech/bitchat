@@ -343,12 +343,12 @@ final class ConversationUIModel {
     private func bind() {
         // Every message row observes this model, so each republish re-renders
         // all of them: forward only real changes, never a re-sent equal value.
-        chatViewModel.$nickname
-            .removeDuplicates()
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] value in
-                guard let self, self.currentNickname != value else { return }
+                guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
                 self.currentNickname = value
             }
             .store(in: &cancellables)

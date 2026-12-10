@@ -3123,3 +3123,83 @@ struct ChatViewModelLiveVoiceGateTests {
         #expect(viewModel.makeVoiceCaptureSession().isLive)
     }
 }
+
+// MARK: - Own Nickname NFC Storage Tests
+
+struct ChatViewModelOwnNicknameNormalizationTests {
+
+    @Test @MainActor
+    func nicknameAssignment_canonicalizesDecomposedUTF8BytesAndFitsAnnouncementTLV() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        viewModel.nickname = decomposed
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(transport.myNickname.utf8) == Array(precomposed.utf8))
+
+        // 100 decomposed "e + U+0301" graphemes occupy 300 UTF-8 bytes (> 255 TLV cap),
+        // whereas their NFC form occupies 200 UTF-8 bytes and must encode cleanly.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        #expect(viewModel.nickname.utf8.count == 200)
+        #expect(transport.myNickname.utf8.count == 200)
+
+        let packet = AnnouncementPacket(
+            nickname: transport.myNickname,
+            noisePublicKey: Data(repeating: 0x11, count: 32),
+            signingPublicKey: Data(repeating: 0x22, count: 32),
+            directNeighbors: nil
+        )
+        #expect(packet.encode() != nil)
+    }
+
+    @Test @MainActor
+    func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
+        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let locationManager = LocationChannelManager(storage: locDefaults)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
+        let inbox = PrivateInboxModel(conversations: viewModel.conversations)
+        let chrome = AppChromeModel(chatViewModel: viewModel, privateInboxModel: inbox)
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verification = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        let conversationUI = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        // 1. Direct `setNickname` canonicalizes immediately without waiting for `validateAndSaveNickname`.
+        viewModel.nickname = precomposed
+        chrome.setNickname(decomposed)
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(chrome.nickname.utf8) == Array(precomposed.utf8))
+
+        // 2. Direct assignment on `ChatViewModel.nickname` (300-byte NFD -> 200-byte NFC)
+        // publishes canonical NFC bytes once to every downstream model (`AppChromeModel`,
+        // `VerificationModel`, `ConversationUIModel`) without ever emitting raw NFD.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        let mirrored = await TestHelpers.waitUntil({
+            chrome.nickname.utf8.count == 200
+                && verification.currentNickname.utf8.count == 200
+                && conversationUI.currentNickname.utf8.count == 200
+        }, timeout: TestConstants.settleTimeout)
+        #expect(mirrored)
+        #expect(Array(chrome.nickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(verification.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(conversationUI.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+    }
+}
