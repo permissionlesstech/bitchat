@@ -122,17 +122,35 @@ enum PTTSettings {
         }
     }
 
-    static func chatAutoListenPolicy(for key: String, in defaults: UserDefaults = .standard) -> PTTAutoListenPolicy {
-        guard let map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String],
-              let raw = map[key],
-              let policy = PTTAutoListenPolicy(rawValue: raw) else {
+    static func chatAutoListenPolicy(
+        for key: String,
+        fallbackKeys: [String] = [],
+        in defaults: UserDefaults = .standard
+    ) -> PTTAutoListenPolicy {
+        guard let map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String] else {
             return .automatic
         }
-        return policy
+        if let raw = map[key], let policy = PTTAutoListenPolicy(rawValue: raw) {
+            return policy
+        }
+        for fallbackKey in fallbackKeys where fallbackKey != key {
+            if let raw = map[fallbackKey], let policy = PTTAutoListenPolicy(rawValue: raw) {
+                return policy
+            }
+        }
+        return .automatic
     }
 
-    static func setChatAutoListenPolicy(_ policy: PTTAutoListenPolicy, for key: String, in defaults: UserDefaults = .standard) {
+    static func setChatAutoListenPolicy(
+        _ policy: PTTAutoListenPolicy,
+        for key: String,
+        clearingLegacyKeys legacyKeys: [String] = [],
+        in defaults: UserDefaults = .standard
+    ) {
         var map = (defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
+        for legacyKey in legacyKeys where legacyKey != key {
+            map.removeValue(forKey: legacyKey)
+        }
         if policy == .automatic {
             map.removeValue(forKey: key)
         } else {
@@ -148,11 +166,42 @@ enum PTTSettings {
         }
     }
 
+    static func clearChatAutoListenPolicies(
+        forKeys keys: [String]? = nil,
+        in defaults: UserDefaults = .standard
+    ) {
+        guard var map = defaults.dictionary(forKey: chatAutoListenPoliciesKey) as? [String: String],
+              !map.isEmpty else {
+            return
+        }
+        let changed: Bool
+        if let keys {
+            var removed = false
+            for key in keys where map.removeValue(forKey: key) != nil {
+                removed = true
+            }
+            changed = removed
+        } else {
+            map.removeAll()
+            changed = true
+        }
+        guard changed else { return }
+        if map.isEmpty {
+            defaults.removeObject(forKey: chatAutoListenPoliciesKey)
+        } else {
+            defaults.set(map, forKey: chatAutoListenPoliciesKey)
+        }
+        if defaults === UserDefaults.standard {
+            NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
+        }
+    }
+
     /// Evaluates whether an inbound live burst should auto-play aloud given
     /// global settings, speaker mute state, scope, and per-chat override.
     static func shouldAutoPlayInbound(
         isPublicMesh: Bool,
         chatKey: String?,
+        fallbackChatKeys: [String] = [],
         isChatMuted: Bool,
         liveEnabled: Bool = PTTSettings.liveVoiceEnabled,
         publicAutoPlay: Bool = PTTSettings.publicAutoPlayEnabled,
@@ -163,7 +212,9 @@ enum PTTSettings {
         if isPublicMesh {
             return publicAutoPlay
         }
-        let policy = chatKey.map { chatAutoListenPolicy(for: $0, in: defaults) } ?? .automatic
+        let policy = chatKey.map {
+            chatAutoListenPolicy(for: $0, fallbackKeys: fallbackChatKeys, in: defaults)
+        } ?? .automatic
         switch policy {
         case .always:
             return true
@@ -235,12 +286,14 @@ final class PTTPreferences {
 
     @ObservationIgnored private nonisolated(unsafe) var observer: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastPoliciesMap: [String: String]
 
     private init() {
         self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled
         self.toneCuesEnabled = PTTSettings.toneCuesEnabled
         self.publicAutoPlayEnabled = PTTSettings.publicAutoPlayEnabled
         self.isAutoListenMuted = PTTSettings.isAutoListenMuted
+        self.lastPoliciesMap = (UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
         observer = NotificationCenter.default.addObserver(
             forName: PTTSettings.liveVoiceDidChangeNotification,
             object: nil,
@@ -294,13 +347,17 @@ final class PTTPreferences {
         setAutoListenMuted(!isAutoListenMuted)
     }
 
-    func chatAutoListenPolicy(for key: String) -> PTTAutoListenPolicy {
-        PTTSettings.chatAutoListenPolicy(for: key)
+    func chatAutoListenPolicy(for key: String, fallbackKeys: [String] = []) -> PTTAutoListenPolicy {
+        _ = policyRevision
+        return PTTSettings.chatAutoListenPolicy(for: key, fallbackKeys: fallbackKeys)
     }
 
-    func setChatAutoListenPolicy(_ policy: PTTAutoListenPolicy, for key: String) {
-        PTTSettings.setChatAutoListenPolicy(policy, for: key)
-        policyRevision &+= 1
+    func setChatAutoListenPolicy(
+        _ policy: PTTAutoListenPolicy,
+        for key: String,
+        clearingLegacyKeys legacyKeys: [String] = []
+    ) {
+        PTTSettings.setChatAutoListenPolicy(policy, for: key, clearingLegacyKeys: legacyKeys)
         syncFromSettings()
     }
 
@@ -309,9 +366,14 @@ final class PTTPreferences {
         let tones = PTTSettings.toneCuesEnabled
         let publicAuto = PTTSettings.publicAutoPlayEnabled
         let muted = PTTSettings.isAutoListenMuted
+        let policies = (UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
         if liveVoiceEnabled != live { liveVoiceEnabled = live }
         if toneCuesEnabled != tones { toneCuesEnabled = tones }
         if publicAutoPlayEnabled != publicAuto { publicAutoPlayEnabled = publicAuto }
         if isAutoListenMuted != muted { isAutoListenMuted = muted }
+        if lastPoliciesMap != policies {
+            lastPoliciesMap = policies
+            policyRevision &+= 1
+        }
     }
 }

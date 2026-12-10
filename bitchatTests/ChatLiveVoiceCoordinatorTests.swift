@@ -68,6 +68,8 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         appendedGroupMessages.append((message, groupPeerID))
     }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
     func handlePrivateMessage(_ message: BitchatMessage) { handledPrivateMessages.append(message) }
     func appendPublicMeshMessage(_ message: BitchatMessage) { appendedPublicMessages.append(message) }
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {

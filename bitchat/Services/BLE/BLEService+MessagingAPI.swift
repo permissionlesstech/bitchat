@@ -28,6 +28,9 @@ extension BLEService {
         // Noise cleanup remains asynchronous, but deferred private-media work
         // cannot pass another admission boundary after this returns.
         privateMediaTransferAdmissions.cancel(transferId)
+        Task { @MainActor in
+            WiFiBulkTransferService.shared.cancelTransfer(transferId)
+        }
         messageQueue.async { [weak self] in
             guard let self = self else { return }
 
@@ -766,6 +769,13 @@ extension BLEService {
     /// keeps delayed/relayed leaves verifiable after the live registry entry
     /// has aged out.
     func handleLeave(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+        guard !packet.isRSR else {
+            SecureLogger.warning(
+                "🚫 Dropping RSR-flagged leave for claimed sender \(peerID.id.prefix(8))…",
+                category: .security
+            )
+            return false
+        }
         let auth = verifyKnownPeerSignature(for: packet, peerID: peerID)
         guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
             SecureLogger.warning(
