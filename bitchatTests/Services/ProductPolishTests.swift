@@ -891,6 +891,226 @@ struct ProductPolishTests {
         }
     }
 
+    @Test @MainActor func pruneEncryptedRemoteMediaCacheKeepsRetainedPurgesDecodedCachesAndFencesDownloads() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-prune-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: isolatedDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: isolatedDir) }
+
+            let suite = "ProductPolishTests.Prune.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedDir) {
+                let keptPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let keptSealed = try EncryptedRemoteMedia.seal(plaintext: keptPlain)
+                let keptDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(keptSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(keptSealed.keyData),
+                    h: keptSealed.cipherSha256Hex,
+                    p: keptSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "kept.jpg",
+                    s: keptPlain.count
+                )
+                let keptFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: keptDesc))
+                let keptURL = isolatedDir.appendingPathComponent(keptFileName)
+                try keptPlain.write(to: keptURL, options: .atomic)
+
+                // Valid minimal 16-bit mono PCM WAV so WaveformCache.shared decodes and caches it.
+                var wav = Data()
+                let sampleCount: UInt32 = 800
+                let dataSize = sampleCount * 2
+                let riffSize = 36 + dataSize
+                wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+                withUnsafeBytes(of: riffSize.littleEndian) { wav.append(contentsOf: $0) }
+                wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+                wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+                withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) } // PCM
+                withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) } // mono
+                withUnsafeBytes(of: UInt32(16_000).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt32(32_000).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(2).littleEndian) { wav.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt16(16).littleEndian) { wav.append(contentsOf: $0) }
+                wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+                withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
+                for i in 0..<Int(sampleCount) {
+                    let sample = Int16(sin(Double(i) * 0.2) * 16_000)
+                    withUnsafeBytes(of: sample.littleEndian) { wav.append(contentsOf: $0) }
+                }
+                let orphanSealed = try EncryptedRemoteMedia.seal(plaintext: wav)
+                let orphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(orphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(orphanSealed.keyData),
+                    h: orphanSealed.cipherSha256Hex,
+                    p: orphanSealed.plainSha256Hex,
+                    m: "audio/wav",
+                    n: "orphan.wav",
+                    s: wav.count
+                )
+                let orphanFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: orphanDesc))
+                let orphanURL = isolatedDir.appendingPathComponent(orphanFileName)
+                try wav.write(to: orphanURL, options: .atomic)
+                defer { WaveformCache.shared.purge(url: orphanURL) }
+
+                let waveformLoaded = await withCheckedContinuation { continuation in
+                    WaveformCache.shared.waveformAndDuration(for: orphanURL, bins: 16) { samples, duration in
+                        continuation.resume(returning: !samples.isEmpty && duration > 0)
+                    }
+                }
+                #expect(waveformLoaded)
+                #expect(WaveformCache.shared.cachedWaveform(for: orphanURL) != nil)
+
+                // Uncached in-flight orphan + RAM-only orphan to exercise mid-flight download fencing
+                // and in-memory eviction alongside on-disk + WaveformCache cleanup.
+                let inFlightOrphanPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let inFlightOrphanSealed = try EncryptedRemoteMedia.seal(plaintext: inFlightOrphanPlain)
+                let inFlightOrphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(inFlightOrphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(inFlightOrphanSealed.keyData),
+                    h: inFlightOrphanSealed.cipherSha256Hex,
+                    p: inFlightOrphanSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "in-flight-orphan.jpg",
+                    s: inFlightOrphanPlain.count
+                )
+                let ramOrphanPlain = Data("ram-only-orphan-\(UUID().uuidString)".utf8)
+                let ramOrphanSealed = try EncryptedRemoteMedia.seal(plaintext: ramOrphanPlain)
+                let ramOrphanDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.primal.net/\(ramOrphanSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(ramOrphanSealed.keyData),
+                    h: ramOrphanSealed.cipherSha256Hex,
+                    p: ramOrphanSealed.plainSha256Hex,
+                    m: "audio/wav",
+                    n: "ram-orphan.wav",
+                    s: ramOrphanPlain.count
+                )
+                _ = BlossomMediaService.precacheDecryptedFile(
+                    plaintext: ramOrphanPlain,
+                    descriptor: ramOrphanDesc,
+                    defaults: defaults,
+                    allowDiskCache: false
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: ramOrphanDesc) }
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: ramOrphanDesc) == ramOrphanPlain)
+
+                // Pruning mid-flight must fence an orphan download while letting a retained download complete.
+                let orphanService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.pruneEncryptedRemoteMediaCache(
+                                retaining: [keptDesc]
+                            )
+                            return (inFlightOrphanSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                await #expect(throws: CancellationError.self) {
+                    _ = try await orphanService.downloadAndDecryptData(inFlightOrphanDesc, allowDiskCache: true)
+                }
+
+                #expect(FileManager.default.fileExists(atPath: keptURL.path))
+                #expect(!FileManager.default.fileExists(atPath: orphanURL.path))
+                #expect(WaveformCache.shared.cachedWaveform(for: orphanURL) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: inFlightOrphanDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: inFlightOrphanDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: ramOrphanDesc) == nil)
+
+                // A retained hash download still succeeds when unrelated v2 and legacy orphans are pruned concurrently.
+                try FileManager.default.removeItem(at: keptURL)
+                let extraOrphanV2URL = isolatedDir.appendingPathComponent(
+                    "\(BlossomMediaService.decryptedCacheFilenamePrefix)\(String(repeating: "a", count: 64)).jpg"
+                )
+                let legacyOrphanURL = isolatedDir.appendingPathComponent("\(String(repeating: "b", count: 64)).jpg")
+                try keptPlain.write(to: extraOrphanV2URL, options: .atomic)
+                try keptPlain.write(to: legacyOrphanURL, options: .atomic)
+                let retainedService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.pruneEncryptedRemoteMediaCache(
+                                retaining: [keptDesc]
+                            )
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                let downloaded = try await retainedService.downloadAndDecryptData(keptDesc, allowDiskCache: true)
+                #expect(downloaded.plaintext == keptPlain)
+                #expect(downloaded.cachedFileURL != nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keptDesc) != nil)
+                #expect(!FileManager.default.fileExists(atPath: extraOrphanV2URL.path))
+                #expect(!FileManager.default.fileExists(atPath: legacyOrphanURL.path))
+
+                // An extension-colliding descriptor (same cache key, different extension) must be fenced independently
+                // without invalidating a surviving file or in-flight download under the kept extension.
+                let collidingPNGDesc = EncryptedRemoteMediaDescriptor(
+                    v: keptDesc.v,
+                    u: keptDesc.u,
+                    k: keptDesc.k,
+                    h: keptDesc.h,
+                    p: keptDesc.p,
+                    m: "image/png",
+                    n: "kept.png",
+                    s: keptDesc.s
+                )
+                let collidingFileName = try #require(BlossomMediaService.decryptedCacheFileName(for: collidingPNGDesc))
+                let collidingURL = isolatedDir.appendingPathComponent(collidingFileName)
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: collidingPNGDesc) }
+
+                let collidingService = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                await #expect(throws: CancellationError.self) {
+                    _ = try await collidingService.downloadAndDecryptData(collidingPNGDesc, allowDiskCache: true)
+                }
+                #expect(!FileManager.default.fileExists(atPath: collidingURL.path))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keptDesc) != nil)
+
+                try FileManager.default.removeItem(at: keptURL)
+                let keptWhileCollidingRemoved = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
+                            return (keptSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                let keptAfterCollision = try await keptWhileCollidingRemoved.downloadAndDecryptData(keptDesc, allowDiskCache: true)
+                #expect(keptAfterCollision.plaintext == keptPlain)
+                #expect(keptAfterCollision.cachedFileURL != nil)
+            }
+        }
+    }
+
     @Test @MainActor func classicGroupVoiceNoteIsNotMistakenForLiveBurst() {
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_20261129_201500_ABCDEF.m4a") == nil)
         #expect(ChatLiveVoiceCoordinator.burstID(fromVoiceFileName: "voice_0102030405060708.m4a") != nil)

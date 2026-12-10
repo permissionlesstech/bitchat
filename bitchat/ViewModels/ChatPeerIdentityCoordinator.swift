@@ -110,9 +110,15 @@ extension ChatViewModel: ChatPeerIdentityContext {
 
     @discardableResult
     func consolidatePrivateMessages(for peerID: PeerID) -> Bool {
-        privateChatManager.consolidateMessages(
+        // A folded `nostr_` account alias keeps its reads in its own thread records.
+        let aliasThreadID = peerIdentityCoordinator.accountNostrPeerID(for: peerID)
+            .flatMap(ScopedReadReceipt.threadID(for:))
+        let aliasReads = scopedReadReceipts.lazy
+            .filter { $0.threadID == aliasThreadID }
+            .map(\.messageID)
+        return privateChatManager.consolidateMessages(
             for: peerID,
-            persistedReadReceipts: sentReadReceipts
+            persistedReadReceipts: sentReadReceipts.union(aliasReads)
         )
     }
 
