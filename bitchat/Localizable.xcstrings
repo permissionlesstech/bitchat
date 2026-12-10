@@ -5578,7 +5578,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "قنوات geohash للدردشة مع أشخاص قريبين عبر مرحلات لامركزية مجهولة"
+            "value": "قنوات geohash للدردشة مع أشخاص قريبين عبر مرحلات لامركزية"
           }
         },
         "az": {
@@ -5602,7 +5602,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ডিসেন্ট্রালাইজড বেনামি রিলে দিয়ে কাছাকাছি অঞ্চলের মানুষের সাথে কথা বলার জন্য জিওহ্যাশ চ্যানেল"
+            "value": "ডিসেন্ট্রালাইজড রিলে দিয়ে কাছাকাছি অঞ্চলের মানুষের সাথে কথা বলার জন্য জিওহ্যাশ চ্যানেল"
           }
         },
         "ckb": {
@@ -5626,7 +5626,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash-kanäle zum chatten mit menschen in der nähe über dezentrale anonyme relays"
+            "value": "geohash-kanäle zum chatten mit menschen in der nähe über dezentrale relays"
           }
         },
         "el": {
@@ -5644,7 +5644,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "canales geohash para chatear con personas en regiones cercanas a través de relays descentralizados anónimos"
+            "value": "canales geohash para chatear con personas en regiones cercanas a través de relays descentralizados"
           }
         },
         "es-419": {
@@ -5656,7 +5656,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "کانال‌های ژئوهش برای گپ با افراد مناطق نزدیک از طریق رله‌های ناشناس غیرمتمرکز"
+            "value": "کانال‌های ژئوهش برای گپ با افراد مناطق نزدیک از طریق رله‌های غیرمتمرکز"
           }
         },
         "fi": {
@@ -5668,13 +5668,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "mga geohash channel para makipag-chat sa mga tao sa karatig na lugar sa pamamagitan ng mga desentralisado at anonimong relay"
+            "value": "mga geohash channel para makipag-chat sa mga tao sa karatig na lugar sa pamamagitan ng mga desentralisadong relay"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "canaux geohash pour discuter avec des personnes proches via des relais décentralisés anonymes"
+            "value": "canaux geohash pour discuter avec des personnes proches via des relais décentralisés"
           }
         },
         "gu": {
@@ -5692,13 +5692,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "ערוצי geohash לשיחה עם אנשים קרובים דרך ממסרים אנונימיים מבוזרים"
+            "value": "ערוצי geohash לשיחה עם אנשים קרובים דרך ממסרים מבוזרים"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "विकेंद्रीकृत गुमनाम रिले के माध्यम से आसपास के क्षेत्रों के लोगों से चैट करने के लिए जियोहैश चैनल"
+            "value": "विकेंद्रीकृत रिले के माध्यम से आसपास के क्षेत्रों के लोगों से चैट करने के लिए जियोहैश चैनल"
           }
         },
         "hr": {
@@ -5716,19 +5716,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "kanal geohash untuk ngobrol dengan orang di wilayah sekitar lewat relay anonim terdesentralisasi"
+            "value": "kanal geohash untuk ngobrol dengan orang di wilayah sekitar lewat relay terdesentralisasi"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "canali geohash per chattare con persone vicine tramite relay anonimi decentralizzati"
+            "value": "canali geohash per chattare con persone vicine tramite relay decentralizzati"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohashチャンネルで近くの人と匿名分散リレー越しにチャット"
+            "value": "geohashチャンネルで近くの人と分散型リレー越しにチャット"
           }
         },
         "ka": {
@@ -5758,7 +5758,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "분산형 익명 릴레이를 통해 geohash 채널에서 주변 지역의 사람들과 대화할 수 있습니다"
+            "value": "분산형 릴레이를 통해 geohash 채널에서 주변 지역의 사람들과 대화할 수 있습니다"
           }
         },
         "ml": {
@@ -5776,7 +5776,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "kanal geohash untuk ngobrol dengan orang di wilayah sekitar lewat relay anonim terdesentralisasi"
+            "value": "kanal geohash untuk ngobrol dengan orang di wilayah sekitar lewat relay terdesentralisasi"
           }
         },
         "my": {
@@ -5794,13 +5794,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash च्यानलहरूले नजिकका व्यक्तिसँग विकेन्द्रित गोप्य रिलेबाट कुराकानी गर्न मद्दत गर्छ"
+            "value": "geohash च्यानलहरूले नजिकका व्यक्तिसँग विकेन्द्रित रिलेबाट कुराकानी गर्न मद्दत गर्छ"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash-kanalen om te chatten met mensen in de buurt via gedecentraliseerde, anonieme relais"
+            "value": "geohash-kanalen om te chatten met mensen in de buurt via gedecentraliseerde relais"
           }
         },
         "pa": {
@@ -5812,7 +5812,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "kanały geohash do rozmów z osobami w pobliżu przez zdecentralizowane, anonimowe przekaźniki"
+            "value": "kanały geohash do rozmów z osobami w pobliżu przez zdecentralizowane przekaźniki"
           }
         },
         "ps": {
@@ -5824,13 +5824,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "canais geohash para conversar com pessoas em regiões próximas por relays descentralizados anônimos"
+            "value": "canais geohash para conversar com pessoas em regiões próximas por relays descentralizados"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "canais geohash para conversar com pessoas em regiões próximas através de relés descentralizados anónimos"
+            "value": "canais geohash para conversar com pessoas em regiões próximas através de relés descentralizados"
           }
         },
         "ro": {
@@ -5842,7 +5842,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "каналы geohash для чата с людьми поблизости через децентрализованные анонимные реле"
+            "value": "каналы geohash для чата с людьми поблизости через децентрализованные реле"
           }
         },
         "si": {
@@ -5860,7 +5860,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash-kanaler för att chatta med folk i närheten via decentraliserade, anonyma reläer"
+            "value": "geohash-kanaler för att chatta med folk i närheten via decentraliserade reläer"
           }
         },
         "sw": {
@@ -5872,7 +5872,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "மையமற்ற மறை நெட்வொர்க் ரிலேக்கள் மூலம் அருகிலுள்ள பகுதிகளில் உள்ளவர்களுடன் பேச geohash சேனல்கள்"
+            "value": "மையமற்ற நெட்வொர்க் ரிலேக்கள் மூலம் அருகிலுள்ள பகுதிகளில் உள்ளவர்களுடன் பேச geohash சேனல்கள்"
           }
         },
         "te": {
@@ -5884,25 +5884,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ช่อง geohash สำหรับพูดคุยกับคนในพื้นที่ใกล้เคียงผ่านรีเลย์แบบกระจายศูนย์และไม่ระบุตัว"
+            "value": "ช่อง geohash สำหรับพูดคุยกับคนในพื้นที่ใกล้เคียงผ่านรีเลย์แบบกระจายศูนย์"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "merkeziyetsiz anonim röleler üzerinden yakın bölgelerdeki insanlarla sohbet etmek için geohash kanalları"
+            "value": "merkeziyetsiz röleler üzerinden yakın bölgelerdeki insanlarla sohbet etmek için geohash kanalları"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "канали geohash для спілкування з людьми поблизу через децентралізовані анонімні ретранслятори"
+            "value": "канали geohash для спілкування з людьми поблизу через децентралізовані ретранслятори"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "غیر مرکزی گمنام ریلوں کے ذریعے قریب کے لوگوں سے بات کرنے کیلئے geohash چینلز"
+            "value": "غیر مرکزی ریلوں کے ذریعے قریب کے لوگوں سے بات کرنے کیلئے geohash چینلز"
           }
         },
         "uz": {
@@ -5914,7 +5914,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "các kênh geohash để trò chuyện với mọi người ở vùng lân cận thông qua các relay ẩn danh phi tập trung"
+            "value": "các kênh geohash để trò chuyện với mọi người ở vùng lân cận thông qua các relay phi tập trung"
           }
         },
         "zh-HK": {
@@ -5926,13 +5926,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash 频道让你通过去中心化匿名中继与附近地区的人聊天"
+            "value": "geohash 频道让你通过去中心化中继与附近地区的人聊天"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash 頻道讓你透過去中心化匿名中繼與附近地區的人聊天"
+            "value": "geohash 頻道讓你透過去中心化中繼與附近地區的人聊天"
           }
         }
       }
@@ -24759,7 +24759,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "සේතුව හරහා පුද්ගලයන් %d"
+                      "value": "සේතුව හරහා %d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
@@ -27764,7 +27764,7 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يمسح جميع الرسائل والمفاتيح والهوية."
+            "value": "يمسح جميع الرسائل والمفاتيح والهوية من هذا الجهاز."
           }
         },
         "az": {
@@ -27788,7 +27788,7 @@
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "সব বার্তা, কী এবং পরিচয় মুছে ফেলে।"
+            "value": "এই ডিভাইস থেকে সব বার্তা, কী এবং পরিচয় মুছে ফেলে।"
           }
         },
         "ckb": {
@@ -27812,7 +27812,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löscht alle nachrichten, schlüssel und die identität."
+            "value": "löscht alle nachrichten, schlüssel und die identität von diesem gerät."
           }
         },
         "el": {
@@ -27830,7 +27830,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "borra todos los mensajes, claves e identidad."
+            "value": "borra todos los mensajes, claves e identidad de este dispositivo."
           }
         },
         "es-419": {
@@ -27842,7 +27842,7 @@
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "همه پیام‌ها، کلیدها و هویت را پاک می‌کند."
+            "value": "همه پیام‌ها، کلیدها و هویت را از این دستگاه پاک می‌کند."
           }
         },
         "fi": {
@@ -27854,13 +27854,13 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan."
+            "value": "binubura ang lahat ng mensahe, key, at pagkakakilanlan mula sa device na ito."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "efface tous les messages, les clés et l'identité."
+            "value": "efface tous les messages, les clés et l'identité de cet appareil."
           }
         },
         "gu": {
@@ -27878,13 +27878,13 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מוחק את כל ההודעות, המפתחות והזהות."
+            "value": "מוחק את כל ההודעות, המפתחות והזהות ממכשיר זה."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "सभी संदेश, कुंजियाँ और पहचान मिटा देता है।"
+            "value": "इस डिवाइस से सभी संदेश, कुंजियाँ और पहचान मिटा देता है।"
           }
         },
         "hr": {
@@ -27902,19 +27902,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "menghapus semua pesan, kunci, dan identitas."
+            "value": "menghapus semua pesan, kunci, dan identitas dari perangkat ini."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "cancella tutti i messaggi, le chiavi e l'identità."
+            "value": "cancella tutti i messaggi, le chiavi e l'identità da questo dispositivo."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのメッセージ・鍵・アイデンティティを消去します。"
+            "value": "このデバイスからすべてのメッセージ・鍵・アイデンティティを消去します。"
           }
         },
         "ka": {
@@ -27944,7 +27944,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 메시지, 키, 신원을 지웁니다."
+            "value": "이 기기에서 모든 메시지, 키, 신원을 지웁니다."
           }
         },
         "ml": {
@@ -27962,7 +27962,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "memadamkan semua mesej, kunci dan identiti."
+            "value": "memadamkan semua mesej, kunci dan identiti daripada peranti ini."
           }
         },
         "my": {
@@ -27980,13 +27980,13 @@
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "सबै सन्देश, कुञ्जी र परिचय मेटाउँछ।"
+            "value": "यस उपकरणबाट सबै सन्देश, कुञ्जी र परिचय मेटाउँछ।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wist alle berichten, sleutels en identiteit."
+            "value": "wist alle berichten, sleutels en identiteit van dit apparaat."
           }
         },
         "pa": {
@@ -27998,7 +27998,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość."
+            "value": "wymazuje wszystkie wiadomości, klucze i tożsamość z tego urządzenia."
           }
         },
         "ps": {
@@ -28010,13 +28010,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade."
+            "value": "apaga todas as mensagens, chaves e identidade deste dispositivo."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "apaga todas as mensagens, chaves e identidade."
+            "value": "apaga todas as mensagens, chaves e identidade deste dispositivo."
           }
         },
         "ro": {
@@ -28028,7 +28028,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирает все сообщения, ключи и идентичность."
+            "value": "стирает все сообщения, ключи и идентичность с этого устройства."
           }
         },
         "si": {
@@ -28046,7 +28046,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "raderar alla meddelanden, nycklar och identitet."
+            "value": "raderar alla meddelanden, nycklar och identitet från den här enheten."
           }
         },
         "sw": {
@@ -28058,7 +28058,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது."
+            "value": "இந்தச் சாதனத்திலிருந்து எல்லா செய்திகள், விசைகள் மற்றும் அடையாளத்தை அழிக்கிறது."
           }
         },
         "te": {
@@ -28070,25 +28070,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมด"
+            "value": "ลบข้อความ กุญแจ และตัวตนทั้งหมดออกจากอุปกรณ์นี้"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "tüm mesajları, anahtarları ve kimliği siler."
+            "value": "bu cihazdaki tüm mesajları, anahtarları ve kimliği siler."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "стирає всі повідомлення, ключі та ідентичність."
+            "value": "стирає всі повідомлення, ключі та ідентичність із цього пристрою."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔"
+            "value": "اس ڈیوائس سے تمام پیغامات، کلیدیں اور شناخت مٹا دیتا ہے۔"
           }
         },
         "uz": {
@@ -28100,7 +28100,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "xoá toàn bộ tin nhắn, khoá và danh tính."
+            "value": "xoá toàn bộ tin nhắn, khoá và danh tính khỏi thiết bị này."
           }
         },
         "zh-HK": {
@@ -28112,13 +28112,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有消息、密钥和身份。"
+            "value": "从此设备清除所有消息、密钥和身份。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "清除所有訊息、金鑰和身分。"
+            "value": "從此裝置清除所有訊息、金鑰和身分。"
           }
         }
       }
@@ -63081,7 +63081,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በbitchat ላይ የ#%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከዚህ ያግኙት: %2$@ ከዚያም በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
+            "value": "በbitchat ላይ የ #%1$@ ቻናልን ይቀላቀሉ: bitchat://geohash/%1$@ — ለbitchat አዲስ ነዎት? ከዚህ ያግኙት: %2$@ ከዚያም በቦታ ቻናሎች ስር #%1$@ ይጻፉ።"
           }
         },
         "ar": {
@@ -63237,7 +63237,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchatの#%1$@チャンネルに参加: bitchat://geohash/%1$@ — はじめてですか？ %2$@ から入手し、ロケーションチャンネルで #%1$@ と入力してください。"
+            "value": "bitchat の #%1$@ チャンネルに参加: bitchat://geohash/%1$@ — はじめてですか？ %2$@ から入手し、ロケーションチャンネルで #%1$@ と入力してください。"
           }
         },
         "ka": {
@@ -95791,7 +95791,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ለ@%@ ምላሽ በመስጠት ላይ"
+            "value": "ለ @%@ ምላሽ በመስጠት ላይ"
           }
         },
         "ar": {
@@ -110901,7 +110901,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
@@ -115394,7 +115394,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ለ#%@ ዕልባትን ቀይር"
+            "value": "ለ #%@ ዕልባትን ቀይር"
           }
         },
         "ar": {
@@ -142883,7 +142883,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ሰዎች በ#%@ ውስጥ እያወሩ ነው — ለመቀላቀል ይንኩ"
+            "value": "ሰዎች በ #%@ ውስጥ እያወሩ ነው — ለመቀላቀል ይንኩ"
           }
         },
         "ar": {
@@ -143255,7 +143255,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "አንድ ሰው በ#%@ ውስጥ እያወራ ነው — ለመቀላቀል ይንኩ"
+            "value": "አንድ ሰው በ #%@ ውስጥ እያወራ ነው — ለመቀላቀል ይንኩ"
           }
         },
         "ar": {
@@ -143999,7 +143999,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "በ#%@ ውስጥ ነዎት — በኢንተርኔት ላይ ያለ ይፋዊ የቦታ ቻናል"
+            "value": "በ #%@ ውስጥ ነዎት — በኢንተርኔት ላይ ያለ ይፋዊ የቦታ ቻናል"
           }
         },
         "ar": {
@@ -149946,7 +149946,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ለ#%@ መልዕክት ይጻፉ — ይፋዊ"
+            "value": "ለ #%@ መልዕክት ይጻፉ — ይፋዊ"
           }
         },
         "ar": {
@@ -181405,7 +181405,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙකු"
                     }
                   },
                   "other": {
@@ -187361,19 +187361,19 @@
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 加入我（@%1$@），即使離線亦可私密聊天：\n%2$@\n\n取得 bitchat：%3$@"
+            "value": "在 bitchat 加入我（@%1$@），即使離線亦可私密聊天：\n%2$@\n\n取得 bitchat： %3$@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 上添加我 (@%1$@)，离线也能私密畅聊：\n%2$@\n\n获取 bitchat：%3$@"
+            "value": "在 bitchat 上添加我 (@%1$@)，离线也能私密畅聊：\n%2$@\n\n获取 bitchat： %3$@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 bitchat 加入我 (@%1$@)，就算離線也能私密聊天：\n%2$@\n\n下載 bitchat：%3$@"
+            "value": "在 bitchat 加入我 (@%1$@)，就算離線也能私密聊天：\n%2$@\n\n下載 bitchat： %3$@"
           }
         }
       }
@@ -228522,7 +228522,7 @@
                   "one": {
                     "stringUnit": {
                       "state": "translated",
-                      "value": "පුද්ගලයන් %d"
+                      "value": "%d පුද්ගලයෙක්"
                     }
                   },
                   "other": {
@@ -253821,7 +253821,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "📌 ከ@%@ የመጣ አስቸኳይ ማስታወቂያ: %@"
+            "value": "📌 ከ @%@ የመጣ አስቸኳይ ማስታወቂያ: %@"
           }
         },
         "ar": {
@@ -276850,7 +276850,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ለ@%@ ምላሽ በመስጠት ላይ"
+            "value": "ለ @%@ ምላሽ በመስጠት ላይ"
           }
         },
         "ar": {
@@ -369276,7 +369276,7 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ቀጥታ · ከ@%@ ጋር የተመሰጠረ ቀጥታ ቻናል"
+            "value": "ቀጥታ · ከ @%@ ጋር የተመሰጠረ ቀጥታ ቻናል"
           }
         },
         "ar": {

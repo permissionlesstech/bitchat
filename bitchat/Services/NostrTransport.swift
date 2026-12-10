@@ -943,7 +943,13 @@ extension NostrTransport {
         if let geohash = dependencies.geohashForIdentity(identity), !geohash.isEmpty {
             return .nostrGeo(geohash)
         }
-        return .nostrGeo("dm-\(identity.publicKeyHex.lowercased().prefix(12))")
+        let pubkeyHex = identity.publicKeyHex.lowercased()
+        if !pubkeyHex.isEmpty,
+           let currentIdentity = try? dependencies.currentIdentity(),
+           pubkeyHex == currentIdentity.publicKeyHex.lowercased() {
+            return .nostrDM
+        }
+        return .nostrGeo("dm-\(pubkeyHex.prefix(12))")
     }
 
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {

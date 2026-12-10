@@ -464,9 +464,11 @@ struct AppInfoView: View {
     private func applyPersistPrivateHistory(_ enabled: Bool) {
         persistPrivateHistory = enabled
         PrivacyModeSettings.setPersistPrivateHistory(enabled)
+        hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         #if os(iOS)
         hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
         #endif
+        PushNotificationExtensionBridge.syncHideMessagePreviews(hideMessagePreviews)
         PushNotificationExtensionBridge.syncPersistPrivateHistory(enabled)
         if !enabled {
             onClearPersistedHistory?()
@@ -611,11 +613,12 @@ struct AppInfoView: View {
 
                     Divider().opacity(0.35)
 
+                    let previewsForcedOn = privacyMode == .stealth || !persistPrivateHistory
                     settingToggle(
                         title: Text(verbatim: Strings.Settings.hidePreviewsTitle),
                         subtitle: Text(verbatim: Strings.Settings.hidePreviewsSubtitle),
                         isOn: Binding(
-                            get: { hideMessagePreviews || privacyMode == .stealth },
+                            get: { hideMessagePreviews || previewsForcedOn },
                             set: { newValue in
                                 hideMessagePreviews = newValue
                                 NotificationPrivacySettings.hideMessagePreviews = newValue
@@ -623,7 +626,12 @@ struct AppInfoView: View {
                             }
                         )
                     )
-                    .disabled(privacyMode == .stealth)
+                    .disabled(previewsForcedOn)
+                    if privacyMode != .stealth && !persistPrivateHistory {
+                        Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
 
                     #if os(iOS)
                     Divider().opacity(0.35)
@@ -852,7 +860,7 @@ struct AppInfoView: View {
                             } label: {
                                 menuItemLabel(
                                     AppLanguageSettings.endonym(for: code),
-                                    isSelected: AppLanguageSettings.canonicalCode(languageOverride) == code
+                                    isSelected: languageOverride == code
                                 )
                             }
                         }
@@ -1294,10 +1302,11 @@ struct AppInfoView: View {
     #endif
 
     private func selectLanguage(_ code: String?) {
-        let previous = languageOverride
-        AppLanguageSettings.setOverride(code)
-        languageOverride = code ?? ""
-        if languageOverride != previous {
+        let previous = AppLanguageSettings.canonicalCode(languageOverride)
+        let next = code.map(AppLanguageSettings.canonicalCode) ?? ""
+        AppLanguageSettings.setOverride(next.isEmpty ? nil : next)
+        languageOverride = next
+        if next != previous {
             showLanguageRestartNote = true
         }
     }

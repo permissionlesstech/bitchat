@@ -8,8 +8,10 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
+import UserNotifications
 @testable import bitchat
 
 @Suite("ChatViewModel Encrypted History & Inbox Management Tests")
@@ -19,17 +21,20 @@ struct ChatViewModelEncryptedHistoryTests {
     private func makeViewModel(
         keychain: MockKeychain = MockKeychain(),
         historyURL: URL? = nil,
-        readReceiptsDefaults: UserDefaults? = nil
+        readReceiptsDefaults: UserDefaults? = nil,
+        encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        identityManager: (any SecureIdentityStateManagerProtocol)? = nil,
+        notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
         let suiteName = "cvm-hist-\(UUID().uuidString)"
         let defaults = readReceiptsDefaults ?? UserDefaults(suiteName: suiteName)!
         let url = historyURL ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("cvm-hist-\(UUID().uuidString)", isDirectory: true)
             .appendingPathComponent("history.enc")
-        let identityManager = MockIdentityManager(keychain)
+        let resolvedIdentityManager = identityManager ?? MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let transport = MockTransport()
-        let historyStore = EncryptedHistoryStore(
+        let historyStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
             fileURL: url,
             persistenceEnabledProvider: { true }
@@ -37,14 +42,31 @@ struct ChatViewModelEncryptedHistoryTests {
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,
-            identityManager: identityManager,
+            identityManager: resolvedIdentityManager,
             transport: transport,
             locationManager: LocationChannelManager(storage: defaults),
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
-            encryptedHistoryStore: historyStore
+            encryptedHistoryStore: historyStore,
+            notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
+    }
+
+    private func makeRemoteDescriptor(filename: String) throws -> (EncryptedRemoteMediaDescriptor, Data) {
+        let plaintext = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let descriptor = EncryptedRemoteMediaDescriptor(
+            v: EncryptedRemoteMediaDescriptor.currentVersion,
+            u: "https://blossom.example.com/\(sealed.cipherSha256Hex)",
+            k: Base64URLCoding.encode(sealed.keyData),
+            h: sealed.cipherSha256Hex,
+            p: sealed.plainSha256Hex,
+            m: "image/jpeg",
+            n: filename,
+            s: plaintext.count
+        )
+        return (descriptor, plaintext)
     }
 
     @Test("Disappearing timer prunes expired messages on set, sweep, and incoming change while keeping fresh ones")
@@ -556,5 +578,919 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.statusChanged(direct, messageID: "m1", .delivered(to: "A", at: Date()))))
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
+    }
+
+    @Test("Cold-launch pruning, ephemeral switch, and Everyday termination clean expired and ephemeral Blossom cache files")
+    func coldLaunchPruneAndTerminationCleanBlossomCache() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-cold-blossom-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-cold-blossom-cache-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (expiredDesc, expiredPlain) = try makeRemoteDescriptor(filename: "cold-expired.jpg")
+                let (freshDesc, freshPlain) = try makeRemoteDescriptor(filename: "cold-fresh.jpg")
+                let (ephDesc, ephPlain) = try makeRemoteDescriptor(filename: "term-ephemeral.jpg")
+                defer {
+                    BlossomMediaService.removeCachedDecryptedFile(for: expiredDesc)
+                    BlossomMediaService.removeCachedDecryptedFile(for: freshDesc)
+                    BlossomMediaService.removeCachedDecryptedFile(for: ephDesc)
+                }
+
+                let expiredPeer = PeerID(str: "2233445566778801")
+                let freshPeer = PeerID(str: "2233445566778802")
+                let ephPeer = PeerID(str: "2233445566778803")
+                let now = Date()
+                let past25Hours = now.addingTimeInterval(-(25 * 3_600))
+
+                let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+                defer { d1.removePersistentDomain(forName: s1) }
+                // Wait for vm1's initial loadAsync before seeding & sealing so nothing overwrites our custom timestamp save.
+                let vm1Ready = await TestHelpers.waitUntil(
+                    { !vm1.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(vm1Ready)
+
+                // Append while timer is `.off` so `changes.sink` does not pre-prune `cold-expired-msg`,
+                // then set `.hours24` on the store and save as of `past25Hours`.
+                _ = vm1.conversations.append(
+                    BitchatMessage(
+                        id: "cold-expired-msg",
+                        sender: "Alice",
+                        content: try EncryptedRemoteMedia.encodeMarker(expiredDesc),
+                        timestamp: past25Hours,
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: expiredPeer
+                    ),
+                    to: .directPeer(expiredPeer)
+                )
+                _ = vm1.conversations.append(
+                    BitchatMessage(
+                        id: "cold-fresh-msg",
+                        sender: "Bob",
+                        content: try EncryptedRemoteMedia.encodeMarker(freshDesc),
+                        timestamp: now,
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: freshPeer
+                    ),
+                    to: .directPeer(freshPeer)
+                )
+                vm1.historyPersistTask?.cancel()
+                vm1.historyPersistTask = nil
+                vm1.encryptedHistoryStore.setTimer(.hours24, for: expiredPeer)
+                #expect(vm1.conversations.conversationsByID[.directPeer(expiredPeer)]?.messages.map(\.id) == ["cold-expired-msg"])
+                vm1.encryptedHistoryStore.save(
+                    from: vm1.conversations,
+                    nostrKeyMapping: vm1.nostrKeyMapping,
+                    now: past25Hours,
+                    synchronous: true
+                )
+                #expect(FileManager.default.fileExists(atPath: url.path))
+
+                // Precache after vm1's initial loadAsync finishes so vm2's cold-launch
+                // pruning + orphan sweep directly proves expired media is removed and fresh survives.
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: expiredPlain, descriptor: expiredDesc, defaults: d1))
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: freshPlain, descriptor: freshDesc, defaults: d1))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: expiredDesc) != nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: freshDesc) != nil)
+
+                let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+                defer { d2.removePersistentDomain(forName: s2) }
+                let restored = await TestHelpers.waitUntil(
+                    {
+                        !vm2.encryptedHistoryStore.isLoadInFlight
+                            && vm2.conversations.conversationsByID[.directPeer(freshPeer)]?.messages.map(\.id) == ["cold-fresh-msg"]
+                    },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(restored)
+                #expect(vm2.conversations.conversationsByID[.directPeer(expiredPeer)] == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: expiredDesc) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: freshDesc) != nil)
+
+                // Precache ephemeral attachment after restore settles, verify explicit `.ephemeral`
+                // switch only invalidates that chat (leaving another ephemeral chat's RAM cache intact)
+                // while `invalidateUnpersistedEncryptedRemoteMedia()` sweeps all unpersisted media.
+                let otherEphPeer = PeerID(str: "aa11bb22cc33dd04")
+                let (otherEphDesc, otherEphPlain) = try makeRemoteDescriptor(filename: "other-eph.jpg")
+                vm2.encryptedHistoryStore.setTimer(.ephemeral, for: otherEphPeer)
+                _ = vm2.conversations.append(
+                    BitchatMessage(
+                        id: "other-eph-msg",
+                        sender: "Dave",
+                        content: try EncryptedRemoteMedia.encodeMarker(otherEphDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: otherEphPeer
+                    ),
+                    to: .directPeer(otherEphPeer)
+                )
+                _ = BlossomMediaService.precacheDecryptedFile(plaintext: otherEphPlain, descriptor: otherEphDesc, defaults: d2, allowDiskCache: false)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: otherEphDesc) == otherEphPlain)
+
+                // A stray Blossom marker in a non-direct public timeline must never retain unpersisted DM media.
+                _ = vm2.conversations.append(
+                    BitchatMessage(
+                        id: "public-spoof-msg",
+                        sender: "Eve",
+                        content: try EncryptedRemoteMedia.encodeMarker(ephDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: false
+                    ),
+                    to: .mesh
+                )
+
+                // A shared cache key with a different extension (e.g. `.png` in an ephemeral chat
+                // while `.jpg` is still persisted) must unlink `.png` without erasing `.jpg` or its RAM entry.
+                let pngSameHashDesc = EncryptedRemoteMediaDescriptor(
+                    v: freshDesc.v,
+                    u: freshDesc.u,
+                    k: freshDesc.k,
+                    h: freshDesc.h,
+                    p: freshDesc.p,
+                    m: "image/png",
+                    n: "cold-fresh.png",
+                    s: freshDesc.s
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: pngSameHashDesc) }
+                _ = BlossomMediaService.precacheDecryptedFile(plaintext: freshPlain, descriptor: freshDesc, defaults: d2, allowDiskCache: false)
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: freshPlain, descriptor: pngSameHashDesc, defaults: d2))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: pngSameHashDesc) != nil)
+
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: ephPlain, descriptor: ephDesc, defaults: d2))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephDesc) != nil)
+                _ = vm2.conversations.append(
+                    BitchatMessage(
+                        id: "eph-msg",
+                        sender: "Carol",
+                        content: try EncryptedRemoteMedia.encodeMarker(ephDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: ephPeer
+                    ),
+                    to: .directPeer(ephPeer)
+                )
+                _ = vm2.conversations.append(
+                    BitchatMessage(
+                        id: "eph-png-same-hash-msg",
+                        sender: "Carol",
+                        content: try EncryptedRemoteMedia.encodeMarker(pngSameHashDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: ephPeer
+                    ),
+                    to: .directPeer(ephPeer)
+                )
+                vm2.setDisappearingTimer(.ephemeral, for: ephPeer)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephDesc) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: pngSameHashDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: freshDesc) == freshPlain)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: otherEphDesc) == otherEphPlain)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: freshDesc) != nil)
+
+                // Promoting an `.off` alias into an `.ephemeral` peer via `migratePrivateChat`
+                // must also purge the unpersisted Blossom cache immediately.
+                let (migDesc, migPlain) = try makeRemoteDescriptor(filename: "migrated-eph.jpg")
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: migDesc) }
+                let oldMigPeer = PeerID(str: "4455667788990011")
+                let newMigPeer = PeerID(str: "4455667788990022")
+                vm2.encryptedHistoryStore.setTimer(.ephemeral, for: newMigPeer)
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: migPlain, descriptor: migDesc, defaults: d2))
+                _ = vm2.conversations.append(
+                    BitchatMessage(
+                        id: "mig-eph-msg",
+                        sender: "Frank",
+                        content: try EncryptedRemoteMedia.encodeMarker(migDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: oldMigPeer
+                    ),
+                    to: .directPeer(oldMigPeer)
+                )
+                vm2.migratePrivateChat(from: oldMigPeer, to: newMigPeer)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: migDesc) == nil)
+
+                // Also verify global `invalidateUnpersistedEncryptedRemoteMedia()` purges all unpersisted media.
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: ephPlain, descriptor: ephDesc, defaults: d2))
+                vm2.invalidateUnpersistedEncryptedRemoteMedia()
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: ephDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: otherEphDesc) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: freshDesc) != nil)
+            }
+        }
+    }
+
+    @Test("Cold launch sweeps Blossom orphans on .empty, preserves cache on .unavailable and .failed, and suppresses stale protected-data recovery")
+    func coldLaunchEmptyOutcomeSweepsOrphansWhileUnavailableAndFailedPreserveCache() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-empty-orphan-cache-\(UUID().uuidString)", isDirectory: true)
+            let missingHistoryURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-empty-orphan-hist-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            let unreadableHistoryURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-unavail-hist-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            let corruptHistoryURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-corrupt-hist-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            defer {
+                try? FileManager.default.removeItem(at: isolatedCache)
+                try? FileManager.default.removeItem(at: missingHistoryURL.deletingLastPathComponent())
+                try? FileManager.default.removeItem(at: unreadableHistoryURL.deletingLastPathComponent())
+                try? FileManager.default.removeItem(at: corruptHistoryURL.deletingLastPathComponent())
+            }
+
+            let (orphanDesc, orphanPlain) = try makeRemoteDescriptor(filename: "empty-orphan.jpg")
+            let cacheSuite = "cvm-empty-orphan-defaults-\(UUID().uuidString)"
+            let cacheDefaults = try #require(UserDefaults(suiteName: cacheSuite))
+            defer { cacheDefaults.removePersistentDomain(forName: cacheSuite) }
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                // 1. History unreadable (.unavailable: directory at file URL): must NOT wipe cache.
+                try FileManager.default.createDirectory(at: unreadableHistoryURL, withIntermediateDirectories: true)
+                _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: orphanPlain, descriptor: orphanDesc, defaults: cacheDefaults))
+                let (vmUnavailable, _, _, d1, s1) = makeViewModel(historyURL: unreadableHistoryURL)
+                defer { d1.removePersistentDomain(forName: s1) }
+                let settledUnavail = await TestHelpers.waitUntil(
+                    { !vmUnavailable.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledUnavail)
+                #expect(vmUnavailable.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
+
+                // 2. History corrupt (.failed: invalid ciphertext bytes): isLoadUnavailable is false, must still NOT wipe cache.
+                try FileManager.default.createDirectory(at: corruptHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("not-valid-chacha-ciphertext".utf8).write(to: corruptHistoryURL, options: .atomic)
+                let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(historyURL: corruptHistoryURL)
+                defer { dCorrupt.removePersistentDomain(forName: sCorrupt) }
+                let settledCorrupt = await TestHelpers.waitUntil(
+                    { !vmCorrupt.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledCorrupt)
+                #expect(!vmCorrupt.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
+
+                // 3. Stale-generation protected-data recovery after clearPersistedHistory() must NOT fire onProtectedDataRecovery.
+                let staleHistoryURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("cvm-stale-recovery-\(UUID().uuidString)", isDirectory: true)
+                    .appendingPathComponent("history.enc")
+                try FileManager.default.createDirectory(at: staleHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: staleHistoryURL.deletingLastPathComponent()) }
+
+                let staleKeychain = MockKeychain()
+                let writerStore = EncryptedHistoryStore(
+                    keychain: staleKeychain,
+                    fileURL: staleHistoryURL,
+                    persistenceEnabledProvider: { true }
+                )
+                let recoveryPeer = PeerID(str: "5566778899001122")
+                let recoveryConversations = ConversationStore()
+                _ = recoveryConversations.append(
+                    BitchatMessage(
+                        id: "stale-recovery-msg",
+                        sender: "Grace",
+                        content: "sealed",
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: recoveryPeer
+                    ),
+                    to: .directPeer(recoveryPeer)
+                )
+                writerStore.save(from: recoveryConversations, nostrKeyMapping: [:], synchronous: true)
+                let sealedBytes = try Data(contentsOf: staleHistoryURL)
+
+                let readAttemptLock = NSLock()
+                nonisolated(unsafe) var readAttempts = 0
+                let staleStore = EncryptedHistoryStore(
+                    keychain: staleKeychain,
+                    fileURL: staleHistoryURL,
+                    persistenceEnabledProvider: { true },
+                    readData: { _ in
+                        let attempt = readAttemptLock.withLock { () -> Int in
+                            readAttempts += 1
+                            return readAttempts
+                        }
+                        if attempt == 1 {
+                            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                        }
+                        return sealedBytes
+                    }
+                )
+                let initialFailed = await withCheckedContinuation { continuation in
+                    staleStore.loadAsyncWithOutcome { _, shouldPrune in
+                        continuation.resume(returning: !shouldPrune)
+                    }
+                }
+                #expect(initialFailed)
+                #expect(staleStore.isLoadUnavailable)
+
+                var recoveryFired = false
+                staleStore.onProtectedDataRecovery = { _, _ in
+                    recoveryFired = true
+                }
+                // `retryLoadAfterProtectedDataAvailable` enqueues `readData` (attempt 2) onto FIFO `ioQueue`;
+                // calling `clearPersistedHistory()` bumps generation first, then drains `ioQueue` cleanly without blocking it.
+                await withCheckedContinuation { continuation in
+                    staleStore.retryLoadAfterProtectedDataAvailable {
+                        continuation.resume()
+                    }
+                    staleStore.clearPersistedHistory()
+                }
+                #expect(readAttemptLock.withLock { readAttempts } == 2)
+                #expect(!recoveryFired)
+
+                // 4. History missing (.empty): must sweep unreferenced Blossom orphan from disk.
+                let (vmEmpty, _, _, d2, s2) = makeViewModel(historyURL: missingHistoryURL)
+                defer { d2.removePersistentDomain(forName: s2) }
+                let settledEmpty = await TestHelpers.waitUntil(
+                    { !vmEmpty.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledEmpty)
+                #expect(!vmEmpty.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) == nil)
+
+                // 5. Protected-data unlock restoring an `.ephemeral` timer must fence an in-flight download started while locked.
+                let lockedEphHistoryURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("cvm-locked-eph-\(UUID().uuidString)", isDirectory: true)
+                    .appendingPathComponent("history.enc")
+                try FileManager.default.createDirectory(at: lockedEphHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: lockedEphHistoryURL.deletingLastPathComponent()) }
+
+                let lockedEphKeychain = MockKeychain()
+                let lockedEphPeer = PeerID(str: "6677889900112233")
+                let ephWriterStore = EncryptedHistoryStore(
+                    keychain: lockedEphKeychain,
+                    fileURL: lockedEphHistoryURL,
+                    persistenceEnabledProvider: { true }
+                )
+                ephWriterStore.setTimer(.ephemeral, for: lockedEphPeer)
+                ephWriterStore.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+                let sealedEphTimerBytes = try Data(contentsOf: lockedEphHistoryURL)
+
+                let ephReadLock = NSLock()
+                nonisolated(unsafe) var ephReadAttempts = 0
+                let lockedEphStore = EncryptedHistoryStore(
+                    keychain: lockedEphKeychain,
+                    fileURL: lockedEphHistoryURL,
+                    persistenceEnabledProvider: { true },
+                    readData: { _ in
+                        let attempt = ephReadLock.withLock { () -> Int in
+                            ephReadAttempts += 1
+                            return ephReadAttempts
+                        }
+                        if attempt == 1 {
+                            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                        }
+                        return sealedEphTimerBytes
+                    }
+                )
+                let lockedSuite = "cvm-locked-eph-defaults-\(UUID().uuidString)"
+                let lockedDefaults = try #require(UserDefaults(suiteName: lockedSuite))
+                PrivacyModeSettings.setMode(.everyday, in: lockedDefaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: lockedDefaults)
+                defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
+
+                let (vmLocked, _, _, _, _) = makeViewModel(
+                    keychain: lockedEphKeychain,
+                    historyURL: lockedEphHistoryURL,
+                    readReceiptsDefaults: lockedDefaults,
+                    encryptedHistoryStore: lockedEphStore
+                )
+                let settledLocked = await TestHelpers.waitUntil(
+                    { !vmLocked.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledLocked)
+                #expect(vmLocked.encryptedHistoryStore.isLoadUnavailable)
+
+                let lockedEphPlain = TestImageFixtures.makeJPEG(width: 2, height: 2, comment: Data(UUID().uuidString.utf8))
+                let lockedEphSealed = try EncryptedRemoteMedia.seal(plaintext: lockedEphPlain)
+                let lockedEphDesc = EncryptedRemoteMediaDescriptor(
+                    v: EncryptedRemoteMediaDescriptor.currentVersion,
+                    u: "https://blossom.example.com/\(lockedEphSealed.cipherSha256Hex)",
+                    k: Base64URLCoding.encode(lockedEphSealed.keyData),
+                    h: lockedEphSealed.cipherSha256Hex,
+                    p: lockedEphSealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "locked-eph.jpg",
+                    s: lockedEphPlain.count
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: lockedEphDesc) }
+                _ = vmLocked.conversations.append(
+                    BitchatMessage(
+                        id: "locked-eph-live-msg",
+                        sender: "Heidi",
+                        content: try EncryptedRemoteMedia.encodeMarker(lockedEphDesc),
+                        timestamp: Date(),
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: lockedEphPeer
+                    ),
+                    to: .directPeer(lockedEphPeer)
+                )
+
+                let requestEntered = AsyncSignalGate()
+                let releaseRequest = AsyncSignalGate()
+                let delayedBlossom = BlossomMediaService(
+                    defaults: lockedDefaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            await requestEntered.signal()
+                            await releaseRequest.wait()
+                            return (lockedEphSealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+                let downloadTask = Task {
+                    try await delayedBlossom.downloadAndDecryptData(lockedEphDesc, allowDiskCache: true)
+                }
+                await requestEntered.wait()
+
+                await withCheckedContinuation { continuation in
+                    vmLocked.encryptedHistoryStore.retryLoadAfterProtectedDataAvailable {
+                        continuation.resume()
+                    }
+                }
+                #expect(vmLocked.encryptedHistoryStore.timer(for: lockedEphPeer) == .ephemeral)
+                await releaseRequest.signal()
+
+                await #expect(throws: CancellationError.self) {
+                    _ = try await downloadTask.value
+                }
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: lockedEphDesc) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: lockedEphDesc) == nil)
+            }
+        }
+    }
+
+    @Test("Permission-denied history parent directory returns unavailable and preserves Blossom cache while true ENOENT prunes orphans")
+    func permissionDeniedHistoryDirectoryPreservesBlossomCacheWhileMissingFilePrunes() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-eacces-cache-\(UUID().uuidString)", isDirectory: true)
+            let historyDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-eacces-hist-\(UUID().uuidString)", isDirectory: true)
+            let historyURL = historyDir.appendingPathComponent("history.enc")
+            try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: historyDir.path)
+                try? FileManager.default.removeItem(at: historyDir)
+                try? FileManager.default.removeItem(at: isolatedCache)
+            }
+
+            let cacheSuite = "cvm-eacces-defaults-\(UUID().uuidString)"
+            let cacheDefaults = try #require(UserDefaults(suiteName: cacheSuite))
+            defer { cacheDefaults.removePersistentDomain(forName: cacheSuite) }
+
+            let keychain = MockKeychain()
+            let (desc, plaintext) = try makeRemoteDescriptor(filename: "sealed-attachment.jpg")
+            let peer = PeerID(str: "7788990011223344")
+            let marker = try EncryptedRemoteMedia.encodeMarker(desc)
+            let conversations = ConversationStore()
+            _ = conversations.append(
+                BitchatMessage(
+                    id: "sealed-media-msg",
+                    sender: "Alice",
+                    content: marker,
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            let writerStore = EncryptedHistoryStore(
+                keychain: keychain,
+                fileURL: historyURL,
+                persistenceEnabledProvider: { true }
+            )
+            writerStore.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                _ = try #require(
+                    BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: desc,
+                        defaults: cacheDefaults
+                    )
+                )
+
+                // Deny directory traversal (EACCES) while cache remains accessible.
+                try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: historyDir.path)
+
+                let directStore = EncryptedHistoryStore(
+                    keychain: keychain,
+                    fileURL: historyURL,
+                    persistenceEnabledProvider: { true }
+                )
+                let (directSnapshot, directShouldPrune) = await withCheckedContinuation { continuation in
+                    directStore.loadAsyncWithOutcome { snapshot, shouldPrune in
+                        continuation.resume(returning: (snapshot, shouldPrune))
+                    }
+                }
+                #expect(directSnapshot == nil)
+                #expect(!directShouldPrune)
+                #expect(directStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) != nil)
+
+                let (vmDenied, _, _, dDenied, sDenied) = makeViewModel(
+                    keychain: keychain,
+                    historyURL: historyURL
+                )
+                defer { dDenied.removePersistentDomain(forName: sDenied) }
+                let settledDenied = await TestHelpers.waitUntil(
+                    { !vmDenied.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledDenied)
+                #expect(vmDenied.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) != nil)
+
+                // Restore traversal and remove the history file so the store sees true ENOENT.
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: historyDir.path)
+                try FileManager.default.removeItem(at: historyURL)
+
+                let missingStore = EncryptedHistoryStore(
+                    keychain: keychain,
+                    fileURL: historyURL,
+                    persistenceEnabledProvider: { true }
+                )
+                let (missingSnapshot, missingShouldPrune) = await withCheckedContinuation { continuation in
+                    missingStore.loadAsyncWithOutcome { snapshot, shouldPrune in
+                        continuation.resume(returning: (snapshot, shouldPrune))
+                    }
+                }
+                #expect(missingSnapshot == nil)
+                #expect(missingShouldPrune)
+                #expect(!missingStore.isLoadUnavailable)
+
+                let (vmMissing, _, _, dMissing, sMissing) = makeViewModel(
+                    keychain: keychain,
+                    historyURL: historyURL
+                )
+                defer { dMissing.removePersistentDomain(forName: sMissing) }
+                let settledMissing = await TestHelpers.waitUntil(
+                    { !vmMissing.encryptedHistoryStore.isLoadInFlight },
+                    timeout: TestConstants.settleTimeout
+                )
+                #expect(settledMissing)
+                #expect(!vmMissing.encryptedHistoryStore.isLoadUnavailable)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: desc) == nil)
+            }
+        }
+    }
+
+    @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
+    func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            var delivered: [UNNotificationRequest] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { delivered.append($0) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false }
+            )
+
+            let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // Wait for cold-launch async history load to settle before testing unredacted baseline.
+            let regularPeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm.allowsEncryptedMediaDiskCache(for: regularPeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            let groupPeer = PeerID(str: "group_11223344556677889900aabbccddeeff")
+            vm.notifyPrivateMessage(from: "Alice", message: "hello clear", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "group clear", groupPeerID: groupPeer, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(delivered[0].content.title.contains("Alice"))
+            #expect(delivered[0].content.body == "hello clear")
+            #expect(delivered[1].content.title.contains("Bob"))
+            #expect(delivered[1].content.title.contains("Crew"))
+            #expect(delivered[1].content.body == "group clear")
+
+            // Muting reads the ViewModel's isolated UserDefaults store rather than `.standard`.
+            delivered.removeAll()
+            #expect(vm.toggleConversationMute(for: regularPeer, in: defaults))
+            #expect(vm.toggleConversationMute(for: groupPeer, in: defaults))
+            vm.notifyPrivateMessage(from: "Alice", message: "muted dm", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "muted group", groupPeerID: groupPeer, isCatchUp: false)
+            vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
+            #expect(delivered.isEmpty)
+            #expect(!vm.toggleConversationMute(for: regularPeer, in: defaults))
+            #expect(!vm.toggleConversationMute(for: groupPeer, in: defaults))
+
+            // Disabling private history persistence force-redacts DM, group, and group invite notifications.
+            delivered.removeAll()
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+            vm.notifyPrivateMessage(from: "Alice", message: "no history dm", peerID: regularPeer, isCatchUp: false)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "no history group", groupPeerID: groupPeer, isCatchUp: false)
+            vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
+            #expect(delivered.count == 3)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("no history dm"))
+            #expect(!delivered[1].content.title.contains("Bob"))
+            #expect(!delivered[1].content.title.contains("Crew"))
+            #expect(!delivered[1].content.body.contains("no history group"))
+            #expect(!delivered[2].content.title.contains("Crew"))
+            #expect(!delivered[2].content.body.contains("Crew"))
+
+            // Re-enabling history restores cleartext for non-ephemeral chats, while `.ephemeral` still redacts.
+            delivered.removeAll()
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
+            vm.setDisappearingTimer(.ephemeral, for: groupPeer)
+            vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "ram only group", groupPeerID: groupPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.title.contains("Crew"))
+            #expect(!delivered[0].content.body.contains("ram only group"))
+
+            // Peer alias resolution: `.ephemeral` on 64-hex stable key redacts notifications for 16-hex short ID.
+            delivered.removeAll()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let stablePeer = PeerID(hexData: noiseKey)
+            let shortPeer = PeerID(publicKey: noiseKey)
+            vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+            vm.notifyPrivateMessage(from: "Carol", message: "alias secret", peerID: shortPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Carol"))
+            #expect(!delivered[0].content.body.contains("alias secret"))
+
+            // Fail closed when history timers could not be loaded (e.g. locked device / EPERM).
+            delivered.removeAll()
+            let lockedURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-locked-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            try FileManager.default.createDirectory(at: lockedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("sealed".utf8).write(to: lockedURL)
+            defer { try? FileManager.default.removeItem(at: lockedURL.deletingLastPathComponent()) }
+            let lockedStore = EncryptedHistoryStore(
+                keychain: MockKeychain(),
+                fileURL: lockedURL,
+                persistenceEnabledProvider: { true },
+                readData: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+            )
+            #expect(lockedStore.load() == nil)
+            let (lockedVM, _, _, lockedDefaults, lockedSuite) = makeViewModel(
+                historyURL: lockedURL,
+                encryptedHistoryStore: lockedStore,
+                notificationService: notifService
+            )
+            defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
+            lockedVM.notifyPrivateMessage(from: "Dave", message: "locked secret", peerID: regularPeer, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Dave"))
+            #expect(!delivered[0].content.body.contains("locked secret"))
+        }
+    }
+
+    @Test("Verified group SignedNostrBinding and 64-hex nostrKeyMapping aliases redact local notifications")
+    func linkedGroupBindingAndNostrMappingAliasesRedactLocalNotifications() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            var delivered: [UNNotificationRequest] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { delivered.append($0) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false }
+            )
+
+            let keychain = MockKeychain()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                keychain: keychain,
+                identityManager: identityManager,
+                notificationService: notifService
+            )
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // Wait for cold-launch async history load to settle before assertions.
+            let settlePeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm.allowsEncryptedMediaDiskCache(for: settlePeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            // 1. Group member linked ONLY via verified SignedNostrBinding (no favorite, no 1:1 route).
+            let creatorNoise = Curve25519.KeyAgreement.PrivateKey()
+            let creatorSigning = Curve25519.Signing.PrivateKey()
+            let creatorFP = creatorNoise.publicKey.rawRepresentation.sha256Fingerprint()
+            let creatorFull = PeerID(hexData: creatorNoise.publicKey.rawRepresentation)
+
+            let aliceNoise = Curve25519.KeyAgreement.PrivateKey()
+            let aliceSigning = Curve25519.Signing.PrivateKey()
+            let aliceNoiseKey = aliceNoise.publicKey.rawRepresentation
+            let aliceFP = aliceNoiseKey.sha256Fingerprint()
+            let aliceStable = PeerID(hexData: aliceNoiseKey)
+            let aliceShort = PeerID(publicKey: aliceNoiseKey)
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
+
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: creatorFP,
+                noisePublicKey: creatorNoise.publicKey.rawRepresentation,
+                signingPublicKey: creatorSigning.publicKey.rawRepresentation,
+                claimedNickname: "Creator"
+            )
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: aliceFP,
+                noisePublicKey: aliceNoiseKey,
+                signingPublicKey: aliceSigning.publicKey.rawRepresentation,
+                claimedNickname: "Alice"
+            )
+
+            let groupID = TestHelpers.generateRandomData(length: 16)
+            let groupKey = TestHelpers.generateRandomData(length: 32)
+            let myFP = vm.myNoiseFingerprint()
+            let mySigning = vm.mySigningPublicKey()
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "Ops",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: creatorFP, signingKey: creatorSigning.publicKey.rawRepresentation, nickname: "Creator"),
+                    GroupMember(fingerprint: aliceFP, signingKey: aliceSigning.publicKey.rawRepresentation, nickname: "Alice"),
+                    GroupMember(fingerprint: myFP, signingKey: mySigning, nickname: "Me")
+                ],
+                creatorFingerprint: creatorFP
+            )
+            let inviteBytes = try #require(GroupStatePayload.makeSigned(
+                group: group,
+                key: groupKey,
+                sign: { try? creatorSigning.signature(for: $0) }
+            )?.encode())
+            vm.groupCoordinator.handleGroupInvitePayload(from: creatorFull, payload: inviteBytes)
+            #expect(vm.groupStore.group(withID: groupID) != nil)
+
+            let aliceBinding = try #require(GroupCrypto.makeSignedNostrBinding(
+                senderSigningKey: aliceSigning.publicKey.rawRepresentation,
+                nostrIdentity: aliceNostr,
+                signWithEd25519: { try? aliceSigning.signature(for: $0) }
+            ))
+            let aliceGroupMsg = try GroupCrypto.sealMessage(
+                content: "hello group",
+                messageID: "alice-bind-msg-1",
+                senderNickname: "Alice",
+                senderSigningKey: aliceSigning.publicKey.rawRepresentation,
+                senderNostrBinding: aliceBinding,
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: 1,
+                key: groupKey,
+                sign: { try? aliceSigning.signature(for: $0) }
+            )
+            vm.groupCoordinator.handleGroupMessagePayload(aliceGroupMsg, timestamp: Date())
+            #expect(vm.verifiedGroupMemberNostrPubkeyHex(forNoiseKey: aliceNoiseKey) == aliceNostr.publicKeyHex.lowercased())
+            #expect(vm.hybridAccountDMConversationKey(forNostrPubkey: aliceNostr.publicKeyHex) == aliceStable)
+            #expect(FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: aliceNostr.publicKeyHex) == nil)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: aliceFP) == nil)
+
+            // `.ephemeral` on account DM redacts both 16-hex short ID and 64-hex stable key.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.ephemeral, for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice", message: "group bind short secret", peerID: aliceShort, isCatchUp: false)
+            vm.notifyPrivateMessage(from: "Alice", message: "group bind stable secret", peerID: aliceStable, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("group bind short secret"))
+            #expect(!delivered[1].content.title.contains("Alice"))
+            #expect(!delivered[1].content.body.contains("group bind stable secret"))
+
+            // `.ephemeral` on 64-hex stable key redacts account DM (with and without `nostrKeyMapping[account]`).
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: aliceAccount)
+            vm.setDisappearingTimer(.ephemeral, for: aliceStable)
+            vm.notifyPrivateMessage(from: "Alice", message: "unmapped account secret", peerID: aliceAccount, isCatchUp: false)
+            vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice", message: "mapped account secret", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 2)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("unmapped account secret"))
+            #expect(!delivered[1].content.title.contains("Alice"))
+            #expect(!delivered[1].content.body.contains("mapped account secret"))
+
+            // `.ephemeral` on 16-hex short ID also redacts account DM via SignedNostrBinding.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: aliceStable)
+            vm.setDisappearingTimer(.ephemeral, for: aliceShort)
+            vm.notifyPrivateMessage(from: "Alice", message: "short-to-account secret", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Alice"))
+            #expect(!delivered[0].content.body.contains("short-to-account secret"))
+
+            // Location-bound GeoDM sharing the same Nostr pubkey stays isolated.
+            delivered.removeAll()
+            vm.registerGeoDMGeohash("u4pru", for: aliceAccount)
+            vm.notifyPrivateMessage(from: "Alice#geo", message: "geo clear", peerID: aliceAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(delivered[0].content.title.contains("Alice#geo"))
+            #expect(delivered[0].content.body == "geo clear")
+
+            // 2. Peer linked ONLY via `nostrKeyMapping` on resolved 64-hex Noise key (no favorite, route, or group).
+            let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let bobStable = PeerID(hexData: bobNoiseKey)
+            let bobShort = PeerID(publicKey: bobNoiseKey)
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccount = PeerID(nostr_: bobNostr.publicKeyHex)
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobNoiseKey.sha256Fingerprint(),
+                noisePublicKey: bobNoiseKey,
+                signingPublicKey: nil,
+                claimedNickname: "Bob"
+            )
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobStable)
+
+            // Non-ephemeral timers on unrelated chats keep Bob unredacted before `.ephemeral` is set.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.hours24, for: settlePeer)
+            vm.notifyPrivateMessage(from: "Bob", message: "bob baseline", peerID: bobShort, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(delivered[0].content.title.contains("Bob"))
+            #expect(delivered[0].content.body == "bob baseline")
+
+            // `.ephemeral` on account DM redacts 16-hex short ID via resolved 64-hex `nostrKeyMapping`.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.ephemeral, for: bobAccount)
+            vm.notifyPrivateMessage(from: "Bob", message: "mapped short secret", peerID: bobShort, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("mapped short secret"))
+
+            // `.ephemeral` on 64-hex stable key redacts account DM via `nostrKeyMapping` without favorite/route/group.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: bobAccount)
+            vm.setDisappearingTimer(.ephemeral, for: bobStable)
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
+            vm.notifyPrivateMessage(from: "Bob", message: "mapped account secret", peerID: bobAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("mapped account secret"))
+
+            // `.ephemeral` on 16-hex short ID also redacts account DM via resolved 64-hex `nostrKeyMapping`.
+            delivered.removeAll()
+            vm.setDisappearingTimer(.off, for: bobStable)
+            vm.setDisappearingTimer(.ephemeral, for: bobShort)
+            vm.notifyPrivateMessage(from: "Bob", message: "short-to-mapped-account secret", peerID: bobAccount, isCatchUp: false)
+            #expect(delivered.count == 1)
+            #expect(!delivered[0].content.title.contains("Bob"))
+            #expect(!delivered[0].content.body.contains("short-to-mapped-account secret"))
+        }
+    }
+}
+
+private actor AsyncSignalGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            if isOpen {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
     }
 }

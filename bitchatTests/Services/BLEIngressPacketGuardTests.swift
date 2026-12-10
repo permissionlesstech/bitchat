@@ -342,6 +342,105 @@ struct BLEIngressPacketGuardTests {
         #expect(localContext.receivedFromPeerID == sender)
     }
 
+    @Test("RSR flag is accepted only for gossip-served broadcast types and syncable fragments")
+    func rsrAllowlistAcceptsOnlyGossipServedTypesAndBroadcastPayloads() throws {
+        let local = PeerID(str: "0011223344556677")
+        let bound = PeerID(str: "1122334455667788")
+        let author = PeerID(str: "8899aabbccddeeff")
+        let nowMs: UInt64 = 1_000_000
+
+        let syncableTypes: [MessageType] = [
+            .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage
+        ]
+        let nonSyncableTypes: [MessageType] = [
+            .leave, .courierEnvelope, .noiseHandshake, .noiseEncrypted,
+            .requestSync, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2
+        ]
+
+        func makeFragmentWrapping(originalType: UInt8, recipient: PeerID?) -> BitchatPacket {
+            var payload = Data([0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44])
+            payload.append(contentsOf: [0x00, 0x00, 0x00, 0x02, originalType, 0x55, 0x66])
+            var pkt = BitchatPacket(
+                type: MessageType.fragment.rawValue,
+                senderID: author.routingData ?? Data(),
+                recipientID: recipient?.routingData,
+                timestamp: 1,
+                payload: payload,
+                signature: nil,
+                ttl: 0
+            )
+            pkt.isRSR = true
+            return pkt
+        }
+
+        for type in syncableTypes {
+            var broadcast = makePacket(type: type, sender: author, recipient: nil, timestamp: 1, ttl: 0)
+            broadcast.isRSR = true
+            let broadcastContext = try #require(success(BLEIngressPacketGuard.evaluate(
+                packet: broadcast,
+                claimedSenderID: author,
+                boundPeerID: bound,
+                localPeerID: local,
+                directAnnounceTTL: 7,
+                nowMs: nowMs,
+                isValidSyncResponse: { $0 == bound }
+            )))
+            #expect(broadcastContext.validationPeerID == bound)
+
+            // Directed non-fragment packets are never served by gossip sync.
+            var directed = makePacket(type: type, sender: author, recipient: local, timestamp: 1, ttl: 0)
+            directed.isRSR = true
+            #expect(BLEIngressPacketGuard.evaluate(
+                packet: directed,
+                claimedSenderID: author,
+                boundPeerID: bound,
+                localPeerID: local,
+                directAnnounceTTL: 7,
+                nowMs: nowMs,
+                isValidSyncResponse: { _ in true }
+            ) == .failure(.invalidRSR(peerID: bound)))
+
+            // Outer RSR fragments may be either broadcast or unicast-directed to the requester.
+            for fragmentRecipient in [nil, local] as [PeerID?] {
+                let fragment = makeFragmentWrapping(originalType: type.rawValue, recipient: fragmentRecipient)
+                let fragmentContext = try #require(success(BLEIngressPacketGuard.evaluate(
+                    packet: fragment,
+                    claimedSenderID: author,
+                    boundPeerID: bound,
+                    localPeerID: local,
+                    directAnnounceTTL: 7,
+                    nowMs: nowMs,
+                    isValidSyncResponse: { $0 == bound }
+                )))
+                #expect(fragmentContext.validationPeerID == bound)
+            }
+        }
+
+        for type in nonSyncableTypes {
+            var packet = makePacket(type: type, sender: author, recipient: nil, timestamp: 1, ttl: 0)
+            packet.isRSR = true
+            #expect(rejection(BLEIngressPacketGuard.validatePayload(
+                packet,
+                from: bound,
+                nowMs: nowMs,
+                isValidSyncResponse: { _ in true }
+            )) == .invalidRSR(peerID: bound))
+
+            let fragment = makeFragmentWrapping(originalType: type.rawValue, recipient: local)
+            #expect(rejection(BLEIngressPacketGuard.validatePayload(
+                fragment,
+                from: bound,
+                nowMs: nowMs,
+                isValidSyncResponse: { _ in true }
+            )) == .invalidRSR(peerID: bound))
+        }
+    }
+
+    private func rejection(_ result: Result<Void, BLEIngressPacketGuard.Rejection>) -> BLEIngressPacketGuard.Rejection? {
+        guard case .failure(let error) = result else { return nil }
+        return error
+    }
+
     private func makePacket(
         type: MessageType = .message,
         sender: PeerID,

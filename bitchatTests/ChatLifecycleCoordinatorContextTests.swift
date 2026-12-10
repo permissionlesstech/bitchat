@@ -293,29 +293,103 @@ struct ChatLifecycleCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func handleScreenshotCaptured_debouncesRapidDuplicateNotificationsPerPeer() async {
+    func handleScreenshotCaptured_debouncesRapidDuplicateNotificationsPerPeer() {
         let context = MockChatLifecycleContext()
         var currentTime = Date(timeIntervalSince1970: 1_700_000_000)
         let coordinator = ChatLifecycleCoordinator(context: context, now: { currentTime })
-        let peerID = PeerID(str: "1122334455667788")
-        context.selectedPrivateChatPeer = peerID
-        context.nicknamesByPeerID[peerID] = "alice"
-        context.noiseSessionStates[peerID] = .established
+        let peerA = PeerID(str: "1122334455667788")
+        let peerB = PeerID(str: "99aabbccddeeff00")
+        context.selectedPrivateChatPeer = peerA
+        context.nicknamesByPeerID[peerA] = "alice"
+        context.nicknamesByPeerID[peerB] = "bob"
+        context.noiseSessionStates[peerA] = .established
+        context.noiseSessionStates[peerB] = .established
 
-        // Two rapid triggers within the debounce window send only one notice.
+        // Two rapid triggers within the debounce window send only one notice for peerA.
         coordinator.handleScreenshotCaptured()
         currentTime = currentTime.addingTimeInterval(0.2)
         coordinator.handleScreenshotCaptured()
 
         #expect(context.routedPrivateMessages.count == 1)
-        #expect(context.privateChats[peerID]?.count == 1)
+        #expect(context.privateChats[peerA]?.count == 1)
 
-        // A distinct screenshot after the debounce window sends a second notice.
+        // Switching to peerB within peerA's cooldown window still sends immediately
+        // for peerB (per-peer isolation).
+        currentTime = currentTime.addingTimeInterval(0.8) // t + 1.0s
+        context.selectedPrivateChatPeer = peerB
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 2)
+        #expect(context.privateChats[peerB]?.count == 1)
+
+        // At t + 1.6s, peerA's 1.5s window has expired while peerB's (0.6s old) is still
+        // active: partial-expiry pruning evicts peerA without clearing peerB's cooldown.
+        currentTime = currentTime.addingTimeInterval(0.6) // t + 1.6s
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 2)
+        #expect(context.privateChats[peerB]?.count == 1)
+
+        context.selectedPrivateChatPeer = peerA
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 3)
+        #expect(context.privateChats[peerA]?.count == 2)
+
+        // Backward wall-clock step does not wedge the debounce window, and re-arms
+        // the 1.5s cooldown at the stepped-back timestamp.
+        currentTime = currentTime.addingTimeInterval(-60)
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 4)
+        #expect(context.privateChats[peerA]?.count == 3)
+
+        currentTime = currentTime.addingTimeInterval(0.2)
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 4)
+
         currentTime = currentTime.addingTimeInterval(ChatLifecycleCoordinator.screenshotDebounceSeconds)
         coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 5)
+        #expect(context.privateChats[peerA]?.count == 4)
+    }
 
+    @Test @MainActor
+    func resetForPanic_clearsScreenshotDebounceAndPendingActiveReadPass() {
+        let context = MockChatLifecycleContext()
+        let fixedTime = Date(timeIntervalSince1970: 1_700_000_000)
+        let coordinator = ChatLifecycleCoordinator(context: context, now: { fixedTime })
+        let peerID = PeerID(hexData: Data(repeating: 0xAA, count: 32))
+        var deferredWork: [@MainActor () -> Void] = []
+        context.selectedPrivateChatPeer = peerID
+        context.nicknamesByPeerID[peerID] = "alice"
+        context.noiseSessionStates[peerID] = .established
+        context.deferScheduledWork = { deferredWork.append($0) }
+
+        coordinator.handleScreenshotCaptured()
+        #expect(context.routedPrivateMessages.count == 1)
+
+        coordinator.handleDidBecomeActive()
+        #expect(deferredWork.count == 1)
+
+        // Panic reset drops both the screenshot cooldown entry and any queued
+        // delayed read pass before its 0.2s timer fires.
+        coordinator.resetForPanic()
+
+        deferredWork.removeFirst()()
+        #expect(context.ownerLevelReadPasses.isEmpty)
+
+        // Same frozen timestamp sends immediately because the pre-wipe peer
+        // entry was removed from RAM.
+        coordinator.handleScreenshotCaptured()
         #expect(context.routedPrivateMessages.count == 2)
-        #expect(context.privateChats[peerID]?.count == 2)
+
+        // Activating with no selected private chat also fences any earlier
+        // delayed read pass even if the user re-selects `peerID` before the
+        // old timer callback runs.
+        coordinator.handleDidBecomeActive()
+        #expect(deferredWork.count == 1)
+        context.selectedPrivateChatPeer = nil
+        coordinator.handleDidBecomeActive()
+        context.selectedPrivateChatPeer = peerID
+        deferredWork.removeFirst()()
+        #expect(context.ownerLevelReadPasses.isEmpty)
     }
 
     @Test @MainActor

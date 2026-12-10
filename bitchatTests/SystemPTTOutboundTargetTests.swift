@@ -208,7 +208,7 @@ struct SystemPTTOutboundTargetTests {
         #expect(decodedStart.groupID == groupID)
     }
 
-    @Test("VoiceRecordingViewModel passes pinned target to targetSessionProvider, and nil Lock-Screen target fails closed")
+    @Test("VoiceRecordingViewModel passes pinned target to targetSessionProvider, fails closed on nil target, and isolates SystemPTTOwner.channel")
     func voiceRecordingViewModelForwardsTargetAndSystemPTTNilTargetFailsClosed() async throws {
         let tempNote = FileManager.default.temporaryDirectory
             .appendingPathComponent("ptt-target-\(UUID().uuidString).m4a")
@@ -218,8 +218,10 @@ struct SystemPTTOutboundTargetTests {
         let alice = PeerID(str: "aaaabbbbcccc0001")
         var requestedTargets: [VoiceNoteTarget?] = []
         var finishedTargets: [VoiceNoteTarget?] = []
+        var currentTime = Date()
 
         let recordingVM = VoiceRecordingViewModel()
+        recordingVM.now = { currentTime }
         let capture = StubPTTCapture()
         recordingVM.targetSessionProvider = { target in
             requestedTargets.append(target)
@@ -227,12 +229,14 @@ struct SystemPTTOutboundTargetTests {
             return ImmediateVoiceCaptureSession(wrapping: live, fileURL: tempNote)
         }
 
-        // Nil Lock-Screen PTT target must fail closed without starting capture.
+        // Nil Lock-Screen PTT target must fail closed without starting capture or claiming ownership.
         ContentView.handleSystemPTTTransmitBegan(target: nil, voiceRecordingVM: recordingVM)
         #expect(recordingVM.state == .idle)
+        #expect(recordingVM.holdOwner == nil)
         #expect(requestedTargets.isEmpty)
 
-        // Explicit Lock-Screen PTT target routes both live session creation and finalized note delivery.
+        // Explicit Lock-Screen PTT target routes live session creation, claims SystemPTTOwner.channel,
+        // ignores unowned/foreign stops, and delivers through handleSystemPTTTransmitEnded.
         ContentView.handleSystemPTTTransmitBegan(
             target: .privateChat(alice),
             voiceRecordingVM: recordingVM
@@ -246,9 +250,26 @@ struct SystemPTTOutboundTargetTests {
         )
         #expect(started)
         #expect(requestedTargets == [.privateChat(alice)])
+        #expect(recordingVM.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
 
-        recordingVM.now = { Date().addingTimeInterval(2) }
+        let foreignOwner = UUID()
         recordingVM.finish { _, deliveredTarget in
+            finishedTargets.append(deliveredTarget)
+        }
+        recordingVM.finish(owner: foreignOwner) { _, deliveredTarget in
+            finishedTargets.append(deliveredTarget)
+        }
+        recordingVM.cancel(owner: WalkieTalkieOwner.pad)
+        if case .recording = recordingVM.state {
+            // Still recording under dedicated channel owner.
+        } else {
+            Issue.record("Expected SystemPTTOwner.channel recording to ignore unowned and foreign stops")
+        }
+        #expect(recordingVM.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+        #expect(finishedTargets.isEmpty)
+
+        currentTime = currentTime.addingTimeInterval(2)
+        ContentView.handleSystemPTTTransmitEnded(voiceRecordingVM: recordingVM) { _, deliveredTarget in
             finishedTargets.append(deliveredTarget)
         }
         let finished = await TestHelpers.waitUntil(
@@ -257,5 +278,46 @@ struct SystemPTTOutboundTargetTests {
         )
         #expect(finished)
         #expect(finishedTargets == [.privateChat(alice)])
+        #expect(recordingVM.state == .idle)
+        #expect(recordingVM.holdOwner == nil)
+
+        // Active in-app hold cannot be started over or ended by Lock-Screen PTT handlers.
+        requestedTargets.removeAll()
+        finishedTargets.removeAll()
+        let composerOwner = UUID()
+        recordingVM.start(shouldShow: true, target: .publicMesh, owner: composerOwner)
+        let composerStarted = await TestHelpers.waitUntil(
+            {
+                if case .recording = recordingVM.state { return true }
+                return false
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(composerStarted)
+        #expect(requestedTargets == [.publicMesh])
+
+        currentTime = currentTime.addingTimeInterval(2)
+        ContentView.handleSystemPTTTransmitBegan(
+            target: .privateChat(alice),
+            voiceRecordingVM: recordingVM
+        )
+        ContentView.handleSystemPTTTransmitEnded(voiceRecordingVM: recordingVM) { _, deliveredTarget in
+            finishedTargets.append(deliveredTarget)
+        }
+        #expect(requestedTargets == [.publicMesh])
+        #expect(finishedTargets.isEmpty)
+        #expect(recordingVM.holdOwner == AnyHashable(composerOwner))
+
+        recordingVM.finish(owner: composerOwner) { _, deliveredTarget in
+            finishedTargets.append(deliveredTarget)
+        }
+        let composerFinished = await TestHelpers.waitUntil(
+            { !finishedTargets.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(composerFinished)
+        #expect(finishedTargets == [.publicMesh])
+        #expect(recordingVM.state == .idle)
+        #expect(recordingVM.holdOwner == nil)
     }
 }

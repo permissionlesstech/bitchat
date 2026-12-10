@@ -27,7 +27,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: appChromeModel.requestedRootTab) { _, _ in
+            .onChange(of: appChromeModel.requestedRootTab, initial: true) { _, _ in
                 guard let target = appChromeModel.consumeRequestedRootTab() else { return }
                 selectedTab = target
             }
@@ -169,7 +169,8 @@ struct ContentView: View {
     }
 
     private func rootModalPresentationState(
-        includingVoiceAlert: Bool
+        includingVoiceAlert: Bool,
+        includingShareImportAlert: Bool = true
     ) -> ContentRootModalPresentationState {
         ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
@@ -180,18 +181,61 @@ struct ContentView: View {
             isOnboardingPresented: showOnboardingSheet,
             isWalkieTalkiePresented: showWalkieTalkieSheet,
             isLegacyConsentPresented: !isPeopleSheetPresented
-                && appEnvironmentModels?.conversationUIModel.legacyPrivateMediaConsentRequest != nil
+                && appEnvironmentModels?.conversationUIModel.legacyPrivateMediaConsentRequest != nil,
+            isShareImportAlertPresented: includingShareImportAlert
+                && !isPeopleSheetPresented
+                && sharedContentImportModel.offer != nil,
+            isAuxiliarySheetPresented: showAddFriendSheet
+                || showCreateGroupSheet
+                || showPlacePeopleSheet
         )
     }
 
     private var hasRootModalPresentation: Bool {
-        rootModalPresentationState(includingVoiceAlert: true).hasPresentation
+        rootModalPresentationState(
+            includingVoiceAlert: true,
+            includingShareImportAlert: true
+        ).hasPresentation
     }
 
-    /// The voice alert cannot defer to itself: its own binding must keep
-    /// reporting `true` while it is the presented modal.
+    /// The voice alert cannot defer to itself or lower-priority alerts: its own
+    /// binding must keep reporting `true` while it is the presented modal.
     private var hasRootModalPresentationBesidesVoiceAlert: Bool {
-        rootModalPresentationState(includingVoiceAlert: false).hasPresentation
+        rootModalPresentationState(
+            includingVoiceAlert: false,
+            includingShareImportAlert: false
+        ).hasPresentation
+    }
+
+    /// Root share-import review alerts defer whenever the people/DM sheet or
+    /// any higher-priority root modal is presented; `ContentPeopleSheetView`
+    /// hosts its own copy while a DM or people sheet is up.
+    private var isRootShareImportAlertActive: Bool {
+        scenePhase == .active
+            && !rootModalPresentationState(
+                includingVoiceAlert: true,
+                includingShareImportAlert: false
+            ).hasPresentation
+    }
+
+    private func applyConfirmedShareImport(_ importedText: String) {
+        // Ensure the target composer is visible when the user confirmed
+        // a share handoff from Chats, Settings, or the People list with no DM open.
+        if selectedPrivatePeerID == nil {
+            showSidebar = false
+            switch locationChannelsModel.selectedChannel {
+            case .location(let channel):
+                activePlaceChannel = channel
+                selectedTab = .places
+            case .mesh:
+                selectedTab = .nearby
+            }
+        }
+        // Replacing is deliberate and called out in the prompt. It
+        // avoids combining a stale draft from another conversation
+        // with newly shared content.
+        draftModel.replaceText(importedText)
+        isTextFieldFocused = true
     }
 
     private var rootBluetoothAlertBinding: Binding<Bool> {
@@ -261,17 +305,10 @@ struct ContentView: View {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
                 SystemPTTChannelManager.shared.warmUpIfNeeded()
-                SystemPTTChannelManager.shared.onSystemTransmitBegan = { [weak voiceRecordingVM] target in
-                    guard let voiceRecordingVM else { return }
-                    Self.handleSystemPTTTransmitBegan(
-                        target: target,
-                        voiceRecordingVM: voiceRecordingVM
-                    )
-                }
-                SystemPTTChannelManager.shared.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
-                    guard let voiceRecordingVM, let uiModel else { return }
-                    voiceRecordingVM.finish(completion: uiModel.sendVoiceNote(at:target:))
-                }
+                Self.bindSystemPTTCallbacks(
+                    voiceRecordingVM: voiceRecordingVM,
+                    uiModel: uiModel
+                )
                 #endif
                 appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
                     Self.prepareForPanic(
@@ -420,6 +457,7 @@ struct ContentView: View {
                             scenePhase: scenePhase,
                             isBluetoothAlertPresented: appChromeModel.showBluetoothAlert,
                             isVoiceAlertPresented: voiceRecordingVM.showAlert,
+                            isShareImportAlertPresented: sharedContentImportModel.offer != nil,
                             isSplitLayout: isSplitLayout,
                             selectedPrivatePeerID: selectedPrivatePeerID
                         ) {
@@ -432,6 +470,7 @@ struct ContentView: View {
                             scenePhase: scenePhase,
                             isBluetoothAlertPresented: appChromeModel.showBluetoothAlert,
                             isVoiceAlertPresented: voiceRecordingVM.showAlert,
+                            isShareImportAlertPresented: sharedContentImportModel.offer != nil,
                             isSplitLayout: isSplitLayout
                         ) {
                             privateConversationModel.endConversation()
@@ -450,7 +489,8 @@ struct ContentView: View {
                     voiceRecordingVM: voiceRecordingVM,
                     headerHeight: headerHeight,
                     onSendMessage: sendMessage,
-                    mediaPickerMode: $mediaPickerMode
+                    mediaPickerMode: $mediaPickerMode,
+                    onConfirmShareImport: applyConfirmedShareImport
                 )
                 // Sheets + NavigationStack can drop inherited EnvironmentObjects on
                 // some iOS versions (#1558). Re-inject every model the sheet tree
@@ -563,50 +603,13 @@ struct ContentView: View {
             isVoiceAlertPresented: rootVoiceAlertBinding,
             isBluetoothAlertPresented: rootBluetoothAlertBinding
         )
-        .alert(
-            String(localized: "share_import.review.title", comment: "Title for reviewing content received from the share extension"),
-            isPresented: Binding(
-                get: { sharedContentImportModel.offer != nil },
-                set: { isPresented in
-                    if !isPresented, sharedContentImportModel.offer != nil {
-                        sharedContentImportModel.cancel(destination: sharedContentDestination)
-                    }
-                }
-            ),
-            presenting: sharedContentImportModel.offer
-        ) { _ in
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                sharedContentImportModel.cancel(destination: sharedContentDestination)
-            }
-            Button(String(localized: "share_import.review.use_in_composer")) {
-                guard let importedText = sharedContentImportModel.confirm(
-                    destination: sharedContentDestination
-                ) else { return }
-                // Ensure the target composer is visible when the user confirmed
-                // a share handoff from Chats or Settings with no DM open.
-                if selectedPrivatePeerID == nil {
-                    switch locationChannelsModel.selectedChannel {
-                    case .location(let channel):
-                        activePlaceChannel = channel
-                        selectedTab = .places
-                    case .mesh:
-                        selectedTab = .nearby
-                    }
-                }
-                // Replacing is deliberate and called out in the prompt. It
-                // avoids combining a stale draft from another conversation
-                // with newly shared content.
-                draftModel.replaceText(importedText)
-                isTextFieldFocused = true
-            }
-        } message: { offer in
-            let format = String(
-                localized: "share_import.review.message",
-                comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
+        .modifier(
+            SharedContentImportAlertModifier(
+                isActive: isRootShareImportAlertActive,
+                destination: sharedContentDestination,
+                onConfirm: applyConfirmedShareImport
             )
-            let header = String(format: format, offer.destination.displayName)
-            Text(verbatim: "\(header)\n\n\(offer.payload.preview)")
-        }
+        )
         .onDisappear {
             draftModel.cancelAutocompleteDebounce()
             appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
@@ -1590,6 +1593,34 @@ struct ContentView: View {
         }
     }
 
+    enum SystemPTTOwner: Hashable, Sendable {
+        case channel
+    }
+
+    #if os(iOS)
+    @MainActor
+    static func bindSystemPTTCallbacks(
+        on manager: SystemPTTChannelManager = .shared,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        uiModel: ConversationUIModel?
+    ) {
+        manager.onSystemTransmitBegan = { [weak voiceRecordingVM] target in
+            guard let voiceRecordingVM else { return }
+            Self.handleSystemPTTTransmitBegan(
+                target: target,
+                voiceRecordingVM: voiceRecordingVM
+            )
+        }
+        manager.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
+            guard let voiceRecordingVM, let uiModel else { return }
+            Self.handleSystemPTTTransmitEnded(
+                voiceRecordingVM: voiceRecordingVM,
+                completion: uiModel.sendVoiceNote(at:target:)
+            )
+        }
+    }
+    #endif
+
     @MainActor
     static func handleSystemPTTTransmitBegan(
         target: VoiceNoteTarget?,
@@ -1601,7 +1632,22 @@ struct ContentView: View {
         if case .error = voiceRecordingVM.state {
             voiceRecordingVM.showAlert = false
         }
-        voiceRecordingVM.start(shouldShow: true, target: target)
+        voiceRecordingVM.start(
+            shouldShow: true,
+            target: target,
+            owner: SystemPTTOwner.channel
+        )
+    }
+
+    @MainActor
+    static func handleSystemPTTTransmitEnded(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        voiceRecordingVM.finish(
+            owner: SystemPTTOwner.channel,
+            completion: completion
+        )
     }
 
     @MainActor

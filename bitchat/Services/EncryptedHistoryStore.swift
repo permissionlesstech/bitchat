@@ -304,7 +304,7 @@ final class EncryptedHistoryStore: ObservableObject {
     var isLoadUnavailable: Bool { loadUnavailable }
     /// True while a cold-launch or unlock-recovery `loadAsync` is in flight so
     /// early saves never overwrite unread durable history before restoration completes.
-    private var isLoadInFlight = false
+    private(set) var isLoadInFlight = false
     /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
     /// caller can flush the merged/new state once `loadAsync` settles (even
     /// when the disk file did not exist yet).
@@ -522,10 +522,6 @@ final class EncryptedHistoryStore: ObservableObject {
             return nil
         }
         AppSupportFileStore.drainPendingWrites()
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return nil
-        }
 
         let sealedBytes: Data
         do {
@@ -554,8 +550,20 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Reads, decrypts, decodes, and prunes the sealed history file entirely off
     /// the main thread, delivering only the finished snapshot on `@MainActor`.
     func loadAsync(now: Date = Date(), completion: @escaping @MainActor @Sendable (Snapshot?) -> Void) {
+        loadAsyncWithOutcome(now: now) { snapshot, _ in
+            completion(snapshot)
+        }
+    }
+
+    /// Reads, decrypts, decodes, and prunes the sealed history file off the main
+    /// thread and reports whether disk state is authoritative (`shouldPruneOrphans`
+    /// is true only for `.empty` and `.loaded`, never for transient locked/error states).
+    func loadAsyncWithOutcome(
+        now: Date = Date(),
+        completion: @escaping @MainActor @Sendable (Snapshot?, _ shouldPruneOrphans: Bool) -> Void
+    ) {
         guard persistenceEnabledProvider(), let fileURL = fileStore.fileURL else {
-            completion(nil)
+            completion(nil, false)
             return
         }
         let generation = generationGate.current()
@@ -563,6 +571,9 @@ final class EncryptedHistoryStore: ObservableObject {
         let existingCachedKey = cachedKey
         let keychainRef = keychain
         let customReadData = readData
+        let testCacheDirectory = TestEnvironment.isRunningTests
+            ? BlossomMediaCacheTestScope.directoryOverride
+            : nil
         isLoadInFlight = true
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
@@ -614,50 +625,61 @@ final class EncryptedHistoryStore: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self, self.generationGate.matches(generation) else {
-                    completion(nil)
+                    completion(nil, false)
                     return
                 }
                 self.isLoadInFlight = false
                 guard self.persistenceEnabledProvider() else {
-                    completion(nil)
+                    completion(nil, false)
                     return
+                }
+                let runWithTestCacheScope: (@MainActor () -> Void) -> Void = { body in
+                    if let testCacheDirectory {
+                        BlossomMediaCacheTestScope.$directoryOverride.withValue(testCacheDirectory) {
+                            MainActor.assumeIsolated {
+                                body()
+                            }
+                        }
+                    } else {
+                        body()
+                    }
                 }
                 switch outcome {
                 case .empty:
                     self.loadUnavailable = false
-                    completion(nil)
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .loaded(let pruned, let orphanedMedia, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
-                    }
                     self.applyLoadedTimers(pruned.timersByPeerID)
                     self.applyLoadedTombstones(
                         messageIDs: pruned.deletedMessageIDs,
                         threadMessages: pruned.deletedThreadMessages,
                         beforeByKey: pruned.deletedBeforeByKey
                     )
-                    completion(pruned)
+                    runWithTestCacheScope {
+                        for descriptor in orphanedMedia {
+                            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                        }
+                        completion(pruned, true)
+                    }
                 case .unavailable(let error):
                     self.loadUnavailable = true
                     SecureLogger.warning("Private history unreadable; deferring writes: \(error)", category: .security)
-                    completion(nil)
+                    completion(nil, false)
                 case .keyUnavailable:
                     self.loadUnavailable = true
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
-                    completion(nil)
+                    completion(nil, false)
                 case .failed:
-                    completion(nil)
+                    completion(nil, false)
                 }
             }
         }
         if let customReadData {
             AppSupportFileStore.performOffMain {
-                guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                    handleReadResult(.success(nil))
-                    return
-                }
                 do {
                     handleReadResult(.success(try customReadData(fileURL)))
                 } catch {
@@ -672,23 +694,32 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Retries loading `private-chats.sealed` once iOS protected data becomes
     /// available after a locked-screen background wake (`EPERM` or locked Keychain),
     /// reconciling any live messages sent or received while locked.
-    func retryLoadAfterProtectedDataAvailable(now: Date = Date()) {
-        guard loadUnavailable, !isLoadInFlight else { return }
+    func retryLoadAfterProtectedDataAvailable(
+        now: Date = Date(),
+        onFinished: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        guard loadUnavailable, !isLoadInFlight else {
+            onFinished?()
+            return
+        }
         guard persistenceEnabledProvider() else {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
             clearDiskFileOnly()
+            onFinished?()
             return
         }
         guard fileStore.fileURL != nil else {
             loadUnavailable = false
             deferredSaveWhileUnavailable = false
             pendingUnavailableSnapshot = nil
+            onFinished?()
             return
         }
-        loadAsync(now: now) { [weak self] snapshot in
-            guard let self, !self.loadUnavailable else { return }
+        loadAsyncWithOutcome(now: now) { [weak self] snapshot, shouldPruneOrphans in
+            defer { onFinished?() }
+            guard let self, shouldPruneOrphans, !self.loadUnavailable else { return }
             let hadDeferredSave = self.consumeDeferredSaveWhileUnavailable() || self.consumeDeferredSaveDuringLoad()
             let pendingSnapshot = self.pendingUnavailableSnapshot
             self.pendingUnavailableSnapshot = nil

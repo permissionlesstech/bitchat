@@ -167,23 +167,27 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var currentTheme: AppTheme = .matrix
     @Published private(set) var panicRecoveryBlocked = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
-    @Published var nickname: String = "" {
-        didSet {
-            // Canonicalize whenever nickname is set: trim whitespace
-            // (whitespace-only becomes ""), apply Unicode NFC so accented
-            // names match regardless of how they were typed, and cap to
-            // AnnouncementPacket's 255-byte UTF-8 TLV limit.
-            let cleaned = (nickname.trimmedOrNilIfEmpty ?? "")
+    @Published private var canonicalNicknameStorage: String = ""
+    var nicknamePublisher: Published<String>.Publisher { $canonicalNicknameStorage }
+    var nickname: String {
+        get { canonicalNicknameStorage }
+        set {
+            // Canonicalize before publishing: trim whitespace (whitespace-only
+            // becomes ""), apply Unicode NFC so accented names match regardless
+            // of how they were typed, and cap to AnnouncementPacket's 255-byte
+            // UTF-8 TLV limit. Normalizing before writing `@Published` storage
+            // ensures `objectWillChange` and `nicknamePublisher` never emit raw
+            // un-normalized NFD or overlong values to downstream models.
+            let cleaned = (newValue.trimmedOrNilIfEmpty ?? "")
                 .normalizedNickname
                 .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
                 .trimmedOrNilIfEmpty ?? ""
-            if cleaned != nickname {
-                nickname = cleaned
-                return
+            if !cleaned.utf8.elementsEqual(canonicalNicknameStorage.utf8) {
+                canonicalNicknameStorage = cleaned
             }
             // Update mesh service nickname if it's initialized
             if !isPanicResetting, !meshService.myPeerID.isEmpty {
-                meshService.setNickname(nickname)
+                meshService.setNickname(canonicalNicknameStorage)
             }
         }
     }
@@ -359,6 +363,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Encrypted local persistence for private DMs and group chats, plus
     /// per-chat disappearing message timers.
     let encryptedHistoryStore: EncryptedHistoryStore
+    let notificationService: NotificationService
     var historyPersistTask: Task<Void, Never>?
     var expirationSweepTask: Task<Void, Never>?
     let nicknameKey = "bitchat.nickname"
@@ -871,6 +876,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        userDefaults: UserDefaults = .standard,
+        readReceiptsDefaults: UserDefaults? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
@@ -911,6 +918,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             peerIdentityStore: peerIdentityStore ?? PeerIdentityStore(),
             locationPresenceStore: locationPresenceStore ?? LocationPresenceStore(),
             locationManager: locationManager,
+            userDefaults: userDefaults,
+            readReceiptsDefaults: readReceiptsDefaults,
             outboxStore: MessageOutboxStore(keychain: keychain),
             nostrTransport: nostrTransport,
             nostrActivationAllowed: nostrActivationAllowed,
@@ -937,6 +946,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
         panicNetworkLifecycle: PanicNetworkLifecycle = .noop
@@ -981,8 +991,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                     PrivacyScreen.clearCachedSnapshots()
                 }
                 #endif
-            }
+            },
+            persistenceEnabledProvider: { PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) }
         )
+        self.notificationService = notificationService
         self.idBridge = idBridge
         self.identityManager = identityManager
         self.conversations = conversations

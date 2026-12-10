@@ -213,7 +213,8 @@ final class ChatPrivateConversationCoordinator {
             ?? "anon"
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: hasNostrPath)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -244,8 +245,9 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
-        if isConnected || isReachable || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
+        let requiresNostrTransport = !PrivateMessagePacket.contentFitsOnWire(content)
+        if (!requiresNostrTransport && (isConnected || isReachable))
+            || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
         // If we are chatting live over BLE (direct or multi-hop) and route
@@ -387,8 +389,13 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
-        guard PrivateMessagePacket.contentFitsOnWire(content) else {
+    private func initialDeliveryStatus(
+        for content: String,
+        allowsExtendedNostrMedia: Bool = false
+    ) -> DeliveryStatus {
+        let fits = PrivateMessagePacket.contentFitsOnWire(content)
+            || (allowsExtendedNostrMedia && PrivateMessagePacket.contentFitsOnNostrWire(content))
+        guard fits else {
             return .failed(
                 reason: String(
                     localized: "content.delivery.reason.too_long",
@@ -419,7 +426,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: true)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -733,6 +740,21 @@ final class ChatPrivateConversationCoordinator {
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
         if peerThreadsContainMessage(messageId, in: conversationPeerID, aliasesOf: convKey, accountPubkey: senderPubkey) {
+            // If this message was already inserted ahead of relay replay (e.g.
+            // via the Notification Service Extension handoff on tap) while the
+            // user is actively viewing the chat, still emit or withhold READ
+            // now that the live relay delivery arrived.
+            let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
+            let aliases = Set(accountConversationAliases(for: convKey, accountPubkey: senderPubkey))
+            if isViewing,
+               !context.isOutgoingPrivateMessage(messageId, toAny: aliases),
+               !context.hasHandledRead(messageId, in: conversationPeerID) {
+                if context.sendReadReceiptsEnabled {
+                    sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
+                } else {
+                    context.markReadReceiptWithheld(messageId, in: conversationPeerID)
+                }
+            }
             return
         }
         if context.isDeletedPrivateMessage(
@@ -801,6 +823,71 @@ final class ChatPrivateConversationCoordinator {
             }
         }
 
+    }
+
+    /// Immediately appends a BitChat (`bitchat1:`) DM that was already
+    /// authenticated and decrypted on-device by `bitchatNotificationServiceExtension`,
+    /// without consuming `markInboundGeoDMSeen` or dropping delivery/read ACKs
+    /// while Nostr relays are still reconnecting. When relays later replay the
+    /// same gift wrap, `handlePrivateMessage` sends the live `DELIVERED` ACK and
+    /// deduplicates cleanly via `peerThreadsContainMessage`.
+    @discardableResult
+    func ingestPushDecryptedBitChatMessage(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        messageTimestamp: Date
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        let normalizedSender = senderPubkey.lowercased()
+        if context.isNostrBlocked(pubkeyHexLowercased: normalizedSender)
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return (convKey, false)
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("[FAVORITED]"),
+              !trimmed.hasPrefix("[UNFAVORITED]"),
+              !trimmed.hasPrefix("verify:") else {
+            return (convKey, false)
+        }
+
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: normalizedSender)
+        if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: normalizedSender) {
+            return (conversationPeerID, false)
+        }
+        if context.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: conversationPeerID,
+            senderPubkey: normalizedSender,
+            timestamp: messageTimestamp
+        ) {
+            return (conversationPeerID, false)
+        }
+
+        let senderName = resolvedNostrSenderName(senderPubkey: normalizedSender, convKey: conversationPeerID)
+        let message = processActionMessage(
+            BitchatMessage(
+                id: messageID,
+                sender: senderName,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: context.nickname,
+                senderPeerID: conversationPeerID,
+                deliveryStatus: .delivered(to: context.nickname, at: Date())
+            )
+        )
+
+        if context.absorbFinalizedPrivateVoiceNote(message) {
+            PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+            return (conversationPeerID, false)
+        }
+
+        context.appendPrivateMessage(message, to: conversationPeerID)
+        PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+        return (conversationPeerID, true)
     }
 
     private func resolvedNostrSenderName(senderPubkey: String, convKey: PeerID) -> String {

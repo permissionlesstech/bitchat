@@ -1,5 +1,7 @@
 import BitFoundation
 import BitLogger
+import Combine
+import CryptoKit
 import Foundation
 import Tor
 
@@ -167,6 +169,8 @@ final class GeohashSubscriptionManager {
     /// transitions can drop the newly active geohash and restore the departed
     /// geohash without waiting for an external sampling trigger.
     private var desiredSamplingGeohashes = Set<String>()
+    private let dmRelayListPublisher = DMRelayListPublisher()
+    private var dmRelayListInputsObserver: AnyCancellable?
 
     init(
         context: any GeohashSubscriptionContext,
@@ -594,6 +598,50 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
+        observeDMRelayListInputs()
+        publishDMRelayListIfChanged()
+    }
+
+    /// NIP-17 senders skip a user with no kind-10050 list, so publish ours: the
+    /// relays our inbox reads. Runs at each subscription check (also when relays
+    /// connect) and when the privacy mode or the relay settings change. It sends
+    /// only a changed list, or one that no relay has accepted yet.
+    @MainActor
+    func publishDMRelayListIfChanged() {
+        guard let context, let identity = context.currentNostrIdentity() else { return }
+        let relayManager = relayManager(for: context)
+        guard relayManager.isNetworkActivationAllowed else { return }
+        let relays = relayManager.defaultRelays
+        dmRelayListPublisher.publishIfChanged(
+            identity: identity,
+            relays: relays,
+            mode: PrivacyModeSettings.mode,
+            send: { event, completion in
+                relayManager.sendEventImmediately(event, to: relays, isolationContext: .nostrDM, completion: completion)
+            },
+            isStillCurrent: { [weak self] in
+                PrivacyModeSettings.mode != .stealth
+                    && self?.context?.currentNostrIdentity()?.publicKeyHex == identity.publicKeyHex
+            }
+        )
+    }
+
+    /// Publishes the DM relay list again when the privacy mode or the relay
+    /// settings change, because the `chat-messages` subscription stays registered.
+    @MainActor
+    private func observeDMRelayListInputs() {
+        guard dmRelayListInputsObserver == nil else { return }
+        let center = NotificationCenter.default
+        dmRelayListInputsObserver = center.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .merge(with: center.publisher(for: NostrRelaySettings.didChangeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                // A new main-actor task, so the relay manager applies the new relay
+                // settings before the list is built.
+                Task { @MainActor [weak self] in
+                    self?.publishDMRelayListIfChanged()
+                }
+            }
     }
 
     /// The account DM / group gift-wrap filter. Internal so tests can pin the window.
@@ -612,7 +660,12 @@ final class GeohashSubscriptionManager {
     func ensureNostrMessageHandlingSubscribed() {
         guard let context else { return }
         let relayManager = relayManager(for: context)
-        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
+        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else {
+            // Relays connected or activation came back: send a DM relay list
+            // that no relay has accepted yet.
+            publishDMRelayListIfChanged()
+            return
+        }
         setupNostrMessageHandling()
     }
 
@@ -668,5 +721,68 @@ final class GeohashSubscriptionManager {
                 }
             }
         }
+    }
+}
+
+/// Publishes this account's NIP-17 DM relay list (kind 10050). It stores a
+/// digest of the list only after a relay accepts it, so relays see the event
+/// again only when the identity or the relays change, not at each launch. A
+/// send that no relay accepts stores nothing, so the next call tries again.
+final class DMRelayListPublisher {
+    static let digestKey = "bitchat.nostr.dmRelayListDigest"
+
+    private let defaults: UserDefaults
+    /// The digest of the list being sent, so overlapping calls send it once.
+    private var digestInFlight: String?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// `send` reports whether at least one relay accepted the event (NIP-01 `OK`).
+    /// `isStillCurrent` runs when the send ends: if the identity changed or Stealth
+    /// Mode came on in the meantime, the digest is not stored.
+    @MainActor
+    func publishIfChanged(
+        identity: NostrIdentity,
+        relays: [String],
+        mode: PrivacyMode,
+        send: (NostrEvent, @escaping (Bool) -> Void) -> Void,
+        isStillCurrent: @escaping () -> Bool
+    ) {
+        guard let update = Self.update(
+            identity: identity,
+            relays: relays,
+            mode: mode,
+            lastDigest: defaults.string(forKey: Self.digestKey)
+        ), update.digest != digestInFlight else { return }
+        digestInFlight = update.digest
+        send(update.event) { [weak self] accepted in
+            guard let self else { return }
+            if self.digestInFlight == update.digest {
+                self.digestInFlight = nil
+            }
+            if accepted && isStillCurrent() {
+                self.defaults.set(update.digest, forKey: Self.digestKey)
+            }
+        }
+    }
+
+    /// The kind-10050 event to publish and a digest of what it lists, or nil in
+    /// Stealth Mode, with no relays, or when a relay already accepted this list.
+    static func update(
+        identity: NostrIdentity,
+        relays: [String],
+        mode: PrivacyMode,
+        lastDigest: String?
+    ) -> (event: NostrEvent, digest: String)? {
+        guard mode != .stealth, !relays.isEmpty else { return nil }
+        let listed = identity.publicKeyHex + "|" + relays.joined(separator: ",")
+        let digest = Data(SHA256.hash(data: Data(listed.utf8))).hexEncodedString()
+        guard digest != lastDigest,
+              let event = try? NostrProtocol.createDMRelayListEvent(relayURLs: relays, senderIdentity: identity) else {
+            return nil
+        }
+        return (event, digest)
     }
 }

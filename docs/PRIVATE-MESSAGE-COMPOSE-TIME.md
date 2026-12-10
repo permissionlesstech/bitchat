@@ -3,7 +3,7 @@
 Keep the outer `noiseEncrypted` packet timestamp fresh: BLE ingress checks it
 against the receiver's clock (120 s), even if the outbox retained the message for
 hours. For a live mesh DM, the original compose time may instead travel **inside
-the Noise ciphertext**. The private-message field is optional TLV `0x02`,
+the Noise ciphertext**. The private-message field is optional TLV `0x03`,
 length 8, unsigned big-endian milliseconds since the Unix epoch. An invalid
 length or repeated time field is malformed. IDs, receipts, and Nostr/courier
 encodings are unchanged.

@@ -52,6 +52,94 @@ extension ChatViewModel {
         }
     }
 
+    private func persistedDirectMessages(
+        for id: ConversationID,
+        in conversation: Conversation,
+        now: Date
+    ) -> [BitchatMessage]? {
+        guard case .direct(let handle) = id else { return nil }
+        let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
+        let retained = EncryptedHistoryStore.filterMessages(conversation.messages, timer: timer, now: now)
+        return retained.count > EncryptedHistoryStore.maxMessagesPerConversation
+            ? Array(retained.suffix(EncryptedHistoryStore.maxMessagesPerConversation))
+            : retained
+    }
+
+    private func survivingEncryptedRemoteMediaDescriptors(now: Date = Date()) -> [EncryptedRemoteMediaDescriptor] {
+        var descriptors: [EncryptedRemoteMediaDescriptor] = []
+        for (id, conversation) in conversations.conversationsByID {
+            guard let persistedMessages = persistedDirectMessages(for: id, in: conversation, now: now) else {
+                continue
+            }
+            for message in persistedMessages {
+                if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) {
+                    descriptors.append(descriptor)
+                }
+            }
+        }
+        return descriptors
+    }
+
+    /// Invalidates cached Blossom media belonging to ephemeral or already-expired
+    /// direct chats that will not be persisted across app termination. When
+    /// `targetPeerID` is provided, only unpersisted media from that conversation
+    /// is invalidated so live RAM media in other ephemeral chats stays intact.
+    func invalidateUnpersistedEncryptedRemoteMedia(for targetPeerID: PeerID? = nil, now: Date = Date()) {
+        var unpersistedCandidates: [EncryptedRemoteMediaDescriptor] = []
+        var persistingFileNames = Set<String>()
+        var persistingCacheKeys = Set<String>()
+        let targetConversationID = targetPeerID.map { ConversationID.directPeer($0) }
+
+        for (id, conversation) in conversations.conversationsByID {
+            guard let persistedMessages = persistedDirectMessages(for: id, in: conversation, now: now) else {
+                continue
+            }
+            let persistedIDs = Set(persistedMessages.map(\.id))
+            let collectUnpersisted = targetConversationID == nil || id == targetConversationID
+
+            for message in conversation.messages {
+                guard let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) else {
+                    continue
+                }
+                if persistedIDs.contains(message.id) {
+                    if let fileName = BlossomMediaService.decryptedCacheFileName(for: descriptor) {
+                        persistingFileNames.insert(fileName)
+                    }
+                    if let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                        persistingCacheKeys.insert(cacheKey)
+                    }
+                } else if collectUnpersisted {
+                    unpersistedCandidates.append(descriptor)
+                }
+            }
+        }
+
+        var invalidatedFileNames = Set<String>()
+        for descriptor in unpersistedCandidates {
+            guard let fileName = BlossomMediaService.decryptedCacheFileName(for: descriptor),
+                  let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                  !persistingFileNames.contains(fileName),
+                  invalidatedFileNames.insert(fileName).inserted else {
+                continue
+            }
+            if persistingCacheKeys.contains(cacheKey) {
+                BlossomMediaService.removeCachedDecryptedFileOnly(for: descriptor)
+            } else {
+                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            }
+        }
+    }
+
+    private func pruneOrphanEncryptedRemoteMedia() {
+        guard !TestEnvironment.isRunningTests || BlossomMediaCacheTestScope.directoryOverride != nil else {
+            return
+        }
+        invalidateUnpersistedEncryptedRemoteMedia()
+        BlossomMediaService.pruneEncryptedRemoteMediaCache(
+            retaining: survivingEncryptedRemoteMediaDescriptors()
+        )
+    }
+
     func pruneAllExpiredPrivateMessages(now: Date = Date()) {
         var didRemove = false
         for (id, _) in conversations.conversationsByID {
@@ -194,6 +282,9 @@ extension ChatViewModel {
             _ = groupCoordinator.leaveGroup(peerID: peerID)
             invalidateEncryptedRemoteMedia(in: groupMessages)
             encryptedHistoryStore.setTimer(.off, for: peerID)
+            PTTSettings.clearChatAutoListenPolicies(
+                forKeys: [autoListenPolicyKey(for: peerID), pinKey, peerID.id] + autoListenPolicyFallbackKeys(for: peerID)
+            )
             flushPersistedPrivateHistorySynchronously()
             return
         }
@@ -279,6 +370,9 @@ extension ChatViewModel {
             InboxPinnedChats.unpin(key)
             InboxMutedChats.unmute(key)
         }
+        PTTSettings.clearChatAutoListenPolicies(
+            forKeys: Array(keysToClearPrefs) + [autoListenPolicyKey(for: peerID)] + autoListenPolicyFallbackKeys(for: peerID)
+        )
 
         if let selected = selectedPrivateChatPeer, peerIDsToRemove.contains(selected) {
             endPrivateChat()
@@ -365,18 +459,19 @@ extension ChatViewModel {
     }
 
     /// Immediately inserts a standard NIP-17 DM already decrypted by
-    /// `bitchatNotificationServiceExtension` when the user taps the notification,
-    /// so the opened chat displays the sender name and message without waiting for
-    /// Nostr relays to reconnect and replay the gift wrap. `recipientPubkeyHex`
-    /// is the account identity the extension decrypted it for, so the relay
-    /// replay of the same wrap is deduplicated under the same identity.
+    /// `bitchatNotificationServiceExtension` when the user taps the notification
+    /// or brings the app to the foreground, so the chat displays the sender name
+    /// and message without waiting for Nostr relays to reconnect and replay.
+    /// `recipientPubkeyHex` is the account identity the extension decrypted it for,
+    /// so the relay replay of the same wrap is deduplicated under the same identity.
     func ingestPushDecryptedStandardNIP17Message(
         messageID: String,
         content: String,
         senderPubkeyHex: String,
         peerID: PeerID,
         recipientPubkeyHex: String,
-        timestamp: Date
+        timestamp: Date,
+        markAsRead: Bool = true
     ) {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
@@ -391,14 +486,62 @@ extension ChatViewModel {
             messageTimestamp: timestamp,
             isSelfCopy: false
         )
-        if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-            conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+        if markAsRead {
+            if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+            }
+            markPrivateChatRead(peerID)
+        } else if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
+            markPrivateChatUnread(peerID, firstUnreadMessageID: messageID)
         }
-        markPrivateChatRead(peerID)
+    }
+
+    /// Immediately inserts a BitChat (`bitchat1:`) DM already authenticated and
+    /// decrypted by `bitchatNotificationServiceExtension`, preserving its exact
+    /// BitChat wire mode and `embeddedMessageID` so the tapped chat displays the
+    /// new message immediately and later relay replay still emits `DELIVERED`
+    /// without creating a duplicate bubble.
+    @discardableResult
+    func ingestPushDecryptedBitChatMessage(
+        messageID: String,
+        content: String,
+        senderPubkeyHex: String,
+        peerID: PeerID,
+        timestamp: Date,
+        isLegacyV2: Bool,
+        markAsRead: Bool = true
+    ) -> PeerID {
+        let normalizedPubkey = senderPubkeyHex.lowercased()
+        NostrPeerInteropStore.shared.recordMode(
+            isLegacyV2 ? .bitchatLegacyV2 : .bitchatNIP44v2,
+            forPubkeyHex: normalizedPubkey
+        )
+        registerNostrKeyMapping(normalizedPubkey, for: peerID)
+        let result = privateConversationCoordinator.ingestPushDecryptedBitChatMessage(
+            messageID: messageID,
+            content: content,
+            senderPubkey: normalizedPubkey,
+            convKey: peerID,
+            messageTimestamp: timestamp
+        )
+        let conversationPeerID = result.conversationPeerID
+        if markAsRead {
+            if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(conversationPeerID))
+            }
+            markPrivateChatRead(conversationPeerID)
+        } else if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+            markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: messageID)
+        }
+        return conversationPeerID
     }
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {
         let timer = encryptedHistoryStore.timer(for: peerID)
+        if timer == .ephemeral {
+            invalidateUnpersistedEncryptedRemoteMedia(for: peerID, now: now)
+            return
+        }
         guard let duration = timer.duration, duration > 0 else { return }
         let cutoff = now.addingTimeInterval(-duration)
         let existing = conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
@@ -473,15 +616,21 @@ extension ChatViewModel {
             } else if hadDeferredSave || hadLiveDirectMessages {
                 self.persistPrivateHistoryImmediately()
             }
+            if !self.encryptedHistoryStore.isLoadUnavailable {
+                self.pruneOrphanEncryptedRemoteMedia()
+            }
         }
         isInitialPrivateHistoryRestorePending = true
-        encryptedHistoryStore.loadAsync { [weak self] snapshot in
+        encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
             guard let self else { return }
             defer { self.isInitialPrivateHistoryRestorePending = false }
             guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
             if let snapshot {
                 self.applyRestoredPrivateHistory(snapshot)
+            }
+            if shouldPruneOrphans {
+                self.pruneOrphanEncryptedRemoteMedia()
             }
             if hadDeferredSave {
                 self.schedulePersistPrivateHistory()
@@ -624,7 +773,9 @@ extension ChatViewModel {
     }
 
     func schedulePersistPrivateHistory() {
-        guard !isPanicResetting, !isRestoringPersistedHistory, PrivacyModeSettings.persistPrivateHistory else { return }
+        guard !isPanicResetting,
+              !isRestoringPersistedHistory,
+              PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) else { return }
         historyPersistTask?.cancel()
         historyPersistTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 600_000_000)
