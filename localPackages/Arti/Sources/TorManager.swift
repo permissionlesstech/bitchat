@@ -180,6 +180,8 @@ public final class TorManager: ObservableObject {
     /// Bounds automatic corrupt-state recovery to one clean wipe-and-retry per
     /// bootstrap cycle so persistent filesystem errors cannot loop endlessly.
     private var didAttemptCorruptStateRecovery = false
+    /// Remediation stays pending until the old runtime exits and the delete succeeds.
+    private var deferredRestartRemediation: StorageRemediation?
     private(set) var activeStartTask: Task<Void, Never>?
     private(set) var activeRestartTask: Task<Void, Never>?
 
@@ -276,6 +278,10 @@ public final class TorManager: ObservableObject {
             return
         }
         guard !isStarting else { return }
+        if let deferredRestartRemediation {
+            performRetryBootstrap(remediation: deferredRestartRemediation, consumeRecoveryAllowance: false)
+            return
+        }
         didStart = true
         hasAttemptedStart = true
         isDormant = false
@@ -294,8 +300,10 @@ public final class TorManager: ObservableObject {
     /// when the user taps the Tor connectivity banner).
     public func retryBootstrap() {
         let remediation: StorageRemediation?
-        if !didAttemptCorruptStateRecovery,
-           let detected = Self.storageRemediation(for: bootstrapSummary) {
+        if let deferredRestartRemediation {
+            remediation = deferredRestartRemediation
+        } else if !didAttemptCorruptStateRecovery,
+                  let detected = Self.storageRemediation(for: bootstrapSummary) {
             remediation = detected
         } else {
             remediation = nil
@@ -931,6 +939,7 @@ public final class TorManager: ObservableObject {
         restarting = false
         bootstrapMonitorStarted = false
         didAttemptCorruptStateRecovery = false
+        deferredRestartRemediation = nil
         drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
 
@@ -977,7 +986,7 @@ public final class TorManager: ObservableObject {
         fromAutoRecovery: Bool = false
     ) async {
         SecureLogger.debug("TorManager: restartArti(remediation=\(String(describing: remediation))) starting", category: .tor)
-        let state: (ArtiLifecycleExecutor, Int)? = await MainActor.run {
+        let state: (ArtiLifecycleExecutor, Int, StorageRemediation?)? = await MainActor.run {
             guard self.restarting,
                   self.bootstrapGeneration == expectedGeneration,
                   self.allowAutoStart,
@@ -1007,22 +1016,22 @@ public final class TorManager: ObservableObject {
             self.lastRestartAt = Date()
             self.runtime.rebuildURLSession()
             self.notificationCenter.post(name: .TorWillRestart, object: nil)
-            return (self.artiExecutor, self.bootstrapGeneration)
+            if self.deferredRestartRemediation != .clearAll, let remediation {
+                self.deferredRestartRemediation = remediation
+            }
+            return (self.artiExecutor, self.bootstrapGeneration, self.deferredRestartRemediation)
         }
-        guard let (executor, generation) = state else { return }
+        guard let (executor, generation, pendingRemediation) = state else { return }
 
-        let targetCleanupURL: URL?
-        if let remediation, let dirURL = dataDirectoryURL() {
-            targetCleanupURL = remediation.targetDirectory(in: dirURL)
-        } else {
-            targetCleanupURL = nil
+        let targetCleanupURL = pendingRemediation.flatMap { remediation in
+            dataDirectoryURL().map { remediation.targetDirectory(in: $0) }
         }
-
-        await executor.stop(
+        let stopped = await executor.stop(
             maxPolls: 40,
             clearDirectoryAt: targetCleanupURL,
             ifCurrentGeneration: generation
         )
+        let canRestart = stopped && (pendingRemediation == nil || targetCleanupURL != nil)
 
         await MainActor.run {
             // Release restart ownership before handing off to `startIfNeeded()`
@@ -1043,6 +1052,13 @@ public final class TorManager: ObservableObject {
             self.isStarting = false
             self.bootstrapMonitorStarted = false
             self.didStart = false
+            guard canRestart else {
+                self.bootstrapSummary = "Error [RestartDeferred]: prior Arti runtime or storage cleanup unavailable"
+                self.bootstrapDidStall = true
+                self.notificationCenter.post(name: .TorBootstrapDidStall, object: nil)
+                return
+            }
+            self.deferredRestartRemediation = nil
             // Any interface switch during `stop()` is satisfied by the fresh
             // `startIfNeeded()` we are about to launch on the current interface.
             self.pendingInterfaceChangeRestart = false
@@ -1164,9 +1180,10 @@ public final class TorManager: ObservableObject {
 private final class ArtiLifecycleFence: @unchecked Sendable {
     private let lock = NSLock()
     /// Serializes `ArtiLifecycleExecutor.start` (fence check, directory setup,
-    /// and `runtime.start`) against synchronous `wipeStateDirectoryForPanic`
-    /// (panic epoch bump, `runtime.stop`, bounded stop wait, and directory
-    /// removal). Lock order is strictly `transactionLock -> lock`.
+    /// and `runtime.start`) and the executor's directory removals against
+    /// synchronous `wipeStateDirectoryForPanic` (panic epoch bump,
+    /// `runtime.stop`, bounded stop wait, and directory removal). Lock order
+    /// is strictly `transactionLock -> lock`.
     private let transactionLock = NSLock()
     private var generation = 0
     private var panicEpoch = 0
@@ -1225,6 +1242,17 @@ private final class ArtiLifecycleFence: @unchecked Sendable {
         defer { transactionLock.unlock() }
         bumpPanicEpoch()
         return body()
+    }
+
+    /// Runs an executor-side directory removal under `transactionLock`.
+    /// Without the lock it can overlap the panic wipe's removal of the same
+    /// directory. The slower `removeItem` then fails with "No such file", and
+    /// `wipeStateDirectoryForPanic` reports a failure although the directory
+    /// is gone.
+    func withDirectoryRemovalTransaction(_ body: () -> Void) {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        body()
     }
 }
 
@@ -1309,37 +1337,38 @@ private actor ArtiLifecycleExecutor {
                     await pollUntilStopped(maxPolls: 40)
                 }
             }
-            if lifecycleFence.shouldWipeDirectoryAfterSupersede(since: panicEpoch) {
-                removeArtiDirectory(at: dirURL)
+            lifecycleFence.withDirectoryRemovalTransaction {
+                if lifecycleFence.shouldWipeDirectoryAfterSupersede(since: panicEpoch) {
+                    removeArtiDirectory(at: dirURL)
+                }
             }
             return .superseded
         }
         return outcome
     }
 
+    @discardableResult
     func stop(
         maxPolls: Int,
         clearDirectoryAt dirURL: URL? = nil,
         ifCurrentGeneration expectedGeneration: Int? = nil
-    ) async {
+    ) async -> Bool {
         await acquire()
         defer { release() }
+        if let expectedGeneration, !lifecycleFence.isCurrent(generation: expectedGeneration) { return false }
         _ = runtime.stop()
         if runtime.isRunning() != 0 {
-            await pollUntilStopped(maxPolls: maxPolls)
+            await pollUntilStopped(maxPolls: maxPolls, generation: expectedGeneration)
         }
-        if let dirURL,
-           let expectedGeneration,
-           lifecycleFence.isCurrent(generation: expectedGeneration) {
-            if runtime.isRunning() == 0 {
-                removeArtiDirectory(at: dirURL)
-            } else {
-                SecureLogger.warning(
-                    "TorManager: skipping Arti directory cleanup because prior runtime is still reaping",
-                    category: .tor
-                )
+        guard runtime.isRunning() == 0 else { return false }
+        guard let dirURL, let expectedGeneration else { return true }
+        var removed = false
+        lifecycleFence.withDirectoryRemovalTransaction {
+            if lifecycleFence.isCurrent(generation: expectedGeneration) {
+                removed = removeArtiDirectory(at: dirURL)
             }
         }
+        return removed
     }
 
     private func pollUntilStopped(maxPolls: Int, generation: Int? = nil) async {

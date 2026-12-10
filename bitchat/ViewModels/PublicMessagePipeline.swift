@@ -130,22 +130,27 @@ private extension PublicMessagePipeline {
 
         // Content-window dedup against recorded keys and within the batch;
         // ID dedup happens in the store at commit time.
-        var pending: [(message: BitchatMessage, conversationID: ConversationID, contentKey: String)] = []
+        var pending: [(message: BitchatMessage, conversationID: ConversationID, contentKey: String?)] = []
         var batchContentLatest: [String: Date] = [:]
+        var batchReactionKeys = Set<String>()
 
         for item in buffer {
+            let convScope = Self.conversationScope(for: item.conversationID)
+            // Reaction controls (`[react:<id8>:<emoji>]`) toggle state per unique message ID,
+            // so rapid toggles on/off within `dedupWindow` must not collapse on content.
+            if SpamFilter.isReactionControl(item.message) {
+                guard batchReactionKeys.insert("\(convScope)|\(item.message.id)").inserted else {
+                    continue
+                }
+                pending.append((item.message, item.conversationID, nil))
+                continue
+            }
+
             let normalized = delegate.pipeline(self, normalizeContent: item.message.content)
             // Scope content dedup by conversation and sender so two different
             // people replying "gm" / "yes" within 1s (or identical text across
             // channels) are not falsely dropped.
             let senderScope = item.message.senderPeerID?.id ?? item.message.sender
-            let convScope: String = {
-                switch item.conversationID {
-                case .mesh: return "mesh"
-                case .geohash(let gh): return "geo:\(gh)"
-                case .direct(let peer): return "dm:\(peer.id)"
-                }
-            }()
             let contentKey = "\(convScope)|\(senderScope)|\(normalized)"
             if let ts = delegate.pipeline(self, contentTimestampForKey: contentKey),
                abs(ts.timeIntervalSince(item.message.timestamp)) < dedupWindow {
@@ -194,12 +199,16 @@ private extension PublicMessagePipeline {
             if !inserted.isEmpty {
                 if inserted.count == run.count {
                     for item in run {
-                        delegate.pipeline(self, recordContentKey: item.contentKey, timestamp: item.message.timestamp)
+                        if let contentKey = item.contentKey {
+                            delegate.pipeline(self, recordContentKey: contentKey, timestamp: item.message.timestamp)
+                        }
                     }
                 } else {
                     let insertedIDs = Set(inserted.map(\.id))
                     for item in run where insertedIDs.contains(item.message.id) {
-                        delegate.pipeline(self, recordContentKey: item.contentKey, timestamp: item.message.timestamp)
+                        if let contentKey = item.contentKey {
+                            delegate.pipeline(self, recordContentKey: contentKey, timestamp: item.message.timestamp)
+                        }
                     }
                 }
                 committedMessages.append(contentsOf: inserted)
@@ -218,6 +227,14 @@ private extension PublicMessagePipeline {
 
         if !buffer.isEmpty {
             scheduleFlush()
+        }
+    }
+
+    private static func conversationScope(for conversationID: ConversationID) -> String {
+        switch conversationID {
+        case .mesh: return "mesh"
+        case .geohash(let gh): return "geo:\(gh)"
+        case .direct(let peer): return "dm:\(peer.id)"
         }
     }
 

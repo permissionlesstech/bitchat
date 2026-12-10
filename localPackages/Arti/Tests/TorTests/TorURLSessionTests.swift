@@ -287,6 +287,50 @@ struct TorURLSessionTests {
         #expect(recovered)
         #expect(box.snapshot().startCalls == 1)
     }
+
+    @Test @MainActor func restartWaitsForReapingAndKeepsRemediationForRetry() async throws {
+        final class Reaper: @unchecked Sendable {
+            private let lock = NSLock()
+            private var running = false
+            private var stopBlocked = true
+            private var starts = 0
+
+            func start() -> Int32 { lock.withLock { starts += 1; running = true; return 0 } }
+            func stop() -> Int32 { lock.withLock { if !stopBlocked { running = false }; return 0 } }
+            func finishReaping() { lock.withLock { stopBlocked = false; running = false } }
+            var isRunning: Bool { lock.withLock { running } }
+            var startCount: Int { lock.withLock { starts } }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let marker = root.appendingPathComponent("old-state")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data([1]).write(to: marker)
+        let reaper = Reaper()
+        let runtime = ArtiRuntime(
+            start: { _, _ in reaper.start() }, stop: { reaper.stop() },
+            isRunning: { reaper.isRunning ? 1 : 0 }, bootstrapProgress: { 100 },
+            bootstrapSummary: { "Ready" }, probeSocks: { _ in true },
+            dataDirectoryURL: { root }, bootstrapTimeout: 0.1, socksProbeTimeout: 0.1,
+            pollIntervalNanoseconds: 1_000_000, stopPollIntervalNanoseconds: 1_000_000
+        )
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.startIfNeeded()
+        try #require(await waitUntilMainActor { manager.isReady })
+        manager.retryBootstrap(clearState: true)
+        try #require(await waitUntilMainActor { manager.bootstrapDidStall && !manager.isStarting })
+        #expect(reaper.startCount == 1)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+
+        reaper.finishReaping()
+        manager.retryBootstrap()
+        try #require(await waitUntilMainActor { manager.isReady && reaper.startCount == 2 })
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        manager.shutdownCompletely()
+    }
+
 }
 
 @MainActor
