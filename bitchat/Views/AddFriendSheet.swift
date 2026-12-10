@@ -70,6 +70,7 @@ struct AddFriendSheet: View {
                     addFriendContent
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)

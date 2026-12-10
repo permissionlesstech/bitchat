@@ -396,6 +396,76 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertEqual(manager.locationNames[.city], "Tokyo")
     }
 
+    func test_stealthMode_fixAfterMoveDropsOldPlaceNamesWithoutLookup() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        let named = await waitUntil { manager.locationNames[.city] == "Honolulu" }
+        XCTAssertTrue(named)
+
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        let tokyo = CLLocation(latitude: 35.6762, longitude: 139.6503)
+        let tokyoCity = Geohash.encode(
+            latitude: tokyo.coordinate.latitude,
+            longitude: tokyo.coordinate.longitude,
+            precision: GeohashChannelLevel.city.precision
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [tokyo])
+
+        let movedAndUnnamed = await waitUntil {
+            manager.availableChannels.contains { $0.geohash == tokyoCity } &&
+            manager.locationNames.isEmpty
+        }
+        XCTAssertTrue(movedAndUnnamed, "Tokyo cells must not show Honolulu names")
+        XCTAssertEqual(geocoder.reverseRequests.count, 1, "Stealth Mode must not look up the new fix")
+    }
+
+    func test_stealthMode_lookupStartedBeforeStealthDoesNotLandAfterNextFix() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 35.6762, longitude: 139.6503)]
+        )
+
+        // The Honolulu lookup was still out when the Tokyo fix arrived.
+        geocoder.completePending()
+        let landed = await waitUntil(timeout: TestConstants.negativeWaitWindow) {
+            manager.locationNames[.city] == "Honolulu"
+        }
+        XCTAssertFalse(landed)
+        XCTAssertTrue(manager.locationNames.isEmpty)
+    }
+
     func test_enableLocationChannels_deniedClearsCachedFixAndStopsLiveRefresh() async {
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
         let geocoder = MockLocationGeocoder()

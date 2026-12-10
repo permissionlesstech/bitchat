@@ -496,6 +496,42 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         return result
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard installAccessAllowed() else { return false }
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        let status = performSecItemWithAccessGroupFallback { withAccessGroup in
+            var q = base
+            if withAccessGroup { q[kSecAttrAccessGroup as String] = appGroup }
+            return SecItemCopyMatching(q as CFDictionary, &result)
+        }
+        if status == errSecItemNotFound { return true }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else {
+            SecureLogger.error(NSError(domain: "Keychain", code: Int(status)),
+                               context: "Unable to list identity keys for prefix deletion", category: .keychain)
+            return false
+        }
+
+        var allDeleted = true
+        for account in Self.identityAccounts(in: items, withPrefix: prefix) {
+            allDeleted = delete(forKey: account) && allDeleted
+        }
+        return allDeleted
+    }
+
+    /// Account names of the identity keys in `items` whose key name starts with `prefix`.
+    static func identityAccounts(in items: [[String: Any]], withPrefix prefix: String) -> [String] {
+        let fullPrefix = "identity_\(prefix)"
+        return items
+            .compactMap { $0[kSecAttrAccount as String] as? String }
+            .filter { $0.hasPrefix(fullPrefix) }
+    }
+
     // MARK: - BCH-01-009: Methods with Proper Error Classification
 
     /// Get identity key with detailed result for proper error handling

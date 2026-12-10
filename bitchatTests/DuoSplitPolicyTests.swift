@@ -57,6 +57,29 @@ final class DuoSplitPolicyTests: XCTestCase {
                 isSplitLayout: false
             )
         )
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldEndConversationOnSheetDismiss(
+                scenePhase: .active,
+                isBluetoothAlertPresented: false,
+                isVoiceAlertPresented: false,
+                isShareImportAlertPresented: true,
+                isSplitLayout: false
+            )
+        )
+    }
+
+    func test_shareImportAlertPreservesContactDetailOnSheetReconciliation() {
+        let peer = PeerID(str: "0102030405060708")
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldClearContactDetailOnPeopleSheetDismiss(
+                scenePhase: .active,
+                isBluetoothAlertPresented: false,
+                isVoiceAlertPresented: false,
+                isShareImportAlertPresented: true,
+                isSplitLayout: false,
+                selectedPrivatePeerID: peer
+            )
+        )
     }
 
     func test_peopleSheetDismissClearsContactDetailExceptOnSplitUnfold() {

@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Observation
 
@@ -16,6 +17,12 @@ final class PrivateInboxModel {
     private(set) var selectedPeerID: PeerID?
     private(set) var unreadPeerIDs: Set<PeerID> = []
     private(set) var selectedTimelineRevision: UInt64 = 0
+    /// Session-scoped unread anchor for the currently open DM/group so the
+    /// message list can show an unread divider and land on the first unread row.
+    private(set) var activeSessionUnreadAnchor: ConversationStore.SessionUnreadAnchor?
+    /// Monotonic token incremented when an open private timeline needs to
+    /// re-land (notification tap or async history restore finishing).
+    private(set) var landingRequestToken: UInt64 = 0
 
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -28,8 +35,24 @@ final class PrivateInboxModel {
         self.conversations = conversations
         self.selectedPeerID = conversations.selectedPrivatePeerID
         self.unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        self.activeSessionUnreadAnchor = conversations.activeSessionUnreadAnchor
+        self.landingRequestToken = conversations.privateLandingRequestToken
 
         bind()
+    }
+
+    func unreadAnchorMessageID(for peerID: PeerID?) -> String? {
+        guard let peerID,
+              let anchor = activeSessionUnreadAnchor,
+              anchor.conversationID == .directPeer(peerID) else {
+            return nil
+        }
+        return anchor.firstUnreadMessageID
+    }
+
+    func clearUnreadAnchor(for peerID: PeerID?) {
+        guard let peerID else { return }
+        conversations.clearSessionUnreadAnchor(for: .directPeer(peerID))
     }
 
     func messages(for peerID: PeerID?) -> [BitchatMessage] {
@@ -46,6 +69,22 @@ final class PrivateInboxModel {
             .sink { [weak self] peerID in
                 guard let self, self.selectedPeerID != peerID else { return }
                 self.selectedPeerID = peerID
+            }
+            .store(in: &cancellables)
+
+        conversations.$activeSessionUnreadAnchor
+            .dropFirst()
+            .sink { [weak self] anchor in
+                guard let self, self.activeSessionUnreadAnchor != anchor else { return }
+                self.activeSessionUnreadAnchor = anchor
+            }
+            .store(in: &cancellables)
+
+        conversations.$privateLandingRequestToken
+            .dropFirst()
+            .sink { [weak self] token in
+                guard let self, self.landingRequestToken != token else { return }
+                self.landingRequestToken = token
             }
             .store(in: &cancellables)
 
@@ -187,6 +226,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let nostrRelayManager: NostrRelayManager
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
+    @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -207,6 +247,7 @@ final class PrivateConversationModel {
         nostrRelayManager: NostrRelayManager? = nil,
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
+        verificationService: VerificationService? = nil,
         notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
@@ -222,6 +263,7 @@ final class PrivateConversationModel {
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
+        self.verificationService = verificationService ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
@@ -348,17 +390,47 @@ final class PrivateConversationModel {
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
-        let currentNostrPubkey = (try? nostrIdentityBridge.getCurrentNostrIdentity())?.publicKeyHex.lowercased()
-        if let previousPubkey = previousNostrIdentity?.publicKeyHex.lowercased(),
-           previousPubkey != currentNostrPubkey {
+        chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
+        NostrProtocol.clearCachedSharedKeys()
+
+        let currentNostrIdentity = try? nostrIdentityBridge.getCurrentNostrIdentity()
+        let nostrIdentityChanged = previousNostrIdentity.flatMap { previous in
+            currentNostrIdentity.map { current in
+                previous.publicKeyHex.lowercased() != current.publicKeyHex.lowercased()
+                    || previous.privateKey != current.privateKey
+            }
+        } ?? false
+        if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+            chatViewModel.messageRouter.wipeOutbox()
+            chatViewModel.privateConversationCoordinator.resetForPanic()
+            chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
+            chatViewModel.endPrivateChat()
             conversations.clearAll()
+            BridgeCourierService.shared.wipe()
+            CrewRadarStore.shared.wipe()
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+            chatViewModel.clearNostrKeyMappingsForPanic()
+            NostrPeerInteropStore.shared.resetForPanic()
+            NostrTransport.sharedAckPacer.resetForPanic()
+            chatViewModel.clearReadReceiptsForPanic()
+            chatViewModel.clearGeoDeliveryAcksForPanic()
+            chatViewModel.deduplicationService.clearAll()
+            verificationService.resetForPanic()
+            chatViewModel.verificationCoordinator.resetForPanic()
+            PTTSettings.clearChatAutoListenPolicies()
+            settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
         }
+        chatViewModel.invalidateEncryptionCache()
+        for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
+            chatViewModel.updateEncryptionStatus(for: peerID)
+        }
+        chatViewModel.updateEncryptionStatusForPeers()
         BridgeCourierService.shared.refresh()
         chatViewModel.syncDirectNostrRoutes()
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
@@ -369,6 +441,33 @@ final class PrivateConversationModel {
             await pushService.handleIdentityReplaced(previousIdentity: previousNostrIdentity)
         }
         refreshSelectedConversation()
+    }
+
+    private func hasNoiseOrSigningKeyChange() -> Bool {
+        guard let ble = chatViewModel.meshService as? BLEService else { return false }
+
+        func publicKeyChanged(
+            currentPublicKey: Data,
+            keychainAccount: String,
+            derivePublicKey: (Data) throws -> Data
+        ) -> Bool {
+            guard !currentPublicKey.isEmpty,
+                  let rawPrivateKey = ble.keychain.getIdentityKey(forKey: keychainAccount),
+                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
+                return false
+            }
+            return restoredPublicKey != currentPublicKey
+        }
+
+        return publicKeyChanged(
+            currentPublicKey: ble.noiseStaticPublicKeyData(),
+            keychainAccount: "noiseStaticKey",
+            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        ) || publicKeyChanged(
+            currentPublicKey: ble.noiseSigningPublicKeyData(),
+            keychainAccount: "ed25519SigningKey",
+            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
     }
 
     func leaveGroup(peerID: PeerID) -> CommandResult {
@@ -569,19 +668,23 @@ final class PrivateConversationModel {
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        if peerID.isGroup {
-            return peerID.id
-        }
-        return chatViewModel.getFingerprint(for: peerID) ?? peerID.id
+        chatViewModel.autoListenPolicyKey(for: peerID)
     }
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
         _ = settingsRevision
-        return pttPreferences.chatAutoListenPolicy(for: autoListenPolicyKey(for: peerID))
+        return pttPreferences.chatAutoListenPolicy(
+            for: chatViewModel.autoListenPolicyKey(for: peerID),
+            fallbackKeys: chatViewModel.autoListenPolicyFallbackKeys(for: peerID)
+        )
     }
 
     func setAutoListenPolicy(_ policy: PTTAutoListenPolicy, for peerID: PeerID) {
-        pttPreferences.setChatAutoListenPolicy(policy, for: autoListenPolicyKey(for: peerID))
+        pttPreferences.setChatAutoListenPolicy(
+            policy,
+            for: chatViewModel.autoListenPolicyKey(for: peerID),
+            clearingLegacyKeys: chatViewModel.autoListenPolicyFallbackKeys(for: peerID)
+        )
         settingsRevision &+= 1
     }
 

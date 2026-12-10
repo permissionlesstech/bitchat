@@ -163,6 +163,7 @@ struct ContactDetailSheet: View {
                 .padding(.top, 12)
                 .padding(.bottom, 28)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)

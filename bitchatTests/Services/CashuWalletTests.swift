@@ -19,6 +19,9 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var isOffline = false
     var inputFeePPK = 0
     var dropNextSwapResponse = false
+    var dropNextSwapResponseError: CashuMintError?
+    var omitSignatureDLEQ = false
+    var swapErrorByInputSecret: [String: CashuMintError] = [:]
     var rejectSwapOnceForMintURL: String?
     var swapOverrideError: CashuMintError?
     var fetchKeysOverrideError: CashuMintError?
@@ -121,6 +124,9 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         if let override = lock.withLock({ swapOverrideError }) {
             throw override
         }
+        if let perSecretError = lock.withLock({ inputs.compactMap { swapErrorByInputSecret[$0.secret] }.first }) {
+            throw perSecretError
+        }
         let shouldRejectOnce = lock.withLock { () -> Bool in
             if rejectSwapOnceForMintURL == mintURL {
                 rejectSwapOnceForMintURL = nil
@@ -156,7 +162,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
             let priv = try #require(privKeysByAmount[out.amount])
             let bPrime = try #require(Data(hexString: out.B_))
             let cPrime = try CashuProtocol.signBlindedMessage(B_: bPrime, mintPrivateKey: priv)
-            let dleq = try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: priv)
+            let omitDLEQ = lock.withLock { omitSignatureDLEQ }
+            let dleq = omitDLEQ
+                ? nil
+                : try CashuProtocol.createDLEQProof(B_: bPrime, C_: cPrime, mintPrivateKey: priv)
             let sig = CashuBlindSignature(amount: out.amount, id: keysetID, C_: cPrime.hexEncodedString(), dleq: dleq)
             lock.withLock {
                 issuedSignaturesByB[out.B_.lowercased()] = (out, sig)
@@ -167,13 +176,19 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         if let afterSignHook {
             await afterSignHook()
         }
-        let shouldDrop = lock.withLock { () -> Bool in
-            let drop = dropNextSwapResponse
-            dropNextSwapResponse = false
-            return drop
+        let droppedError = lock.withLock { () -> CashuMintError? in
+            if let custom = dropNextSwapResponseError {
+                dropNextSwapResponseError = nil
+                return custom
+            }
+            if dropNextSwapResponse {
+                dropNextSwapResponse = false
+                return .httpError(502)
+            }
+            return nil
         }
-        if shouldDrop {
-            throw CashuMintError.httpError(502)
+        if let droppedError {
+            throw droppedError
         }
         return sigs
     }
@@ -1361,6 +1376,174 @@ struct CashuWalletTests {
         #expect(store.spendableBalance(unit: "sat") == 8)
     }
 
+    @Test @MainActor func unspentPendingClaimsAreNotQuarantinedOnHTTP422OrMintRejectionAndBatchStillSplits() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let rejectedProof = try mint.mintProof(amount: 8, secret: "short-keyset-or-fee-race-8")
+        let healthyProof = try mint.mintProof(amount: 16, secret: "healthy-sibling-16")
+        let rejectedToken = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "unspent-422",
+            proofs: [rejectedProof]
+        ))
+        let healthyToken = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "healthy",
+            proofs: [healthyProof]
+        ))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unspent-422-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+
+        _ = try await store.claimToken(rejectedToken, attemptOnlineSwap: false)
+        _ = try await store.claimToken(healthyToken, attemptOnlineSwap: false)
+
+        // 1. Plain HTTP 422 (e.g. cdk-mintd short keyset ID deserialization) on one entry:
+        //    batch MUST split so healthyProof settles, while unspent rejectedProof stays .pendingClaim!
+        mint.swapErrorByInputSecret[rejectedProof.secret] = .httpError(422)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.proofs.contains { $0.proof.secret == rejectedProof.secret && $0.status == .pendingClaim })
+        #expect(!store.proofs.contains { $0.proof.secret == rejectedProof.secret && $0.status == .spent })
+        #expect(store.transactions.first { $0.memo == "unspent-422" }?.state == .pendingOffline)
+
+        // 2. Non-spent .mintRejected (fee/keyset mismatch) and .invalidMintURL also keep unspent proof .pendingClaim.
+        mint.swapErrorByInputSecret[rejectedProof.secret] = .mintRejected("Keyset is not known.")
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == rejectedProof.secret && $0.status == .pendingClaim })
+        #expect(store.transactions.first { $0.memo == "unspent-422" }?.state == .pendingOffline)
+
+        mint.swapErrorByInputSecret[rejectedProof.secret] = .invalidMintURL
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == rejectedProof.secret && $0.status == .pendingClaim })
+        #expect(store.transactions.first { $0.memo == "unspent-422" }?.state == .pendingOffline)
+
+        // 3. Once the mint/client rejection clears, the preserved proof settles cleanly without losing sats.
+        mint.swapErrorByInputSecret.removeAll()
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        #expect(store.transactions.first { $0.memo == "unspent-422" }?.state == .confirmed)
+
+        // 4. Conversely, if a proof races to spent right after pre-check, post-swap checkStates confirms .spent and quarantines it.
+        let raceSpentProof = try mint.mintProof(amount: 4, secret: "race-spent-during-swap-4")
+        let raceSpentToken = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "race-spent",
+            proofs: [raceSpentProof]
+        ))
+        _ = try await store.claimToken(raceSpentToken, attemptOnlineSwap: false)
+        mint.checkStatesOverrideError = .httpError(503)
+        mint.swapErrorByInputSecret[raceSpentProof.secret] = .mintRejected("Token already spent")
+        // Pre-check fails 503, swap throws mintRejected, and if checkStates is still unreachable it stays .pendingClaim safely:
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == raceSpentProof.secret && $0.status == .pendingClaim })
+        // Once checkStates confirms .spent, it quarantines to .spent and marks the tx .failed:
+        mint.checkStatesOverrideError = nil
+        mint.markSpentElsewhere(secret: raceSpentProof.secret)
+        await store.syncPendingWithMints()
+        #expect(store.proofs.contains { $0.proof.secret == raceSpentProof.secret && $0.status == .spent })
+        #expect(store.transactions.first { $0.memo == "race-spent" }?.state == .failed)
+    }
+
+    @Test @MainActor func unstructuredHTTP400AfterUpstreamSwapCommitPreservesRecoveryIntent() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let keychain = PreviewKeychainManager()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-proxy-400-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore, mintClient: mint)
+
+        let incoming = CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: "proxy-400",
+            proofs: [try mint.mintProof(amount: 16)]
+        )
+        let encoded = try CashuProtocol.encodeV4Token(incoming)
+
+        // Upstream mint executes swap and burns input, then intermediary proxy returns unstructured HTTP 400.
+        mint.dropNextSwapResponseError = .httpError(400)
+        let outcome = try await store.claimToken(encoded, attemptOnlineSwap: true)
+        #expect(outcome == .savedOfflinePendingSwap(amount: 16, unit: "sat", mintHost: "mint.example.com", dleqVerified: false))
+        #expect(store.pendingSwaps.count == 1)
+
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.transactions.first { $0.memo == "proxy-400" }?.state == .confirmed)
+    }
+
+    @Test @MainActor func swappedAndRecoveredProofsWithoutDLEQRecordFalseOfflineVerification() async throws {
+        let mint = try MockCashuMint()
+        mint.omitSignatureDLEQ = true
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-no-dleq-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+
+        // 1. Online claim without mint DLEQ
+        let tok16 = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 16, withDLEQ: false)]
+        ))
+        _ = try await store.claimToken(tok16, attemptOnlineSwap: true)
+        #expect(store.proofs.allSatisfy { !$0.dleqVerifiedOffline && $0.proof.dleq == nil })
+
+        // 2. Online split (16 -> 10 sent + 6 change) and reclaim without mint DLEQ
+        _ = try await store.prepareSendToken(amount: 10, unit: "sat", allowOnlineSplit: true)
+        #expect(store.proofs.filter { $0.status != .spent }.allSatisfy { !$0.dleqVerifiedOffline })
+        let sentID = try #require(store.transactions.first { $0.direction == .sent }?.id)
+        _ = try await store.reclaimSentTransaction(id: sentID)
+        #expect(store.proofs.filter { $0.status == .unspent }.allSatisfy { !$0.dleqVerifiedOffline })
+
+        // 3. Offline claim sync + NUT-09 recovery without mint DLEQ
+        let tokOffline = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 4, withDLEQ: false)]
+        ))
+        _ = try await store.claimToken(tokOffline, attemptOnlineSwap: false)
+        await store.syncPendingWithMints()
+        #expect(store.proofs.filter { $0.status == .unspent }.allSatisfy { !$0.dleqVerifiedOffline })
+
+        let tokRestore = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: mintURL,
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 8, withDLEQ: false)]
+        ))
+        mint.dropNextSwapResponse = true
+        _ = try await store.claimToken(tokRestore, attemptOnlineSwap: true)
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 28)
+        #expect(store.proofs.filter { $0.status == .unspent }.allSatisfy { !$0.dleqVerifiedOffline })
+    }
+
     @Test @MainActor func concurrentMultiMintClaimReservesAllMintsUpfront() async throws {
         let mint = try MockCashuMint()
         let p1 = try mint.mintProof(amount: 8)
@@ -2341,6 +2524,82 @@ struct CashuWalletTests {
         store.cachedKeysetFees = [feeMint: [keysetID: 1000], freeMint: [keysetID: 0]]
 
         #expect(store.selectMintForSend(amount: 127, unit: "sat") == freeMint)
+    }
+
+    @Test @MainActor func historyCapKeepsUnclaimedSendsReclaimable() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-history-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: try MockCashuMint()
+        )
+
+        store.recordTransaction(Self.historyEntry(id: "unclaimed-send", direction: .sent, state: .pendingRecipient))
+        for index in 0..<CashuWalletStore.maxTransactions {
+            store.recordTransaction(Self.historyEntry(id: "received-\(index)", direction: .received, state: .confirmed))
+        }
+
+        #expect(store.transactions.count == CashuWalletStore.maxTransactions)
+        #expect(store.transactions.contains { $0.id == "unclaimed-send" })
+        #expect(!store.transactions.contains { $0.id == "received-0" })
+    }
+
+    @Test @MainActor func historyCapKeepsNewActivityWhenUnclaimedSendsFillIt() {
+        var history = (0..<CashuWalletStore.maxTransactions).map {
+            Self.historyEntry(id: "unclaimed-send-\($0)", direction: .sent, state: .pendingRecipient)
+        }
+        history.insert(Self.historyEntry(id: "old-received", direction: .received, state: .confirmed), at: 0)
+        for index in 0..<CashuWalletStore.recentHistoryCount {
+            history.insert(Self.historyEntry(id: "received-\(index)", direction: .received, state: .confirmed), at: 0)
+            history = CashuWalletStore.trimmedHistory(history)
+        }
+
+        #expect(history.filter(\.isReclaimablePendingSend).count == CashuWalletStore.maxTransactions)
+        #expect(history.first?.id == "received-\(CashuWalletStore.recentHistoryCount - 1)")
+        #expect(history.contains { $0.id == "received-0" })
+        // The 21st newest entry is outside the kept recent window, so the cap drops it.
+        #expect(!history.contains { $0.id == "old-received" })
+    }
+
+    @Test @MainActor func walletHistoryListsOlderUnclaimedSends() {
+        var history = (0..<25).map { Self.historyEntry(id: "received-\($0)", direction: .received, state: .confirmed) }
+        history.append(Self.historyEntry(id: "unclaimed-send", direction: .sent, state: .pendingRecipient))
+
+        let rows = CashuWalletSheetView.historyRows(history)
+
+        #expect(rows.count == 21)
+        #expect(rows.last?.id == "unclaimed-send")
+    }
+
+    @Test @MainActor func ownPaymentChipNeverOffersClaim() {
+        #expect(PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: false))
+        #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: true, isAlreadyClaimed: false))
+        #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: true))
+    }
+
+    private static func historyEntry(
+        id: String,
+        direction: CashuWalletTransaction.Direction,
+        state: CashuWalletTransaction.State
+    ) -> CashuWalletTransaction {
+        CashuWalletTransaction(
+            id: id,
+            direction: direction,
+            amount: 1,
+            unit: "sat",
+            mintURL: "https://mint.example.com",
+            memo: nil,
+            peerNickname: nil,
+            tokenString: nil,
+            timestamp: Date(),
+            state: state
+        )
     }
 }
 
