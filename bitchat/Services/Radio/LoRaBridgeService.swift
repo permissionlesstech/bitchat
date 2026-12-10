@@ -261,7 +261,11 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
                 )
             }
         } else if manager.state == .unauthorized || manager.state == .unsupported {
-            onConnectionStateChanged?(.unavailable(reason: "Bluetooth unavailable for LoRa radio."))
+            onConnectionStateChanged?(.unavailable(reason: String(
+                localized: "tri_band.lora.error.bluetooth_unavailable",
+                defaultValue: "Bluetooth unavailable for LoRa radio.",
+                comment: "Error status when Bluetooth is unavailable for the LoRa bridge"
+            )))
         } else {
             pendingScanAfterPowerOn = true
             onConnectionStateChanged?(.scanning)
@@ -467,11 +471,23 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
                 }
             case .poweredOff:
                 self.disconnect()
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth is powered off."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_off",
+                    defaultValue: "Bluetooth is powered off.",
+                    comment: "Error status when Bluetooth is powered off while scanning for LoRa radios"
+                )))
             case .unauthorized:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth permission denied."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_denied",
+                    defaultValue: "Bluetooth permission denied.",
+                    comment: "Error status when Bluetooth permission is denied for LoRa radio scanning"
+                )))
             case .unsupported:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth LE unsupported."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_unsupported",
+                    defaultValue: "Bluetooth LE unsupported.",
+                    comment: "Error status when Bluetooth LE is unsupported on the device"
+                )))
             default:
                 break
             }
@@ -716,10 +732,15 @@ final class LoRaBridgeService: ObservableObject {
         isEnabled && connectionState.isConnected
     }
 
+    /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
+    /// during SwiftUI view updates without mutating `@Published` state.
     var airtimeUtilizationFraction: Double {
-        pruneAirtimeWindow()
+        let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
+        let activeCount = sentFrameTimestamps.reduce(into: 0) { count, timestamp in
+            if timestamp >= cutoff { count += 1 }
+        }
         let cap = max(1, regionPreset.maxFramesPerMinute)
-        return min(1.0, Double(sentFrameTimestamps.count) / Double(cap))
+        return min(1.0, Double(activeCount) / Double(cap))
     }
 
     init(
@@ -755,18 +776,30 @@ final class LoRaBridgeService: ObservableObject {
 
     func setEnabled(_ enabled: Bool) {
         TriBandRadioSettings.setLoRaBridgeEnabled(enabled, in: userDefaults)
-        isEnabled = enabled
+        if isEnabled != enabled {
+            isEnabled = enabled
+        }
         if !enabled {
             disconnectRadio()
             clearQueues()
+        } else {
+            pruneAirtimeWindow()
         }
         onAvailabilityChanged?(shouldAdvertiseCapability)
     }
 
     func setRegionPreset(_ preset: LoRaRegionPreset) {
         TriBandRadioSettings.setLoRaRegionPreset(preset, in: userDefaults)
-        regionPreset = preset
+        if regionPreset != preset {
+            regionPreset = preset
+        }
         drainOutboundQueue()
+    }
+
+    /// Prunes expired timestamps from the rolling 60-second airtime budget.
+    /// Call only from lifecycle/action hooks (e.g. `.onAppear`), never from `body`.
+    func refreshAirtimeWindow() {
+        pruneAirtimeWindow()
     }
 
     func startScanningForRadios() {
@@ -965,13 +998,17 @@ final class LoRaBridgeService: ObservableObject {
             if newState.isConnected {
                 backend.disconnect()
             }
-            connectionState = .disconnected
+            if connectionState != .disconnected {
+                connectionState = .disconnected
+            }
             if wasAdvertised != shouldAdvertiseCapability {
                 onAvailabilityChanged?(shouldAdvertiseCapability)
             }
             return
         }
-        connectionState = newState
+        if connectionState != newState {
+            connectionState = newState
+        }
         if newState.isConnected {
             drainOutboundQueue()
         }
@@ -1001,7 +1038,10 @@ final class LoRaBridgeService: ObservableObject {
     private func pruneAirtimeWindow() {
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         sentFrameTimestamps.removeAll { $0 < cutoff }
-        recentFramesInLastMinute = sentFrameTimestamps.count
+        let count = sentFrameTimestamps.count
+        if recentFramesInLastMinute != count {
+            recentFramesInLastMinute = count
+        }
     }
 
     private func scheduleNextDrain() {

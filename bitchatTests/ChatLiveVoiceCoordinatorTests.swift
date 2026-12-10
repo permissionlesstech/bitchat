@@ -33,6 +33,8 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
     private(set) var sentReadReceipts: [(receipt: ReadReceipt, peerID: PeerID)] = []
     private(set) var talkerUpdates: [String?] = []
     private(set) var directTalkerUpdates: [LiveVoiceTalker?] = []
+    private(set) var appendedGroupMessages: [(message: BitchatMessage, groupPeerID: PeerID)] = []
+    private(set) var speakerAtSystemPTTLeave: String??
     private(set) var reportedSystemPTTSpeakers: [String?] = []
     private(set) var systemPTTLeaveCount = 0
     var pinnedSystemPTTTarget: VoiceNoteTarget?
@@ -72,6 +74,7 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
         reportedSystemPTTSpeakers.removeAll()
     }
     func leaveSystemPTTChannel() {
+        speakerAtSystemPTTLeave = reportedSystemPTTSpeakers.last
         systemPTTLeaveCount += 1
         pinnedSystemPTTTarget = nil
         // Mirror `SystemPTTChannelManager.leaveCurrentChannel()` synchronously
@@ -85,6 +88,11 @@ private final class MockChatLiveVoiceContext: ChatLiveVoiceContext {
         }
         return group.groupPeerID
     }
+    func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
+        appendedGroupMessages.append((message, groupPeerID))
+    }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
     func handlePrivateMessage(_ message: BitchatMessage) { handledPrivateMessages.append(message) }
     func appendPublicMeshMessage(_ message: BitchatMessage) { appendedPublicMessages.append(message) }
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID) {
@@ -1715,6 +1723,7 @@ struct ChatLiveVoiceCoordinatorTests {
         coordinator.resetForPanic()
 
         #expect(context.systemPTTLeaveCount == 1)
+        #expect(context.speakerAtSystemPTTLeave == .some(nil))
         #expect(context.pinnedSystemPTTTarget == nil)
         #expect(context.reportedSystemPTTSpeakers == [nil])
         #expect(context.talkerUpdates.last == .some(nil))

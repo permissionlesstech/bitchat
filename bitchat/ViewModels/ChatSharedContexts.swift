@@ -23,13 +23,19 @@ protocol ChatAccountConversationMigrationContext: AnyObject {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
     func upsertPrivateMessage(_ message: BitchatMessage, in peerID: PeerID)
+    /// Keeps the handled reads of `source`'s messages handled in
+    /// `destination`'s READ scope after the threads join.
+    func carryReadRecords(from source: PeerID, to destination: PeerID)
 }
 
 extension ChatAccountConversationMigrationContext {
+    func carryReadRecords(from source: PeerID, to destination: PeerID) {}
+
     func migrateAccountConversation(from source: PeerID, to destination: PeerID, rewritingSenderPeerIDs: Bool = true) {
         guard source != destination else { return }
         let hasMessages = !privateMessages(for: source).isEmpty
         migratePrivateChat(from: source, to: destination)
+        carryReadRecords(from: source, to: destination)
         guard hasMessages, rewritingSenderPeerIDs else { return }
         // Work on the merged timeline. Its existing copy may have a newer
         // receipt than a duplicate that arrived on the other transport.
