@@ -479,7 +479,7 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     private let exclusivity: VoiceNotePlaybackCoordinator
     private var sessionAcquireInFlight = false
     private var data: Data
-    private var wipedByPanic = false
+    private(set) var wipedByPanic = false
 
     init(
         data: Data,
@@ -494,11 +494,11 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         self.sessionCoordinatorOverride = sessionCoordinator
         self.exclusivity = exclusivity ?? .shared
         super.init()
+        self.exclusivity.registerPrepared(self)
         if let p = try? AVAudioPlayer(data: self.data) {
             p.delegate = self
             self.player = p
             self.duration = p.duration.isFinite ? max(0, p.duration) : 0
-            self.exclusivity.registerPrepared(self)
         }
     }
 
@@ -532,7 +532,6 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
                 let decoded = try AVAudioPlayer(data: data)
                 decoded.delegate = self
                 player = decoded
-                exclusivity.registerPrepared(self)
             } catch {
                 SecureLogger.error("Failed to decode ephemeral voice note: \(error)", category: .voice)
                 stop()

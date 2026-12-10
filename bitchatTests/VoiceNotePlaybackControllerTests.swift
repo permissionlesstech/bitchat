@@ -226,15 +226,18 @@ struct VoiceNotePlaybackControllerTests {
         // 2. Undecodable bytes fail cleanly without acquiring a session token.
         let decodeSession = RecordingAudioSession()
         let decodeCoordinator = AudioSessionCoordinator(session: decodeSession)
+        let decodeExclusivity = VoiceNotePlaybackCoordinator()
         let corruptPlayer = EphemeralDataAudioPlayer(
             data: Data("not-valid-audio".utf8),
             sessionCoordinator: decodeCoordinator,
-            exclusivity: VoiceNotePlaybackCoordinator()
+            exclusivity: decodeExclusivity
         )
         corruptPlayer.play()
         await decodeCoordinator.drain()
         #expect(decodeSession.activationCalls.isEmpty)
         #expect(!corruptPlayer.isPlaying)
+        decodeExclusivity.stopAllForPanic()
+        #expect(corruptPlayer.wipedByPanic)
     }
 
     @Test func stopAllForPanicReleasesPreparedAndActivePlayersSoDeletedFilesCannotReplay() async throws {

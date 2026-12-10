@@ -394,6 +394,7 @@ jobs:
             for suite in \
               AppArchitectureTests \
               ComposerActionFrameTests \
+              ContentSplitLayoutTests \
               ViewSmokeTests \
               PrivacyScreenTests \
               ImageUtilsTests \
