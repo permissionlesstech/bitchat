@@ -288,6 +288,13 @@ extension View {
         modifier(ThemedOverlayPanelModifier())
     }
 
+    /// Vertical capsule surface for iPhone Duo's system vertical bar rail:
+    /// real Liquid Glass capsule on iOS 26+ matching Apple's native vertical
+    /// bars, or a crisp bordered capsule under Matrix.
+    func themedVerticalRailCapsule() -> some View {
+        modifier(ThemedVerticalRailCapsuleModifier())
+    }
+
     /// Root background for sheets — same backdrop as the main window so every
     /// surface speaks one visual language, plus a consistent iOS drag indicator.
     func themedSheetBackground() -> some View {
@@ -336,6 +343,23 @@ private struct ThemedOverlayPanelModifier: ViewModifier {
                     RoundedRectangle(cornerRadius: 4)
                         .stroke(palette.secondary.opacity(0.3), lineWidth: 1)
                 )
+        }
+    }
+}
+
+private struct ThemedVerticalRailCapsuleModifier: ViewModifier {
+    @Environment(\.appTheme) private var theme
+    @ThemedPalette private var palette
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if theme.usesGlassChrome {
+            content.modifier(GlassPanel(shape: Capsule()))
+        } else {
+            content
+                .background(Capsule().fill(palette.cardBackground))
+                .overlay(Capsule().stroke(palette.cardBorder, lineWidth: 1))
+                .clipShape(Capsule())
         }
     }
 }

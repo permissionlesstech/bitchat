@@ -162,17 +162,22 @@ struct FriendInvite: Equatable, Sendable {
     /// directly (or falls back to the App Store landing page).
     var sharePayloadText: String {
         let link = universalURL?.absoluteString ?? deepLinkURL?.absoluteString ?? ""
-        return String(
+        return Self.sharePayloadText(
+            nickname: nickname,
+            link: link,
             format: String(
                 localized: "friend_invite.share_payload",
                 defaultValue: "Add me (@%1$@) on bitchat to chat privately — even offline:\n%2$@\n\nGet bitchat: %3$@",
                 comment: "Share sheet message for a personal friend invite; %1$@ is nickname, %2$@ is invite link, %3$@ is App Store URL"
-            ),
-            locale: .current,
-            nickname,
-            link,
-            ChannelShare.appStoreURL
+            )
         )
+    }
+
+    /// Formats without a locale on purpose so Foundation does not wrap `%@` URL
+    /// arguments of right-to-left formats (`ar`, `ckb`, `fa`, `he`, `ps`, `ur`)
+    /// in BiDi isolates (`U+2068…U+2069`), which truncate `NSDataDetector` links.
+    static func sharePayloadText(nickname: String, link: String, format: String) -> String {
+        String(format: format, locale: nil, nickname, link, ChannelShare.appStoreURL)
     }
 
     /// Encodes a backwards-compatible `[FAVORITED]` notification carrying this
@@ -234,11 +239,14 @@ struct FriendInvite: Equatable, Sendable {
         )
     }
 
+    private static let linkTrimCharacters = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: ".,;!?()[]<>\"'\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}"))
+
     /// Parses a FriendInvite from a URL (`https://bitchat.free/invite#...`,
     /// legacy `https://bitchat.free/invite?...`, or `bitchat://invite?...`)
     /// or from a pasted share message containing one.
     static func parse(from rawText: String) -> FriendInvite? {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawText.trimmingCharacters(in: linkTrimCharacters)
         guard !trimmed.isEmpty else { return nil }
 
         if let directURL = URL(string: trimmed), let invite = parse(url: directURL) {
@@ -248,7 +256,7 @@ struct FriendInvite: Equatable, Sendable {
         // Extract an embedded invite URL from a pasted share message.
         let tokens = trimmed.components(separatedBy: .whitespacesAndNewlines)
         for token in tokens {
-            let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;()[]<>\"'"))
+            let cleaned = token.trimmingCharacters(in: linkTrimCharacters)
             if let url = URL(string: cleaned), let invite = parse(url: url) {
                 return invite
             }
