@@ -282,6 +282,83 @@ struct ContentNormalizerTests {
         #expect(trailing == plain)
         #expect(both == plain)
     }
+
+    @Test func normalizedKey_longReplyNicknameDoesNotCollideDistinctBodies() {
+        let longNickname = String(repeating: "a", count: TransportConfig.contentKeyPrefixLength + 44)
+        let first = ContentNormalizer.normalizedKey("> @\(longNickname): original message\nfirst reply")
+        let second = ContentNormalizer.normalizedKey("> @\(longNickname): original message\nsecond reply")
+        #expect(first.hasPrefix("r:"))
+        #expect(second.hasPrefix("r:"))
+        #expect(first != second)
+    }
+
+    @Test func normalizedKey_longReplyNicknameDoesNotCollideDistinctSnippets() {
+        let longNickname = String(repeating: "a", count: TransportConfig.contentKeyPrefixLength + 44)
+        let first = ContentNormalizer.normalizedKey("> @\(longNickname): first quote\nsame reply")
+        let second = ContentNormalizer.normalizedKey("> @\(longNickname): second quote\nsame reply")
+        #expect(first != second)
+    }
+
+    @Test func normalizedKey_distinctLongReplyNicknamesDoNotCollide() {
+        let sharedPrefix = String(repeating: "a", count: TransportConfig.contentKeyPrefixLength + 44)
+        let first = ContentNormalizer.normalizedKey("> @\(sharedPrefix)1: quoted text\nsame reply")
+        let second = ContentNormalizer.normalizedKey("> @\(sharedPrefix)2: quoted text\nsame reply")
+        #expect(first != second)
+    }
+
+    @Test func normalizedKey_identicalRepliesNormalizeCaseWhitespaceAndURLQueries() {
+        let longNickname = String(repeating: "A", count: TransportConfig.contentKeyPrefixLength + 20)
+        let first = ContentNormalizer.normalizedKey(
+            "> @\(longNickname):   Check   https://example.com/p?a=1\r\n  See\thttps://example.com/q#top  "
+        )
+        let second = ContentNormalizer.normalizedKey(
+            "> @\(longNickname.lowercased()): check https://example.com/p?a=2\nsee https://example.com/q#bottom"
+        )
+        #expect(first == second)
+    }
+
+    @Test func normalizedKey_shortPrefixPreservesPlainHashBehaviorOnReplies() {
+        let reply = "> @alice: original\nreply body"
+        let shortKey = ContentNormalizer.normalizedKey(reply, prefixLength: 16)
+        let fullKey = ContentNormalizer.normalizedKey(reply)
+        #expect(shortKey.hasPrefix("h:"))
+        #expect(fullKey.hasPrefix("r:"))
+        #expect(shortKey != fullKey)
+    }
+
+    @Test func normalizedKey_malformedRepliesFallBackToPlainHash() {
+        let candidates = [
+            "> @alice: missing newline",
+            "> @alice missing colon\nbody",
+            "> @   : empty sender\nbody",
+            "> @alice:   \nbody",
+            "> @alice: snippet\n   \n  ",
+            "  > @alice: leading space\nbody"
+        ]
+        for candidate in candidates {
+            #expect(ContentNormalizer.normalizedKey(candidate).hasPrefix("h:"))
+        }
+    }
+
+    @Test func normalizedKey_oversizedReplyHeadersBoundWorkAndKeepBodyDistinct() {
+        let hugeSender = String(repeating: "x", count: 20_000)
+        let hugeSnippet = String(repeating: "y", count: 20_000)
+        let first = ContentNormalizer.normalizedKey("> @\(hugeSender): \(hugeSnippet)\nalpha")
+        let second = ContentNormalizer.normalizedKey("> @\(hugeSender): \(hugeSnippet)\nbeta")
+        #expect(first.hasPrefix("r:"))
+        #expect(first != second)
+
+        let paddedHeader = String(repeating: " ", count: 2_000) + "alice"
+        let padded = ContentNormalizer.normalizedKey("> @\(paddedHeader): hello\nsame")
+        let clean = ContentNormalizer.normalizedKey("> @alice: hello\nsame")
+        #expect(padded == clean)
+
+        let emojiSender = String(repeating: "🔥", count: 400)
+        let emojiOne = ContentNormalizer.normalizedKey("> @\(emojiSender): quote\none")
+        let emojiTwo = ContentNormalizer.normalizedKey("> @\(emojiSender): quote\ntwo")
+        #expect(emojiOne.hasPrefix("r:"))
+        #expect(emojiOne != emojiTwo)
+    }
 }
 
 // MARK: - Message Deduplication Service Tests
@@ -363,6 +440,21 @@ struct MessageDeduplicationServiceTests {
         let normalizerKey = ContentNormalizer.normalizedKey(content)
 
         #expect(serviceKey == normalizerKey)
+    }
+
+    @Test func recordContent_longReplyNicknameDoesNotDropDistinctReplies() {
+        let service = MessageDeduplicationService(contentCapacity: 100, nostrEventCapacity: 100)
+        let longNickname = String(repeating: "n", count: TransportConfig.contentKeyPrefixLength + 32)
+        let now = Date()
+
+        let first = "> @\(longNickname): Hello there\nFirst reply"
+        let firstVariant = "> @\(longNickname.uppercased()):   hello   there \n  first   reply  "
+        let second = "> @\(longNickname): Hello there\nSecond reply"
+
+        service.recordContent(first, timestamp: now)
+
+        #expect(service.contentTimestamp(for: firstVariant) == now)
+        #expect(service.contentTimestamp(for: second) == nil)
     }
 
     // MARK: - Nostr Event Deduplication

@@ -53,6 +53,10 @@ final class LRUDeduplicationCache<Value> {
 /// Normalizes message content for near-duplicate detection.
 enum ContentNormalizer {
 
+    /// Maximum UTF-8 bytes normalized per reply header field (`quotedSender`, `quotedSnippet`)
+    /// so crafted oversized reply headers cannot amplify main-actor work.
+    private static let maxReplyHeaderFieldUTF8Bytes = TransportConfig.contentKeyPrefixLength * 4
+
     /// Regex to simplify HTTP URLs by stripping query strings and fragments
     private static let simplifyHTTPURL = SafeRegex.compile(
         "https?://[^\\s?#]+(?:[?#][^\\s]*)?",
@@ -68,8 +72,94 @@ enum ContentNormalizer {
         _ content: String,
         prefixLength: Int = TransportConfig.contentKeyPrefixLength
     ) -> String {
+        if prefixLength >= TransportConfig.contentKeyPrefixLength,
+           let reply = parseReplyParts(from: content) {
+            let sender = normalizedText(
+                boundedUTF8Prefix(reply.sender, maxBytes: maxReplyHeaderFieldUTF8Bytes),
+                prefixLength: nil
+            )
+            let snippet = normalizedText(
+                boundedUTF8Prefix(reply.snippet, maxBytes: maxReplyHeaderFieldUTF8Bytes),
+                prefixLength: nil
+            )
+            let body = normalizedText(String(reply.body), prefixLength: prefixLength)
+            if !sender.isEmpty, !snippet.isEmpty, !body.isEmpty {
+                return formatReplyHashKey(
+                    senderHash: sender.djb2(),
+                    snippetHash: snippet.djb2(),
+                    bodyHash: body.djb2()
+                )
+            }
+        }
+
+        let normalized = normalizedText(content, prefixLength: prefixLength)
+        return formatHashKey(normalized.djb2())
+    }
+
+    private static func parseReplyParts(
+        from content: String
+    ) -> (sender: Substring, snippet: Substring, body: Substring)? {
+        guard content.hasPrefix("> @"),
+              content.utf8.contains(0x0A) else {
+            return nil
+        }
+        let scalars = content.unicodeScalars
+        let headerStart = scalars.index(scalars.startIndex, offsetBy: 3)
+        guard let newlineIndex = scalars[headerStart...].firstIndex(of: "\n") else {
+            return nil
+        }
+        let header = Substring(scalars[headerStart..<newlineIndex])
+        guard header.utf8.contains(0x3A),
+              let colonRange = header.range(of: ": ") else {
+            return nil
+        }
+        let sender = trimmedSlice(header[..<colonRange.lowerBound], characterSet: .whitespacesAndNewlines)
+        let snippet = trimmedSlice(header[colonRange.upperBound...], characterSet: .whitespacesAndNewlines)
+        let bodyStart = scalars.index(after: newlineIndex)
+        let body = trimmedSlice(Substring(scalars[bodyStart...]), characterSet: .whitespacesAndNewlines)
+        guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
+            return nil
+        }
+        return (sender, snippet, body)
+    }
+
+    private static func trimmedSlice(
+        _ text: Substring,
+        characterSet: CharacterSet
+    ) -> Substring {
+        let scalars = text.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex, characterSet.contains(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        var end = scalars.endIndex
+        while end > start {
+            let prev = scalars.index(before: end)
+            guard characterSet.contains(scalars[prev]) else { break }
+            end = prev
+        }
+        return Substring(scalars[start..<end])
+    }
+
+    private static func boundedUTF8Prefix(_ text: Substring, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        let scalars = text.unicodeScalars
+        var byteCount = 0
+        var endIndex = scalars.startIndex
+        while endIndex < scalars.endIndex {
+            let scalarBytes = scalars[endIndex].utf8.count
+            if byteCount + scalarBytes > maxBytes {
+                break
+            }
+            byteCount += scalarBytes
+            endIndex = scalars.index(after: endIndex)
+        }
+        return String(scalars[..<endIndex])
+    }
+
+    private static func normalizedText(_ text: String, prefixLength: Int?) -> String {
         // Lowercase for case-insensitive comparison
-        let lowered = content.lowercased()
+        let lowered = text.lowercased()
 
         // Fast path: skip NSString bridging + URL regex when no scheme separator is present
         let simplified: String
@@ -123,9 +213,10 @@ enum ContentNormalizer {
         }
 
         let collapsed = String(collapsedScalars)
-        let prefix = prefixLength > 0 ? String(collapsed.prefix(prefixLength)) : ""
-        let hash = prefix.djb2()
-        return formatHashKey(hash)
+        guard let prefixLength else {
+            return collapsed
+        }
+        return prefixLength > 0 ? String(collapsed.prefix(prefixLength)) : ""
     }
 
     private static func formatHashKey(_ hash: UInt64) -> String {
@@ -133,15 +224,41 @@ enum ContentNormalizer {
             guard let dst = buffer.baseAddress else { return 0 }
             dst[0] = UInt8(ascii: "h")
             dst[1] = UInt8(ascii: ":")
-            var value = hash
-            var i = 17
-            while i >= 2 {
-                let nibble = UInt8(value & 0x0f)
-                dst[i] = nibble < 10 ? nibble &+ 48 : nibble &+ 87
-                value >>= 4
-                i &-= 1
-            }
+            writeHex(hash, into: dst, offset: 2)
             return 18
+        }
+    }
+
+    private static func formatReplyHashKey(
+        senderHash: UInt64,
+        snippetHash: UInt64,
+        bodyHash: UInt64
+    ) -> String {
+        String(unsafeUninitializedCapacity: 52) { buffer in
+            guard let dst = buffer.baseAddress else { return 0 }
+            dst[0] = UInt8(ascii: "r")
+            dst[1] = UInt8(ascii: ":")
+            writeHex(senderHash, into: dst, offset: 2)
+            dst[18] = UInt8(ascii: ":")
+            writeHex(snippetHash, into: dst, offset: 19)
+            dst[35] = UInt8(ascii: ":")
+            writeHex(bodyHash, into: dst, offset: 36)
+            return 52
+        }
+    }
+
+    private static func writeHex(
+        _ value: UInt64,
+        into dst: UnsafeMutablePointer<UInt8>,
+        offset: Int
+    ) {
+        var remaining = value
+        var index = offset + 15
+        while index >= offset {
+            let nibble = UInt8(remaining & 0x0f)
+            dst[index] = nibble < 10 ? nibble &+ 48 : nibble &+ 87
+            remaining >>= 4
+            index &-= 1
         }
     }
 }
