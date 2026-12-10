@@ -214,6 +214,48 @@ struct PacketsTests {
     }
 
     @Test
+    func privateMessagePacketExtendedTLVValidatesLengthAndDuplicates() throws {
+        let longContent = String(repeating: "A", count: 500)
+        // Default legacy encode refuses payloads above 255 bytes (BLE / regular text).
+        #expect(PrivateMessagePacket(messageID: "m-ext", content: longContent).encode() == nil)
+        #expect(BLENoisePayloadFactory.privateMessage(content: longContent, messageID: "m-ext") == nil)
+
+        let encoded = try #require(
+            PrivateMessagePacket(messageID: "m-ext", content: longContent)
+                .encode(allowExtendedContent: true)
+        )
+        let decoded = try #require(PrivateMessagePacket.decode(from: encoded))
+        #expect(decoded.messageID == "m-ext")
+        #expect(decoded.content == longContent)
+
+        // Lone trailing byte after an extended TLV is ignored just like legacy TLV.
+        let withTrailing = try #require(PrivateMessagePacket.decode(from: encoded + Data([0x7F])))
+        #expect(withTrailing.content == longContent)
+
+        // Truncated 2-byte length header after type 0x02 must fail.
+        let idTLV = makeTLV(type: 0x00, value: Data("m-1".utf8))
+        #expect(PrivateMessagePacket.decode(from: idTLV + Data([0x02, 0x01])) == nil)
+
+        // Truncated value bytes for type 0x02 must fail.
+        #expect(PrivateMessagePacket.decode(from: idTLV + Data([0x02, 0x01, 0x00, 0x41])) == nil)
+
+        // Declared extended length above maxExtendedContentUTF8Bytes must fail.
+        let overCapLen = UInt16(PrivateMessagePacket.maxExtendedContentUTF8Bytes + 1)
+        var overCapData = idTLV
+        overCapData.append(0x02)
+        overCapData.appendBigEndian(overCapLen)
+        overCapData.append(Data(repeating: 0x41, count: Int(overCapLen)))
+        #expect(PrivateMessagePacket.decode(from: overCapData) == nil)
+
+        // Ambiguous packet carrying both legacy 0x01 and extended 0x02 content must fail.
+        var duplicateContent = idTLV + makeTLV(type: 0x01, value: Data("short".utf8))
+        duplicateContent.append(0x02)
+        duplicateContent.appendBigEndian(UInt16(4))
+        duplicateContent.append(Data("long".utf8))
+        #expect(PrivateMessagePacket.decode(from: duplicateContent) == nil)
+    }
+
+    @Test
     func authenticatedPeerStateRejectsATrailingByte() throws {
         let packet = AuthenticatedPeerStatePacket(
             capabilities: [.privateMedia],
