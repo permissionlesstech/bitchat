@@ -187,13 +187,28 @@ final class LocalPrekeyStore {
 
     /// Replaces the local prekey store with a validated snapshot from an
     /// encrypted backup or linked primary device.
+    ///
+    /// The snapshot's stamps were written by another device's clock. A stamp
+    /// ahead of this clock is pulled back to now, so grace and retention only
+    /// ever run on stamps this clock could have written. Otherwise a source
+    /// device that runs ahead makes its fresh batch look like a backward clock
+    /// step here: this device would drop the shared keys and publish its own,
+    /// and peers would seal mail the source device cannot open.
     @discardableResult
     func importSerialized(_ data: Data) -> Bool {
         guard let decoded = Self.decodeValidated(data) else { return false }
         return queue.sync {
+            let date = now()
             let maxRecordID = decoded.records.map(\.id).max()
             let minNextID = maxRecordID.map { $0 &+ 1 } ?? 0
-            records = decoded.records
+            records = decoded.records.map { record in
+                Record(
+                    id: record.id,
+                    privateKey: record.privateKey,
+                    createdAt: min(record.createdAt, date),
+                    consumedAt: record.consumedAt.map { min($0, date) }
+                )
+            }
             nextID = max(decoded.nextID, minNextID)
             generatedAt = decoded.generatedAt
             loaded = true

@@ -253,6 +253,36 @@ struct LocalPrekeyStoreTests {
         #expect(store.privateKey(for: id) == nil)
     }
 
+    /// A linked device imports the primary's stamps. The primary's clock
+    /// being ahead of this one, by ordinary skew or by much more, must not
+    /// make the shared batch look expired.
+    @Test(arguments: [60.0, 3_600.0])
+    func importKeepsTheSharedBatchWhenTheSourceClockRunsAhead(skew: TimeInterval) throws {
+        let primaryClock = Clock(Date(timeIntervalSince1970: 10_000_000))
+        let primary = makeStore(clock: primaryClock)
+        let consumedID = try #require(primary.currentBundlePrekeys().prekeys.first).id
+        primary.markConsumed(consumedID)
+        let (primaryKeys, primaryGeneratedAt) = primary.currentBundlePrekeys()
+        let snapshot = try #require(primary.exportSerialized())
+
+        let secondaryClock = Clock(primaryClock.now.addingTimeInterval(-skew))
+        let secondary = makeStore(clock: secondaryClock)
+        #expect(secondary.importSerialized(snapshot))
+
+        // Same published keys under the same generation: the two devices
+        // keep gossiping one bundle instead of replacing each other's.
+        let (secondaryKeys, secondaryGeneratedAt) = secondary.currentBundlePrekeys()
+        #expect(secondaryKeys.map(\.id) == primaryKeys.map(\.id))
+        #expect(secondaryKeys.map(\.publicKey) == primaryKeys.map(\.publicKey))
+        #expect(secondaryGeneratedAt == primaryGeneratedAt)
+
+        // The consumed key keeps a redelivery grace on this device, and that
+        // grace runs on this device's clock from the import.
+        #expect(secondary.privateKey(for: consumedID) != nil)
+        secondaryClock.now = secondaryClock.now.addingTimeInterval(LocalPrekeyStore.Policy.consumedGraceSeconds + 60)
+        #expect(secondary.privateKey(for: consumedID) == nil)
+    }
+
     @Test func persistsAcrossInstances() {
         let keychain = MockKeychain()
         let clock = Clock()
