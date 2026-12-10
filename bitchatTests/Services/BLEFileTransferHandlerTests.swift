@@ -28,6 +28,7 @@ struct BLEFileTransferHandlerTests {
         var deliveredMessages: [BitchatMessage] = []
         var shouldAcceptDelivery = true
         var deliveryOutcome = TransportEventDeliveryOutcome.accepted
+        var now = Date(timeIntervalSince1970: 1_000)
         var saveOverride: ((
             _ data: Data,
             _ preferredName: String?,
@@ -118,7 +119,8 @@ struct BLEFileTransferHandlerTests {
                 }
                 outcome = .accepted
                 completion()
-            }
+            },
+            now: { recorder.now }
         )
         return BLEFileTransferHandler(environment: environment)
     }
@@ -228,17 +230,18 @@ struct BLEFileTransferHandlerTests {
 
     @Test
     func signedSelfBroadcastReplayIsDelivered() throws {
-        // Our own broadcast file replayed via gossip sync arrives with ttl==0;
+        // Our own broadcast file replayed via gossip sync arrives with ttl==0 and isRSR==true;
         // it is verified against our local signing key before delivery.
         let recorder = Recorder()
         recorder.signatureVerifies = true
         let handler = makeHandler(recorder: recorder)
-        let packet = try makeFileTransferPacket(
+        var packet = try makeFileTransferPacket(
             sender: localPeerID,
             mimeType: "application/pdf",
             content: Data("%PDF-1.7".utf8),
             ttl: 0
         )
+        packet.isRSR = true
 
         #expect(handler.handle(packet, from: localPeerID))
 
@@ -1310,6 +1313,59 @@ struct BLEFileTransferHandlerTests {
         #expect(recorder.saveCalls.isEmpty)
         #expect(recorder.lastSeenUpdates.isEmpty)
         #expect(recorder.deliveredMessages.isEmpty)
+    }
+
+    @Test
+    func staleAndDirectedRSRFileTransfersAreRejectedBeforeDiskWork() throws {
+        let content = Data("%PDF-1.7".utf8)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let maxAgeMs = UInt64(TransportConfig.syncMaxMessageAgeSeconds * 1000)
+
+        // 1. Broadcast file transfer older than syncMaxMessageAgeSeconds (e.g. via RSR replay) is dropped.
+        let staleRecorder = Recorder()
+        staleRecorder.now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000)
+        staleRecorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        staleRecorder.signatureVerifies = true
+        let staleHandler = makeHandler(recorder: staleRecorder)
+        var stalePacket = try makeFileTransferPacket(sender: remotePeerID, mimeType: "application/pdf", content: content)
+        stalePacket = BitchatPacket(
+            type: stalePacket.type,
+            senderID: stalePacket.senderID,
+            recipientID: nil,
+            timestamp: nowMs - maxAgeMs - 1_000,
+            payload: stalePacket.payload,
+            signature: stalePacket.signature,
+            ttl: 0,
+            isRSR: true
+        )
+
+        #expect(!staleHandler.handle(stalePacket, from: remotePeerID))
+        #expect(staleRecorder.trackedPackets.isEmpty)
+        #expect(staleRecorder.quotaReservations.isEmpty)
+        #expect(staleRecorder.saveCalls.isEmpty)
+        #expect(staleRecorder.deliveredMessages.isEmpty)
+
+        // 2. Directed file transfer marked isRSR is forged (gossip never serves private files) and is dropped.
+        let directedRSRRecorder = Recorder()
+        directedRSRRecorder.now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000)
+        directedRSRRecorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        directedRSRRecorder.signatureVerifies = true
+        let directedRSRHandler = makeHandler(recorder: directedRSRRecorder)
+        let directedRSRPacket = BitchatPacket(
+            type: stalePacket.type,
+            senderID: stalePacket.senderID,
+            recipientID: localPeerID.routingData,
+            timestamp: nowMs - 1_000,
+            payload: stalePacket.payload,
+            signature: stalePacket.signature,
+            ttl: 0,
+            isRSR: true
+        )
+
+        #expect(!directedRSRHandler.handle(directedRSRPacket, from: remotePeerID))
+        #expect(directedRSRRecorder.quotaReservations.isEmpty)
+        #expect(directedRSRRecorder.saveCalls.isEmpty)
+        #expect(directedRSRRecorder.deliveredMessages.isEmpty)
     }
 
     private func makePeerInfo(

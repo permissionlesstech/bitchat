@@ -8,10 +8,13 @@ struct BLEFileTransferPolicyTests {
     func selfEchoRejectsOnlyNonSyncReplayFromLocalPeer() {
         let localPeerID = PeerID(str: "1122334455667788")
         let localPacket = makePacket(sender: localPeerID, ttl: 3)
-        let replayPacket = makePacket(sender: localPeerID, ttl: 0)
+        let nonRSRZeroTTLPacket = makePacket(sender: localPeerID, ttl: 0)
+        var replayPacket = makePacket(sender: localPeerID, ttl: 0)
+        replayPacket.isRSR = true
         let remotePacket = makePacket(sender: PeerID(str: "8877665544332211"), ttl: 3)
 
         #expect(BLEFileTransferPolicy.isSelfEcho(packet: localPacket, from: localPeerID, localPeerID: localPeerID))
+        #expect(BLEFileTransferPolicy.isSelfEcho(packet: nonRSRZeroTTLPacket, from: localPeerID, localPeerID: localPeerID))
         #expect(!BLEFileTransferPolicy.isSelfEcho(packet: replayPacket, from: localPeerID, localPeerID: localPeerID))
         #expect(!BLEFileTransferPolicy.isSelfEcho(packet: remotePacket, from: PeerID(str: "8877665544332211"), localPeerID: localPeerID))
     }
@@ -54,6 +57,14 @@ struct BLEFileTransferPolicyTests {
             ),
             localPeerID: localPeerID
         ) == nil)
+
+        var directedRSR = makePacket(
+            sender: otherPeerID,
+            ttl: 0,
+            recipientID: Data(hexString: localPeerID.id)
+        )
+        directedRSR.isRSR = true
+        #expect(BLEFileTransferPolicy.deliveryPlan(packet: directedRSR, localPeerID: localPeerID) == nil)
     }
 
     @Test
