@@ -16,6 +16,25 @@ Tor is provided by **Arti, in-process**, vendored as a Swift package under `loca
 - **`TorURLSession`** — lazily creates an ephemeral `URLSession` with the SOCKS5 proxy configured when Tor is on, and an unproxied ephemeral session only if Tor is explicitly turned off. `setProxyMode(useTor:)` is driven by `NetworkActivationService`.
 - **`NetworkActivationService`** — decides whether Tor and Nostr networking may run at all. Tor starts when the activation policy permits it *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
 
+## Lifecycle and panic wipe
+
+`TorManager` runs start, restart, and shutdown as detached tasks. The panic wipe (`wipeStateDirectoryForPanic()`) is a synchronous call on the main actor. Three mechanisms in `localPackages/Arti/Sources/TorManager.swift` keep them apart:
+
+- **One lifecycle operation at a time.** `ArtiLifecycleExecutor` runs `start` and `stop` one after another. It holds its own FIFO lock because both suspend while they poll Arti, and an actor alone would let one run in the middle of the other.
+- **Generation fence.** Every start, restart, shutdown, move to dormancy, and panic wipe bumps a generation in `ArtiLifecycleFence`. Detached work keeps the generation it was started for and stops when the generation has moved on.
+- **Transaction lock.** `ArtiLifecycleFence.transactionLock` makes the following mutually exclusive:
+  - the start transaction: generation check, creation of the data directory, `arti_start`;
+  - the panic transaction: panic epoch bump, `arti_stop`, bounded wait, deletion of the data directory;
+  - every deletion of the data directory by the executor: `retryBootstrap(clearState:)`, corrupt-state recovery, and a start that a panic wipe superseded.
+
+Rules that follow from this, and that a change to the lifecycle must keep:
+
+- **Lock order** is `transactionLock`, then the fence's state lock. Code that holds `transactionLock` must not hop to the main actor: the panic wipe waits for that lock on the main thread.
+- **Who may create or delete `Application Support/bitchat/arti`.** Off the main actor, only code that holds `transactionLock`. On the main actor, the panic wipe and the deferred wipe in `shutdownCompletely()`, which runs only when no shutdown is in flight and before any deferred start. The Rust run also creates the directory, asynchronously after `arti_start` returns; `arti_stop` waits for that run to unwind before the panic wipe deletes.
+- **The return value of `wipeStateDirectoryForPanic()` gates the panic transaction.** It is true when the directory is absent or was deleted. `ChatViewModel+PanicWipe` commits the panic only when it is true; otherwise the recovery markers stay and transports remain stopped until the wipe is retried at the next launch. A deletion that runs outside `transactionLock` can overlap the panic deletion, fail with "No such file", and turn a completed wipe into a reported failure.
+- **How long the panic wipe can block the main thread.** It waits for a start transaction in flight, then for `arti_stop` (up to 2 s for the run to unwind and up to 0.5 s for its runtime to shut down), then polls `arti_is_running()` for up to 2 s. A lifecycle task that waits for `transactionLock` meanwhile blocks its thread for the same time.
+- **A stop that has not finished.** `arti_is_running()` stays non-zero while the runtime of a stopped run is still shutting down. After its own stop (restart or shutdown), `TorManager` waits for that to end before the next `arti_start` and does not treat it as a client that is already running (`awaitingFreshStartAfterStop`).
+
 ## Complete outbound network inventory
 
 Every app-initiated HTTP/WebSocket call site routes through `TorURLSession`:
