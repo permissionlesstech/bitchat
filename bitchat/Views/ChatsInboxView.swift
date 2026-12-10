@@ -21,6 +21,7 @@ struct ChatsInboxView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
 
@@ -54,14 +55,20 @@ struct ChatsInboxView: View {
                     }
                     emptyInboxState
                 }
-                .padding(.top, theme.usesGlassChrome ? floatingTopInset : 0)
+                .padding(.top, (!usesVerticalChromeRail && theme.usesGlassChrome) ? floatingTopInset : 0)
             } else {
                 inboxList
             }
         }
 
         Group {
-            if theme.usesGlassChrome {
+            if usesVerticalChromeRail {
+                VStack(spacing: 0) {
+                    railTitleHeader
+                    content
+                        .hideTopScrollEdgeEffect()
+                }
+            } else if theme.usesGlassChrome {
                 content
                     .overlay(alignment: .top) { topBar }
             } else {
@@ -121,6 +128,15 @@ struct ChatsInboxView: View {
             torBlocked: appChromeModel.torBlocked
         ) {
             ConnectivityStatusBanner(issue: issue)
+        }
+    }
+
+    private var railTitleHeader: some View {
+        CompactRailTitleHeader(
+            title: String(localized: "tab.chats", defaultValue: "Chats", comment: "Navigation item for Chats inbox")
+        )
+        .stealthTripleTapPanicWipe {
+            appChromeModel.requestPanicWipe()
         }
     }
 
@@ -473,7 +489,7 @@ struct ChatsInboxView: View {
         .scrollDismissesKeyboard(.interactively)
         #endif
 
-        if theme.usesGlassChrome {
+        if !usesVerticalChromeRail && theme.usesGlassChrome {
             list
                 .contentMargins(.top, floatingTopInset, for: .scrollContent)
                 .contentMargins(.top, floatingTopInset, for: .scrollIndicators)

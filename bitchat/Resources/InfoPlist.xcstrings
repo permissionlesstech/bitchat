@@ -2226,6 +2226,748 @@
           }
         }
       }
+    },
+    "NSNearbyInteractionUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat በ Crew Radar ላይ በሴንቲሜትር ትክክለኛ አቅጣጫ ለማሳየት እና በአቅራቢያ ያሉ አቻዎችን በአካል ለማረጋገጥ Ultra Wideband ይጠቀማል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يستخدم bitchat تقنية النطاق فائق العرض لعرض الاتجاه بدقة السنتيمتر على رادار الطاقم والتحقق الفعلي من الأقران القريبين."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar-da santimetr dəqiqlikli istiqaməti göstərmək və yaxınlıqdakı həmyaşıdları fiziki olaraq təsdiqləmək üçün Ultra Wideband istifadə edir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat выкарыстоўвае Ultra Wideband для паказу напрамку з сантыметровай дакладнасцю на Crew Radar і фізічнай праверкі суседніх удзельнікаў."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat използва Ultra Wideband, за да показва посока със сантиметрова точност в Crew Radar и физически да потвърждава близки участници."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar-এ সেন্টিমিটার-নির্ভুল দিকনির্দেশ দেখাতে এবং কাছাকাছি সহকর্মীদের সরাসরি যাচাই করতে Ultra Wideband ব্যবহার করে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat تەکنەلۆژیای Ultra Wideband بەکاردەهێنێت بۆ پیشاندانی ئاراستە بە وردیی سەنتیمەتر لەسەر Crew Radar و پشتڕاستکردنەوەی فیزیکی هاوتاکانی نزیک."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat používá Ultra Wideband k zobrazení směru s přesností na centimetry v Crew Radar a k fyzickému ověření blízkých kontaktů."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat bruger Ultra Wideband til at vise centimeterpræcis retning på Crew Radar og fysisk bekræfte nærliggende peers."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat nutzt Ultra Wideband, um auf dem Crew Radar eine zentimetergenaue Richtung anzuzeigen und nahe Peers physisch zu verifizieren."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το bitchat χρησιμοποιεί Ultra Wideband για εμφάνιση κατεύθυνσης ακριβείας εκατοστού στο Crew Radar και φυσική επαλήθευση κοντινών ομότιμων."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat uses Ultra Wideband to show centimeter-accurate direction on Crew Radar and physically verify nearby peers."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat usa banda ultraancha para mostrar dirección con precisión de centímetros en Crew Radar y verificar físicamente a contactos cercanos."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat usa banda ultraancha para mostrar dirección con precisión de centímetros en Crew Radar y verificar físicamente a personas cercanas."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat از باند فوق‌عریض برای نمایش جهت با دقت سانتی‌متری در رادار گروه و تأیید فیزیکی همتایان نزدیک استفاده می‌کند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat käyttää Ultra Wideband -tekniikkaa senttimetritarkan suunnan näyttämiseen Crew Radarissa ja läheisten vertaisten fyysiseen vahvistamiseen."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gumagamit ang bitchat ng Ultra Wideband upang ipakita ang sentimetrong-tumpak na direksyon sa Crew Radar at pisikal na i-verify ang mga kalapit na peer."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat utilise l’Ultra Wideband pour afficher une direction précise au centimètre sur Crew Radar et vérifier physiquement les pairs proches."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar પર સેન્ટિમીટર-સચોટ દિશા બતાવવા અને નજીકના પીઅર્સની ભૌતિક ચકાસણી કરવા Ultra Wideband નો ઉપયોગ કરે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat yana amfani da Ultra Wideband don nuna alkibla mai daidaiton santimita a Crew Radar da tabbatar da abokan hulɗa na kusa a zahiri."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat משתמש ב-Ultra Wideband כדי להציג כיוון בדיוק של סנטימטרים ב-Crew Radar ולאמת פיזית עמיתים קרובים."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar पर सेंटीमीटर-सटीक दिशा दिखाने और आस-पास के साथियों को भौतिक रूप से सत्यापित करने के लिए Ultra Wideband का उपयोग करता है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat koristi Ultra Wideband za prikaz smjera s preciznošću u centimetrima na Crew Radaru i fizičku provjeru obližnjih korisnika."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A bitchat az Ultra Wideband technológiát használja a centiméterpontos irány megjelenítéséhez a Crew Radaron és a közeli társak fizikai ellenőrzéséhez."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat menggunakan Ultra Wideband untuk menampilkan arah akurat sentimeter di Crew Radar dan memverifikasi rekan terdekat secara fisik."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat utilizza Ultra Wideband per mostrare la direzione con precisione centimetrica su Crew Radar e verificare fisicamente i peer vicini."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchatは超広帯域無線（UWB）を使用して、Crew Radarにセンチメートル単位の方向を表示し、近くのピアを物理的に検証します。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat იყენებს Ultra Wideband-ს Crew Radar-ზე სანტიმეტრის სიზუსტით მიმართულების საჩვენებლად და ახლო მონაწილეების ფიზიკური გადამოწმებისთვის."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar-да сантиметрлік дәлдікпен бағытты көрсету және жақын қатысушыларды физикалық растау үшін Ultra Wideband қолданады."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ប្រើ Ultra Wideband ដើម្បីបង្ហាញទិសដៅជាក់លាក់ជាសង់ទីម៉ែត្រលើ Crew Radar និងផ្ទៀងផ្ទាត់មិត្តភ័ក្តិជិតខាងដោយផ្ទាល់។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar ನಲ್ಲಿ ಸೆಂಟಿಮೀಟರ್-ನಿಖರ ದಿಕ್ಕನ್ನು ತೋರಿಸಲು ಮತ್ತು ಹತ್ತಿರದ ಪೀರ್‌ಗಳನ್ನು ಭೌತಿಕವಾಗಿ ಪರಿಶೀಲಿಸಲು Ultra Wideband ಅನ್ನು ಬಳಸುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat은 초광대역(UWB)을 사용하여 Crew Radar에 센티미터 단위의 방향을 표시하고 근처 피어를 물리적으로 인증합니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crew Radar-ൽ സെന്റിമീറ്റർ കൃത്യതയുള്ള ദിശ കാണിക്കാനും സമീപത്തുള്ള പിയറുകളെ നേരിട്ട് പരിശോധിക്കാനും bitchat Ultra Wideband ഉപയോഗിക്കുന്നു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crew Radar वर सेंटीमीटर-अचूक दिशा दाखवण्यासाठी आणि जवळच्या सहकाऱ्यांची प्रत्यक्ष पडताळणी करण्यासाठी bitchat Ultra Wideband वापरते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat menggunakan Ultra Wideband untuk memaparkan arah tepat sentimeter pada Crew Radar dan mengesahkan rakan berdekatan secara fizikal."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat သည် Crew Radar ပေါ်တွင် စင်တီမီတာတိကျသော ဦးတည်ရာကိုပြသရန်နှင့် အနီးနားရှိ အသုံးပြုသူများကို ကိုယ်တိုင်အတည်ပြုရန် Ultra Wideband ကိုအသုံးပြုသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat bruker Ultra Wideband for å vise centimeterpresis retning på Crew Radar og fysisk bekrefte nærliggende brukere."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ले Crew Radar मा सेन्टिमिटर-सटीक दिशा देखाउन र नजिकका साथीहरूलाई भौतिक रूपमा प्रमाणित गर्न Ultra Wideband प्रयोग गर्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat gebruikt Ultra Wideband om op Crew Radar een centimeternauwkeurige richting te tonen en nabije peers fysiek te verifiëren."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar ਉੱਤੇ ਸੈਂਟੀਮੀਟਰ-ਸਹੀ ਦਿਸ਼ਾ ਦਿਖਾਉਣ ਅਤੇ ਨੇੜਲੇ ਸਾਥੀਆਂ ਦੀ ਭੌਤਿਕ ਪੁਸ਼ਟੀ ਕਰਨ ਲਈ Ultra Wideband ਵਰਤਦਾ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat używa Ultra Wideband do pokazywania kierunku z dokładnością do centymetrów na Crew Radar i fizycznej weryfikacji pobliskich osób."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat د Crew Radar پر مخ د سانتي متر په دقت د لوري ښودلو او د نږدې ملګرو د فزیکي تایید لپاره Ultra Wideband کاروي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat usa banda ultralarga para mostrar direção com precisão de centímetros no Crew Radar e verificar fisicamente contatos próximos."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat usa banda ultralarga para mostrar direção com precisão de centímetros no Crew Radar e verificar fisicamente pares próximos."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat folosește Ultra Wideband pentru a afișa direcția cu precizie de centimetri pe Crew Radar și a verifica fizic utilizatorii apropiați."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat использует сверхширокополосную связь (UWB) для показа направления с сантиметровой точностью на Crew Radar и физической проверки ближайших собеседников."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crew Radar මත සෙන්ටිමීටර නිරවද්‍ය දිශාව පෙන්වීමට සහ ආසන්න සමවයසේ පුද්ගලයින් භෞතිකව තහවුරු කිරීමට bitchat Ultra Wideband භාවිතා කරයි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat користи Ultra Wideband за приказ смера са центиметарском прецизношћу на Crew Radar-у и физичку проверу оближњих учесника."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat använder Ultra Wideband för att visa centimeterexakt riktning på Crew Radar och fysiskt verifiera närliggande peers."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat hutumia Ultra Wideband kuonyesha mwelekeo sahihi wa sentimita kwenye Crew Radar na kuthibitisha wenzako wa karibu ana kwa ana."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crew Radar-இல் சென்டிமீட்டர் துல்லிய திசையைக் காட்டவும் அருகிலுள்ள சகாக்களை நேரில் சரிபார்க்கவும் bitchat Ultra Wideband-ஐப் பயன்படுத்துகிறது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crew Radar లో సెంటీమీటర్-ఖచ్చితమైన దిశను చూపడానికి మరియు సమీపంలోని పీర్‌లను భౌతికంగా ధృవీకరించడానికి bitchat Ultra Wideband ను ఉపయోగిస్తుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ใช้ Ultra Wideband เพื่อแสดงทิศทางแม่นยำระดับเซนติเมตรบน Crew Radar และยืนยันตัวตนผู้ใช้งานใกล้เคียงในระยะประชิด"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat, Crew Radar’da santimetre hassasiyetinde yön göstermek ve yakındaki eşleri fiziksel olarak doğrulamak için Ultra Wideband kullanır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat використовує надширокосмуговий зв’язок (UWB) для показу напрямку із сантиметровою точністю на Crew Radar та фізичної перевірки близьких учасників."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat کریو ریڈار پر سینٹی میٹر درست سمت دکھانے اور قریبی ساتھیوں کی جسمانی تصدیق کے لیے الٹرا وائیڈ بینڈ استعمال کرتا ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat Crew Radar’da santimetr aniqligidagi yo‘nalishni ko‘rsatish va yaqin atrofdagi foydalanuvchilarni jismonan tasdiqlash uchun Ultra Wideband’dan foydalanadi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat sử dụng Ultra Wideband để hiển thị hướng chính xác đến từng centimet trên Crew Radar và xác minh vật lý các thiết bị ở gần."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用超寬頻（UWB）在 Crew Radar 上顯示厘米級精準方向，並實體核實附近對等裝置。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用超宽带（UWB）在 Crew Radar 上显示厘米级精准方向，并近距离物理验证附近节点。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用超寬頻（UWB）在 Crew Radar 上顯示公分級精準方向，並近距離實體核實附近節點。"
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ያለ ኢንተርኔት የተመሰጠሩ ፎቶዎችን እና ፋይሎችን በአቅራቢያ ካሉ አቻዎች ጋር በፍጥነት ለማስተላለፍ ቀጥታ peer-to-peer Wi-Fi ይጠቀማል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يستخدم bitchat شبكة Wi-Fi المباشرة بين الأقران لنقل الصور والملفات المشفرة بسرعة أكبر مع الأقران القريبين دون إنترنت."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat internetsiz yaxınlıqdakı həmyaşıdlarla şifrələnmiş foto və faylları daha sürətli ötürmək üçün birbaşa peer-to-peer Wi-Fi istifadə edir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat выкарыстоўвае прамы peer-to-peer Wi-Fi для больш хуткай перадачы зашыфраваных фота і файлаў з суседнімі ўдзельнікамі без інтэрнэту."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat използва директен peer-to-peer Wi-Fi за по-бързо прехвърляне на криптирани снимки и файлове с близки участници без интернет."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ইন্টারনেট ছাড়াই কাছাকাছি সহকর্মীদের সাথে এনক্রিপ্ট করা ছবি ও ফাইল দ্রুত পাঠাতে bitchat সরাসরি peer-to-peer Wi-Fi ব্যবহার করে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat وایفای ڕاستەوخۆی هاوتا-بۆ-هاوتا بەکاردەهێنێت بۆ گواستنەوەی خێراتری وێنە و فایلە کۆدکراوەکان لەگەڵ هاوتاکانی نزیک بەبێ ئینتەرنێت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat používá přímé peer-to-peer Wi-Fi pro rychlejší přenos šifrovaných fotek a souborů s blízkými kontakty bez internetu."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat bruger direkte peer-to-peer Wi-Fi til at overføre krypterede billeder og filer hurtigere med nærliggende peers uden internet."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat nutzt direktes Peer-to-Peer-WLAN, um verschlüsselte Fotos und Dateien ohne Internet schneller mit nahen Peers zu übertragen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το bitchat χρησιμοποιεί απευθείας peer-to-peer Wi-Fi για ταχύτερη μεταφορά κρυπτογραφημένων φωτογραφιών και αρχείων με κοντινούς ομότιμους χωρίς διαδίκτυο."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat uses direct peer-to-peer Wi-Fi to transfer encrypted photos and files faster with nearby peers without internet."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat usa Wi-Fi directo entre dispositivos para transferir fotos y archivos cifrados más rápido con contactos cercanos sin internet."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat usa Wi-Fi directo entre dispositivos para transferir fotos y archivos cifrados más rápido con personas cercanas sin internet."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat برای انتقال سریع‌تر عکس‌ها و فایل‌های رمزگذاری‌شده با همتایان نزدیک بدون اینترنت از وای‌فای مستقیم همتابه‌همتا استفاده می‌کند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat käyttää suoraa vertais-Wi-Fi-yhteyttä salattujen kuvien ja tiedostojen nopeampaan siirtoon läheisten vertaisten kanssa ilman internetiä."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gumagamit ang bitchat ng direktang peer-to-peer Wi-Fi upang mas mabilis na magpadala ng mga naka-encrypt na larawan at file sa mga kalapit na peer nang walang internet."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat utilise le Wi-Fi pair-à-pair direct pour transférer plus rapidement des photos et fichiers chiffrés avec les pairs proches sans Internet."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ઇન્ટરનેટ વિના નજીકના પીઅર્સ સાથે એન્ક્રિપ્ટેડ ફોટા અને ફાઇલો ઝડપથી મોકલવા માટે bitchat સીધા પીઅર-ટુ-પીઅર Wi-Fi નો ઉપયોગ કરે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat yana amfani da Wi-Fi kai tsaye tsakanin na'urori don tura hotuna da fayiloli masu ɓoye cikin sauri ga abokan hulɗa na kusa ba tare da intanet ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat משתמש ב-Wi-Fi ישיר בין מכשירים כדי להעביר תמונות וקבצים מוצפנים מהר יותר עם עמיתים קרובים ללא אינטרנט."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इंटरनेट के बिना आस-पास के साथियों के साथ एन्क्रिप्टेड फ़ोटो और फ़ाइलें तेज़ी से भेजने के लिए bitchat सीधे पीयर-टू-पीयर वाई-फ़ाई का उपयोग करता है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat koristi izravni peer-to-peer Wi-Fi za brži prijenos šifriranih fotografija i datoteka s obližnjim korisnicima bez interneta."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A bitchat közvetlen peer-to-peer Wi-Fi kapcsolatot használ a titkosított fotók és fájlok gyorsabb átviteléhez a közeli társakkal internet nélkül."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat menggunakan Wi-Fi peer-to-peer langsung untuk mentransfer foto dan berkas terenkripsi lebih cepat dengan rekan terdekat tanpa internet."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat utilizza il Wi-Fi peer-to-peer diretto per trasferire più velocemente foto e file crittografati con i peer vicini senza internet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchatは直接ピアツーピアWi-Fiを使用して、インターネットなしで近くのピアと暗号化された写真やファイルを高速に転送します。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat იყენებს პირდაპირ peer-to-peer Wi-Fi-ს დაშიფრული ფოტოებისა და ფაილების უფრო სწრაფი გადაცემისთვის ახლო მონაწილეებთან ინტერნეტის გარეშე."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat интернетсіз жақын қатысушылармен шифрланған фото мен файлдарды жылдамырақ жіберу үшін тікелей peer-to-peer Wi-Fi пайдаланады."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ប្រើ Wi-Fi ផ្ទាល់រវាងឧបករណ៍ ដើម្បីផ្ទេររូបភាព និងឯកសារដែលបានអ៊ិនគ្រីបលឿនជាងមុនជាមួយអ្នកជិតខាងដោយគ្មានអ៊ីនធឺណិត។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಇಂಟರ್ನೆಟ್ ಇಲ್ಲದೆ ಹತ್ತಿರದ ಪೀರ್‌ಗಳೊಂದಿಗೆ ಎನ್‌ಕ್ರಿಪ್ಟ್ ಮಾಡಿದ ಫೋಟೋಗಳು ಮತ್ತು ಫೈಲ್‌ಗಳನ್ನು ವೇಗವಾಗಿ ವರ್ಗಾಯಿಸಲು bitchat ನೇರ ಪೀರ್-ಟು-ಪೀರ್ ವೈ-ಫೈ ಬಳಸುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat은 인터넷 없이 근처 피어와 암호화된 사진 및 파일을 더 빠르게 전송하기 위해 직접 P2P Wi-Fi를 사용합니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഇന്റർനെറ്റില്ലാതെ സമീപത്തുള്ള പിയറുകളുമായി എൻക്രിപ്റ്റ് ചെയ്ത ഫോട്ടോകളും ഫയലുകളും വേഗത്തിൽ കൈമാറാൻ bitchat നേരിട്ടുള്ള പിയർ-ടു-പിയർ വൈ-ഫൈ ഉപയോഗിക്കുന്നു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इंटरनेटशिवाय जवळच्या सहकाऱ्यांसोबत एन्क्रिप्टेड फोटो आणि फाइल्स वेगाने पाठवण्यासाठी bitchat थेट पीअर-टू-पीअर वाय-फाय वापरते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat menggunakan Wi-Fi rakan-ke-rakan terus untuk memindahkan foto dan fail disulitkan dengan lebih pantas bersama rakan berdekatan tanpa internet."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat သည် အင်တာနက်မပါဘဲ အနီးနားရှိ အသုံးပြုသူများနှင့် လုံခြုံစွာကုဒ်သွင်းထားသော ဓာတ်ပုံနှင့် ဖိုင်များကို ပိုမိုမြန်ဆန်စွာ ပေးပို့ရန် တိုက်ရိုက် peer-to-peer Wi-Fi ကိုအသုံးပြုသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat bruker direkte peer-to-peer Wi-Fi for å overføre krypterte bilder og filer raskere med nærliggende brukere uten internett."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इन्टरनेट बिना नजिकका साथीहरूसँग इन्क्रिप्ट गरिएका फोटो र फाइलहरू छिटो पठाउन bitchat ले प्रत्यक्ष पियर-टु-पियर वाइफाइ प्रयोग गर्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat gebruikt directe peer-to-peer wifi om versleutelde foto's en bestanden zonder internet sneller met nabije peers uit te wisselen."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇੰਟਰਨੈੱਟ ਤੋਂ ਬਿਨਾਂ ਨੇੜਲੇ ਸਾਥੀਆਂ ਨਾਲ ਐਨਕ੍ਰਿਪਟਡ ਫੋਟੋਆਂ ਅਤੇ ਫਾਈਲਾਂ ਤੇਜ਼ੀ ਨਾਲ ਭੇਜਣ ਲਈ bitchat ਸਿੱਧਾ ਪੀਅਰ-ਟੂ-ਪੀਅਰ ਵਾਈ-ਫਾਈ ਵਰਤਦਾ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat używa bezpośredniego Wi-Fi peer-to-peer do szybszego przesyłania zaszyfrowanych zdjęć i plików z pobliskimi osobami bez internetu."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat له انټرنیټ پرته له نږدې ملګرو سره د کوډ شویو انځورونو او فایلونو چټک لېږد لپاره مستقیم peer-to-peer Wi-Fi کاروي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat usa Wi-Fi peer-to-peer direto para transferir fotos e arquivos criptografados mais rápido com contatos próximos sem internet."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat usa Wi-Fi peer-to-peer direto para transferir fotos e ficheiros encriptados mais rapidamente com pares próximos sem internet."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat folosește Wi-Fi direct peer-to-peer pentru a transfera mai rapid fotografii și fișiere criptate cu utilizatorii apropiați fără internet."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat использует прямое соединение Wi-Fi между устройствами для более быстрой передачи зашифрованных фото и файлов ближайшим собеседникам без интернета."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අන්තර්ජාලය නොමැතිව ආසන්න සමවයසේ පුද්ගලයින් සමඟ සංකේතනය කළ ඡායාරූප සහ ගොනු වේගයෙන් හුවමාරු කිරීමට bitchat සෘජු peer-to-peer Wi-Fi භාවිතා කරයි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat користи директни peer-to-peer Wi-Fi за бржи пренос шифрованих фотографија и датотека са оближњим учесницима без интернета."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat använder direkt peer-to-peer-Wi-Fi för att överföra krypterade foton och filer snabbare med närliggande peers utan internet."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat hutumia Wi-Fi ya moja kwa moja kati ya vifaa kutuma picha na faili zilizosimbwa kwa kasi zaidi na wenzako wa karibu bila intaneti."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இணையம் இன்றி அருகிலுள்ள சகாக்களுடன் குறியாக்கப்பட்ட புகைப்படங்கள் மற்றும் கோப்புகளை வேகமாகப் பரிமாற bitchat நேரடி peer-to-peer Wi-Fi-ஐப் பயன்படுத்துகிறது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఇంటర్నెట్ లేకుండా సమీపంలోని పీర్‌లతో ఎన్‌క్రిప్ట్ చేసిన ఫోటోలు మరియు ఫైల్‌లను వేగంగా బదిలీ చేయడానికి bitchat నేరుగా పీర్-టు-పీర్ వై-ఫైని ఉపయోగిస్తుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ใช้ Wi-Fi แบบเพียร์ทูเพียร์โดยตรงเพื่อส่งรูปภาพและไฟล์ที่เข้ารหัสได้เร็วขึ้นกับผู้ใช้งานใกล้เคียงโดยไม่ใช้อินเทอร์เน็ต"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat, internet olmadan yakındaki eşlerle şifreli fotoğraf ve dosyaları daha hızlı aktarmak için doğrudan eşler arası Wi-Fi kullanır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat використовує прямий peer-to-peer Wi-Fi для швидшої передачі зашифрованих фото та файлів із близькими учасниками без інтернету."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat انٹرنیٹ کے بغیر قریبی ساتھیوں کے ساتھ خفیہ تصاویر اور فائلیں تیزی سے منتقل کرنے کے لیے براہِ راست پیئر ٹو پیئر وائی فائی استعمال کرتا ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat internetsiz yaqin atrofdagi foydalanuvchilar bilan shifrlangan rasm va fayllarni tezroq uzatish uchun to‘g‘ridan-to‘g‘ri peer-to-peer Wi-Fi dan foydalanadi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat sử dụng Wi-Fi ngang hàng trực tiếp để truyền ảnh và tệp đã mã hóa nhanh hơn với các thiết bị ở gần mà không cần internet."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用直接點對點 Wi-Fi，在沒有互聯網的情況下與附近對等裝置更快傳送加密相片及檔案。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用直连点对点 Wi-Fi，在无互联网情况下与附近节点更快传输加密照片和文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 使用直連點對點 Wi-Fi，在無網際網路情況下與附近節點更快傳輸加密照片與檔案。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

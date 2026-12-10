@@ -49,10 +49,15 @@ private final class TestPipelineDelegate: PublicMessagePipelineDelegate {
 }
 
 @MainActor
-private func makeMessage(id: String, content: String, timestamp: Date) -> BitchatMessage {
+private func makeMessage(
+    id: String,
+    sender: String = "A",
+    content: String,
+    timestamp: Date
+) -> BitchatMessage {
     BitchatMessage(
         id: id,
-        sender: "A",
+        sender: sender,
         content: content,
         timestamp: timestamp,
         isRelay: false
@@ -134,5 +139,46 @@ struct PublicMessagePipelineTests {
 
         #expect(delegate.committed.isEmpty)
         #expect(delegate.recordedContentKeys.isEmpty)
+    }
+
+    @Test @MainActor
+    func flush_allowsRapidReactionTogglesAcrossDistinctIDsWithinDedupWindow() {
+        let pipeline = PublicMessagePipeline()
+        let delegate = TestPipelineDelegate()
+        pipeline.delegate = delegate
+
+        let now = Date()
+        let reaction = "[react:7831339C:👍]"
+        pipeline.enqueue(makeMessage(id: "react-on", content: reaction, timestamp: now), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "react-off", content: reaction, timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "react-on", content: reaction, timestamp: now.addingTimeInterval(0.3)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        #expect(delegate.messages(in: .mesh).map(\.id) == ["react-on", "react-off"])
+        #expect(delegate.recordedContentKeys.isEmpty)
+
+        // Trailing-text reaction spoofs still undergo content-window dedup.
+        let spoof = "[react:7831339C:👍] free widgets"
+        pipeline.enqueue(makeMessage(id: "spoof-1", content: spoof, timestamp: now), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "spoof-2", content: spoof, timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        #expect(delegate.messages(in: .mesh).map(\.id) == ["react-on", "react-off", "spoof-1"])
+    }
+
+    @Test @MainActor
+    func flush_deduplicatesReactionPayloadsFromSystemSender() {
+        let pipeline = PublicMessagePipeline()
+        let delegate = TestPipelineDelegate()
+        pipeline.delegate = delegate
+
+        let now = Date()
+        let reaction = "[react:7831339C:👍]"
+        pipeline.enqueue(makeMessage(id: "sys-1", sender: "system", content: reaction, timestamp: now), to: .mesh)
+        pipeline.enqueue(makeMessage(id: "sys-2", sender: "system", content: reaction, timestamp: now.addingTimeInterval(0.2)), to: .mesh)
+        pipeline.flushIfNeeded()
+
+        #expect(delegate.messages(in: .mesh).map(\.id) == ["sys-1"])
+        #expect(delegate.recordedContentKeys.count == 1)
     }
 }
