@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 import XCTest
 @testable import bitchat
 
@@ -20,6 +21,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(context.torController.shutdownCompletelyCallCount, 1)
         XCTAssertEqual(context.relayController.connectCallCount, 0)
         XCTAssertEqual(context.relayController.disconnectCallCount, 1)
+        XCTAssertEqual(context.relayController.resetForPanicWipeCallCount, 0)
     }
 
     func test_start_defaultsToTorOnInEverydayModeWhenUnset() {
@@ -103,6 +105,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(Array(context.proxyController.proxyModes.suffix(2)), [true, false])
         XCTAssertEqual(Array(context.torController.autoStartAllowedValues.suffix(2)), [true, false])
         XCTAssertEqual(context.relayController.disconnectCallCount, 1)
+        XCTAssertEqual(context.relayController.resetForPanicWipeCallCount, 0)
         XCTAssertEqual(context.relayController.connectCallCount, 2)
     }
 
@@ -149,9 +152,13 @@ final class NetworkActivationServiceTests: XCTestCase {
             context.torController.shutdownCompletelyCallCount,
             1
         )
-        XCTAssertGreaterThanOrEqual(
-            context.relayController.disconnectCallCount,
+        XCTAssertEqual(
+            context.relayController.resetForPanicWipeCallCount,
             1
+        )
+        XCTAssertEqual(
+            context.relayController.disconnectCallCount,
+            0
         )
         XCTAssertEqual(
             context.relayController.connectCallCount,
@@ -420,6 +427,195 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertEqual(directContext.torController.startIfNeededCallCount, 0)
     }
 
+    func test_stopForPanic_withRealRelayManager_doesNotInvokePreWipeEOSEOrConfirmedSendCallbacks() async throws {
+        let relayURL = "wss://panic-stop-callbacks.example"
+        let context = makeServiceWithRealRelayManager(torIsReady: true)
+        defer { context.cleanup() }
+
+        context.service.start()
+        context.relayManager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.relayManager.isAnyRelayConnected(among: [relayURL])
+        }
+        XCTAssertTrue(connected)
+
+        var filter = NostrFilter()
+        filter.kinds = [NostrProtocol.EventKind.textNote.rawValue]
+        filter.limit = 10
+
+        var eoseCount = 0
+        var handledEvents = 0
+        context.relayManager.subscribe(
+            filter: filter,
+            id: "panic-stop-eose",
+            relayUrls: [relayURL],
+            handler: { _ in handledEvents += 1 },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let identity = try NostrIdentity.generate()
+        let event = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [],
+            content: "confirmed send before panic"
+        ).sign(with: identity.schnorrSigningKey())
+
+        var sendCompletions: [Bool] = []
+        context.relayManager.sendEventImmediately(event, to: [relayURL]) { accepted in
+            sendCompletions.append(accepted)
+        }
+
+        XCTAssertEqual(context.relayManager.eoseTrackers.count, 1)
+        XCTAssertEqual(context.relayManager.confirmedSends.count, 1)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertTrue(sendCompletions.isEmpty)
+
+        context.service.stopForPanic()
+
+        XCTAssertFalse(context.service.activationAllowed)
+        XCTAssertFalse(context.relayManager.isConnected)
+        XCTAssertFalse(context.relayManager.isDMRelayConnected)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertEqual(handledEvents, 0)
+        XCTAssertTrue(sendCompletions.isEmpty)
+        XCTAssertTrue(context.relayManager.eoseTrackers.isEmpty)
+        XCTAssertTrue(context.relayManager.confirmedSends.isEmpty)
+        XCTAssertEqual(context.relayManager.debugMessageHandlerCount, 0)
+        XCTAssertEqual(context.relayManager.debugSubscriptionRequestCount, 0)
+        XCTAssertFalse(context.session.connections.isEmpty)
+        XCTAssertTrue(context.session.connections.allSatisfy { $0.cancelCallCount >= 1 })
+
+        // Pre-wipe EOSE fallback and confirmed-send timeout timers must remain fenced.
+        context.scheduler.runAll()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertTrue(sendCompletions.isEmpty)
+    }
+
+    func test_stopForPanic_withRealRelayManager_dropsTorParkedEOSEAndQueuedSendWithoutFiringCallbacks() async throws {
+        let relayURL = "wss://panic-stop-tor-parked.example"
+        let context = makeServiceWithRealRelayManager(torIsReady: false)
+        defer { context.cleanup() }
+
+        context.service.start()
+
+        var filter = NostrFilter()
+        filter.kinds = [NostrProtocol.EventKind.textNote.rawValue]
+        filter.limit = 10
+
+        var eoseCount = 0
+        context.relayManager.subscribe(
+            filter: filter,
+            id: "panic-stop-parked-eose",
+            relayUrls: [relayURL],
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        let identity = try NostrIdentity.generate()
+        let event = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [],
+            content: "queued send during tor bootstrap"
+        ).sign(with: identity.schnorrSigningKey())
+        context.relayManager.sendEvent(event, to: [relayURL])
+
+        XCTAssertEqual(context.relayManager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(context.relayManager.debugPendingMessageQueueCount, 1)
+        XCTAssertEqual(eoseCount, 0)
+
+        context.service.stopForPanic()
+
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertEqual(context.relayManager.debugPendingEOSECallbackCount, 0)
+        XCTAssertEqual(context.relayManager.debugPendingMessageQueueCount, 0)
+        XCTAssertEqual(context.relayManager.debugMessageHandlerCount, 0)
+        XCTAssertEqual(context.relayManager.debugSubscriptionRequestCount, 0)
+
+        // Resolving stale Tor readiness or running pre-wipe fallback timers
+        // must neither open sockets nor invoke pre-wipe EOSE callbacks.
+        context.torWaiter.resolve(true)
+        context.scheduler.runAll()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertTrue(context.session.connections.isEmpty)
+    }
+
+    private func makeServiceWithRealRelayManager(
+        torIsReady: Bool
+    ) -> RealRelayActivationTestContext {
+        let suiteName = "NetworkActivationServiceRealRelayTests-\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName)!
+        storage.removePersistentDomain(forName: suiteName)
+        storage.set(true, forKey: torPreferenceKey)
+
+        let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.authorized)
+        let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([])
+        let channelSubject = CurrentValueSubject<ChannelID, Never>(.mesh)
+        let torController = MockNetworkActivationTorController()
+        let proxyController = MockNetworkActivationProxyController()
+        let reachability = MockNetworkActivationReachability()
+        let notificationCenter = NotificationCenter()
+        let session = PanicStopMockRelaySession()
+        let scheduler = PanicStopMockRelayScheduler()
+        let torWaiter = PanicStopMockTorWaiter(isReady: torIsReady)
+
+        weak var weakService: NetworkActivationService?
+        let relayManager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { weakService?.activationAllowed ?? false },
+                userTorEnabled: { weakService?.userTorEnabled ?? true },
+                hasMutualFavorites: { !favoritesSubject.value.isEmpty },
+                hasLocationPermission: { permissionSubject.value == .authorized },
+                mutualFavoritesPublisher: favoritesSubject.eraseToAnyPublisher(),
+                locationPermissionPublisher: permissionSubject.eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { torWaiter.isReady },
+                torIsForeground: { true },
+                awaitTorReady: torWaiter.await(completion:),
+                makeSession: { session },
+                scheduleAfter: { _, action in
+                    scheduler.schedule(action)
+                },
+                now: { Date(timeIntervalSince1970: 1_700_000_000) },
+                jitterUnit: { 0.5 },
+                notificationCenter: notificationCenter,
+                customRelays: { [] }
+            )
+        )
+
+        let service = NetworkActivationService(
+            storage: storage,
+            locationPermissionPublisher: permissionSubject.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: favoritesSubject.eraseToAnyPublisher(),
+            permissionProvider: { permissionSubject.value },
+            mutualFavoritesProvider: { favoritesSubject.value },
+            selectedChannelPublisher: channelSubject.eraseToAnyPublisher(),
+            locationChannelSelectedProvider: { false },
+            reachabilityMonitor: reachability,
+            torController: torController,
+            relayController: relayManager,
+            proxyController: proxyController,
+            notificationCenter: notificationCenter
+        )
+        weakService = service
+
+        return RealRelayActivationTestContext(
+            service: service,
+            relayManager: relayManager,
+            session: session,
+            scheduler: scheduler,
+            torWaiter: torWaiter,
+            cleanup: { storage.removePersistentDomain(forName: suiteName) }
+        )
+    }
+
     private func makeService(
         permission: LocationChannelManager.PermissionState,
         favorites: Set<Data>,
@@ -554,6 +750,7 @@ private final class MockNetworkActivationTorController: NetworkActivationTorCont
 private final class MockNetworkActivationRelayController: NetworkActivationRelayControlling {
     private(set) var connectCallCount = 0
     private(set) var disconnectCallCount = 0
+    private(set) var resetForPanicWipeCallCount = 0
 
     func connect() {
         connectCallCount += 1
@@ -561,6 +758,10 @@ private final class MockNetworkActivationRelayController: NetworkActivationRelay
 
     func disconnect() {
         disconnectCallCount += 1
+    }
+
+    func resetForPanicWipe() {
+        resetForPanicWipeCallCount += 1
     }
 
     // Like `NostrRelayManager`, a gate reopen ends in `connect()`.
@@ -581,5 +782,108 @@ private final class MockNetworkActivationProxyController: NetworkActivationProxy
 
     func rebuild() {
         rebuildCallCount += 1
+    }
+}
+
+@MainActor
+private struct RealRelayActivationTestContext {
+    let service: NetworkActivationService
+    let relayManager: NostrRelayManager
+    let session: PanicStopMockRelaySession
+    let scheduler: PanicStopMockRelayScheduler
+    let torWaiter: PanicStopMockTorWaiter
+    let cleanup: () -> Void
+}
+
+private final class PanicStopMockRelaySession: NostrRelaySessionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _connections: [PanicStopMockRelayConnection] = []
+
+    var connections: [PanicStopMockRelayConnection] {
+        lock.withLock { _connections }
+    }
+
+    func webSocketTask(with _: URL) -> NostrRelayConnectionProtocol {
+        let connection = PanicStopMockRelayConnection()
+        lock.withLock { _connections.append(connection) }
+        return connection
+    }
+}
+
+private final class PanicStopMockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _cancelCallCount = 0
+
+    var cancelCallCount: Int {
+        lock.withLock { _cancelCallCount }
+    }
+
+    func resume() {}
+
+    func cancel(with _: URLSessionWebSocketTask.CloseCode, reason _: Data?) {
+        lock.withLock { _cancelCallCount += 1 }
+    }
+
+    func send(
+        _: URLSessionWebSocketTask.Message,
+        completionHandler: @escaping @Sendable (Error?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func receive(
+        completionHandler _: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void
+    ) {}
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
+}
+
+private final class PanicStopMockRelayScheduler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var actions: [@Sendable () -> Void] = []
+
+    func schedule(_ action: @escaping @Sendable () -> Void) {
+        lock.withLock { actions.append(action) }
+    }
+
+    func runAll() {
+        let pending: [@Sendable () -> Void] = lock.withLock {
+            let copy = actions
+            actions.removeAll()
+            return copy
+        }
+        pending.forEach { $0() }
+    }
+}
+
+private final class PanicStopMockTorWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completions: [@MainActor @Sendable (Bool) -> Void] = []
+    private var _isReady: Bool
+
+    var isReady: Bool {
+        get { lock.withLock { _isReady } }
+        set { lock.withLock { _isReady = newValue } }
+    }
+
+    init(isReady: Bool) {
+        self._isReady = isReady
+    }
+
+    func await(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        lock.withLock { completions.append(completion) }
+    }
+
+    @MainActor
+    func resolve(_ ready: Bool) {
+        let pending: [@MainActor @Sendable (Bool) -> Void] = lock.withLock {
+            _isReady = ready
+            let copy = completions
+            completions.removeAll()
+            return copy
+        }
+        pending.forEach { $0(ready) }
     }
 }
