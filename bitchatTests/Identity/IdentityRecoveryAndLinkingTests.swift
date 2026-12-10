@@ -104,6 +104,97 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(replaced?.privateKey == payload.nostrPrivateKey)
     }
 
+    @Test @MainActor func restoringAnOlderBackupKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+
+        // The group moves on after the backup was made, for example a member was removed.
+        var newer = try #require(payload.groups.first?.group)
+        newer.epoch = 3
+        let newerKey = Data(repeating: 0xBB, count: 32)
+        _ = groupStore.upsert(newer, key: newerKey)
+
+        // Restoring the same older backup again must not move the group back to epoch 2.
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
+    @Test @MainActor func restoreBeforeTheLaunchLoadFinishesKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let disk = try GroupsOnDisk()
+        defer { disk.remove() }
+        let (newer, newerKey) = try disk.storeNewerGroup(from: payload, keychain: keychain)
+
+        // A cold launch: the roster read has not finished when the restore runs.
+        let groupStore = GroupStore(
+            keychain: keychain,
+            fileURL: disk.fileURL,
+            defaults: disk.defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: false,
+            readRosterAsync: { _ in }
+        )
+        #expect(groupStore.group(withID: newer.groupID) == nil)
+
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            favorites: FavoritesPersistenceService(keychain: keychain),
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
+    @Test @MainActor func restoreAfterALockedLaunchKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = MockKeychain()
+        let disk = try GroupsOnDisk()
+        defer { disk.remove() }
+        let (newer, newerKey) = try disk.storeNewerGroup(from: payload, keychain: keychain)
+
+        // The launch load fails because the device is locked; the user unlocks it later.
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["groupStoreEncryptionKey"]
+        let groupStore = GroupStore(
+            keychain: keychain,
+            fileURL: disk.fileURL,
+            defaults: disk.defaults,
+            notificationCenter: NotificationCenter()
+        )
+        #expect(groupStore.group(withID: newer.groupID) == nil)
+        keychain.simulatedReadError = nil
+
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            favorites: FavoritesPersistenceService(keychain: keychain),
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
     @Test @MainActor func deviceLinkingPinOfferExpiryAndPanicWipe() throws {
         var clock = Date(timeIntervalSince1970: 1_800_000_000)
         let primaryKeychain = PreviewKeychainManager()
@@ -347,6 +438,42 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
             _ = try IdentityRecoveryKit.open(encoded: "bitchat-backup-v1:AAAA", passphrase: "passphrase-long")
         }
+    }
+}
+
+/// A temporary group file and isolated defaults for group stores that persist.
+private struct GroupsOnDisk {
+    let fileURL: URL
+    let defaults: UserDefaults
+    private let suiteName: String
+
+    init() throws {
+        suiteName = "identity-restore-groups-\(UUID().uuidString)"
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+        fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+            .appendingPathComponent("groups.json")
+    }
+
+    /// Writes the backup's group at epoch 3 with a new key, as this device holds it
+    /// after the backup was made.
+    @MainActor
+    func storeNewerGroup(
+        from payload: IdentityBackupPayload,
+        keychain: KeychainManagerProtocol
+    ) throws -> (group: BitchatGroup, key: Data) {
+        var newer = try #require(payload.groups.first?.group)
+        newer.epoch = 3
+        let newerKey = Data(repeating: 0xBB, count: 32)
+        let writer = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        #expect(writer.upsert(newer, key: newerKey))
+        AppSupportFileStore.drainPendingWrites()
+        return (newer, newerKey)
+    }
+
+    func remove() {
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
     }
 }
 
