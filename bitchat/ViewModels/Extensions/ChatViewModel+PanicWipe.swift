@@ -179,7 +179,7 @@ extension ChatViewModel {
         // Wipe all local push state & OS APNs registration synchronously now;
         // the pre-signed revocation request is dispatched after `panicNetworkLifecycle.restart()`
         // below so a freshly restarted Tor instance can transmit it fail-closed.
-        PushWakeupService.shared.wipeLocalStateForPanic()
+        wipePushLocalStateForPanic()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
 
@@ -202,8 +202,15 @@ extension ChatViewModel {
         // crash-recovery replay calls this method directly and would otherwise
         // let a staged envelope survive the wipe. Clearing here is idempotent
         // (it only removes the app-group key), so the double-clear is harmless.
-        if let sharedDefaults = BitchatApp.sharedUserDefaults() {
-            SharedContentStore(defaults: sharedDefaults).discardAll()
+        // Re-mirror ephemeral retention afterward when private history stays
+        // RAM-only (Stealth Mode), because `PushNotificationExtensionBridge.clearAll()`
+        // removes `sharedContent.ephemeralPrivacyMode` above.
+        if let sharedDefaults = sharedUserDefaultsProvider() {
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+                sharedStore.setEphemeralPrivacyMode(true)
+            }
         }
 
         // Clear cached QR verification payload and pending verification state.

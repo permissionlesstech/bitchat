@@ -22,7 +22,9 @@ private func makeTestableViewModel(
     panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
     locationManager: LocationChannelManager? = nil,
     userDefaults: UserDefaults? = nil,
-    encryptedHistoryStore: EncryptedHistoryStore? = nil
+    encryptedHistoryStore: EncryptedHistoryStore? = nil,
+    sharedUserDefaultsProvider: @escaping @MainActor () -> UserDefaults? = { BitchatApp.sharedUserDefaults() },
+    wipePushLocalStateForPanic: @escaping @MainActor () -> Void = { PushWakeupService.shared.wipeLocalStateForPanic() }
 ) -> (viewModel: ChatViewModel, transport: MockTransport) {
     let keychain = injectedKeychain ?? MockKeychain()
     let keychainHelper = MockKeychainHelper()
@@ -48,7 +50,9 @@ private func makeTestableViewModel(
         encryptedHistoryStore: encryptedHistoryStore,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
-        panicNetworkLifecycle: panicNetworkLifecycle
+        panicNetworkLifecycle: panicNetworkLifecycle,
+        sharedUserDefaultsProvider: sharedUserDefaultsProvider,
+        wipePushLocalStateForPanic: wipePushLocalStateForPanic
     )
 
     return (viewModel, transport)
@@ -3081,6 +3085,187 @@ struct ChatViewModelPanicTests {
             viewModel.startPrivateChat(with: peerID)
             viewModel.handleScreenshotCaptured()
             #expect(transport.sentPrivateMessages.count == 2)
+        }
+    }
+
+    @MainActor
+    private func withIsolatedShareRetentionDefaults(
+        _ body: @MainActor (UserDefaults, UserDefaults) throws -> Void
+    ) throws {
+        let userSuite = "ChatViewModelPanicTests.user.\(UUID().uuidString)"
+        let sharedSuite = "ChatViewModelPanicTests.shared.\(UUID().uuidString)"
+        let userDefaults = try #require(UserDefaults(suiteName: userSuite))
+        let sharedDefaults = try #require(UserDefaults(suiteName: sharedSuite))
+        userDefaults.removePersistentDomain(forName: userSuite)
+        sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        defer {
+            SharedContentStore(defaults: sharedDefaults).discardAll()
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+            userDefaults.removePersistentDomain(forName: userSuite)
+        }
+        try body(userDefaults, sharedDefaults)
+    }
+
+    @MainActor
+    private func makeShareRetentionTestableViewModel(
+        keychain: MockKeychain? = nil,
+        panicRecoveryOperations: PanicRecoveryOperations? = nil,
+        userDefaults: UserDefaults,
+        sharedDefaults: UserDefaults
+    ) -> ChatViewModel {
+        makeTestableViewModel(
+            keychain: keychain,
+            panicRecoveryOperations: panicRecoveryOperations,
+            userDefaults: userDefaults,
+            sharedUserDefaultsProvider: { sharedDefaults },
+            wipePushLocalStateForPanic: {
+                PushNotificationExtensionBridge.clearAll(in: sharedDefaults)
+            }
+        ).viewModel
+    }
+
+    @Test @MainActor
+    func panicClearAllData_inStealthModePreservesShareExtensionEphemeralRetention() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try withIsolatedShareRetentionDefaults { userDefaults, sharedDefaults in
+                let now = Date(timeIntervalSince1970: 1_750_000_000)
+                PrivacyModeSettings.setMode(.stealth, in: userDefaults)
+
+                let sharedStore = SharedContentStore(defaults: sharedDefaults)
+                sharedStore.setEphemeralPrivacyMode(true)
+                sharedDefaults.set(false, forKey: PushNotificationExtensionBridge.persistHistoryKey)
+                let prePanicShare = SharedContentPayload.text("pre-panic stealth share", createdAt: now)
+                try sharedStore.stage(prePanicShare, now: now)
+                #expect(sharedStore.pending(now: now) == prePanicShare)
+
+                let viewModel = makeShareRetentionTestableViewModel(
+                    userDefaults: userDefaults,
+                    sharedDefaults: sharedDefaults
+                )
+
+                #expect(viewModel.panicClearAllData())
+                #expect(PrivacyModeSettings.currentMode(in: userDefaults) == .stealth)
+                #expect(!PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults))
+                #expect(sharedDefaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) == nil)
+                #expect(sharedStore.pending(now: now) == nil)
+                #expect(sharedDefaults.data(forKey: SharedContentStore.storageKey) == nil)
+                #expect(sharedDefaults.bool(forKey: SharedContentStore.ephemeralPrivacyModeKey))
+                #expect(sharedStore.isEphemeralPrivacyModeActive)
+                #expect(sharedStore.effectiveRetentionSeconds == SharedContentPayload.ephemeralRetentionSeconds)
+
+                // A fresh Share Extension store reading the wiped app group must keep the 5-minute TTL.
+                let extensionStore = SharedContentStore(defaults: sharedDefaults)
+                let postPanicShare = SharedContentPayload.text("post-panic stealth share", createdAt: now)
+                try extensionStore.stage(postPanicShare, now: now)
+                #expect(extensionStore.pending(now: now.addingTimeInterval(4 * 60)) == postPanicShare)
+                #expect(extensionStore.pending(now: now.addingTimeInterval(6 * 60)) == nil)
+                #expect(sharedDefaults.data(forKey: SharedContentStore.storageKey) == nil)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_inEverydayModeClearsShareExtensionEphemeralRetention() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try withIsolatedShareRetentionDefaults { userDefaults, sharedDefaults in
+                let now = Date(timeIntervalSince1970: 1_750_000_000)
+                PrivacyModeSettings.setMode(.everyday, in: userDefaults)
+                PrivacyModeSettings.setPersistPrivateHistory(false, in: userDefaults)
+
+                let sharedStore = SharedContentStore(defaults: sharedDefaults)
+                sharedStore.setEphemeralPrivacyMode(true)
+                let prePanicShare = SharedContentPayload.text("pre-panic everyday share", createdAt: now)
+                try sharedStore.stage(prePanicShare, now: now)
+
+                let viewModel = makeShareRetentionTestableViewModel(
+                    userDefaults: userDefaults,
+                    sharedDefaults: sharedDefaults
+                )
+
+                #expect(viewModel.panicClearAllData())
+                #expect(PrivacyModeSettings.currentMode(in: userDefaults) == .everyday)
+                #expect(PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults))
+                #expect(sharedStore.pending(now: now) == nil)
+                #expect(sharedDefaults.data(forKey: SharedContentStore.storageKey) == nil)
+                #expect(sharedDefaults.object(forKey: SharedContentStore.ephemeralPrivacyModeKey) == nil)
+                #expect(!sharedStore.isEphemeralPrivacyModeActive)
+                #expect(sharedStore.effectiveRetentionSeconds == SharedContentPayload.retentionSeconds)
+
+                let extensionStore = SharedContentStore(defaults: sharedDefaults)
+                let postPanicShare = SharedContentPayload.text("post-panic everyday share", createdAt: now)
+                try extensionStore.stage(postPanicShare, now: now)
+                #expect(extensionStore.pending(now: now.addingTimeInterval(60 * 60)) == postPanicShare)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func pendingPanicRecovery_inStealthModePreservesShareExtensionEphemeralRetention() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try withIsolatedShareRetentionDefaults { userDefaults, sharedDefaults in
+                let now = Date(timeIntervalSince1970: 1_750_000_000)
+                PrivacyModeSettings.setMode(.stealth, in: userDefaults)
+
+                let sharedStore = SharedContentStore(defaults: sharedDefaults)
+                sharedStore.setEphemeralPrivacyMode(true)
+                let prePanicShare = SharedContentPayload.text("crash-recovery stealth share", createdAt: now)
+                try sharedStore.stage(prePanicShare, now: now)
+
+                var recoveryCompleted = false
+                let operations = PanicRecoveryOperations(
+                    isPending: { true },
+                    begin: {
+                        PanicRecoveryIntent(
+                            fileMarkerEstablished: true,
+                            externalMarkerEstablished: false
+                        )
+                    },
+                    wipeMedia: { _ in },
+                    complete: { recoveryCompleted = true }
+                )
+
+                _ = makeShareRetentionTestableViewModel(
+                    panicRecoveryOperations: operations,
+                    userDefaults: userDefaults,
+                    sharedDefaults: sharedDefaults
+                )
+
+                #expect(recoveryCompleted)
+                #expect(PrivacyModeSettings.currentMode(in: userDefaults) == .stealth)
+                #expect(sharedStore.pending(now: now) == nil)
+                #expect(sharedDefaults.bool(forKey: SharedContentStore.ephemeralPrivacyModeKey))
+                #expect(sharedStore.isEphemeralPrivacyModeActive)
+                #expect(sharedStore.effectiveRetentionSeconds == SharedContentPayload.ephemeralRetentionSeconds)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_failedKeychainWipeInStealthModePreservesShareExtensionEphemeralRetention() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try withIsolatedShareRetentionDefaults { userDefaults, sharedDefaults in
+                let now = Date(timeIntervalSince1970: 1_750_000_000)
+                PrivacyModeSettings.setMode(.stealth, in: userDefaults)
+
+                let sharedStore = SharedContentStore(defaults: sharedDefaults)
+                sharedStore.setEphemeralPrivacyMode(true)
+                let prePanicShare = SharedContentPayload.text("failed-wipe stealth share", createdAt: now)
+                try sharedStore.stage(prePanicShare, now: now)
+
+                let keychain = MockKeychain()
+                keychain.simulatedDeleteAllResult = false
+                let viewModel = makeShareRetentionTestableViewModel(
+                    keychain: keychain,
+                    userDefaults: userDefaults,
+                    sharedDefaults: sharedDefaults
+                )
+
+                #expect(!viewModel.panicClearAllData())
+                #expect(sharedStore.pending(now: now) == nil)
+                #expect(sharedDefaults.bool(forKey: SharedContentStore.ephemeralPrivacyModeKey))
+                #expect(sharedStore.isEphemeralPrivacyModeActive)
+                #expect(sharedStore.effectiveRetentionSeconds == SharedContentPayload.ephemeralRetentionSeconds)
+            }
         }
     }
 }
