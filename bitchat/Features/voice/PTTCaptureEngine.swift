@@ -135,12 +135,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
               let pcmFormat = PTTAudioFormat.pcmFormat
         else { throw CaptureError.audioSetupFailed }
 
-        let file = try AVAudioFile(
-            forWriting: outputURL,
-            settings: PTTAudioFormat.voiceNoteFileSettings,
-            commonFormat: pcmFormat.commonFormat,
-            interleaved: pcmFormat.isInterleaved
-        )
+        let file = try Self.makeCaptureOutputFile(at: outputURL, pcmFormat: pcmFormat)
 
         queue.sync {
             self.resampler = resampler
@@ -196,6 +191,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
             let url = fileURL
             let frames = encodedFrameCount
             teardown(deleteFile: false)
+            if let url {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
             return (url, frames)
         }
         releaseSessionToken()
@@ -232,6 +230,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
             file = nil
             encoder = nil
             resampler = nil
+            if let url = fileURL {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
         }
         releaseSessionToken()
         SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
@@ -306,6 +307,26 @@ final class PTTCaptureEngine: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
         }
         fileURL = nil
+    }
+
+    /// Opens the outgoing `.m4a` capture file and stamps explicit media
+    /// protection attributes and backup exclusion on it.
+    static func makeCaptureOutputFile(
+        at outputURL: URL,
+        pcmFormat: AVAudioFormat,
+        fileManager: FileManager = .default
+    ) throws -> AVAudioFile {
+        let file = try AVAudioFile(
+            forWriting: outputURL,
+            settings: PTTAudioFormat.voiceNoteFileSettings,
+            commonFormat: pcmFormat.commonFormat,
+            interleaved: pcmFormat.isInterleaved
+        )
+        BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(
+            to: outputURL,
+            fileManager: fileManager
+        )
+        return file
     }
 
     /// Copies PCM samples from CoreAudio's tap buffer into an owned buffer before

@@ -126,6 +126,38 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
     let rumorTimestamp: Int?
     let decryptedContent: String?
     let storedAt: Int
+    let embeddedMessageID: String?
+    let isBitChatEmbedded: Bool?
+    let isLegacyV2: Bool?
+    let isGroupMessage: Bool?
+
+    init(
+        id: String,
+        recipientPubkeyHex: String,
+        senderPubkeyHex: String,
+        peerID: String?,
+        rumorID: String?,
+        rumorTimestamp: Int?,
+        decryptedContent: String?,
+        storedAt: Int,
+        embeddedMessageID: String? = nil,
+        isBitChatEmbedded: Bool? = nil,
+        isLegacyV2: Bool? = nil,
+        isGroupMessage: Bool? = nil
+    ) {
+        self.id = id
+        self.recipientPubkeyHex = recipientPubkeyHex
+        self.senderPubkeyHex = senderPubkeyHex
+        self.peerID = peerID
+        self.rumorID = rumorID
+        self.rumorTimestamp = rumorTimestamp
+        self.decryptedContent = decryptedContent
+        self.storedAt = storedAt
+        self.embeddedMessageID = embeddedMessageID
+        self.isBitChatEmbedded = isBitChatEmbedded
+        self.isLegacyV2 = isLegacyV2
+        self.isGroupMessage = isGroupMessage
+    }
 }
 
 /// Bridges minimal decryption material and display preferences between the main app
@@ -483,6 +515,98 @@ enum PushNotificationExtensionBridge {
             return nil
         }
         return matched
+    }
+
+    /// Drains `decryptedContent` from all non-expired authenticated push handoffs
+    /// stored for `expectedRecipientPubkeyHex` so opening the app or tapping one
+    /// notification immediately surfaces every push-decrypted DM without waiting
+    /// for Tor/Nostr relays to reconnect. Each drained entry is re-sealed as a
+    /// metadata-only route (`decryptedContent == nil`) so tapping a still-delivered
+    /// notification in Notification Center continues to open the sender's chat
+    /// even across app restarts until consumed or expired.
+    static func drainAuthenticatedHandoffContents(
+        expectedRecipientPubkeyHex: String,
+        nostrPrivateKey: Data,
+        now: Date = Date(),
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) -> [PushAuthenticatedHandoff] {
+        let normalizedRecipient = expectedRecipientPubkeyHex.lowercased()
+        guard normalizedRecipient.count == 64,
+              nostrPrivateKey.count == 32 else {
+            return []
+        }
+
+        let store = defaults ?? sharedDefaults
+        guard let store else { return [] }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        let result = NotificationServiceProcessor.withSharedStateLock(
+            defaults: store,
+            lockFileURL: resolvedLockURL
+        ) { _ -> [PushAuthenticatedHandoff] in
+            _ = store.synchronize()
+            guard let raw = store.data(forKey: pendingHandoffsKey) else {
+                return []
+            }
+
+            let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
+                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
+                return []
+            }
+            defer { zeroize(&plaintext) }
+            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+                return []
+            }
+
+            let nowSeconds = Int(now.timeIntervalSince1970)
+            let originalCount = handoffs.count
+            handoffs.removeAll { entry in
+                let age = nowSeconds - entry.storedAt
+                return age > handoffTTLSeconds || age < -900
+            }
+
+            var drained: [PushAuthenticatedHandoff] = []
+            var updated: [PushAuthenticatedHandoff] = []
+            updated.reserveCapacity(handoffs.count)
+            for entry in handoffs {
+                if entry.recipientPubkeyHex.lowercased() == normalizedRecipient,
+                   entry.senderPubkeyHex.count == 64,
+                   entry.decryptedContent != nil {
+                    drained.append(entry)
+                    updated.append(PushAuthenticatedHandoff(
+                        id: entry.id,
+                        recipientPubkeyHex: entry.recipientPubkeyHex,
+                        senderPubkeyHex: entry.senderPubkeyHex,
+                        peerID: entry.peerID,
+                        rumorID: entry.rumorID,
+                        rumorTimestamp: entry.rumorTimestamp,
+                        decryptedContent: nil,
+                        storedAt: entry.storedAt,
+                        embeddedMessageID: entry.embeddedMessageID,
+                        isBitChatEmbedded: entry.isBitChatEmbedded,
+                        isLegacyV2: entry.isLegacyV2,
+                        isGroupMessage: entry.isGroupMessage
+                    ))
+                } else {
+                    updated.append(entry)
+                }
+            }
+
+            if !drained.isEmpty || updated.count != originalCount {
+                if updated.isEmpty {
+                    store.removeObject(forKey: pendingHandoffsKey)
+                } else if let sealed = sealAuthenticatedHandoffs(updated, nostrPrivateKey: nostrPrivateKey) {
+                    store.set(sealed, forKey: pendingHandoffsKey)
+                }
+                _ = store.synchronize()
+            }
+            return drained
+        }
+        guard case .acquired(let drained) = result else {
+            return []
+        }
+        return drained
     }
 
     /// Returns `true` (and consumes all matching markers) if
