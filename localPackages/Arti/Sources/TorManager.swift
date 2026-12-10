@@ -243,7 +243,14 @@ public final class TorManager: ObservableObject {
         didStart = true
         hasAttemptedStart = true
         isDormant = false
-        wipeDataDirectoryOnShutdown = false
+        if wipeDataDirectoryOnShutdown {
+            // With no shutdown in flight, only a panic wipe that returned while
+            // Arti was still stopping leaves this set. Hand the deferred wipe
+            // to this start: it deletes the directory once the old runtime is
+            // gone and before it creates the new one.
+            wipeDataDirectoryOnShutdown = false
+            lifecycleFence.requestDirectoryWipeBeforeStart()
+        }
         isStarting = true
         bootstrapDidStall = false
         bootstrapSummary = ""
@@ -886,6 +893,9 @@ public final class TorManager: ObservableObject {
         }
         if stillRunning {
             wipeDataDirectoryOnShutdown = true
+            // The old runtime is still shutting down. The next start must wait
+            // for it and must not adopt it as a client that is already running.
+            awaitingFreshStartAfterStop = true
         } else if shutdownsInFlight == 0 {
             wipeDataDirectoryOnShutdown = false
         }
@@ -1090,6 +1100,25 @@ private final class ArtiLifecycleFence: @unchecked Sendable {
     private var generation = 0
     private var panicEpoch = 0
     private var panicWipeActive = false
+    /// Set when a panic wipe returned while the old Arti runtime was still
+    /// stopping. The first start transaction that finds that runtime gone
+    /// deletes the directory again before it creates the new one.
+    private var directoryWipePendingBeforeStart = false
+
+    func requestDirectoryWipeBeforeStart() {
+        lock.lock()
+        defer { lock.unlock() }
+        directoryWipePendingBeforeStart = true
+    }
+
+    /// Call inside the start transaction only.
+    func takeDirectoryWipeBeforeStart() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let pending = directoryWipePendingBeforeStart
+        directoryWipePendingBeforeStart = false
+        return pending
+    }
 
     func currentGeneration() -> Int {
         lock.lock()
@@ -1221,6 +1250,12 @@ private actor ArtiLifecycleExecutor {
         guard let outcome = lifecycleFence.withStartTransaction(generation: generation, { () -> StartOutcome in
             if !waitForPriorStop && runtime.isRunning() != 0 {
                 return .alreadyRunning
+            }
+            // Deferred panic wipe. While the old runtime is still stopping it
+            // stays pending for a later start, so nothing that runtime writes
+            // after the panic wipe survives into the new run.
+            if runtime.isRunning() == 0, lifecycleFence.takeDirectoryWipeBeforeStart() {
+                removeDataDirectory(at: dirURL)
             }
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
             var excludedDir = dirURL

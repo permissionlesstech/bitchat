@@ -123,6 +123,72 @@ private final class AsyncGate: @unchecked Sendable {
     }
 }
 
+/// Arti runtime whose `stop` returns while the old runtime is still shutting
+/// down, as `arti_stop` does when the reaper outlasts its timeout:
+/// `arti_is_running` stays non-zero and `arti_start` is refused until then.
+private final class StoppingArtiRuntimeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var stopping = false
+    private var progress: Int32 = 0
+    private var startCalls = 0
+
+    func start() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        startCalls += 1
+        guard !stopping else { return -1 }
+        running = true
+        progress = 100
+        return 0
+    }
+
+    func stop() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running else { return -1 }
+        running = false
+        progress = 0
+        stopping = true
+        return 1
+    }
+
+    func isRunning() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        if running { return 1 }
+        return stopping ? 2 : 0
+    }
+
+    func finishStopping() {
+        lock.lock()
+        stopping = false
+        lock.unlock()
+    }
+
+    func snapshot() -> (running: Bool, progress: Int32, startCalls: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (running, progress, startCalls)
+    }
+
+    func makeRuntime(dataDirectory: URL, stopPollIntervalNanoseconds: UInt64) -> ArtiRuntime {
+        ArtiRuntime(
+            start: { _, _ in self.start() },
+            stop: { self.stop() },
+            isRunning: { self.isRunning() },
+            bootstrapProgress: { self.snapshot().progress },
+            bootstrapSummary: { self.snapshot().progress >= 100 ? "Ready" : "" },
+            probeSocks: { _ in self.snapshot().running && self.snapshot().progress >= 100 },
+            dataDirectoryURL: { dataDirectory },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: stopPollIntervalNanoseconds
+        )
+    }
+}
+
 @MainActor
 private func waitForCondition(
     timeout: TimeInterval = TestConstants.settleTimeout,
@@ -1702,6 +1768,83 @@ struct TorManagerDiagnosticsTests {
             box.snapshot().stopCalls == 1 && box.snapshot().startCalls == 2 && manager.isReady
         })
         #expect(!manager.bootstrapDidStall)
+    }
+
+    @Test("Start after a panic wipe that returned while Arti was still stopping waits for the old runtime")
+    @MainActor
+    func startAfterPanicWipeWaitsForRuntimeThatIsStillStopping() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-panic-stopping-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let box = StoppingArtiRuntimeBox()
+        // 60 polls of 50 ms: the start waits up to 3 s for the old runtime.
+        let runtime = box.makeRuntime(dataDirectory: tempDir, stopPollIntervalNanoseconds: 50_000_000)
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        // The old runtime outlasts the wipe's bounded wait.
+        #expect(manager.wipeStateDirectoryForPanic())
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+
+        // The old runtime writes once more before it is gone.
+        let leftover = tempDir.appendingPathComponent("state/leftover.json")
+        try FileManager.default.createDirectory(
+            at: leftover.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("pre-panic".utf8).write(to: leftover)
+
+        manager.startIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(box.snapshot().startCalls == 1)
+
+        box.finishStopping()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 2 })
+        #expect(!manager.bootstrapDidStall)
+        #expect(!FileManager.default.fileExists(atPath: leftover.path))
+    }
+
+    @Test("Deferred panic wipe stays pending while the old runtime is still stopping")
+    @MainActor
+    func deferredPanicWipeStaysPendingUntilOldRuntimeIsGone() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-panic-pending-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let box = StoppingArtiRuntimeBox()
+        // 60 polls of 1 ms: the start gives up waiting for the old runtime.
+        let runtime = box.makeRuntime(dataDirectory: tempDir, stopPollIntervalNanoseconds: 1_000_000)
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        #expect(manager.wipeStateDirectoryForPanic())
+
+        // `arti_start` is refused while the old runtime is still stopping.
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.bootstrapDidStall && box.snapshot().startCalls == 2 })
+        #expect(!manager.isReady)
+
+        // The old runtime writes after that failed start, then is gone.
+        let leftover = tempDir.appendingPathComponent("state/leftover.json")
+        try FileManager.default.createDirectory(
+            at: leftover.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("pre-panic".utf8).write(to: leftover)
+        box.finishStopping()
+
+        manager.retryBootstrap()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 3 })
+        #expect(!FileManager.default.fileExists(atPath: leftover.path))
     }
 
     @Test("shutdownCompletely posts TorDidStop when active and stays silent when already idle")
