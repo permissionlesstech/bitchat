@@ -154,7 +154,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         for url in [try #require(invite.universalURL), try #require(invite.customSchemeURL)] {
             runtime.handleOpenURL(url)
             #expect(crewInvites.withLock { $0 }.isEmpty)
-            #expect(runtime.appChromeModel.consumePendingFriendInviteLink() == url.absoluteString)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+            #expect(confirmation.link == url.absoluteString)
+            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
         }
 
         // The sheet's Add button records the favorite.

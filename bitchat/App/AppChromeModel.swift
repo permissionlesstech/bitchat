@@ -38,13 +38,19 @@ final class AppChromeModel {
     /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
     /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
     var pendingFriendInviteLink: String?
-    /// True while that confirmation sheet is open.
-    var isConfirmingFriendInvite = false
+    struct FriendInviteConfirmation: Identifiable {
+        let id = UUID()
+        let link: String
+    }
+
+    /// Each window or sheet owns its own confirmation, including the time
+    /// between consuming a link and presenting the sheet.
+    private(set) var activeFriendInviteConfirmations: Set<UUID> = []
     /// The Bluetooth alert does not open while an invite link waits or its sheet
     /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
     /// the sheet while the alert closes. Either way the link is lost.
     var isFriendInviteHoldingAlerts: Bool {
-        pendingFriendInviteLink != nil || isConfirmingFriendInvite
+        pendingFriendInviteLink != nil || !activeFriendInviteConfirmations.isEmpty
     }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
@@ -163,9 +169,16 @@ final class AppChromeModel {
         pendingFriendInviteLink = link
     }
 
-    func consumePendingFriendInviteLink() -> String? {
-        defer { pendingFriendInviteLink = nil }
-        return pendingFriendInviteLink
+    func beginPendingFriendInviteConfirmation() -> FriendInviteConfirmation? {
+        guard let link = pendingFriendInviteLink else { return nil }
+        let confirmation = FriendInviteConfirmation(link: link)
+        activeFriendInviteConfirmations.insert(confirmation.id)
+        pendingFriendInviteLink = nil
+        return confirmation
+    }
+
+    func endFriendInviteConfirmation(_ id: UUID) {
+        activeFriendInviteConfirmations.remove(id)
     }
 
     func dismissWalkieTalkie() {
@@ -247,6 +260,7 @@ final class AppChromeModel {
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
         pendingFriendInviteLink = nil
+        activeFriendInviteConfirmations.removeAll()
 
         for preparation in panicPreparations.values {
             preparation()

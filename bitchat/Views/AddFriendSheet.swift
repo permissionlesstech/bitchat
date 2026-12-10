@@ -32,16 +32,19 @@ struct AddFriendSheet: View {
     let onInviteAccepted: (PeerID) -> Void
     /// The sheet opened to confirm a link, not to scan one.
     private let opensWithInviteLink: Bool
+    private let confirmationID: UUID?
 
     init(
         initialTab: Tab = .myInvite,
         initialInput: String = "",
+        confirmationID: UUID? = nil,
         onInviteAccepted: @escaping (PeerID) -> Void = { _ in }
     ) {
         _selectedTab = State(initialValue: initialTab)
         _inviteInput = State(initialValue: initialInput)
         self.onInviteAccepted = onInviteAccepted
         self.opensWithInviteLink = !initialInput.isEmpty
+        self.confirmationID = confirmationID
     }
 
     var body: some View {
@@ -249,6 +252,12 @@ struct AddFriendSheet: View {
     }
 
     private func handleCandidate(_ raw: String) {
+        // Dismissal is asynchronous; an already invalidated sheet cannot
+        // accept a link in the frame between panic wipe and dismissal.
+        if let confirmationID, !appChromeModel.activeFriendInviteConfirmations.contains(confirmationID) {
+            dismiss()
+            return
+        }
         switch appChromeModel.acceptFriendInvite(from: raw) {
         case .success(let peerID):
             errorMessage = nil
@@ -266,17 +275,13 @@ struct AddFriendSheet: View {
 /// sheet). Only the active one takes the link. A link waits while no surface is
 /// active, for example behind the welcome sheet.
 struct PendingFriendInviteSheet: ViewModifier {
-    private struct Invite: Identifiable {
-        let id: String
-    }
-
     @Environment(AppChromeModel.self) private var appChromeModel
     #if os(macOS)
     // All windows share one pending link. Only the key window takes it, so the
     // sheet opens in the window the user is looking at.
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
-    @State private var invite: Invite?
+    @State private var invite: AppChromeModel.FriendInviteConfirmation?
 
     let isActive: Bool
     var onInviteAccepted: (PeerID) -> Void = { _ in }
@@ -294,19 +299,22 @@ struct PendingFriendInviteSheet: ViewModifier {
                 takePendingLink()
             }
             #endif
+            .onChange(of: appChromeModel.activeFriendInviteConfirmations) { _, active in
+                if let invite, !active.contains(invite.id) { self.invite = nil }
+            }
+            .onDisappear {
+                if let invite { appChromeModel.endFriendInviteConfirmation(invite.id) }
+                invite = nil
+            }
             .sheet(item: $invite) { shown in
                 AddFriendSheet(
                     initialTab: .addFriend,
-                    initialInput: shown.id,
+                    initialInput: shown.link,
+                    confirmationID: shown.id,
                     onInviteAccepted: onInviteAccepted
                 )
                 .environment(appChromeModel)
-                .onAppear { appChromeModel.isConfirmingFriendInvite = true }
-                .onDisappear {
-                    // A newer link replaces this sheet with another one. The
-                    // alert must not get in between the two.
-                    appChromeModel.isConfirmingFriendInvite = invite != nil && invite?.id != shown.id
-                }
+                .onDisappear { appChromeModel.endFriendInviteConfirmation(shown.id) }
             }
     }
 
@@ -319,10 +327,10 @@ struct PendingFriendInviteSheet: ViewModifier {
     }
 
     private func takePendingLink() {
-        guard isActive, isKeyWindow, let link = appChromeModel.consumePendingFriendInviteLink() else { return }
-        // Set before the sheet appears: consuming the link must not let the
-        // Bluetooth alert in.
-        appChromeModel.isConfirmingFriendInvite = true
-        invite = Invite(id: link)
+        guard isActive, isKeyWindow,
+              let next = appChromeModel.beginPendingFriendInviteConfirmation() else { return }
+        let previous = invite
+        invite = next
+        if let previous { appChromeModel.endFriendInviteConfirmation(previous.id) }
     }
 }

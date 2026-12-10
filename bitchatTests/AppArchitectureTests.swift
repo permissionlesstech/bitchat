@@ -555,6 +555,16 @@ struct AppArchitectureTests {
             chromeModel.presentAppInfo()
             chromeModel.presentNotices()
             chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
+            // Confirmations in two windows are independent. Ending the first
+            // must not unblock the Bluetooth alert in the second.
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?first")
+            let first = chromeModel.beginPendingFriendInviteConfirmation()
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?second")
+            let second = chromeModel.beginPendingFriendInviteConfirmation()
+            #expect(chromeModel.activeFriendInviteConfirmations.count == 2)
+            if let first { chromeModel.endFriendInviteConfirmation(first.id) }
+            #expect(chromeModel.isFriendInviteHoldingAlerts)
+            #expect(second.map { chromeModel.activeFriendInviteConfirmations.contains($0.id) } == true)
             // An invite link can wait behind a modal; a wipe must drop it too.
             chromeModel.requestFriendInviteConfirmation("bitchat://invite?pending")
 
@@ -564,6 +574,8 @@ struct AppArchitectureTests {
             #expect(!chromeModel.isNoticesSheetPresented)
             #expect(chromeModel.showingFingerprintFor == nil)
             #expect(chromeModel.pendingFriendInviteLink == nil)
+            #expect(chromeModel.activeFriendInviteConfirmations.isEmpty)
+            #expect(!chromeModel.isFriendInviteHoldingAlerts)
         }
     }
 
@@ -1314,7 +1326,9 @@ struct AppArchitectureTests {
             runtime.handleOpenURL(url)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
             #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
-            #expect(runtime.appChromeModel.consumePendingFriendInviteLink() == url.absoluteString)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+            #expect(confirmation.link == url.absoluteString)
+            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
         }
 
         // The Add button in the sheet is the step that accepts.
