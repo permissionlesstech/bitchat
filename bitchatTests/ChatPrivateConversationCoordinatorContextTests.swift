@@ -2414,6 +2414,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "* anon took a screenshot *",
             senderPubkey: unknownPubkey,
             convKey: unknownConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: Date(),
             isSelfCopy: false
         )
@@ -2446,6 +2447,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "* 🫂 bob hugs you *",
             senderPubkey: bobPubkey,
             convKey: bobConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: Date(),
             isSelfCopy: false
         )
@@ -2468,6 +2470,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
                 content: content,
                 senderPubkey: alicePubkey,
                 convKey: bobConvKey,
+                recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
                 messageTimestamp: Date(),
                 isSelfCopy: true
             )
@@ -2484,6 +2487,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "hello from device A",
             senderPubkey: alicePubkey,
             convKey: bobConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: Date(),
             isSelfCopy: true
         )
