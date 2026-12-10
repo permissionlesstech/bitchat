@@ -196,6 +196,12 @@
             "value": "새 비공개 메시지"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nei privat Noriicht"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -565,6 +571,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cashu 전자화폐"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cashu E-Cash"
           }
         },
         "ml": {
@@ -938,6 +950,12 @@
             "value": "암호화된 미디어"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verschlësselt Medien"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -1307,6 +1325,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "파일"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fichier"
           }
         },
         "ml": {
@@ -1680,6 +1704,12 @@
             "value": "그룹 초대"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppen-Invitatioun"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -2049,6 +2079,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "새 그룹 메시지"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nei Gruppennoriicht"
           }
         },
         "ml": {
@@ -2422,6 +2458,12 @@
             "value": "새 미디어 메시지"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nei Mediennoriicht"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -2793,6 +2835,12 @@
             "value": "사진"
           }
         },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foto"
+          }
+        },
         "ml": {
           "stringUnit": {
             "state": "translated",
@@ -3162,6 +3210,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "음성 메시지"
+          }
+        },
+        "lb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sproochnoriicht"
           }
         },
         "ml": {
