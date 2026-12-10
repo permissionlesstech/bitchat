@@ -52,6 +52,26 @@ struct LocationNotesDependencies: @unchecked Sendable {
         idBridge.clearInMemoryCaches()
     }
 
+    /// Emits each time relay connectivity or network activation turns on.
+    /// Both inputs are `@Published` values, which send their current value on
+    /// subscribe. That first value is skipped: a manager opened while online
+    /// already subscribed in `init`, and the replay made it refresh twice more.
+    static func onlineTransitions(
+        isConnected: AnyPublisher<Bool, Never>,
+        activationAllowed: AnyPublisher<Bool, Never>
+    ) -> AnyPublisher<Void, Never> {
+        func turnsOn(_ flag: AnyPublisher<Bool, Never>) -> AnyPublisher<Void, Never> {
+            flag
+                .removeDuplicates()
+                .dropFirst()
+                .filter { $0 }
+                .map { _ in () }
+                .eraseToAnyPublisher()
+        }
+        return Publishers.Merge(turnsOn(isConnected), turnsOn(activationAllowed))
+            .eraseToAnyPublisher()
+    }
+
     static let live = LocationNotesDependencies(
         relayLookup: { geohash, count in
             GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: count)
@@ -83,16 +103,10 @@ struct LocationNotesDependencies: @unchecked Sendable {
             .map { _ in () }
             .eraseToAnyPublisher(),
         networkBecameAvailable: {
-            Publishers.Merge(
-                NostrRelayManager.shared.$isConnected
-                    .removeDuplicates()
-                    .filter { $0 }
-                    .map { _ in () },
-                NetworkActivationService.shared.$activationAllowed
-                    .removeDuplicates()
-                    .filter { $0 }
-                    .map { _ in () }
-            ).eraseToAnyPublisher()
+            onlineTransitions(
+                isConnected: NostrRelayManager.shared.$isConnected.eraseToAnyPublisher(),
+                activationAllowed: NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+            )
         },
         anyRelayConnected: { relayUrls in
             NostrRelayManager.shared.isAnyRelayConnected(among: relayUrls)

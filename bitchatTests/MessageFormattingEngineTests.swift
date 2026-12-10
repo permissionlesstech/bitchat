@@ -8,6 +8,7 @@
 
 import Testing
 import Foundation
+import SwiftUI
 import BitFoundation
 @testable import bitchat
 
@@ -432,5 +433,80 @@ struct MessageFormattingEngineTests {
         #expect("lightning:?LIGHTNING=\(lnurl.uppercased())".extractLightningLinks() == [
             "lightning:?lightning=\(lnurl)"
         ])
+    }
+
+    // MARK: - Mention Starter & Combining Mark Tests
+
+    @Test @MainActor
+    func mentionPatterns_requireStarterBeforeCombiningMarksAndPreserveBareMarkText() throws {
+        let validMentions = ["@cafe\u{0301}#ab12", "@q\u{0301}", "@नमस्ते", "@สวัสดี", "@_a\u{0300}"]
+        for token in validMentions {
+            let ns = token as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            let mentionMatches = MessageFormattingEngine.Patterns.mention.matches(in: token, options: [], range: fullRange)
+            #expect(mentionMatches.count == 1, "Expected Patterns.mention match for \(token.debugDescription)")
+            #expect(mentionMatches.first?.range(at: 0) == fullRange)
+        }
+
+        let autocompleteValid = ["@", "@cafe\u{0301}", "@नमस्ते"]
+        for draft in autocompleteValid {
+            #expect(AutocompleteService.mentionPrefix(in: draft, cursorPosition: draft.count) != nil)
+        }
+
+        // Bare combining mark or grapheme extender (e.g. U+0301, U+FF9E/U+FF9F) attached
+        // directly to `@` must not match as a mention, diverge between `mentionPrefix`
+        // and `getSuggestions`, or render `@@` in ChatMessageFormatter.
+        for barePrefix in ["\u{0301}", "\u{FF9E}", "\u{FF9F}"] {
+            let bareMark = "@\(barePrefix)"
+            let bareWithLetters = "hi @\(barePrefix)alice"
+            let nsBare = bareWithLetters as NSString
+            let bareMatches = MessageFormattingEngine.Patterns.mention.matches(
+                in: bareWithLetters,
+                options: [],
+                range: NSRange(location: 0, length: nsBare.length)
+            )
+            #expect(bareMatches.isEmpty, "Unexpected mention match for \(bareWithLetters.debugDescription)")
+            #expect(AutocompleteService.mentionPrefix(in: bareMark, cursorPosition: bareMark.count) == nil)
+            #expect(
+                AutocompleteService().getSuggestions(
+                    for: bareMark,
+                    peers: ["\(barePrefix)alice", "alice"],
+                    cursorPosition: bareMark.count
+                ).suggestions.isEmpty
+            )
+        }
+
+        // A combining mark attached to the last hex digit of `#abcd` must not split
+        // the grapheme cluster after `#ab12`; matching stops cleanly at `@alice`.
+        let markedSuffix = "@alice#ab12\u{0301}"
+        let nsMarked = markedSuffix as NSString
+        let markedMatch = try #require(
+            MessageFormattingEngine.Patterns.mention.firstMatch(
+                in: markedSuffix,
+                options: [],
+                range: NSRange(location: 0, length: nsMarked.length)
+            )
+        )
+        #expect(nsMarked.substring(with: markedMatch.range(at: 1)) == "alice")
+
+        let bareWithLetters = "hi @\u{FF9E}alice and @\u{0301}bob"
+
+        let keychain = MockKeychain()
+        let suiteName = "MessageFormattingEngineTests.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let msg = BitchatMessage(sender: "bob", content: bareWithLetters, timestamp: Date(), isRelay: false)
+        let body = formatter.formatMessageBody(msg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(Array(String(body.characters).unicodeScalars) == Array(bareWithLetters.unicodeScalars))
     }
 }

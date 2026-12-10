@@ -672,18 +672,12 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     private func persist(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
         do {
             let parentDir = ledgerURL.deletingLastPathComponent()
-            try fileManager.createDirectory(
+            try BLEIncomingFileStore.createProtectedDirectory(
                 at: parentDir,
-                withIntermediateDirectories: true,
-                attributes: nil
+                fileManager: fileManager
             )
-            AppSupportFileStore.excludeFromBackup(parentDir)
             let data = try JSONEncoder().encode(snapshot)
-            var options: Data.WritingOptions = [.atomic]
-            #if os(iOS)
-            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-            #endif
-            try dataWriter(data, ledgerURL, options)
+            try dataWriter(data, ledgerURL, BLEIncomingFileStore.mediaWriteOptions)
             AppSupportFileStore.excludeFromBackup(ledgerURL)
             return true
         } catch {
@@ -786,14 +780,10 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         if let cached = runtime.cachedFilesRoot {
             return cached
         }
-        let root = try baseDirectory ?? fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
+        let files = try BLEIncomingFileStore.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
         )
-        let files = root.appendingPathComponent("files", isDirectory: true)
-        try fileManager.createDirectory(at: files, withIntermediateDirectories: true, attributes: nil)
         let standardizedFiles = files.standardizedFileURL
         runtime.cachedFilesRoot = standardizedFiles
         runtime.cachedIncomingDirectoryPaths = Set([
