@@ -27,8 +27,8 @@ struct PeerCapabilitiesTests {
                 == Data([0x00, 0x04])
         )
 
-        let high = PeerCapabilities(rawValue: 1 << 11)
-        #expect(high.encoded() == Data([0x00, 0x08]))
+        #expect(PeerCapabilities.uwbRanging.encoded() == Data([0x00, 0x08]))
+        #expect(PeerCapabilities.loraBridge.encoded() == Data([0x00, 0x10]))
 
         let all: PeerCapabilities = [
             .prekeys,
@@ -40,10 +40,13 @@ struct PeerCapabilitiesTests {
             .meshDiagnostics,
             .privateMedia,
             .privateMediaReceipts,
-            .nonDestructiveNoiseReplacement
+            .nonDestructiveNoiseReplacement,
+            .uwbRanging,
+            .loraBridge
         ]
         #expect(PeerCapabilities(encoded: all.encoded()) == all)
-        #expect(PeerCapabilities(encoded: high.encoded()) == high)
+        #expect(PeerCapabilities(encoded: PeerCapabilities.uwbRanging.encoded()) == .uwbRanging)
+        #expect(PeerCapabilities(encoded: PeerCapabilities.loraBridge.encoded()) == .loraBridge)
         #expect(PeerCapabilities(encoded: PeerCapabilities([]).encoded()) == [])
     }
 

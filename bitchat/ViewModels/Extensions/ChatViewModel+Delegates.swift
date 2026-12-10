@@ -489,12 +489,6 @@ extension ChatViewModel {
         publicConversationCoordinator.addPublicSystemMessage(content)
     }
 
-    /// Add a system message only if viewing a geohash location channel (never post to mesh).
-    @MainActor
-    func addGeohashOnlySystemMessage(_ content: String) {
-        publicConversationCoordinator.addGeohashOnlySystemMessage(content)
-    }
-
     /// Add a local system message to one specific geohash timeline, active or
     /// not. Used by the board's new-pin alerts to scope-match the pin's channel.
     @MainActor

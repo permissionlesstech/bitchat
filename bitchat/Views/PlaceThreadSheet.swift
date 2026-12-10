@@ -35,6 +35,10 @@ struct PlaceThreadSheet: View {
     @State private var showReplyBlockConfirm = false
     /// Author whose profile sheet is currently presented from the root post or a reply.
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
+    /// Bumped when the user submits a reply so the thread scrolls down to show it.
+    @State private var scrollToSubmittedReplyToken: UInt = 0
+
+    private static let threadBottomAnchorID = "place-thread-bottom"
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
@@ -71,102 +75,115 @@ struct PlaceThreadSheet: View {
             )
 
             let currentReplies = replies
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if let error = manager.errorMessage {
-                        ThemedCard {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundColor(palette.alertRed)
-                                    .font(.system(size: 12))
-                                Text(error)
-                                    .bitchatFont(size: 12)
-                                    .foregroundColor(palette.primary)
-                                Spacer()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if let error = manager.errorMessage {
+                            ThemedCard {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(palette.alertRed)
+                                        .font(.system(size: 12))
+                                    Text(error)
+                                        .bitchatFont(size: 12)
+                                        .foregroundColor(palette.primary)
+                                    Spacer()
+                                }
+                                Button(String(localized: "location_notes.action.dismiss")) {
+                                    manager.clearError()
+                                }
+                                .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(palette.accent)
+                                .buttonStyle(.plain)
                             }
-                            Button(String(localized: "location_notes.action.dismiss")) {
-                                manager.clearError()
-                            }
-                            .bitchatFont(size: 12, weight: .semibold)
-                            .foregroundColor(palette.accent)
-                            .buttonStyle(.plain)
                         }
-                    }
 
-                    // Root post card
-                    let rootIsOwn = manager.isOwnNote(rootNote)
-                    let rootSourceGeohash = rootNote.geohash.trimmedOrNilIfEmpty ?? geohash
-                    let rootDisplayName = profileStore.displayName(
-                        for: rootNote.pubkey,
-                        fallbackNickname: rootNote.nickname
-                    )
-                    PlaceFeedPostCard(
-                        item: NoticeItem(note: rootNote),
-                        isOwn: rootIsOwn,
-                        replyCount: currentReplies.count,
-                        reactions: manager.reactions(forNoteID: rootNote.id),
-                        authorDisplayName: rootDisplayName,
-                        authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
-                        authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
-                        isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
-                        onTapAuthor: {
-                            selectedAuthorProfile = FeedAuthorProfileTarget(
-                                pubkeyHex: rootNote.pubkey,
-                                fallbackNickname: rootNote.nickname,
-                                sourceGeohash: rootSourceGeohash,
-                                isOwn: rootIsOwn
-                            )
-                        },
-                        onToggleFollow: rootIsOwn ? nil : {
-                            followsStore.toggleFollow(
-                                rootNote.pubkey,
-                                alias: rootDisplayName,
-                                sourceGeohash: rootSourceGeohash
-                            )
-                            if followsStore.isFollowing(rootNote.pubkey) {
-                                profileStore.ensureProfiles(for: [rootNote.pubkey])
-                            }
-                        },
-                        onBlockAuthor: rootIsOwn ? nil : {
-                            let hex = rootNote.pubkey
-                            LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                            followsStore.unfollow(hex)
-                            blockedPubkeys.insert(hex.lowercased())
-                            dismiss()
-                        },
-                        onOpenThread: { replyTarget = nil },
-                        onToggleReaction: { emoji in
-                            manager.toggleReaction(emoji: emoji, on: rootNote)
-                        },
-                        onDelete: {
-                            if manager.delete(note: rootNote) {
+                        // Root post card
+                        let rootIsOwn = manager.isOwnNote(rootNote)
+                        let rootSourceGeohash = rootNote.geohash.trimmedOrNilIfEmpty ?? geohash
+                        let rootDisplayName = profileStore.displayName(
+                            for: rootNote.pubkey,
+                            fallbackNickname: rootNote.nickname
+                        )
+                        PlaceFeedPostCard(
+                            item: NoticeItem(note: rootNote),
+                            isOwn: rootIsOwn,
+                            replyCount: currentReplies.count,
+                            reactions: manager.reactions(forNoteID: rootNote.id),
+                            authorDisplayName: rootDisplayName,
+                            authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
+                            authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
+                            isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
+                            onTapAuthor: {
+                                selectedAuthorProfile = FeedAuthorProfileTarget(
+                                    pubkeyHex: rootNote.pubkey,
+                                    fallbackNickname: rootNote.nickname,
+                                    sourceGeohash: rootSourceGeohash,
+                                    isOwn: rootIsOwn
+                                )
+                            },
+                            onToggleFollow: rootIsOwn ? nil : {
+                                followsStore.toggleFollow(
+                                    rootNote.pubkey,
+                                    alias: rootDisplayName,
+                                    sourceGeohash: rootSourceGeohash
+                                )
+                                if followsStore.isFollowing(rootNote.pubkey) {
+                                    profileStore.ensureProfiles(for: [rootNote.pubkey])
+                                }
+                            },
+                            onBlockAuthor: rootIsOwn ? nil : {
+                                let hex = rootNote.pubkey
+                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                                followsStore.unfollow(hex)
+                                blockedPubkeys.insert(hex.lowercased())
                                 dismiss()
+                            },
+                            onOpenThread: { replyTarget = nil },
+                            onToggleReaction: { emoji in
+                                manager.toggleReaction(emoji: emoji, on: rootNote)
+                            },
+                            onDelete: {
+                                if manager.delete(note: rootNote) {
+                                    dismiss()
+                                }
                             }
-                        }
-                    )
+                        )
 
-                    // Section divider / reply count
-                    if !currentReplies.isEmpty {
-                        ThemedSectionLabel(text: replyCountHeader.uppercased())
-                            .padding(.horizontal, 4)
-                            .padding(.top, 2)
+                        // Section divider / reply count
+                        if !currentReplies.isEmpty {
+                            ThemedSectionLabel(text: replyCountHeader.uppercased())
+                                .padding(.horizontal, 4)
+                                .padding(.top, 2)
 
-                        ForEach(currentReplies) { reply in
-                            replyRow(reply)
+                            ForEach(currentReplies) { reply in
+                                replyRow(reply)
+                            }
+                        } else {
+                            Text(String(localized: "place_feed.thread.no_replies", defaultValue: "No replies yet — start the conversation.", comment: "Empty state inside a Place Feed thread with zero replies"))
+                                .bitchatFont(size: 13)
+                                .foregroundColor(palette.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 28)
                         }
-                    } else {
-                        Text(String(localized: "place_feed.thread.no_replies", defaultValue: "No replies yet — start the conversation.", comment: "Empty state inside a Place Feed thread with zero replies"))
-                            .bitchatFont(size: 13)
-                            .foregroundColor(palette.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 28)
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.threadBottomAnchorID)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: scrollToSubmittedReplyToken) { _, _ in
+                    DispatchQueue.main.async {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(Self.threadBottomAnchorID, anchor: .bottom)
+                        }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
-            .scrollDismissesKeyboard(.interactively)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             composer
         }
@@ -552,6 +569,7 @@ struct PlaceThreadSheet: View {
         ) {
             replyDraft = ""
             replyTarget = nil
+            scrollToSubmittedReplyToken &+= 1
         }
     }
 }

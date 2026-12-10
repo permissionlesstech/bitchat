@@ -177,6 +177,7 @@ struct CreateGroupSheet: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)

@@ -104,6 +104,7 @@ struct DebugLogSheetView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
 
             Divider().opacity(0.35)

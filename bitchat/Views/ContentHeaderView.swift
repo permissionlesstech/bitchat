@@ -19,6 +19,8 @@ struct ContentHeaderView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @ObservedObject private var bridgeService = BridgeService.shared
     private let pttPreferences = PTTPreferences.shared
+    @Environment(\.appTheme) private var theme
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool
@@ -32,6 +34,9 @@ struct ContentHeaderView: View {
     var onToggleSearch: (() -> Void)? = nil
     var onOpenWalkieTalkie: (() -> Void)? = nil
     var onPeopleTap: (() -> Void)? = nil
+    #if os(iOS)
+    var shareRequestToken: Int = 0
+    #endif
 
     @State private var boardPosts: [BoardPostPacket] = []
     @Environment(NearbyNotesCounter.self) private var nearbyNotes
@@ -56,211 +61,245 @@ struct ContentHeaderView: View {
             return countAndColor.0 + bridgeService.bridgedPeerCount
         }()
 
-        AppTopBar {
-            if let onBack {
-                Button(action: onBack) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
-                            .flipsForRightToLeftLayoutDirection(true)
-                            .frame(width: 28, height: ChromeMetrics.iconTapSize)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(placeTitle ?? String(localized: "tab.places", defaultValue: "Places", comment: "Back label to Places directory"))
-                                .bitchatFont(size: 17, weight: .bold)
-                                .lineLimit(1)
-                            if case .location(let channel) = locationChannelsModel.selectedChannel {
-                                Text(verbatim: "#\(channel.geohash)")
-                                    .bitchatFont(size: 11)
-                                    .foregroundColor(palette.locationAccent)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .foregroundColor(palette.primary)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .layoutPriority(2)
-            } else {
-                if !navItems.isEmpty, let onSelectTab {
-                    SectionNavMenu(
-                        currentTab: .nearby,
-                        items: navItems,
-                        onSelect: onSelectTab
-                    )
-                    .layoutPriority(2)
-                } else {
-                    Text(String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Header title for the Nearby mesh tab"))
-                        .bitchatFont(size: 19, weight: .bold)
-                        .lineLimit(1)
-                        .foregroundColor(palette.primary)
-                        .layoutPriority(2)
-                }
-            }
-        } trailing: {
-            if onBack == nil {
-                Button {
-                    if let onPeopleTap {
-                        onPeopleTap()
+        Group {
+            if usesVerticalChromeRail && onBack == nil {
+                CompactRailTitleHeader(
+                    title: String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Header title for the Nearby mesh tab"),
+                    subtitle: "#mesh",
+                    titleSize: 20
+                )
+                .background {
+                    if theme.usesGlassChrome {
+                        LinearGradient(
+                            colors: [palette.background.opacity(0.92), palette.background.opacity(0.65), palette.background.opacity(0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     } else {
-                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                            showSidebar.toggle()
+                        palette.background.opacity(0.95)
+                    }
+                }
+            } else {
+                AppTopBar {
+                    if let onBack {
+                        Button(action: onBack) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                                    .flipsForRightToLeftLayoutDirection(true)
+                                    .frame(width: 28, height: ChromeMetrics.iconTapSize)
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(placeTitle ?? String(localized: "tab.places", defaultValue: "Places", comment: "Back label to Places directory"))
+                                        .bitchatFont(size: 17, weight: .bold)
+                                        .lineLimit(1)
+                                    if case .location(let channel) = locationChannelsModel.selectedChannel {
+                                        Text(verbatim: "#\(channel.geohash)")
+                                            .bitchatFont(size: 11)
+                                            .foregroundColor(palette.locationAccent)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                            .foregroundColor(palette.primary)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .layoutPriority(2)
+                    } else {
+                        if !navItems.isEmpty, let onSelectTab {
+                            SectionNavMenu(
+                                currentTab: .nearby,
+                                items: navItems,
+                                onSelect: onSelectTab
+                            )
+                            .layoutPriority(2)
+                        } else {
+                            Text(String(localized: "tab.nearby", defaultValue: "Nearby", comment: "Header title for the Nearby mesh tab"))
+                                .bitchatFont(size: 19, weight: .bold)
+                                .lineLimit(1)
+                                .foregroundColor(palette.primary)
+                                .layoutPriority(2)
                         }
                     }
-                } label: {
-                    StablePeerCountPill(
-                        icon: "antenna.radiowaves.left.and.right",
-                        count: headerOtherPeersCount,
-                        tint: headerCountColor
-                    )
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 2)
-                .accessibilityLabel(
-                    String(
-                        format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
-                        locale: .current,
-                        headerOtherPeersCount
-                    )
-                )
-                .accessibilityValue(
-                    showBridgedPeerCount
-                    ? String(
-                        format: String(localized: "content.accessibility.bridged_count", defaultValue: "%lld more people across the bridge", comment: "Accessibility value announcing the number of people reachable via the mesh bridge"),
-                        locale: .current,
-                        bridgeService.bridgedPeerCount
-                    )
-                    : (headerPeersReachable
-                        ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
-                        : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable"))
-                )
-            }
-
-            if let onOpenWalkieTalkie,
-               case .mesh = locationChannelsModel.selectedChannel {
-                let someoneSpeaking = conversationUIModel.activeLiveVoiceTalker != nil
-                TopBarIconButton(
-                    systemImage: "radio",
-                    accessibilityLabel: String(localized: "walkie.accessibility.open", defaultValue: "Open walkie-talkie", comment: "Accessibility label for the header walkie-talkie button"),
-                    color: someoneSpeaking ? Color.red : (pttPreferences.liveVoiceEnabled ? palette.accent : palette.secondary),
-                    action: onOpenWalkieTalkie
-                )
-                .modifier(PulsingOpacityModifier(active: someoneSpeaking))
-            }
-
-            if let placeMode {
-                placeModeToggle(selection: placeMode)
-            }
-
-            if let onToggleSearch {
-                TopBarIconButton(
-                    systemImage: "magnifyingglass",
-                    accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
-                    color: isSearchActive ? palette.accent : palette.secondary,
-                    action: onToggleSearch
-                )
-            }
-
-            if case .location(let channel) = locationChannelsModel.selectedChannel {
-                if placeMode != nil {
-                    Menu {
+                } trailing: {
+                    if onBack == nil && !usesVerticalChromeRail {
                         Button {
-                            locationChannelsModel.toggleBookmark(channel.geohash)
+                            if let onPeopleTap {
+                                onPeopleTap()
+                            } else {
+                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                    showSidebar.toggle()
+                                }
+                            }
                         } label: {
-                            Label(
-                                String(
+                            StablePeerCountPill(
+                                icon: "antenna.radiowaves.left.and.right",
+                                count: headerOtherPeersCount,
+                                tint: headerCountColor
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 2)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
+                                locale: .current,
+                                headerOtherPeersCount
+                            )
+                        )
+                        .accessibilityValue(
+                            showBridgedPeerCount
+                            ? String(
+                                format: String(localized: "content.accessibility.bridged_count", defaultValue: "%lld more people across the bridge", comment: "Accessibility value announcing the number of people reachable via the mesh bridge"),
+                                locale: .current,
+                                bridgeService.bridgedPeerCount
+                            )
+                            : (headerPeersReachable
+                                ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
+                                : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable"))
+                        )
+                    }
+
+                    if !usesVerticalChromeRail,
+                       let onOpenWalkieTalkie,
+                       case .mesh = locationChannelsModel.selectedChannel {
+                        let someoneSpeaking = conversationUIModel.activeLiveVoiceTalker != nil
+                        TopBarIconButton(
+                            systemImage: "radio",
+                            accessibilityLabel: String(localized: "walkie.accessibility.open", defaultValue: "Open walkie-talkie", comment: "Accessibility label for the header walkie-talkie button"),
+                            color: someoneSpeaking ? Color.red : (pttPreferences.liveVoiceEnabled ? palette.accent : palette.secondary),
+                            action: onOpenWalkieTalkie
+                        )
+                        .modifier(PulsingOpacityModifier(active: someoneSpeaking))
+                    }
+
+                    if let placeMode {
+                        placeModeToggle(selection: placeMode)
+                    }
+
+                    // In vertical-rail mode, folded Place rooms place search in the
+                    // rail; unfolded Town Square keeps search in each pane's bar so
+                    // chat search and feed search stay clearly scoped.
+                    if let onToggleSearch, (!usesVerticalChromeRail || placeMode == nil) {
+                        TopBarIconButton(
+                            systemImage: "magnifyingglass",
+                            accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
+                            color: isSearchActive ? palette.accent : palette.secondary,
+                            action: onToggleSearch
+                        )
+                    }
+
+                    if !usesVerticalChromeRail,
+                       case .location(let channel) = locationChannelsModel.selectedChannel {
+                        if placeMode != nil {
+                            Menu {
+                                Button {
+                                    locationChannelsModel.toggleBookmark(channel.geohash)
+                                } label: {
+                                    Label(
+                                        String(
+                                            format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
+                                            locale: .current,
+                                            channel.geohash
+                                        ),
+                                        systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark"
+                                    )
+                                }
+                                Button {
+                                    requestHeaderShare(forGeohash: channel.geohash)
+                                } label: {
+                                    Label(
+                                        String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
+                                        systemImage: "square.and.arrow.up"
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                                    .foregroundColor(locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary)
+                                    .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
+                                    .contentShape(Rectangle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: "content.accessibility.channel_actions", defaultValue: "Channel actions", comment: "Accessibility label for the channel actions menu"))
+                        } else {
+                            TopBarIconButton(
+                                systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
+                                accessibilityLabel: String(
                                     format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
                                     locale: .current,
                                     channel.geohash
                                 ),
-                                systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark"
+                                color: locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary,
+                                action: { locationChannelsModel.toggleBookmark(channel.geohash) }
+                            )
+
+                            TopBarIconButton(
+                                systemImage: "square.and.arrow.up",
+                                accessibilityLabel: String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
+                                color: palette.secondary,
+                                action: { requestHeaderShare(forGeohash: channel.geohash) }
                             )
                         }
+                    }
+
+                    if !usesVerticalChromeRail && placeMode == nil {
+                        let hasNotices = scopeHasNotices || unseenNoticesCount > 0
+                        TopBarIconButton(
+                            systemImage: hasNotices ? "pin.fill" : "pin",
+                            accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
+                            color: hasNotices ? Color.orange : palette.secondary,
+                            badgeCount: unseenNoticesCount,
+                            action: {
+                                if case .location(let channel) = locationChannelsModel.selectedChannel {
+                                    boardAlertsModel.markSeen(forScopes: [channel.geohash])
+                                } else {
+                                    boardAlertsModel.markSeen(forScopes: [""])
+                                }
+                                appChromeModel.presentNotices()
+                            }
+                        )
+                    }
+
+                    if !usesVerticalChromeRail,
+                       case .location = locationChannelsModel.selectedChannel {
                         Button {
-                            requestHeaderShare(forGeohash: channel.geohash)
+                            if let onPeopleTap {
+                                onPeopleTap()
+                            } else {
+                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                    showSidebar.toggle()
+                                }
+                            }
                         } label: {
-                            Label(
-                                String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
-                                systemImage: "square.and.arrow.up"
+                            StablePeerCountPill(
+                                icon: "person.2.fill",
+                                count: headerOtherPeersCount,
+                                tint: headerCountColor
                             )
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
-                            .foregroundColor(locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary)
-                            .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .padding(.leading, 2)
+                        .accessibilityLabel(
+                            String(
+                                format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
+                                locale: .current,
+                                headerOtherPeersCount
+                            )
+                        )
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "content.accessibility.channel_actions", defaultValue: "Channel actions", comment: "Accessibility label for the channel actions menu"))
-                } else {
-                    TopBarIconButton(
-                        systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
-                        accessibilityLabel: String(
-                            format: String(localized: "content.accessibility.toggle_bookmark", comment: "Accessibility label for toggling a geohash bookmark"),
-                            locale: .current,
-                            channel.geohash
-                        ),
-                        color: locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary,
-                        action: { locationChannelsModel.toggleBookmark(channel.geohash) }
-                    )
-
-                    TopBarIconButton(
-                        systemImage: "square.and.arrow.up",
-                        accessibilityLabel: String(localized: "channel.share.action", defaultValue: "share channel", comment: "Accessibility label for sharing the active location channel"),
-                        color: palette.secondary,
-                        action: { requestHeaderShare(forGeohash: channel.geohash) }
-                    )
                 }
-            }
-
-            if placeMode == nil {
-                let hasNotices = scopeHasNotices || unseenNoticesCount > 0
-                TopBarIconButton(
-                    systemImage: hasNotices ? "pin.fill" : "pin",
-                    accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
-                    color: hasNotices ? Color.orange : palette.secondary,
-                    badgeCount: unseenNoticesCount,
-                    action: {
-                        if case .location(let channel) = locationChannelsModel.selectedChannel {
-                            boardAlertsModel.markSeen(forScopes: [channel.geohash])
-                        } else {
-                            boardAlertsModel.markSeen(forScopes: [""])
-                        }
-                        appChromeModel.presentNotices()
-                    }
-                )
-            }
-
-            if case .location = locationChannelsModel.selectedChannel {
-                Button {
-                    if let onPeopleTap {
-                        onPeopleTap()
-                    } else {
-                        withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                            showSidebar.toggle()
-                        }
-                    }
-                } label: {
-                    StablePeerCountPill(
-                        icon: "person.2.fill",
-                        count: headerOtherPeersCount,
-                        tint: headerCountColor
-                    )
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, 2)
-                .accessibilityLabel(
-                    String(
-                        format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
-                        locale: .current,
-                        headerOtherPeersCount
-                    )
-                )
             }
         }
+        #if os(iOS)
+        .onChange(of: shareRequestToken) { _, _ in
+            if case .location(let channel) = locationChannelsModel.selectedChannel {
+                requestHeaderShare(forGeohash: channel.geohash)
+            }
+        }
+        #endif
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
         }
@@ -409,3 +448,13 @@ private extension ContentHeaderView {
         }
     }
 }
+
+#if os(iOS)
+extension ContentHeaderView {
+    func shareRequestToken(_ token: Int) -> ContentHeaderView {
+        var copy = self
+        copy.shareRequestToken = token
+        return copy
+    }
+}
+#endif

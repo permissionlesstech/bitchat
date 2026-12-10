@@ -47,17 +47,11 @@ private final class MockChatNostrContext: ChatNostrContext {
     private(set) var pipelineFlushCount = 0
     private(set) var refreshedChannels: [ChannelID?] = []
     private(set) var publicSystemMessages: [String] = []
-    var pendingGeohashSystemMessages: [String] = []
     private(set) var appendedGeohashMessages: [(message: BitchatMessage, geohash: String)] = []
 
     func flushPublicMessagePipeline() { pipelineFlushCount += 1 }
     func refreshVisibleMessages(from channel: ChannelID?) { refreshedChannels.append(channel) }
     func addPublicSystemMessage(_ content: String) { publicSystemMessages.append(content) }
-
-    func drainPendingGeohashSystemMessages() -> [String] {
-        defer { pendingGeohashSystemMessages.removeAll() }
-        return pendingGeohashSystemMessages
-    }
 
     func appendGeohashMessageIfAbsent(_ message: BitchatMessage, toGeohash geohash: String) -> Bool {
         guard !appendedGeohashMessages.contains(where: { $0.message.id == message.id && $0.geohash == geohash }) else {
