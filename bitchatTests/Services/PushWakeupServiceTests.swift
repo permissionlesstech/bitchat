@@ -388,6 +388,186 @@ struct PushWakeupServiceTests {
         #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
     }
 
+    @Test @MainActor func disablingPushOfflineRetriesTheGatewayUnregisterLater() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-unregister-retry-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = PreviewKeychainManager()
+        let requestBox = RequestRecorder()
+        let online = MutableFlag(true)
+
+        let service = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
+
+        // Push is turned off while offline, so the unregister cannot go out.
+        online.value = false
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        #expect(!requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+
+        // Back online, the next refresh sends it, so the gateway does not keep the device.
+        online.value = true
+        await service.refreshRegistrationIfNeeded()
+        #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/unregister" }))
+    }
+
+    @Test @MainActor func turningPushOnDuringAnUnregisterRetryRegistersAgainAfterIt() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-unregister-retry-race-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let requestBox = RequestRecorder()
+        let online = MutableFlag(true)
+        let holdUnregister = MutableFlag(false)
+        let unregisterGate = AsyncGate()
+
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    if req.url?.path == "/v1/unregister", holdUnregister.value {
+                        await unregisterGate.wait()
+                    }
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        online.value = false
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        online.value = true
+
+        // The retry waits for the gateway, and the user turns push on again meanwhile.
+        holdUnregister.value = true
+        let retry = Task { await service.retryPendingUnregisterIfNeeded() }
+        await unregisterGate.waitUntilWaiting()
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        await unregisterGate.open()
+        await retry.value
+
+        // The gateway may have handled that register before the unregister, so one more follows it.
+        #expect(requestBox.all.map { $0.url?.path } == ["/v1/register", "/v1/unregister", "/v1/register", "/v1/register"])
+        #expect(PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults).isEmpty)
+    }
+
+    @Test @MainActor func identityReplacementSendsAPendingUnregisterWithThePreviousIdentity() async throws {
+        let oldIdentity = try NostrIdentity.generate()
+        let newIdentity = try NostrIdentity.generate()
+        let suiteName = "push-unregister-retry-identity-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let requestBox = RequestRecorder()
+        let online = MutableFlag(true)
+        let activeIdentity = MutableBox<NostrIdentity?>(oldIdentity)
+
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    requestBox.record(req)
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { activeIdentity.value },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        online.value = false
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        online.value = true
+
+        // A backup restore replaces the identity before the retry ran.
+        activeIdentity.value = newIdentity
+        await service.handleIdentityReplaced(previousIdentity: oldIdentity)
+
+        // Only the old key can remove the old registration.
+        let unregister = try #require(requestBox.all.last { $0.url?.path == "/v1/unregister" })
+        let body = try #require(unregister.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["pubkey"] as? String == oldIdentity.publicKeyHex)
+        #expect(PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults).isEmpty)
+    }
+
+    @Test @MainActor func panicWipeRevokesAtTheGatewayOfAPendingUnregister() async throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-unregister-retry-panic-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let online = MutableFlag(true)
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { online.value },
+                isTorEnabled: { true },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                now: { Date(timeIntervalSince1970: 1_700_000_000) }
+            )
+        )
+
+        service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
+        online.value = false
+        await service.configure(enabled: false, gatewayURL: "https://push.bitchat.free")
+        #expect(!PushWakeupSettings.pendingUnregisterGatewayURL(in: defaults).isEmpty)
+
+        // Panic wipe must still revoke the registration the gateway keeps.
+        let plan = try #require(service.preparePanicRevocation())
+        #expect(plan.request.url?.absoluteString == "https://push.bitchat.free/v1/unregister")
+    }
+
     @Test @MainActor func switchingGatewayUnregistersPreviousBeforeRegisteringReplacement() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-switch-gw-\(UUID().uuidString)"
