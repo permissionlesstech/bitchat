@@ -102,5 +102,28 @@ extension WalkieTalkieTests {
         manager.leaveCurrentChannel()
         #expect(participantEvents.isEmpty)
     }
+
+    @Test("Failed speaker sets and clears are retried, then deduplicated")
+    @MainActor
+    func test_systemPTTRetriesFailedSpeakerUpdates() {
+        enum TransientFailure: Error { case update }
+        let manager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+        var attempts: [String?] = []
+        manager.setRemoteParticipantHandler = { speaker, _ in
+            attempts.append(speaker)
+            if attempts.count == 1 || attempts.count == 3 { throw TransientFailure.update }
+        }
+        manager.joinChannel(SystemPTTChannelInfo(
+            channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh
+        ))
+        manager.reportRemoteSpeaker("bob")
+        manager.reportRemoteSpeaker("bob")
+        manager.reportRemoteSpeaker("bob")
+        manager.reportRemoteSpeaker(nil)
+        manager.reportRemoteSpeaker(nil)
+        manager.reportRemoteSpeaker(nil)
+        #expect(attempts == ["bob", "bob", nil, nil])
+    }
+
 }
 #endif

@@ -101,6 +101,23 @@ struct SyncTypeFlags: OptionSet {
 
     static let publicMessages = SyncTypeFlags(messageTypes: [.announce, .message])
 
+    /// Returns `true` only for payload message types stored and served as
+    /// Request-Sync Responses (`isRSR = true`) by `GossipSyncManager`.
+    /// Outer `.fragment` packets are checked separately against their
+    /// 13-byte fragment header's `originalType`.
+    static func isGossipServedPayloadType(_ rawType: UInt8) -> Bool {
+        guard let messageType = MessageType(rawValue: rawType) else {
+            return false
+        }
+        switch messageType {
+        case .announce, .message, .fileTransfer, .boardPost, .prekeyBundle, .groupMessage:
+            return true
+        case .leave, .noiseHandshake, .noiseEncrypted, .fragment, .requestSync,
+             .courierEnvelope, .ping, .pong, .nostrCarrier, .voiceFrame, .announceV2:
+            return false
+        }
+    }
+
     init(messageTypes: [MessageType]) {
         var raw: UInt64 = 0
         for type in messageTypes {

@@ -428,11 +428,13 @@ extension ChatViewModel {
         conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
     }
 
-    /// `true` when any private chat contains a message with `messageID`
-    /// (O(1) per conversation via the store's ID indexes).
+    /// `true` when the private chat of one of `peerIDs` contains `messageID`
+    /// (O(1) per peer via the store's ID indexes).
     @MainActor
-    func privateChatsContainMessage(withID messageID: String) -> Bool {
-        conversations.directConversationsContainMessage(withID: messageID)
+    func privateChatsContainMessage(withID messageID: String, inAnyOf peerIDs: [PeerID]) -> Bool {
+        peerIDs.contains { peerID in
+            conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) == true
+        }
     }
 
     /// Removes a message by ID from every private chat that contains it,

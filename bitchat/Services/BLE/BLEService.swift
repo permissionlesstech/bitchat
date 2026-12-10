@@ -148,6 +148,9 @@ final class BLEService: NSObject, @unchecked Sendable {
 
     // Mesh diagnostics (/ping): engine-confined probe and budget state.
     var meshPings = BLEMeshPingTracker()
+    /// Physical ingress link delivering the packet currently executing on `messageQueue`,
+    /// preserving physical-link attribution across synchronous fragment reassembly reinjection.
+    var activePacketIngressLink: BLEIngressLinkID?
 
     // 5. Fragment Reassembly (necessary for messages > MTU)
     var fragmentAssemblyBuffer = BLEFragmentAssemblyBuffer()

@@ -72,7 +72,7 @@ final class SystemPTTChannelManager: ObservableObject {
     var onSystemTransmitEnded: (@MainActor () -> Void)?
     /// Test hook capturing `(redactedOrVisibleSpeakerName, channelUUID)` updates
     /// that would be sent to `PTChannelManager.setActiveRemoteParticipant`.
-    var setRemoteParticipantHandler: ((String?, UUID) -> Void)?
+    var setRemoteParticipantHandler: ((String?, UUID) throws -> Void)?
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
@@ -102,7 +102,13 @@ final class SystemPTTChannelManager: ObservableObject {
     private var pendingLeaveUUIDs: Set<UUID> = []
     private var joinGeneration: UInt64 = 0
     private var desiredRemoteSpeakerNickname: String?
-    private var appliedRemoteParticipant: (channelUUID: UUID, speakerName: String?)?
+    private struct RemoteParticipantRequest {
+        let id = UUID()
+        let channelUUID: UUID
+        let speakerName: String?
+        var failed = false
+    }
+    private var latestRemoteParticipantRequest: RemoteParticipantRequest?
     private var remoteParticipantTask: Task<Void, Never>?
 
     /// Returns `true` when Apple's iOS `PushToTalk` runtime classes are present.
@@ -156,10 +162,25 @@ final class SystemPTTChannelManager: ObservableObject {
     #endif
 
     #if os(iOS) && canImport(PushToTalk)
+    struct ChannelManagerBox: @unchecked Sendable {
+        let value: AnyObject
+    }
+
+    private enum ChannelManagerCreationError: LocalizedError {
+        case unavailable
+
+        var errorDescription: String? {
+            "PushToTalk channel manager unavailable"
+        }
+    }
+
     // Type-erased storage keeps SystemPTTChannelManager's Swift class metadata
     // free of direct references to weak-linked PushToTalk Objective-C classes.
     private var channelManagerStorage: AnyObject?
     private var delegateProxyStorage: AnyObject?
+    private var isCreatingChannelManager = false
+    private var pendingManagerCompletions: [@MainActor (Result<ChannelManagerBox, Error>) -> Void] = []
+    private let channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)?
     private var pendingSystemTransmit = false
     private var isAudioSessionExternallyActive = false
     private var hasStartedSystemCapture = false
@@ -171,6 +192,21 @@ final class SystemPTTChannelManager: ObservableObject {
     #endif
 
     #if os(iOS)
+    #if canImport(PushToTalk)
+    init(
+        isRuntimeAvailable: @escaping () -> Bool = SystemPTTChannelManager.defaultRuntimeAvailability,
+        isStealthModeProvider: @escaping @Sendable () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
+        leaveSystemChannelHandler: ((UUID) -> Void)? = nil,
+        redactSystemChannelHandler: ((UUID) -> Void)? = nil,
+        channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)? = nil
+    ) {
+        self.isRuntimeAvailable = isRuntimeAvailable
+        self.isStealthModeProvider = isStealthModeProvider
+        self.leaveSystemChannelHandler = leaveSystemChannelHandler
+        self.redactSystemChannelHandler = redactSystemChannelHandler
+        self.channelManagerLoader = channelManagerLoader
+    }
+    #else
     init(
         isRuntimeAvailable: @escaping () -> Bool = SystemPTTChannelManager.defaultRuntimeAvailability,
         isStealthModeProvider: @escaping @Sendable () -> Bool = { PrivacyModeSettings.currentMode() == .stealth },
@@ -182,6 +218,7 @@ final class SystemPTTChannelManager: ObservableObject {
         self.leaveSystemChannelHandler = leaveSystemChannelHandler
         self.redactSystemChannelHandler = redactSystemChannelHandler
     }
+    #endif
     #else
     private init() {}
     #endif
@@ -196,18 +233,25 @@ final class SystemPTTChannelManager: ObservableObject {
     /// PushToTalk framework so active channels and background triggers survive
     /// background/restore transitions.
     func warmUpIfNeeded() {
-        #if canImport(PushToTalk) && !targetEnvironment(simulator)
-        guard !TestEnvironment.isRunningTests,
-              isRuntimeAvailable(),
+        #if canImport(PushToTalk)
+        guard isRuntimeAvailable(),
               channelManagerStorage == nil else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                _ = try await self.ensureChannelManager()
-            } catch {
+        if channelManagerLoader != nil {
+            ensureChannelManagerStorage { result in
+                if case .failure(let error) = result {
+                    SecureLogger.debug("PTT: launch PTChannelManager warmup skipped: \(error.localizedDescription)", category: .voice)
+                }
+            }
+            return
+        }
+        #if !targetEnvironment(simulator)
+        guard !TestEnvironment.isRunningTests else { return }
+        ensureChannelManagerStorage { result in
+            if case .failure(let error) = result {
                 SecureLogger.debug("PTT: launch PTChannelManager warmup skipped: \(error.localizedDescription)", category: .voice)
             }
         }
+        #endif
         #endif
     }
 
@@ -215,7 +259,7 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Dynamic Island Talk button).
     func joinChannel(_ info: SystemPTTChannelInfo) {
         guard isRuntimeAvailable() else {
-            clearAppliedRemoteParticipantIfNeeded()
+            clearRemoteParticipantIfNeeded()
             desiredRemoteSpeakerNickname = nil
             activeChannel = nil
             joinedChannelUUID = nil
@@ -231,7 +275,7 @@ final class SystemPTTChannelManager: ObservableObject {
 
         guard !TestEnvironment.isRunningTests else {
             if let currentUUID = activeChannel?.channelUUID, currentUUID != info.channelUUID {
-                clearAppliedRemoteParticipantIfNeeded(for: currentUUID)
+                clearRemoteParticipantIfNeeded(for: currentUUID)
                 desiredRemoteSpeakerNickname = nil
             }
             cacheChannelName(descriptorName, for: info.channelUUID)
@@ -244,7 +288,7 @@ final class SystemPTTChannelManager: ObservableObject {
 
         #if canImport(PushToTalk)
         if let currentUUID = activeChannel?.channelUUID, currentUUID != info.channelUUID {
-            clearAppliedRemoteParticipantIfNeeded(for: currentUUID)
+            clearRemoteParticipantIfNeeded(for: currentUUID)
             desiredRemoteSpeakerNickname = nil
         }
         joinGeneration &+= 1
@@ -256,13 +300,12 @@ final class SystemPTTChannelManager: ObservableObject {
         // when Talk is pressed from the Lock Screen.
         AudioSessionCoordinator.shared.prepareForExternalActivation(.capture)
         status = .connecting
-        Task { @MainActor [weak self] in
+        ensureChannelManager { [weak self] result in
             guard let self, self.joinGeneration == generation else { return }
-            do {
-                let manager = try await self.ensureChannelManager()
-                guard self.joinGeneration == generation else { return }
+            switch result {
+            case .success(let manager):
                 if let previousUUID, previousUUID != info.channelUUID {
-                    self.clearAppliedRemoteParticipantIfNeeded(for: previousUUID)
+                    self.clearRemoteParticipantIfNeeded(for: previousUUID)
                     self.pendingLeaveUUIDs.insert(previousUUID)
                     self.requestSystemLeave(for: previousUUID)
                 }
@@ -276,10 +319,9 @@ final class SystemPTTChannelManager: ObservableObject {
                 self.activeChannel = info
                 self.joinedChannelUUID = info.channelUUID
                 manager.requestJoinChannel(channelUUID: info.channelUUID, descriptor: descriptor)
-            } catch {
-                guard self.joinGeneration == generation else { return }
+            case .failure(let error):
                 SecureLogger.warning("PTT: system PushToTalk unavailable: \(error.localizedDescription)", category: .voice)
-                self.appliedRemoteParticipant = nil
+                self.latestRemoteParticipantRequest = nil
                 self.desiredRemoteSpeakerNickname = nil
                 self.activeChannel = nil
                 self.joinedChannelUUID = nil
@@ -303,7 +345,7 @@ final class SystemPTTChannelManager: ObservableObject {
     /// and when switching into Stealth Mode).
     func leaveCurrentChannel() {
         #if os(iOS) && canImport(PushToTalk)
-        clearAppliedRemoteParticipantIfNeeded()
+        clearRemoteParticipantIfNeeded()
         desiredRemoteSpeakerNickname = nil
         joinGeneration &+= 1
         var uuidsToLeave = pendingLeaveUUIDs
@@ -327,7 +369,7 @@ final class SystemPTTChannelManager: ObservableObject {
             requestSystemLeave(for: uuid)
         }
         #elseif os(iOS)
-        clearAppliedRemoteParticipantIfNeeded()
+        clearRemoteParticipantIfNeeded()
         desiredRemoteSpeakerNickname = nil
         joinGeneration &+= 1
         var uuidsToLeave = pendingLeaveUUIDs
@@ -369,34 +411,46 @@ final class SystemPTTChannelManager: ObservableObject {
             for: desiredRemoteSpeakerNickname,
             isStealthMode: isStealthModeProvider()
         )
-        if let applied = appliedRemoteParticipant,
-           applied.channelUUID == uuid,
-           applied.speakerName == speakerName {
+        let current = latestRemoteParticipantRequest
+        if let current, current.channelUUID == uuid,
+           current.speakerName == speakerName, !current.failed {
             return
         }
-        // Skip sending an initial `nil` clear to a freshly joined channel that never showed a speaker.
-        if speakerName == nil,
-           appliedRemoteParticipant?.channelUUID != uuid || appliedRemoteParticipant?.speakerName == nil {
-            appliedRemoteParticipant = (channelUUID: uuid, speakerName: nil)
-            return
-        }
-        appliedRemoteParticipant = (channelUUID: uuid, speakerName: speakerName)
-        sendRemoteParticipantUpdate(speakerName, channelUUID: uuid, generation: joinGeneration)
+        // A new channel has no speaker to clear. A failed nil request on the
+        // current channel still needs retrying: iOS may be showing the old name.
+        guard speakerName != nil || current?.channelUUID == uuid else { return }
+        let request = RemoteParticipantRequest(channelUUID: uuid, speakerName: speakerName)
+        latestRemoteParticipantRequest = request
+        sendRemoteParticipantUpdate(request, generation: joinGeneration)
     }
 
-    private func clearAppliedRemoteParticipantIfNeeded(for specificUUID: UUID? = nil) {
-        guard let applied = appliedRemoteParticipant else { return }
-        if let specificUUID, applied.channelUUID != specificUUID {
-            return
-        }
-        appliedRemoteParticipant = nil
-        guard applied.speakerName != nil else { return }
-        sendRemoteParticipantUpdate(nil, channelUUID: applied.channelUUID, generation: joinGeneration)
+    private func clearRemoteParticipantIfNeeded(for specificUUID: UUID? = nil) {
+        guard let current = latestRemoteParticipantRequest else { return }
+        if let specificUUID, current.channelUUID != specificUUID { return }
+        latestRemoteParticipantRequest = nil
+        guard current.speakerName != nil || current.failed else { return }
+        sendRemoteParticipantUpdate(
+            RemoteParticipantRequest(channelUUID: current.channelUUID, speakerName: nil),
+            generation: joinGeneration
+        )
     }
 
-    private func sendRemoteParticipantUpdate(_ speakerName: String?, channelUUID uuid: UUID, generation: UInt64) {
+    private func recordRemoteParticipantFailure(_ error: Error, requestID: UUID) {
+        if latestRemoteParticipantRequest?.id == requestID {
+            latestRemoteParticipantRequest?.failed = true
+        }
+        SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .voice)
+    }
+
+    private func sendRemoteParticipantUpdate(_ request: RemoteParticipantRequest, generation: UInt64) {
+        let speakerName = request.speakerName
+        let uuid = request.channelUUID
         if let setRemoteParticipantHandler {
-            setRemoteParticipantHandler(speakerName, uuid)
+            do {
+                try setRemoteParticipantHandler(speakerName, uuid)
+            } catch {
+                recordRemoteParticipantFailure(error, requestID: request.id)
+            }
             return
         }
         #if canImport(PushToTalk)
@@ -418,7 +472,7 @@ final class SystemPTTChannelManager: ObservableObject {
             do {
                 try await manager.setActiveRemoteParticipant(participant, channelUUID: uuid)
             } catch {
-                SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .voice)
+                self?.recordRemoteParticipantFailure(error, requestID: request.id)
             }
         }
         #endif
@@ -451,18 +505,97 @@ final class SystemPTTChannelManager: ObservableObject {
     #endif
 
     #if os(iOS) && canImport(PushToTalk)
-    private func ensureChannelManager() async throws -> PTChannelManager {
-        if let existing = channelManager {
-            return existing
+    /// Uses the Objective-C completion-handler API directly instead of Swift's
+    /// compiler-synthesized `async throws` thunk. On iOS 26.5–26.7 background
+    /// (`Role: Non UI`) launches, awaiting the bridged `PTChannelManager`
+    /// initializer crashed in `libswift_Concurrency` (`swift_task_dealloc`).
+    private func ensureChannelManagerStorage(
+        completion: @escaping @MainActor (Result<ChannelManagerBox, Error>) -> Void
+    ) {
+        if let existing = channelManagerStorage {
+            completion(.success(ChannelManagerBox(value: existing)))
+            return
         }
+        pendingManagerCompletions.append(completion)
+        guard !isCreatingChannelManager else { return }
+        isCreatingChannelManager = true
+
         let proxy = SystemPTTDelegateProxy(owner: self)
-        let manager = try await PTChannelManager.channelManager(
+        // Retain the proxy before invoking the system initializer so weak
+        // delegate references stay alive during restoration callbacks.
+        delegateProxyStorage = proxy
+
+        let finishOnMain: @Sendable (Result<ChannelManagerBox, Error>) -> Void = { [weak self] result in
+            let owner = self
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    owner?.finishChannelManagerCreation(proxy: proxy, result: result)
+                }
+            }
+        }
+
+        if let channelManagerLoader {
+            channelManagerLoader(finishOnMain)
+            return
+        }
+
+        #if !targetEnvironment(simulator)
+        PTChannelManager.channelManager(
             delegate: proxy,
             restorationDelegate: proxy
-        )
-        self.delegateProxyStorage = proxy
-        self.channelManagerStorage = manager
-        return manager
+        ) { manager, error in
+            if let manager {
+                finishOnMain(.success(ChannelManagerBox(value: manager)))
+            } else {
+                finishOnMain(.failure(error ?? ChannelManagerCreationError.unavailable))
+            }
+        }
+        #else
+        finishOnMain(.failure(ChannelManagerCreationError.unavailable))
+        #endif
+    }
+
+    private func finishChannelManagerCreation(
+        proxy: SystemPTTDelegateProxy,
+        result: Result<ChannelManagerBox, Error>
+    ) {
+        guard isCreatingChannelManager else { return }
+        isCreatingChannelManager = false
+        switch result {
+        case .success(let box):
+            delegateProxyStorage = proxy
+            channelManagerStorage = box.value
+        case .failure:
+            if delegateProxyStorage === proxy {
+                delegateProxyStorage = nil
+            }
+        }
+        let completions = pendingManagerCompletions
+        pendingManagerCompletions.removeAll()
+        for completion in completions {
+            completion(result)
+        }
+    }
+
+    private func ensureChannelManager(
+        completion: @escaping @MainActor (Result<PTChannelManager, Error>) -> Void
+    ) {
+        if let existing = channelManager {
+            completion(.success(existing))
+            return
+        }
+        ensureChannelManagerStorage { result in
+            switch result {
+            case .success(let box):
+                if let manager = box.value as? PTChannelManager {
+                    completion(.success(manager))
+                } else {
+                    completion(.failure(ChannelManagerCreationError.unavailable))
+                }
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
     }
 
     internal func handleDidJoin(channelUUID: UUID) {
@@ -482,8 +615,8 @@ final class SystemPTTChannelManager: ObservableObject {
 
     internal func handleDidLeave(channelUUID: UUID) {
         pendingLeaveUUIDs.remove(channelUUID)
-        if appliedRemoteParticipant?.channelUUID == channelUUID {
-            appliedRemoteParticipant = nil
+        if latestRemoteParticipantRequest?.channelUUID == channelUUID {
+            latestRemoteParticipantRequest = nil
         }
         if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID {
             let wasCapturing = hasStartedSystemCapture
@@ -520,17 +653,23 @@ final class SystemPTTChannelManager: ObservableObject {
             name: Self.redactedChannelName,
             image: Self.channelAvatarImage()
         )
-        Task {
-            try? await manager.setChannelDescriptor(redacted, channelUUID: uuid)
-            try? await manager.setActiveRemoteParticipant(nil, channelUUID: uuid)
+        manager.setChannelDescriptor(redacted, channelUUID: uuid) { error in
+            if let error {
+                SecureLogger.debug("PTT: failed redacting channel descriptor: \(error.localizedDescription)", category: .voice)
+            }
+            manager.setActiveRemoteParticipant(nil, channelUUID: uuid) { participantError in
+                if let participantError {
+                    SecureLogger.debug("PTT: failed clearing remote speaker during redaction: \(participantError.localizedDescription)", category: .voice)
+                }
+            }
         }
     }
 
     fileprivate func handleFailedToJoin(channelUUID: UUID, error: Error) {
         SecureLogger.warning("PTT: failed to join system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .voice)
         pendingLeaveUUIDs.remove(channelUUID)
-        if appliedRemoteParticipant?.channelUUID == channelUUID {
-            appliedRemoteParticipant = nil
+        if latestRemoteParticipantRequest?.channelUUID == channelUUID {
+            latestRemoteParticipantRequest = nil
         }
         if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID || (activeChannel == nil && joinedChannelUUID == nil) {
             desiredRemoteSpeakerNickname = nil
