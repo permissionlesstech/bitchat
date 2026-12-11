@@ -109,6 +109,24 @@ struct PanicNetworkLifecycle: Sendable {
     }
 }
 
+/// Panic-wipe steps that keep pre-wipe alerts off the Lock Screen.
+///
+/// `fenceExtension` must run before `clear`. The Notification Service
+/// Extension is a separate process: until its shared key is gone and its
+/// generation has advanced, it can still post a decrypted banner after
+/// Notification Center was emptied.
+struct PanicNotificationOperations: Sendable {
+    let fenceExtension: @MainActor @Sendable () -> Void
+    let clear: @MainActor @Sendable () -> Void
+
+    static var live: PanicNotificationOperations {
+        PanicNotificationOperations(
+            fenceExtension: { PushNotificationExtensionBridge.clearAll() },
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() }
+        )
+    }
+}
+
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing `SynchronousMessageTransportEventDelegate` to handle network events.
@@ -354,6 +372,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let keychain: KeychainManagerProtocol
     let panicRecoveryOperations: PanicRecoveryOperations
     let panicNetworkLifecycle: PanicNetworkLifecycle
+    let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
@@ -949,7 +968,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
-        panicNetworkLifecycle: PanicNetworkLifecycle = .noop
+        panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
+        panicNotificationOperations: PanicNotificationOperations = .live
     ) {
         let conversations = conversations ?? ConversationStore()
         let peerIdentityStore = peerIdentityStore ?? PeerIdentityStore()
@@ -968,6 +988,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
+        self.panicNotificationOperations = panicNotificationOperations
         self.isNostrActivationAllowed = nostrActivationAllowed
         self.groupStore = GroupStore(
             keychain: keychain,

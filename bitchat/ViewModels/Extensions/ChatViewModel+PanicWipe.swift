@@ -61,8 +61,14 @@ extension ChatViewModel {
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
 
+        // Fence the Notification Service Extension before emptying Notification
+        // Center. Clearing the bridge deletes its shared key and advances its
+        // generation, so a push decrypted from here on cannot commit or show a
+        // preview. The full push wipe below clears the bridge again.
+        panicNotificationOperations.fenceExtension()
+
         // Remove delivered and pending local notifications from Notification Center.
-        NotificationService.shared.clearAllNotificationsForPanic()
+        panicNotificationOperations.clear()
 
         // Deny and release any clear-media confirmations before identities,
         // message state, and local files are wiped.
@@ -298,6 +304,10 @@ extension ChatViewModel {
             )
         }
         setPanicRecoveryBlocked(!panicCompleted)
+
+        // Sweep Notification Center once more. An extension run that committed
+        // just before the fence can deliver its banner after the first sweep.
+        panicNotificationOperations.clear()
 
         // BCH-01-013: Clear iOS app switcher snapshots. Keep tests away from
         // the host user's real cache tree just as the default media wipe does.
