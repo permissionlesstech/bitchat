@@ -150,15 +150,21 @@ struct BLEFragmentAssemblyBuffer {
     }
 
     @discardableResult
-    mutating func removeExpired(before cutoff: Date) -> Int {
+    mutating func removeExpired(
+        before cutoff: Date,
+        startedBefore maxLifetimeCutoff: Date? = nil
+    ) -> Int {
         guard !assembliesByKey.isEmpty else { return 0 }
         let beforeCount = assembliesByKey.count
         var expiredBytes = 0
         assembliesByKey = assembliesByKey.filter { entry in
             // `timestamp` is the first fragment. A transfer still receiving
-            // new indexes stays alive via `lastFragmentAt`; a 1 MiB file needs
-            // longer than 30s from the first byte just to finish.
-            if entry.value.lastFragmentAt >= cutoff {
+            // new indexes stays alive via `lastFragmentAt`, bounded by an
+            // overall `maxLifetimeCutoff` so a slow trickle cannot pin a slot
+            // or trigger targeted resyncs indefinitely.
+            let isIdleExpired = entry.value.lastFragmentAt < cutoff
+            let isAgeExpired = maxLifetimeCutoff.map { entry.value.timestamp < $0 } ?? false
+            if !isIdleExpired && !isAgeExpired {
                 return true
             }
             expiredBytes += entry.value.totalBytes
@@ -329,21 +335,35 @@ struct BLEFragmentAssemblyBuffer {
         maxTotalBufferedBytes: Int
     ) {
         // Enforce assembly-count and global-byte caps only when storing an
-        // incomplete assembly, so rejected or single-fragment (`total == 1`)
-        // frames never evict an in-flight assembly.
-        if started,
-           assembliesByKey.count >= maxInFlightAssemblies,
-           let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
-           let evicted = assembliesByKey.removeValue(forKey: oldest) {
-            totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
+        // incomplete assembly, evicting the least-recently-active stream first
+        // so rejected/single-fragment frames never evict and active multi-part
+        // transfers outlive younger stalled streams.
+        if started, maxInFlightAssemblies > 0 {
+            while assembliesByKey.count >= maxInFlightAssemblies,
+                  let victim = evictionCandidateKey(),
+                  let evicted = assembliesByKey.removeValue(forKey: victim) {
+                totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
+            }
         }
         while totalBufferedBytes + assembly.totalBytes > maxTotalBufferedBytes,
-              let oldest = assembliesByKey.min(by: { $0.value.timestamp < $1.value.timestamp })?.key,
-              let evicted = assembliesByKey.removeValue(forKey: oldest) {
+              let victim = evictionCandidateKey(),
+              let evicted = assembliesByKey.removeValue(forKey: victim) {
             totalBufferedBytes = max(0, totalBufferedBytes - evicted.totalBytes)
         }
         assembliesByKey[key] = assembly
         totalBufferedBytes += assembly.totalBytes
+    }
+
+    private func evictionCandidateKey() -> BLEFragmentKey? {
+        assembliesByKey.min { lhs, rhs in
+            if lhs.value.lastFragmentAt != rhs.value.lastFragmentAt {
+                return lhs.value.lastFragmentAt < rhs.value.lastFragmentAt
+            }
+            if lhs.value.timestamp != rhs.value.timestamp {
+                return lhs.value.timestamp < rhs.value.timestamp
+            }
+            return (lhs.key.sender, lhs.key.id) < (rhs.key.sender, rhs.key.id)
+        }?.key
     }
 
     /// Fragment stream IDs (8-byte, big-endian) of incomplete broadcast
