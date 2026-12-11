@@ -583,7 +583,7 @@ struct WalkieTalkieTests {
         final class NoopReachability: NetworkReachabilityMonitoring {
             var isReachable: Bool { true }
             var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
-            var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+            var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { Empty().eraseToAnyPublisher() }
             func start() {}
             func stop() {}
         }
@@ -591,6 +591,7 @@ struct WalkieTalkieTests {
             func setAutoStartAllowed(_ allowed: Bool) {}
             func startIfNeeded() {}
             func shutdownCompletely() {}
+            func handleNetworkPathChange(interfaceChanged: Bool) {}
         }
         final class NoopRelays: NetworkActivationRelayControlling {
             func connect() {}

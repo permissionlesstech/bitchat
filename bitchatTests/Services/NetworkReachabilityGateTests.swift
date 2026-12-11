@@ -166,7 +166,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
         let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
         let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
         var pathChanges = 0
-        let cancellable = monitor.pathDidChangePublisher.sink { pathChanges += 1 }
+        let cancellable = monitor.pathChangeEventPublisher.sink { _ in pathChanges += 1 }
         defer { cancellable.cancel() }
 
         let wifi = NetworkInterfaceSignature(usesWiFi: true)
@@ -209,7 +209,7 @@ final class NetworkReachabilityGateTests: XCTestCase {
         let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
         let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
         var pathChanges = 0
-        let cancellable = monitor.pathDidChangePublisher.sink { pathChanges += 1 }
+        let cancellable = monitor.pathChangeEventPublisher.sink { _ in pathChanges += 1 }
         defer { cancellable.cancel() }
 
         monitor.start()
@@ -506,9 +506,6 @@ private final class ControllableReachabilityMonitor: NetworkReachabilityMonitori
     var isReachable: Bool { subject.value }
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
-    }
-    var pathDidChangePublisher: AnyPublisher<Void, Never> {
-        pathChangeSubject.map { _ in () }.eraseToAnyPublisher()
     }
     var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
         pathChangeSubject.eraseToAnyPublisher()
