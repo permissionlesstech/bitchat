@@ -19,6 +19,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedReadError: KeychainReadResult?
     private var _simulatedReadErrorKeys: Set<String>?
     private var _simulatedSaveError: KeychainSaveResult?
+    private var _blockedIdentitySaveKeys: Set<String> = []
     private var _simulatedGenericReadError: KeychainReadResult?
     private var _simulatedDeleteAllResult = true
     private var _simulatedIdentityDeleteFailure = false
@@ -26,6 +27,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
     private var _loadCallCount = 0
+    private var _mainThreadReadKeys: [String] = []
+
+    /// Identity keys that `getIdentityKeyWithResult` read on the main thread.
+    var mainThreadReadKeys: [String] { lock.withLock { _mainThreadReadKeys } }
 
     var simulatedReadError: KeychainReadResult? {
         get { lock.withLock { _simulatedReadError } }
@@ -34,6 +39,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     var simulatedReadErrorKeys: Set<String>? {
         get { lock.withLock { _simulatedReadErrorKeys } }
         set { lock.withLock { _simulatedReadErrorKeys = newValue } }
+    }
+    var blockedIdentitySaveKeys: Set<String> {
+        get { lock.withLock { _blockedIdentitySaveKeys } }
+        set { lock.withLock { _blockedIdentitySaveKeys = newValue } }
     }
     var simulatedSaveError: KeychainSaveResult? {
         get { lock.withLock { _simulatedSaveError } }
@@ -61,6 +70,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
         lock.withLock {
             _saveIdentityKeyCallCount += 1
+            guard !_blockedIdentitySaveKeys.contains(key) else { return false }
             storage[key] = keyData
             return true
         }
@@ -122,6 +132,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
         lock.withLock {
             _getIdentityKeyCallCount += 1
+            if Thread.isMainThread { _mainThreadReadKeys.append(key) }
             if let simulated = simulatedReadFaultLocked(forKey: key) {
                 return simulated
             }
