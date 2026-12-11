@@ -313,12 +313,15 @@ struct CashuWalletSheetView: View {
                     .bitchatFont(size: 14, weight: .semibold)
 
                 ForEach(Self.historyRows(wallet.transactions)) { tx in
+                    let status = Self.historyRowStatus(for: tx)
                     HStack(spacing: 10) {
                         Image(systemName: tx.direction == .sent ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                             .foregroundColor(tx.direction == .sent ? palette.accentBlue : palette.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: "\(tx.direction == .sent ? "-" : "+")\(tx.amount) \(tx.unit) · \(tx.mintHost)")
+                                .strikethrough(status == .notReceived)
                                 .bitchatFont(size: 12, weight: .semibold)
+                                .foregroundColor(status == .pending || status == .notReceived ? palette.secondary : palette.primary)
                             if let memo = tx.memo, !memo.isEmpty {
                                 Text(verbatim: memo)
                                     .bitchatFont(size: 11)
@@ -326,6 +329,11 @@ struct CashuWalletSheetView: View {
                             }
                         }
                         Spacer()
+                        if let status {
+                            Text(Self.historyStatusLabel(status))
+                                .bitchatFont(size: 11)
+                                .foregroundColor(palette.secondary)
+                        }
                         if tx.isReclaimablePendingSend {
                             Button {
                                 reclaimTransaction(tx.id)
@@ -339,6 +347,41 @@ struct CashuWalletSheetView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// What a history row says about its entry besides direction and amount. Without it
+    /// a token the mint refused reads as money received.
+    enum HistoryRowStatus: Equatable {
+        /// A received token that has not settled with its mint yet. Not in the balance.
+        case pending
+        /// A received token the mint did not accept. It never reached the balance.
+        case notReceived
+        /// A send that was taken back, and the entry for the amount that came back.
+        case reclaimed
+    }
+
+    static func historyRowStatus(for tx: CashuWalletTransaction) -> HistoryRowStatus? {
+        switch (tx.direction, tx.state) {
+        case (.received, .pendingOffline):
+            return .pending
+        case (.received, .failed):
+            return .notReceived
+        case (.sent, .failed), (.reclaimed, _):
+            return .reclaimed
+        default:
+            return nil
+        }
+    }
+
+    static func historyStatusLabel(_ status: HistoryRowStatus) -> String {
+        switch status {
+        case .pending:
+            return String(localized: "cashu.wallet.history_pending", defaultValue: "Pending", comment: "Status on a wallet history row: a received Cashu token that has not settled with its mint yet")
+        case .notReceived:
+            return String(localized: "cashu.wallet.history_not_received", defaultValue: "Not received", comment: "Status on a wallet history row: a received Cashu token that the mint did not accept, so nothing was added to the balance")
+        case .reclaimed:
+            return String(localized: "cashu.wallet.history_reclaimed", defaultValue: "Reclaimed", comment: "Status on a wallet history row: a sent Cashu token that the sender took back, and the entry for the amount that came back")
         }
     }
 
