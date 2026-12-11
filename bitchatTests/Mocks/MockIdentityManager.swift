@@ -14,7 +14,7 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     private let lock = NSLock()
     private var blockedFingerprints: Set<String> = []
     private var blockedNostrPubkeys: Set<String> = []
-    private var blockedNostrByFingerprint: [String: String] = [:]
+    private var blockedNostrByFingerprint: [String: Set<String>] = [:]
     private var socialIdentities: [String: SocialIdentity] = [:]
     private var privateMediaCapableFingerprints: Set<String> = []
     private var authenticatedSigningKeys: [String: Data] = [:]
@@ -25,6 +25,12 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     
     func getSocialIdentity(for fingerprint: String) -> SocialIdentity? {
         lock.withLock { socialIdentities[fingerprint] }
+    }
+
+    func getBlockedSocialIdentities() -> [SocialIdentity] {
+        lock.withLock {
+            socialIdentities.values.filter { $0.isBlocked || blockedFingerprints.contains($0.fingerprint) }
+        }
     }
     
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {}
@@ -71,9 +77,10 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
                 blockedFingerprints.insert(fingerprint)
             } else {
                 blockedFingerprints.remove(fingerprint)
-                if let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint),
-                   !blockedNostrByFingerprint.values.contains(associated) {
-                    blockedNostrPubkeys.remove(associated)
+                if let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint) {
+                    for hex in associated where !blockedNostrByFingerprint.values.contains(where: { $0.contains(hex) }) {
+                        blockedNostrPubkeys.remove(hex)
+                    }
                 }
             }
         }
@@ -92,7 +99,13 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
                 blockedNostrPubkeys.insert(key)
             } else {
                 blockedNostrPubkeys.remove(key)
-                blockedNostrByFingerprint = blockedNostrByFingerprint.filter { $0.value != key }
+                for (fp, var keys) in blockedNostrByFingerprint where keys.remove(key) != nil {
+                    if keys.isEmpty {
+                        blockedNostrByFingerprint.removeValue(forKey: fp)
+                    } else {
+                        blockedNostrByFingerprint[fp] = keys
+                    }
+                }
             }
         }
     }
@@ -101,7 +114,7 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
         let key = nostrPubkeyHex.lowercased()
         lock.withLock {
             blockedNostrPubkeys.insert(key)
-            blockedNostrByFingerprint[fingerprint] = key
+            blockedNostrByFingerprint[fingerprint, default: []].insert(key)
         }
     }
     

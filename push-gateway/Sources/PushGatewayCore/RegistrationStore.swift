@@ -179,6 +179,19 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// The disk format extends the sync snapshot without promoting unmatched
+/// entries to verified on restart. Older versions ignore the extra field.
+private struct DurableRegistrationSnapshot: Encodable {
+    let devicesByPubkey: [String: [DeviceRegistration]]
+    let tombstones: [String: Date]
+    let seenEventIDs: [String: Date]
+    let unmatchedTombstones: [String: Date]
+}
+
+private struct DurableUnmatchedTombstones: Decodable {
+    let unmatchedTombstones: [String: Date]?
+}
+
 public final class RegistrationStore: @unchecked Sendable {
     public static let defaultRegistrationTTL: TimeInterval = 30 * 24 * 60 * 60
     /// Retain seen kind-1059 event IDs for 72 hours (comfortably longer than
@@ -213,6 +226,8 @@ public final class RegistrationStore: @unchecked Sendable {
     private var lastPruneAt: Date?
     private var isDirty = false
     private var scheduledPersistWorkItem: DispatchWorkItem?
+    private var scheduledPersistIsUnmatchedOnly = false
+    private static let unmatchedPersistDebounceSeconds: TimeInterval = 5
     private var completedDiskWrites = 0
     private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
@@ -362,13 +377,12 @@ public final class RegistrationStore: @unchecked Sendable {
             if let existingTombstone = tombstones[pairKey] {
                 if current > existingTombstone {
                     tombstones[pairKey] = current
-                    if verifiedTombstones.contains(pairKey) {
-                        persistLocked()
-                    }
+                    persistLocked(unmatchedOnly: !verifiedTombstones.contains(pairKey))
                 }
             } else if verifiedTombstones.count < maxTombstones {
                 tombstones[pairKey] = current
                 _ = trimTombstonesLocked()
+                if tombstones[pairKey] != nil { persistLocked(unmatchedOnly: true) }
             }
             return false
         }
@@ -1148,6 +1162,8 @@ public final class RegistrationStore: @unchecked Sendable {
                 tombstones[pairKey] = deletedAt
                 if verifiedTombstones.contains(pairKey) {
                     mutated = true
+                } else {
+                    persistLocked(unmatchedOnly: true)
                 }
             }
         } else {
@@ -1162,6 +1178,8 @@ public final class RegistrationStore: @unchecked Sendable {
                 _ = trimTombstonesLocked()
                 if verifiedTombstones.contains(pairKey) {
                     mutated = true
+                } else if tombstones[pairKey] != nil {
+                    persistLocked(unmatchedOnly: true)
                 }
             }
         }
@@ -1226,12 +1244,18 @@ public final class RegistrationStore: @unchecked Sendable {
                     tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
                     verifiedTombstones.insert(pairKey)
                 }
+                let unmatched = try? JSONDecoder().decode(DurableUnmatchedTombstones.self, from: data)
+                for (storedKey, deletedAt) in unmatched?.unmatchedTombstones ?? [:] {
+                    guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey),
+                          !verifiedTombstones.contains(pairKey) else { continue }
+                    tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
+                }
                 for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
                     let seenKey = Self.hashedSeenKey(storedKey)
                     seenEventTimestamps[seenKey] = max(seenAt, seenEventTimestamps[seenKey] ?? seenAt)
                 }
                 // Rewrite a file from an older version, which holds plain-text keys.
-                if Set(tombstones.keys) != Set(decodedSnapshot.tombstones.keys)
+                if verifiedTombstones != Set(decodedSnapshot.tombstones.keys)
                     || Set(seenEventTimestamps.keys) != Set(decodedSnapshot.seenEventIDs.keys) {
                     persistLocked()
                 }
@@ -1255,27 +1279,34 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private func persistLocked() {
+    private func persistLocked(unmatchedOnly: Bool = false) {
         guard persistenceURL != nil else { return }
         isDirty = true
-        guard scheduledPersistWorkItem == nil else { return }
+        if let scheduledPersistWorkItem {
+            // Coalesce churn from unmatched IDs without holding up verified work.
+            guard !unmatchedOnly, scheduledPersistIsUnmatchedOnly else { return }
+            scheduledPersistWorkItem.cancel()
+        }
         let workItem = DispatchWorkItem { [weak self] in
             self?.writeSnapshotToDiskIfDirty()
         }
         scheduledPersistWorkItem = workItem
-        ioQueue.asyncAfter(deadline: .now() + persistDebounceInterval, execute: workItem)
+        scheduledPersistIsUnmatchedOnly = unmatchedOnly
+        let delay = unmatchedOnly ? max(persistDebounceInterval, Self.unmatchedPersistDebounceSeconds) : persistDebounceInterval
+        ioQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func writeSnapshotToDiskIfDirty() {
         guard let url = persistenceURL else { return }
-        let snapshotToWrite: RegistrationSnapshot? = lock.withLock {
+        let snapshotToWrite: DurableRegistrationSnapshot? = lock.withLock {
             scheduledPersistWorkItem = nil
             guard isDirty else { return nil }
             isDirty = false
-            return RegistrationSnapshot(
+            return DurableRegistrationSnapshot(
                 devicesByPubkey: devicesByPubkey,
                 tombstones: tombstones.filter { verifiedTombstones.contains($0.key) },
-                seenEventIDs: seenEventTimestamps
+                seenEventIDs: seenEventTimestamps,
+                unmatchedTombstones: tombstones.filter { !verifiedTombstones.contains($0.key) }
             )
         }
         guard let snapshot = snapshotToWrite else { return }
@@ -1291,7 +1322,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
+    private static func writeSnapshot(_ snapshot: DurableRegistrationSnapshot, to url: URL) -> Bool {
         do {
             let dir = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(

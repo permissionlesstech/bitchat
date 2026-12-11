@@ -17,6 +17,7 @@ protocol SecureIdentityStateManagerProtocol {
     
     // MARK: Social Identity Management
     func getSocialIdentity(for fingerprint: String) -> SocialIdentity?
+    func getBlockedSocialIdentities() -> [SocialIdentity]
     
     // MARK: Cryptographic Identities
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?)
@@ -321,6 +322,12 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         }
     }
 
+    func getBlockedSocialIdentities() -> [SocialIdentity] {
+        queue.sync {
+            return cache.socialIdentities.values.filter(\.isBlocked)
+        }
+    }
+
     // MARK: - Cryptographic Identities
 
     /// Insert or update a cryptographic identity and optionally persist its signing key and claimed nickname.
@@ -604,14 +611,30 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 changed = true
             }
 
-            if !isBlocked,
-               var mapping = self.cache.blockedNostrPubkeysByFingerprint,
-               let associatedHex = mapping.removeValue(forKey: fingerprint) {
-                self.cache.blockedNostrPubkeysByFingerprint = mapping.isEmpty ? nil : mapping
-                if !mapping.values.contains(associatedHex) {
-                    self.cache.blockedNostrPubkeys.remove(associatedHex)
+            if !isBlocked {
+                var removedHexes: Set<String> = []
+                if var mapping = self.cache.blockedNostrPubkeysByFingerprint,
+                   let associatedHex = mapping.removeValue(forKey: fingerprint) {
+                    self.cache.blockedNostrPubkeysByFingerprint = mapping.isEmpty ? nil : mapping
+                    removedHexes.insert(associatedHex)
                 }
-                changed = true
+                if var additional = self.cache.additionalBlockedNostrPubkeysByFingerprint,
+                   let extraHexes = additional.removeValue(forKey: fingerprint) {
+                    self.cache.additionalBlockedNostrPubkeysByFingerprint = additional.isEmpty ? nil : additional
+                    removedHexes.formUnion(extraHexes)
+                }
+                if !removedHexes.isEmpty {
+                    let remainingPrimary = self.cache.blockedNostrPubkeysByFingerprint?.values
+                    let remainingAdditional = self.cache.additionalBlockedNostrPubkeysByFingerprint?.values
+                    for associatedHex in removedHexes {
+                        let stillInPrimary = remainingPrimary?.contains(associatedHex) ?? false
+                        let stillInAdditional = remainingAdditional?.contains(where: { $0.contains(associatedHex) }) ?? false
+                        if !stillInPrimary && !stillInAdditional {
+                            self.cache.blockedNostrPubkeys.remove(associatedHex)
+                        }
+                    }
+                    changed = true
+                }
             }
 
             guard changed || self.pendingSave else { return }
@@ -646,6 +669,21 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                         changed = true
                     }
                 }
+                if var additional = self.cache.additionalBlockedNostrPubkeysByFingerprint {
+                    var additionalChanged = false
+                    for (fp, var keys) in additional where keys.remove(key) != nil {
+                        additionalChanged = true
+                        if keys.isEmpty {
+                            additional.removeValue(forKey: fp)
+                        } else {
+                            additional[fp] = keys
+                        }
+                    }
+                    if additionalChanged {
+                        self.cache.additionalBlockedNostrPubkeysByFingerprint = additional.isEmpty ? nil : additional
+                        changed = true
+                    }
+                }
             }
             didChange = changed
             guard changed || self.pendingSave else { return }
@@ -664,9 +702,29 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         queue.sync(flags: .barrier) {
             var changed = self.cache.blockedNostrPubkeys.insert(key).inserted
             var mapping = self.cache.blockedNostrPubkeysByFingerprint ?? [:]
-            if mapping[fingerprint] != key {
+            if let existingPrimary = mapping[fingerprint] {
+                if existingPrimary != key {
+                    var additional = self.cache.additionalBlockedNostrPubkeysByFingerprint ?? [:]
+                    var keys = additional[fingerprint] ?? []
+                    if keys.insert(key).inserted {
+                        additional[fingerprint] = keys
+                        self.cache.additionalBlockedNostrPubkeysByFingerprint = additional
+                        changed = true
+                    }
+                }
+            } else {
                 mapping[fingerprint] = key
                 self.cache.blockedNostrPubkeysByFingerprint = mapping
+                if var additional = self.cache.additionalBlockedNostrPubkeysByFingerprint,
+                   var keys = additional[fingerprint],
+                   keys.remove(key) != nil {
+                    if keys.isEmpty {
+                        additional.removeValue(forKey: fingerprint)
+                    } else {
+                        additional[fingerprint] = keys
+                    }
+                    self.cache.additionalBlockedNostrPubkeysByFingerprint = additional.isEmpty ? nil : additional
+                }
                 changed = true
             }
             didChange = changed

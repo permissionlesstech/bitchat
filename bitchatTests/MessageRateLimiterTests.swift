@@ -144,4 +144,30 @@ struct MessageRateLimiterTests {
         _ = limiter.allow(senderKey: "c", contentKey: "c", now: t0.advanced(by: .seconds(2)))
         #expect(limiter.bucketCountsForTesting.sender == 1)
     }
+
+    @Test("Nil content key enforces sender limit without touching content buckets")
+    func nilContentKeyEnforcesSenderLimitWithoutContentBuckets() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 2,
+            senderRefillPerSec: 0,
+            contentCapacity: 1,
+            contentRefillPerSec: 0,
+            maxSenderBuckets: 16,
+            maxContentBuckets: 16,
+            bucketIdleTTL: 60
+        )
+        let now = ContinuousClock.now
+
+        for peerIndex in 0..<5 {
+            let allowed = limiter.allow(senderKey: "peer-\(peerIndex)", contentKey: nil, now: now)
+            #expect(allowed)
+        }
+        #expect(limiter.bucketCountsForTesting.content == 0)
+
+        let secondAllowed = limiter.allow(senderKey: "peer-0", contentKey: nil, now: now)
+        let thirdAllowed = limiter.allow(senderKey: "peer-0", contentKey: nil, now: now)
+        #expect(secondAllowed)
+        #expect(!thirdAllowed)
+        #expect(limiter.bucketCountsForTesting.content == 0)
+    }
 }

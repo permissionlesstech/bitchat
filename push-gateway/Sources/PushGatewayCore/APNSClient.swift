@@ -215,6 +215,10 @@ public final class APNSClient: @unchecked Sendable {
     }
 
     public static let maxAPNSBodyBytes = 4_000
+    /// Match the iOS Notification Service Extension's 24-hour rumor lookback window so
+    /// APNs holds alerts while a recipient is offline/in-flight instead of discarding
+    /// them immediately (`apns-expiration: 0`).
+    public static let defaultExpirationSeconds: TimeInterval = 24 * 60 * 60
 
     /// Sends a zero-knowledge wake-up push to APNs.
     /// Never includes message plaintext or sender identity.
@@ -253,7 +257,8 @@ public final class APNSClient: @unchecked Sendable {
         request.setValue(topic, forHTTPHeaderField: "apns-topic")
         request.setValue(silentOnly ? "background" : "alert", forHTTPHeaderField: "apns-push-type")
         request.setValue(silentOnly ? "5" : "10", forHTTPHeaderField: "apns-priority")
-        request.setValue("0", forHTTPHeaderField: "apns-expiration")
+        let expirationEpoch = max(0, Int(now.addingTimeInterval(Self.defaultExpirationSeconds).timeIntervalSince1970))
+        request.setValue(String(expirationEpoch), forHTTPHeaderField: "apns-expiration")
         if let collapseID = Self.collapseID(forEventID: eventID) {
             request.setValue(collapseID, forHTTPHeaderField: "apns-collapse-id")
         }

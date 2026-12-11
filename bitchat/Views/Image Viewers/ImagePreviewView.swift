@@ -8,12 +8,12 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitLogger
 import SwiftUI
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
-import BitLogger
 #endif
 
 /// Identifiable payload passed to item-based modal presenters so opening an
@@ -199,6 +199,27 @@ enum ImagePreviewZoomPolicy {
     }
 }
 
+/// Validates that a preview URL points to an existing, readable regular file
+/// before presenting `UIDocumentPickerViewController(forExporting:asCopy:)` or
+/// `NSSavePanel`, preventing `NSInternalInconsistencyException` crashes when a
+/// cached bitmap outlives its purged file on disk.
+enum ImagePreviewExportPolicy {
+    static func isExportableFile(
+        at url: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard url.isFileURL else { return false }
+        let path = url.path(percentEncoded: false)
+        guard !path.isEmpty else { return false }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return false
+        }
+        return fileManager.isReadableFile(atPath: path)
+    }
+}
+
 struct ImagePreviewView: View {
     let url: URL
 
@@ -209,6 +230,7 @@ struct ImagePreviewView: View {
     #else
     @State private var platformImage: NSImage?
     #endif
+    @State private var isExportableFile: Bool
     @State private var loadFailed = false
     @State private var isChromeVisible = true
     @State private var lastZoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
@@ -234,6 +256,7 @@ struct ImagePreviewView: View {
             maxPixelSize: ImageDownsampler.inlineMaxPixelSize
         )
         _platformImage = State(initialValue: seeded)
+        _isExportableFile = State(initialValue: ImagePreviewExportPolicy.isExportableFile(at: url))
     }
 
     private var effectiveZoomScale: CGFloat {
@@ -447,7 +470,10 @@ struct ImagePreviewView: View {
         .onAppear(perform: loadImage)
         #if os(iOS)
         .sheet(isPresented: $showExporter) {
-            FileExportWrapper(url: url)
+            FileExportWrapper(url: url) {
+                isExportableFile = false
+                showExporter = false
+            }
         }
         #endif
     }
@@ -540,7 +566,7 @@ struct ImagePreviewView: View {
                 )
                 #endif
 
-                let canExport = platformImage != nil && !loadFailed
+                let canExport = platformImage != nil && !loadFailed && isExportableFile
 
                 ShareLink(item: url) {
                     Label(
@@ -632,6 +658,7 @@ struct ImagePreviewView: View {
 
     private func loadImage() {
         let imageURL = url
+        isExportableFile = ImagePreviewExportPolicy.isExportableFile(at: imageURL)
         if let cached = ImageDownsampler.cachedImage(
             for: imageURL,
             maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
@@ -645,7 +672,9 @@ struct ImagePreviewView: View {
                 from: imageURL,
                 maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
             )
+            let fileExportable = ImagePreviewExportPolicy.isExportableFile(at: imageURL)
             DispatchQueue.main.async {
+                self.isExportableFile = fileExportable
                 if let image {
                     self.platformImage = image
                     self.loadFailed = false
@@ -657,6 +686,11 @@ struct ImagePreviewView: View {
     }
 
     private func saveCopy() {
+        guard ImagePreviewExportPolicy.isExportableFile(at: url) else {
+            isExportableFile = false
+            SecureLogger.warning("Skipping image export because backing file is unavailable", category: .media)
+            return
+        }
         #if os(iOS)
         showExporter = true
         #else
@@ -666,6 +700,11 @@ struct ImagePreviewView: View {
             panel.nameFieldStringValue = url.lastPathComponent
             panel.prompt = String(localized: "save", defaultValue: "Save", comment: "Save button label")
             if panel.runModal() == .OK, let destination = panel.url {
+                guard ImagePreviewExportPolicy.isExportableFile(at: url) else {
+                    isExportableFile = false
+                    SecureLogger.warning("Skipping image export because backing file disappeared before copy", category: .media)
+                    return
+                }
                 guard destination.standardizedFileURL != url.standardizedFileURL else {
                     return
                 }
@@ -683,16 +722,38 @@ struct ImagePreviewView: View {
     }
 
     #if os(iOS)
+    @MainActor
+    static func makeExporterViewController(
+        for url: URL,
+        fileManager: FileManager = .default,
+        onUnavailable: @escaping @MainActor @Sendable () -> Void
+    ) -> UIViewController {
+        guard ImagePreviewExportPolicy.isExportableFile(at: url, fileManager: fileManager) else {
+            SecureLogger.warning("Aborted document export sheet because backing image file is missing", category: .media)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    onUnavailable()
+                }
+            }
+            return UIViewController()
+        }
+        let controller = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        controller.shouldShowFileExtensions = true
+        return controller
+    }
+
     private struct FileExportWrapper: UIViewControllerRepresentable {
         let url: URL
+        let onUnavailable: @MainActor @Sendable () -> Void
 
-        func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-            let controller = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
-            controller.shouldShowFileExtensions = true
-            return controller
+        func makeUIViewController(context: Context) -> UIViewController {
+            ImagePreviewView.makeExporterViewController(
+                for: url,
+                onUnavailable: onUnavailable
+            )
         }
 
-        func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+        func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
     }
     #endif
 }

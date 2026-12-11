@@ -3376,6 +3376,41 @@ struct PushGatewayTests {
         #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
     }
 
+    @Test func unmatchedUnregisterSurvivesRestartWithoutBecomingVerified() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pubkey = String(repeating: "a", count: 64)
+        let token = String(repeating: "b", count: 64)
+        let deletedAt = now.addingTimeInterval(-1)
+        let device = Self.hashDevice(token, updatedAt: now.addingTimeInterval(-2))
+        let pairKey = RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)
+
+        for source in ["local", "event", "snapshot"] {
+            let url = dir.appendingPathComponent(source + ".json")
+            func open() -> RegistrationStore {
+                RegistrationStore(persistenceURL: url, maxTombstones: 1, now: { now })
+            }
+            let store = open()
+            switch source {
+            case "local": #expect(!store.unregister(pubkeyHex: pubkey, token: token, now: deletedAt))
+            case "event": #expect(!store.applyRemoteUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt))
+            default: #expect(!store.merge(snapshot: RegistrationSnapshot(tombstones: [pairKey: deletedAt])))
+            }
+            store.flush()
+            let oldReader = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
+            #expect(oldReader.tombstones.isEmpty)
+
+            let restored = open()
+            #expect(restored.snapshot().tombstones[pairKey] == deletedAt)
+            #expect(!restored.applyRemoteRegister(pubkeyHex: pubkey, device: device))
+            #expect(restored.devices(forPubkeyHex: pubkey).isEmpty)
+            restored.flush()
+            let promoted = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
+            #expect(promoted.tombstones[pairKey] == deletedAt)
+        }
+    }
+
     @Test func unverifiedUnregisterFloodCannotEvictVerifiedTombstonesOrDirtyDisk() throws {
         let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
         let tempDir = FileManager.default.temporaryDirectory
@@ -3456,6 +3491,49 @@ struct PushGatewayTests {
         #expect(oooStore.diskWriteCount == 1)
         #expect(!oooStore.unregister(pubkeyHex: String(repeating: "9", count: 64), token: String(repeating: "f", count: 64), now: tWipe.addingTimeInterval(2)))
         #expect(oooStore.snapshot(now: tWipe.addingTimeInterval(3)).tombstones[tomb1] == tWipe)
+    }
+
+    @Test func apnsClientSets24HourExpirationSoOfflineDevicesReceiveStoredAlerts() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let expectedExpiration = String(Int(fixedNow.addingTimeInterval(APNSClient.defaultExpirationSeconds).timeIntervalSince1970))
+        let p256 = P256.Signing.PrivateKey()
+        let capturedExpirations = LockedList<String>()
+
+        let client = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedExpirations.append(req.value(forHTTPHeaderField: "apns-expiration") ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let alertResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: "evt-alert-1",
+            now: fixedNow
+        )
+        let silentResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: true,
+            eventID: "evt-silent-1",
+            now: fixedNow
+        )
+
+        #expect(alertResult == .delivered)
+        #expect(silentResult == .delivered)
+        #expect(capturedExpirations.snapshot == [expectedExpiration, expectedExpiration])
+        #expect(expectedExpiration != "0")
     }
 }
 

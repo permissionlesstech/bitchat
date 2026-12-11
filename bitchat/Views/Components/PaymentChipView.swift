@@ -78,6 +78,9 @@ struct PaymentChipView: View {
     }
 
     let paymentType: PaymentType
+    /// True on the sender's own message: its proofs are still pending in the
+    /// sender's wallet, so a claim there would take the payment back.
+    let isOwnMessage: Bool
     /// Decoded once at construction; tokens are capped in size so this is
     /// cheap, and rows re-render often enough that lazy decode in `body`
     /// would just repeat the work.
@@ -88,8 +91,9 @@ struct PaymentChipView: View {
     @State private var claimStatusText: String?
     @State private var claimErrorText: String?
 
-    init(paymentType: PaymentType) {
+    init(paymentType: PaymentType, isOwnMessage: Bool = false) {
         self.paymentType = paymentType
+        self.isOwnMessage = isOwnMessage
         if case .cashu(let link) = paymentType {
             self.cashuInfo = CashuTokenDecoder.decode(link)
         } else {
@@ -152,7 +156,7 @@ struct PaymentChipView: View {
                 if isClaiming {
                     ProgressView()
                         .controlSize(.mini)
-                } else if paymentType.cashuToken != nil && !alreadyClaimed {
+                } else if Self.offersClaim(hasCashuToken: paymentType.cashuToken != nil, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed) {
                     Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
                         .bitchatFont(size: 11, weight: .semibold)
                         .foregroundColor(palette.accent)
@@ -270,8 +274,14 @@ struct PaymentChipView: View {
             claimError: claimErrorText,
             isAlreadyClaimed: isAlreadyInWallet,
             isPendingOfflineSwap: isPendingOfflineInWallet,
-            isClaimableCashu: paymentType.cashuToken != nil
+            isClaimableCashu: paymentType.cashuToken != nil && !isOwnMessage
         )
+    }
+
+    /// Whether a tap claims the token into the built-in wallet. Never on the
+    /// sender's own chip, where a claim would silently cancel the payment.
+    static func offersClaim(hasCashuToken: Bool, isOwnMessage: Bool, isAlreadyClaimed: Bool) -> Bool {
+        hasCashuToken && !isOwnMessage && !isAlreadyClaimed
     }
 
     // MARK: - Actions
@@ -294,7 +304,8 @@ struct PaymentChipView: View {
             redeemCashu()
             return
         }
-        guard !isClaiming, !isAlreadyInWallet else { return }
+        guard Self.offersClaim(hasCashuToken: true, isOwnMessage: isOwnMessage, isAlreadyClaimed: isAlreadyInWallet),
+              !isClaiming else { return }
         isClaiming = true
         claimErrorText = nil
         Task {
