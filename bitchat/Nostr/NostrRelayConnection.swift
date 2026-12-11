@@ -1,3 +1,4 @@
+import BitLogger
 import Combine
 import Foundation
 import os
@@ -41,21 +42,38 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
         base.receive(completionHandler: completionHandler)
     }
 
+    private enum PingCallbackState {
+        case pending
+        case completed(hadError: Bool)
+    }
+
     /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
     /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
-    /// the downstream handler at most once.
+    /// the downstream handler at most once, logging if a non-nil teardown error
+    /// arrives after an initial pong.
     static func makeOneShotPingHandler(
         _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
     ) -> @Sendable (Error?) -> Void {
-        let completed = OSAllocatedUnfairLock(initialState: false)
+        let state = OSAllocatedUnfairLock(initialState: PingCallbackState.pending)
         return { error in
-            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
-                if alreadyCompleted { return false }
-                alreadyCompleted = true
-                return true
+            let previous = state.withLock { current -> PingCallbackState in
+                let prior = current
+                if case .pending = current {
+                    current = .completed(hadError: error != nil)
+                }
+                return prior
             }
-            guard shouldInvoke else { return }
-            pongReceiveHandler(error)
+            switch previous {
+            case .pending:
+                pongReceiveHandler(error)
+            case .completed(let hadError):
+                if !hadError, let error {
+                    SecureLogger.debug(
+                        "Ignored trailing WebSocket ping error after pong (code=\((error as NSError).code))",
+                        category: .nostr
+                    )
+                }
+            }
         }
     }
 

@@ -78,11 +78,11 @@ struct ChatViewModelDeliveryStatusTests {
     }
 
     @Test @MainActor
-    func deliveryStatus_noDowngrade_carriedToSent() async {
-        // Regression: the optimistic `.sent` stamp the send path writes after
-        // routing must not clobber the `.carried` the router already set when
-        // it handed a copy to a courier/bridge (store-and-forward), or the
-        // offline-favorite flow shows "sent" instead of 📦 carried.
+    func deliveryStatus_upgrade_carriedToSent_andNoDowngrade_sentToCarried() async {
+        // A physical courier handoff (`.carried`) is an offline fallback; once a
+        // live transport or Nostr relay accepts the message (`.sent`), `.sent`
+        // supersedes `.carried`, and a late courier callback must never downgrade
+        // `.sent` back to `.carried`.
         let (viewModel, transport) = makeTestableViewModel()
         let peerID = PeerID(str: "0102030405060708")
         let messageID = "test-msg-carried"
@@ -101,12 +101,13 @@ struct ChatViewModelDeliveryStatusTests {
         viewModel.seedPrivateChat([message], for: peerID)
 
         viewModel.didUpdateMessageDeliveryStatus(messageID, status: .sent)
+        #expect(viewModel.privateChats[peerID]?.first?.deliveryStatus == .sent)
 
-        let currentStatus = viewModel.privateChats[peerID]?.first?.deliveryStatus
-        #expect({
-            if case .carried = currentStatus { return true }
-            return false
-        }())
+        // Late courier callback must not downgrade `.sent` back to `.carried`.
+        viewModel.didUpdateMessageDeliveryStatus(messageID, status: .carried)
+        #expect(viewModel.privateChats[peerID]?.first?.deliveryStatus == .sent)
+        #expect(Conversation.shouldSkipStatusUpdate(current: .sent, new: .carried))
+        #expect(!Conversation.shouldSkipStatusUpdate(current: .carried, new: .sent))
     }
 
     @Test @MainActor
@@ -708,14 +709,14 @@ struct ChatViewModelDeliveryStatusTests {
     @Test @MainActor
     func statusRank_orderingIsCorrect() async {
         // This tests the implicit ordering used in refreshVisibleMessages
-        // notSentYet < failed < sending < sent < carried < partiallyDelivered < delivered < read
+        // notSentYet < failed < sending < carried < sent < partiallyDelivered < delivered < read
 
         let statuses: [DeliveryStatus] = [
             .notSentYet,
             .failed(reason: "test"),
             .sending,
-            .sent,
             .carried,
+            .sent,
             .partiallyDelivered(reached: 1, total: 3),
             .delivered(to: "B", at: Date()),
             .read(by: "C", at: Date())
@@ -728,8 +729,8 @@ struct ChatViewModelDeliveryStatusTests {
             case .notSentYet: #expect(index == 0)
             case .failed: #expect(index == 1)
             case .sending: #expect(index == 2)
-            case .sent: #expect(index == 3)
-            case .carried: #expect(index == 4)
+            case .carried: #expect(index == 3)
+            case .sent: #expect(index == 4)
             case .partiallyDelivered: #expect(index == 5)
             case .delivered: #expect(index == 6)
             case .read: #expect(index == 7)

@@ -3375,6 +3375,49 @@ struct PushGatewayTests {
         #expect(APNSClient.collapseID(forEventID: eventID) == NIP98Verifier.lowercaseHex(digest))
         #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
     }
+
+    @Test func apnsClientSets24HourExpirationSoOfflineDevicesReceiveStoredAlerts() async throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let expectedExpiration = String(Int(fixedNow.addingTimeInterval(APNSClient.defaultExpirationSeconds).timeIntervalSince1970))
+        let p256 = P256.Signing.PrivateKey()
+        let capturedExpirations = LockedList<String>()
+
+        let client = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedExpirations.append(req.value(forHTTPHeaderField: "apns-expiration") ?? "")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        let alertResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: false,
+            eventID: "evt-alert-1",
+            now: fixedNow
+        )
+        let silentResult = try await client.sendWakeup(
+            deviceToken: "aabbccdd11223344",
+            bundleID: "chat.bitchat",
+            sandbox: false,
+            silentOnly: true,
+            eventID: "evt-silent-1",
+            now: fixedNow
+        )
+
+        #expect(alertResult == .delivered)
+        #expect(silentResult == .delivered)
+        #expect(capturedExpirations.snapshot == [expectedExpiration, expectedExpiration])
+        #expect(expectedExpiration != "0")
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

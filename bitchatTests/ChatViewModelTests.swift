@@ -3049,6 +3049,40 @@ struct ChatViewModelPanicTests {
             }
         }
     }
+
+    @Test @MainActor
+    func panicClearAllData_resetsLifecycleScreenshotCooldown() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let fixedTime = Date(timeIntervalSince1970: 1_700_000_000)
+            viewModel.lifecycleCoordinator = ChatLifecycleCoordinator(
+                context: viewModel,
+                now: { fixedTime }
+            )
+            let peerID = PeerID(str: "1122334455667788")
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            // Sanity-check that the frozen clock still blocks a second notice pre-wipe.
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            viewModel.panicClearAllData()
+
+            // Reconnect at the exact same frozen timestamp: without
+            // `lifecycleCoordinator.resetForPanic()`, the pre-wipe PeerID entry
+            // would still suppress the post-wipe screenshot notice.
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 2)
+        }
+    }
 }
 
 // MARK: - Service Lifecycle Tests
@@ -3087,5 +3121,85 @@ struct ChatViewModelLiveVoiceGateTests {
         // The same hold goes live once the switch is on, so the test above
         // fails if the gate is removed instead of passing vacuously.
         #expect(viewModel.makeVoiceCaptureSession().isLive)
+    }
+}
+
+// MARK: - Own Nickname NFC Storage Tests
+
+struct ChatViewModelOwnNicknameNormalizationTests {
+
+    @Test @MainActor
+    func nicknameAssignment_canonicalizesDecomposedUTF8BytesAndFitsAnnouncementTLV() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        viewModel.nickname = decomposed
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(transport.myNickname.utf8) == Array(precomposed.utf8))
+
+        // 100 decomposed "e + U+0301" graphemes occupy 300 UTF-8 bytes (> 255 TLV cap),
+        // whereas their NFC form occupies 200 UTF-8 bytes and must encode cleanly.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        #expect(viewModel.nickname.utf8.count == 200)
+        #expect(transport.myNickname.utf8.count == 200)
+
+        let packet = AnnouncementPacket(
+            nickname: transport.myNickname,
+            noisePublicKey: Data(repeating: 0x11, count: 32),
+            signingPublicKey: Data(repeating: 0x22, count: 32),
+            directNeighbors: nil
+        )
+        #expect(packet.encode() != nil)
+    }
+
+    @Test @MainActor
+    func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
+        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let locationManager = LocationChannelManager(storage: locDefaults)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
+        let inbox = PrivateInboxModel(conversations: viewModel.conversations)
+        let chrome = AppChromeModel(chatViewModel: viewModel, privateInboxModel: inbox)
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verification = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        let conversationUI = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        // 1. Direct `setNickname` canonicalizes immediately without waiting for `validateAndSaveNickname`.
+        viewModel.nickname = precomposed
+        chrome.setNickname(decomposed)
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(chrome.nickname.utf8) == Array(precomposed.utf8))
+
+        // 2. Direct assignment on `ChatViewModel.nickname` (300-byte NFD -> 200-byte NFC)
+        // publishes canonical NFC bytes once to every downstream model (`AppChromeModel`,
+        // `VerificationModel`, `ConversationUIModel`) without ever emitting raw NFD.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        let mirrored = await TestHelpers.waitUntil({
+            chrome.nickname.utf8.count == 200
+                && verification.currentNickname.utf8.count == 200
+                && conversationUI.currentNickname.utf8.count == 200
+        }, timeout: TestConstants.settleTimeout)
+        #expect(mirrored)
+        #expect(Array(chrome.nickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(verification.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(conversationUI.currentNickname.utf8) == Array(viewModel.nickname.utf8))
     }
 }
