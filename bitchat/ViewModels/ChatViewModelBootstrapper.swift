@@ -456,6 +456,16 @@ private extension ChatViewModelBootstrapper {
             locationManager: viewModel.locationManager,
             context: viewModel
         )
+        NotificationCenter.default.publisher(for: .geoRelayDirectoryDidRefresh)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] _ in
+                MainActor.assumeIsolated {
+                    guard let viewModel else { return }
+                    viewModel.nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
+                    viewModel.nostrCoordinator.subscriptions.retryPendingSamplingSubscriptions()
+                }
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     private static func publishToGeoRelays(
@@ -554,6 +564,16 @@ private extension ChatViewModelBootstrapper {
             }
             .store(in: &viewModel.cancellables)
 
+        NotificationCenter.default.publisher(for: .geoRelayDirectoryDidRefresh)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    BridgeService.shared.handleRelayDirectoryRefresh()
+                    GatewayService.shared.flushQueuedUplinks()
+                }
+            }
+            .store(in: &viewModel.cancellables)
+
         // Own feed events that only a mesh gateway took while the network
         // gate was closed go to the relay queue as soon as the gate opens.
         // `@Published` emits before the value changes, so the main-queue hop
@@ -592,19 +612,9 @@ private extension ChatViewModelBootstrapper {
             )
         }
         bridge.openSubscription = { cells in
-            guard let cell = cells.first else { return }
-            let relays = GeoRelayDirectory.shared.closestRelays(
-                toGeohash: cell,
-                count: TransportConfig.nostrGeoRelayCount
-            )
-            NostrRelayManager.shared.subscribe(
-                filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
-                id: Self.bridgeSubscriptionID,
-                relayUrls: relays.isEmpty ? nil : relays,
-                handler: { event in
-                    BridgeService.shared.handleRendezvousEvent(event, signatureAlreadyVerified: true)
-                }
-            )
+            Self.subscribeBridgeRendezvous(cells: cells) { event in
+                BridgeService.shared.handleRendezvousEvent(event, signatureAlreadyVerified: true)
+            }
         }
         bridge.closeSubscription = {
             NostrRelayManager.shared.unsubscribe(id: Self.bridgeSubscriptionID)
@@ -911,6 +921,27 @@ private extension ChatViewModelBootstrapper {
             selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
             name: Notification.Name("peerStatusUpdated"),
             object: nil
+        )
+    }
+}
+
+@MainActor
+extension ChatViewModelBootstrapper {
+    static func subscribeBridgeRendezvous(
+        cells: [String],
+        closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        relayManager: NostrRelayManager = .shared,
+        onEvent: @escaping (NostrEvent) -> Void
+    ) {
+        guard let cell = cells.first else { return }
+        let relays = closestRelays(cell, TransportConfig.nostrGeoRelayCount)
+        // Pass `relays` directly (never `nil`) so an empty geo-relay lookup
+        // fails closed and unregisters instead of subscribing on default relays.
+        relayManager.subscribe(
+            filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
+            id: Self.bridgeSubscriptionID,
+            relayUrls: relays,
+            handler: onEvent
         )
     }
 }

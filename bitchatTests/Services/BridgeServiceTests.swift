@@ -194,7 +194,7 @@ struct BridgeServiceTests {
         #expect(fixture.service.subscribedCells.count == 9)
     }
 
-    @Test func ensureSubscriptionOpenReopensOnlyWhenDroppedOffline() {
+    @Test func directoryRefreshReopensSubscriptionEvenBeforeFirstSocket() {
         let fixture = Fixture(enabled: true)
         var registered = false
         fixture.service.isSubscriptionRegistered = { registered }
@@ -204,8 +204,10 @@ struct BridgeServiceTests {
         #expect(fixture.service.activeCell == Self.cell)
         #expect(fixture.openedSubscriptions.count == 1)
 
-        // Relays come back online with no registered subscription -> reopens.
-        fixture.service.ensureSubscriptionOpen()
+        // Discovery recovers while there's still no live socket. Opening the
+        // newly available relays must not depend on a preexisting connection.
+        fixture.relaysConnected = false
+        fixture.service.handleRelayDirectoryRefresh()
         #expect(fixture.openedSubscriptions.count == 2)
 
         // Once registered, ensureSubscriptionOpen is a no-op.
@@ -1098,5 +1100,26 @@ struct BridgeServiceTests {
         // message with the old hint must not try to remove pre-panic rows.
         fixture.service.handleAuthenticatedRadioMessage(messageID: radioHint)
         #expect(removedIDs.isEmpty)
+    }
+
+    @Test func resolveCellLowercasesAdvertisedGeohashAndRejectsInvalidOwnCell() {
+        let fixture = Fixture(enabled: false)
+        fixture.locationCell = "!!!"
+        fixture.meshAdvertisedCell = "9"
+        fixture.service.setEnabled(true)
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9q8yy\u{212A}"
+        fixture.service.refreshRendezvous()
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9Q8YYK"
+        fixture.service.refreshRendezvous()
+
+        #expect(fixture.openedSubscriptions.count == 1)
+        let cells = fixture.openedSubscriptions[0]
+        #expect(cells.first == "9q8yyk")
+        #expect(cells.allSatisfy { $0 == $0.lowercased() })
+        #expect(fixture.published.allSatisfy { $0.cell == "9q8yyk" })
     }
 }
