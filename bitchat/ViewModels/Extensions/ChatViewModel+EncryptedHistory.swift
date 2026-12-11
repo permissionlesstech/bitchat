@@ -641,18 +641,24 @@ extension ChatViewModel {
     /// Waits for initial cold-launch async stores (processed Nostr event dedup,
     /// encrypted history, group roster, and peer routes) to settle before
     /// evaluating network activation or snapshotting message counts on wakeup.
-    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async {
+    var backgroundWakeStoresAreReady: Bool {
+        !isInitialPrivateHistoryRestorePending
+            && groupStore.isInitialLoadSettled
+            && nostrPeerRouteStore.isInitialLoadSettled
+    }
+
+    @discardableResult
+    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async -> Bool {
         await deduplicationService.waitForPersistedNostrEventsLoaded()
         let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-        while (isInitialPrivateHistoryRestorePending
-               || !groupStore.isInitialLoadSettled
-               || !nostrPeerRouteStore.isInitialLoadSettled),
+        while !backgroundWakeStoresAreReady,
               !Task.isCancelled,
               Date() < deadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, backgroundWakeStoresAreReady else { return false }
         syncDirectNostrRoutes()
+        return true
     }
 
     private func applyRestoredPrivateHistory(
