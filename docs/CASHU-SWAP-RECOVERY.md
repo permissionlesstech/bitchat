@@ -18,7 +18,12 @@ An intent holds everything needed to finish or undo the swap without the respons
 - `createdAt`;
 - `origin` and the transaction links described below.
 
-The intent is removed when the swap returns and every signature unblinds, or when the mint rejects the request outright (`mintRejected`, an invalid mint URL, HTTP 400 or 422). On any other error the intent stays, because the mint may have run the swap.
+The intent is removed when the swap returns and every signature unblinds. It is also removed when the request is rejected:
+
+- at once for a rejection with a Cashu error body (HTTP 400 or 422 with a JSON `detail`, reported as `mintRejected`) or an invalid mint URL;
+- for a bare HTTP 400 or 422, only after `/v1/checkstate` confirms that every input is still unspent. Such a status can come from a proxy after the mint has run the swap. Without that confirmation the intent stays.
+
+On any other error the intent stays, because the mint may have run the swap.
 
 ## Origin and transaction links
 
