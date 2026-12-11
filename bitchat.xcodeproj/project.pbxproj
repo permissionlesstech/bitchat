@@ -82,6 +82,7 @@
 			membershipExceptions = (
 				Services/SharedContentHandoff.swift,
 				Services/TransportConfig.swift,
+				Utils/ExtensionLanguage.swift,
 			);
 			target = 57CA17A36A2532A6CFF367BB /* bitchatShareExtension */;
 		};
@@ -125,6 +126,7 @@
 				Nostr/NIP44v2.swift,
 				Nostr/XChaCha20Poly1305Compat.swift,
 				Services/Push/NotificationServiceProcessor.swift,
+				Utils/ExtensionLanguage.swift,
 			);
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
 		};

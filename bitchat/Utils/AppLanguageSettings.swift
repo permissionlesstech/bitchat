@@ -86,6 +86,21 @@ enum AppLanguageSettings {
         }
     }
 
+    /// Copies the app's explicit language (from the in-app picker or the
+    /// system per-app setting) into the app group for the share and
+    /// notification extensions, and removes the copy when there is none.
+    /// See `ExtensionLanguage`.
+    static func mirrorToExtensions(
+        _ extensionDefaults: UserDefaults?,
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) {
+        ExtensionLanguage.store(
+            preferredLookupLanguages(defaults: defaults, domainName: domainName)?.first,
+            in: extensionDefaults
+        )
+    }
+
     /// Reads `AppleLanguages` strictly from the app's (or test suite's) own
     /// persistent domain so OS-wide `NSGlobalDomain` languages are never
     /// mistaken for or pinned as a per-app override.
