@@ -424,6 +424,14 @@ struct ContentView: View {
         }
         .onChange(of: appChromeModel.isAppInfoPresented) { _, presented in
             guard presented else { return }
+            if SplitTransitionPolicy.shouldClearPrivateConversationOnTabSwitch(
+                isSplitLayout: isSplitLayout,
+                from: selectedTab,
+                to: .settings,
+                selectedPrivatePeerID: selectedPrivatePeerID
+            ) {
+                privateConversationModel.endConversation()
+            }
             selectedTab = .settings
             Task { @MainActor in
                 appChromeModel.isAppInfoPresented = false
