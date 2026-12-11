@@ -264,6 +264,54 @@ struct HomeFeedManagerTests {
         manager.deactivate()
     }
 
+    @Test("Following feed keeps a note whose expiry is more than ten years ahead, without the expiry")
+    func followingFeedTreatsAnExpiryBeyondTenYearsAsNoExpiry() throws {
+        let alice = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var followingHandler: ((NostrEvent) -> Void)?
+
+        let manager = HomeFeedManager(
+            dependencies: HomeFeedDependencies(
+                acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                releasePlaceManager: { _ in },
+                subscribeDefaultRelays: { _, _, handler, onEOSE in
+                    followingHandler = handler
+                    onEOSE?()
+                },
+                unsubscribe: { _ in },
+                sendDefaultRelays: { _ in },
+                publicIdentity: { nil },
+                ensureProfiles: { _ in },
+                isNetworkActivationAllowed: { true },
+                isLocationNotesEnabled: { false },
+                now: { now }
+            )
+        )
+        manager.activate(bookmarks: [], followedPubkeys: [alice.publicKeyHex])
+
+        let nowEpoch = Int(now.timeIntervalSince1970)
+        let tenYears = 10 * 365 * 24 * 60 * 60
+        func storedExpiry(forExpiration rawExpiry: String) throws -> Date? {
+            let event = try NostrEvent(
+                pubkey: alice.publicKeyHex,
+                createdAt: now,
+                kind: .textNote,
+                tags: [["expiration", rawExpiry]],
+                content: "following-\(rawExpiry)"
+            ).sign(with: alice.schnorrSigningKey())
+            followingHandler?(event)
+            return try #require(manager.items.first(where: { $0.id == event.id.lowercased() })).note.expiresAt
+        }
+
+        #expect(try storedExpiry(forExpiration: String(nowEpoch + tenYears))
+            == Date(timeIntervalSince1970: TimeInterval(nowEpoch + tenYears)))
+        for rawExpiry in [String(nowEpoch + tenYears + 1), "9223372036854775807"] {
+            #expect(try storedExpiry(forExpiration: rawExpiry) == nil)
+        }
+
+        manager.deactivate()
+    }
+
     @Test("Geo-follow subscriptions fetch per-place followed author updates with .nostrGeo isolation and deduplicate against default relays")
     func geoFollowSubscriptionsFetchPerPlacePostsAndDeduplicate() throws {
         let alice = try NostrIdentity.generate()
