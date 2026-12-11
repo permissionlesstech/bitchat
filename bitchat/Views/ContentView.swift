@@ -355,7 +355,10 @@ struct ContentView: View {
             draftModel.switchPrivateDraft(
                 from: oldValue, to: newValue,
                 fingerprint: newValue.flatMap { models?.conversationUIModel.getFingerprint(for: $0) },
-                channel: locationChannelsModel.selectedChannel
+                channel: locationChannelsModel.selectedChannel,
+                isAuthenticatedAccountHandoff: { previous, peer in
+                    models?.conversationUIModel.isAccountConversationHandoff(from: previous, to: peer) ?? false
+                }
             )
         }
         .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
