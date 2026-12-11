@@ -82,7 +82,7 @@ extension CashuWalletStore {
                 let spentIDs = await confirmedSpentEntryIDs(entries, mintURL: mintURL, generation: gen)
                 guard wipeGeneration == gen else { return true }
                 if !spentIDs.isEmpty {
-                    let activeLockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+                    let activeLockedIDs = lockedProofIDs
                     var quarantinedEntries: [StoredCashuProof] = []
                     for i in proofs.indices
                         where spentIDs.contains(proofs[i].id)
@@ -116,6 +116,7 @@ extension CashuWalletStore {
         if activeSwapIntentIDs.contains(intent.id) {
             return true
         }
+        // Not `lockedProofIDs`: that set holds this intent's own inputs and would always match.
         let activeIDs = reservedProofIDs.union(inFlightClaimProofIDs)
         return intent.inputProofs.contains {
             activeIDs.contains(StoredCashuProof.makeID(mintURL: intent.mintURL, keysetID: $0.id, secret: $0.secret))
@@ -160,8 +161,9 @@ extension CashuWalletStore {
         let targetState: CashuWalletTransaction.State = succeeded ? .confirmed : .failed
         let claimedSet = Set(claimedInputProofIDs)
         let taggedTxIDs = Set(entries.compactMap(\.claimTransactionID)).union(extraTxIDs)
+        let pendingClaimTxIDs = claimTransactionIDsWithPendingWork()
         for txID in taggedTxIDs {
-            guard !hasPendingClaimWork(forTxID: txID) else {
+            guard !pendingClaimTxIDs.contains(txID) else {
                 continue
             }
             guard let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
@@ -203,7 +205,7 @@ extension CashuWalletStore {
                 && transactions[i].unit == unit
                 && transactions[i].state == .pendingOffline
                 && !allTaggedProofTxIDs.contains(transactions[i].id)
-                && !hasPendingClaimWork(forTxID: transactions[i].id) {
+                && !pendingClaimTxIDs.contains(transactions[i].id) {
             transactions[i].state = targetState
         }
     }
@@ -240,13 +242,20 @@ extension CashuWalletStore {
         return ids
     }
 
-    private func hasPendingClaimWork(forTxID txID: String) -> Bool {
-        if proofs.contains(where: { $0.status == .pendingClaim && $0.claimTransactionID == txID }) {
-            return true
+    /// Claim transactions that still have a `.pendingClaim` proof or an unresolved claim
+    /// swap intent. Built once per reconciliation, so each transaction check is a set
+    /// lookup and not a scan of every proof and intent.
+    private func claimTransactionIDsWithPendingWork() -> Set<String> {
+        var ids = Set<String>()
+        for proof in proofs where proof.status == .pendingClaim {
+            if let txID = proof.claimTransactionID {
+                ids.insert(txID)
+            }
         }
-        return pendingSwaps.contains { intent in
-            isClaimOriginIntent(intent) && claimTransactionIDs(for: intent).contains(txID)
+        for intent in pendingSwaps where isClaimOriginIntent(intent) {
+            ids.formUnion(claimTransactionIDs(for: intent))
         }
+        return ids
     }
 
     private func hasLegacyPendingClaimWork(mintURL: String, unit: String) -> Bool {
