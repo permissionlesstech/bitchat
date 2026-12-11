@@ -404,6 +404,9 @@ enum NotificationServiceProcessor {
 
     private enum Phase1ReadOutcome {
         case fenced
+        /// The cross-process lock could not be taken. Nothing is known about
+        /// the panic generation, so no shared state may be written.
+        case lockUnavailable
         case ready(
             baselineGeneration: UInt64,
             metadata: SealedExtensionMetadata,
@@ -414,6 +417,7 @@ enum NotificationServiceProcessor {
 
     private enum Phase3CommitOutcome {
         case fenced
+        case lockUnavailable
         case suppressed
         case committed(
             hidePreviews: Bool,
@@ -512,11 +516,17 @@ enum NotificationServiceProcessor {
             case .acquired(let outcome):
                 phase1 = outcome
             case .lockFailed:
-                phase1 = .fenced
+                phase1 = .lockUnavailable
             }
             switch phase1 {
             case .fenced:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return nil
+            case .lockUnavailable:
+                // A lock failure is not a wipe. The lock file is unreadable
+                // after a reboot until first unlock, for example. Write and
+                // attach nothing, and keep the sanitized generic alert, as
+                // when the message cannot be decrypted.
                 return nil
             case .ready(let baseline, let metadata, let deliveredSet, let seenSet):
                 baselineGeneration = baseline
@@ -648,12 +658,16 @@ enum NotificationServiceProcessor {
             case .acquired(let outcome):
                 phase3 = outcome
             case .lockFailed:
-                phase3 = .fenced
+                phase3 = .lockUnavailable
             }
 
             switch phase3 {
             case .fenced:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return nil
+            case .lockUnavailable:
+                // Nothing was committed, so nothing decrypted may be shown or
+                // handed off. The sanitized generic alert stays.
                 return nil
             case .suppressed:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
