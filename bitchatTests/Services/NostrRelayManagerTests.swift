@@ -1130,7 +1130,8 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "sub", relayUrls: [relayURL], handler: { _ in })
         let initialSubscribeSent = await waitUntil {
-            // Pending drops to 0 only after the REQ send completion marks it active.
+            // Pending drops to 0 when the REQ goes out: the subscription is
+            // marked active before the send, not in its completion.
             context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
             context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
@@ -1158,7 +1159,8 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            // Pending drops to 0 only after the REQ send completion marks it active.
+            // Pending drops to 0 when the REQ goes out: the subscription is
+            // marked active before the send, not in its completion.
             context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
             context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
@@ -1179,6 +1181,38 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(tornDown)
     }
 
+    func test_unsubscribe_whileREQSendIsInFlight_sendsCloseAndTearsDownIdleRelay() async throws {
+        let relayURL = "wss://inflight-geo.example"
+        let context = makeContext(permission: .denied)
+
+        context.manager.subscribe(filter: makeFilter(), id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
+        // The connection exists synchronously; its REQ flush lands on a later
+        // main-queue tick, so deferring completions here is race-free.
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+        let reqSent = await waitUntil { connection.sentStrings.count == 1 }
+        XCTAssertTrue(reqSent)
+
+        // Unsubscribe before the REQ's send completion runs. This race left
+        // a subscription open at the relay with no CLOSE before #2022.
+        context.manager.unsubscribe(id: "geo-sub")
+        let closeSent = await waitUntil {
+            connection.sentStrings.count == 2 && connection.sentStrings.last?.contains("CLOSE") == true
+        }
+        XCTAssertTrue(closeSent)
+        XCTAssertEqual(context.scheduler.scheduled.last?.delay, TransportConfig.nostrIdleRelayTeardownSeconds)
+
+        // The late completion must not bring the subscription back, so the
+        // idle relay is still torn down.
+        connection.flushDeferredSendCompletions()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        context.scheduler.runNext()
+        let tornDown = await waitUntil {
+            context.manager.relays.allSatisfy { $0.url != relayURL } && connection.cancelCallCount >= 1
+        }
+        XCTAssertTrue(tornDown)
+    }
+
     func test_unsubscribe_cancelsIdleTeardownWhenResubscribedBeforeGracePeriodExpires() async {
         let relayURL = "wss://reused-geo.example"
         let context = makeContext(permission: .denied)
@@ -1186,7 +1220,8 @@ final class NostrRelayManagerTests: XCTestCase {
 
         context.manager.subscribe(filter: filter, id: "geo-sub", relayUrls: [relayURL], handler: { _ in })
         let subscribed = await waitUntil {
-            // Pending drops to 0 only after the REQ send completion marks it active.
+            // Pending drops to 0 when the REQ goes out: the subscription is
+            // marked active before the send, not in its completion.
             context.sessionFactory.latestConnection(for: relayURL)?.sentStrings.count == 1 &&
             context.manager.debugPendingSubscriptionCount(for: relayURL) == 0
         }
