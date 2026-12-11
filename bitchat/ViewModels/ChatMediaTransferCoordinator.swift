@@ -136,6 +136,35 @@ final class ChatMediaTransferCoordinator {
         reconnectRetryRecords.values.reduce(0) { $0 + $1.retainedBytes }
     }
 
+    private(set) var activeAsyncTransferTaskCount = 0
+    private var activeImagePreparationTokens: [PeerID: Set<UUID>] = [:]
+
+    private func finishAsyncTransferTask() {
+        activeAsyncTransferTaskCount = max(0, activeAsyncTransferTaskCount - 1)
+    }
+
+    private func consumeImagePreparationToken(_ token: UUID?, for peerID: PeerID?) -> Bool {
+        guard let peerID, let token else { return true }
+        guard var tokens = activeImagePreparationTokens[peerID],
+              tokens.remove(token) != nil else {
+            return false
+        }
+        if tokens.isEmpty {
+            activeImagePreparationTokens.removeValue(forKey: peerID)
+        } else {
+            activeImagePreparationTokens[peerID] = tokens
+        }
+        return true
+    }
+
+    private func releaseImagePreparationToken(_ token: UUID?, for peerID: PeerID?) {
+        _ = consumeImagePreparationToken(token, for: peerID)
+    }
+
+    func cancelPendingImagePreparations(forPeerID peerID: PeerID) {
+        activeImagePreparationTokens.removeValue(forKey: peerID)
+    }
+
     init(
         context: any ChatMediaTransferContext,
         prepareImagePacket: @escaping @Sendable (URL) throws -> ChatPreparedImage = {
@@ -165,6 +194,32 @@ final class ChatMediaTransferCoordinator {
         self.transferIDFactory = transferIDFactory
     }
 
+    private func isInactiveGroup(_ peerID: PeerID?) -> Bool {
+        guard let peerID, peerID.isGroup else { return false }
+        guard let context else { return true }
+        return !context.isActiveGroup(peerID)
+    }
+
+    private func abortInactiveGroupTransfer(
+        peerID: PeerID?,
+        messageID: String? = nil,
+        localURL: URL? = nil
+    ) {
+        if let messageID {
+            cancelMediaSend(messageID: messageID)
+        }
+        if let localURL {
+            try? FileManager.default.removeItem(at: localURL)
+        }
+        let peerLabel = peerID?.id ?? "unknown"
+        SecureLogger.info("Blocked outgoing media send to inactive group peer=\(peerLabel)", category: .media)
+        // Post to the active public timeline rather than the removed group
+        // thread so leaving/removal cannot resurrect a deleted conversation.
+        context?.addSystemMessage(
+            String(localized: "system.group.unknown", comment: "System message when sending into an unknown group")
+        )
+    }
+
     func sendVoiceNote(at url: URL, target: VoiceNoteTarget? = nil) {
         guard let context else {
             try? FileManager.default.removeItem(at: url)
@@ -183,13 +238,20 @@ final class ChatMediaTransferCoordinator {
         case .publicMesh:
             targetPeer = nil
         case nil:
-            guard context.canSendMediaInCurrentContext else {
-                SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
-                try? FileManager.default.removeItem(at: url)
-                context.addSystemMessage(String(localized: "Voice notes are only available in mesh chats.", comment: "System message when a voice note is attempted outside mesh chats"))
-                return
-            }
             targetPeer = context.selectedPrivateChatPeer
+            if !isInactiveGroup(targetPeer) {
+                guard context.canSendMediaInCurrentContext else {
+                    SecureLogger.info("Voice note blocked outside mesh/private context", category: .media)
+                    try? FileManager.default.removeItem(at: url)
+                    context.addSystemMessage(String(localized: "Voice notes are only available in mesh chats.", comment: "System message when a voice note is attempted outside mesh chats"))
+                    return
+                }
+            }
+        }
+
+        if isInactiveGroup(targetPeer) {
+            abortInactiveGroupTransfer(peerID: targetPeer, localURL: url)
+            return
         }
 
         let privateMessageID = targetPeer.flatMap { peerID in
@@ -214,6 +276,7 @@ final class ChatMediaTransferCoordinator {
         let barrier = imagePreparationBarrier
         let generation = barrier.currentGeneration
 
+        activeAsyncTransferTaskCount += 1
         Task.detached(priority: .userInitiated) { [weak self, barrier] in
             do {
                 let packet = try await runBlockingMediaPreparation {
@@ -225,6 +288,17 @@ final class ChatMediaTransferCoordinator {
                           let context = self.context,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
+                        if let self, self.context != nil, self.isInactiveGroup(targetPeer) {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        return
+                    }
+                    guard !self.isInactiveGroup(targetPeer) else {
+                        self.abortInactiveGroupTransfer(
+                            peerID: targetPeer,
+                            messageID: messageID,
+                            localURL: url
+                        )
                         return
                     }
                     if let peerID = targetPeer {
@@ -248,6 +322,10 @@ final class ChatMediaTransferCoordinator {
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
                         return
                     }
+                    guard !self.isInactiveGroup(targetPeer) else {
+                        self.abortInactiveGroupTransfer(peerID: targetPeer, messageID: messageID)
+                        return
+                    }
                     self.handleMediaSendFailure(messageID: messageID, reason: String(localized: "content.delivery.reason.voice_too_large", comment: "Failure reason shown when a voice note exceeds the size limit"))
                 }
             } catch {
@@ -257,10 +335,24 @@ final class ChatMediaTransferCoordinator {
                           self.context != nil,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: messageID) else {
+                        if let self, self.context != nil, self.isInactiveGroup(targetPeer) {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        return
+                    }
+                    guard !self.isInactiveGroup(targetPeer) else {
+                        self.abortInactiveGroupTransfer(
+                            peerID: targetPeer,
+                            messageID: messageID,
+                            localURL: url
+                        )
                         return
                     }
                     self.handleMediaSendFailure(messageID: messageID, reason: String(localized: "content.delivery.reason.voice_send_failed", comment: "Failure reason shown when a voice note could not be sent"))
                 }
+            }
+            await MainActor.run { [weak self] in
+                self?.finishAsyncTransferTask()
             }
         }
     }
@@ -307,19 +399,34 @@ final class ChatMediaTransferCoordinator {
             }
             targetPeer = destination.targetPeer
         } else {
-            guard context.canSendMediaInCurrentContext else {
-                SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
-                cleanup?()
-                context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
-                return
-            }
             targetPeer = context.selectedPrivateChatPeer
+            if !isInactiveGroup(targetPeer) {
+                guard context.canSendMediaInCurrentContext else {
+                    SecureLogger.info("Image send blocked outside mesh/private context", category: .media)
+                    cleanup?()
+                    context.addSystemMessage(String(localized: "Images are only available in mesh chats.", comment: "System message when an image send is attempted outside mesh chats"))
+                    return
+                }
+            }
+        }
+        if isInactiveGroup(targetPeer) {
+            abortInactiveGroupTransfer(peerID: targetPeer)
+            cleanup?()
+            return
         }
         let generation = imagePreparationBarrier.currentGeneration
         let barrier = imagePreparationBarrier
         let purgeImageCache = self.purgeImageCache
+        let preparationToken: UUID?
+        if let targetPeer {
+            let token = UUID()
+            activeImagePreparationTokens[targetPeer, default: []].insert(token)
+            preparationToken = token
+        } else {
+            preparationToken = nil
+        }
+        activeAsyncTransferTaskCount += 1
         Task.detached(priority: .userInitiated) { [weak self, barrier, purgeImageCache] in
-            defer { cleanup?() }
             do {
                 let prepared = try await runBlockingMediaPreparation {
                     try barrier.performIfCurrent(
@@ -327,30 +434,65 @@ final class ChatMediaTransferCoordinator {
                         operation: work
                     )
                 }
-                guard let prepared else { return }
-                await MainActor.run { [weak self, barrier, purgeImageCache] in
-                    guard let self,
-                          self.context != nil,
-                          barrier.isCurrent(generation) else {
-                        purgeImageCache(prepared.outputURL)
-                        try? FileManager.default.removeItem(at: prepared.outputURL)
-                        purgeImageCache(prepared.outputURL)
-                        return
+                if let prepared {
+                    await MainActor.run { [weak self, barrier, purgeImageCache] in
+                        let isCurrentPreparation = self?.consumeImagePreparationToken(
+                            preparationToken,
+                            for: targetPeer
+                        ) ?? false
+                        guard let self,
+                              self.context != nil,
+                              barrier.isCurrent(generation),
+                              isCurrentPreparation,
+                              !self.isInactiveGroup(targetPeer) else {
+                            purgeImageCache(prepared.outputURL)
+                            try? FileManager.default.removeItem(at: prepared.outputURL)
+                            purgeImageCache(prepared.outputURL)
+                            if let self,
+                               self.context != nil,
+                               barrier.isCurrent(generation),
+                               isCurrentPreparation,
+                               self.isInactiveGroup(targetPeer) {
+                                self.abortInactiveGroupTransfer(peerID: targetPeer)
+                            }
+                            return
+                        }
+                        self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
                     }
-                    self.enqueuePreparedImage(prepared, targetPeer: targetPeer)
                 }
             } catch ChatMediaPreparationError.imageTooLarge(let size) {
                 SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .media)
                 await MainActor.run { [weak self, barrier] in
-                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                    let isCurrentPreparation = self?.consumeImagePreparationToken(
+                        preparationToken,
+                        for: targetPeer
+                    ) ?? false
+                    guard let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          isCurrentPreparation,
+                          !self.isInactiveGroup(targetPeer) else { return }
                     context.addSystemMessage("Image is too large to send.")
                 }
             } catch {
                 SecureLogger.error("\(logContext) failed: \(error)", category: .media)
                 await MainActor.run { [weak self, barrier] in
-                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                    let isCurrentPreparation = self?.consumeImagePreparationToken(
+                        preparationToken,
+                        for: targetPeer
+                    ) ?? false
+                    guard let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          isCurrentPreparation,
+                          !self.isInactiveGroup(targetPeer) else { return }
                     context.addSystemMessage("Failed to prepare image for sending.")
                 }
+            }
+            cleanup?()
+            await MainActor.run { [weak self] in
+                self?.releaseImagePreparationToken(preparationToken, for: targetPeer)
+                self?.finishAsyncTransferTask()
             }
         }
     }
@@ -455,6 +597,10 @@ final class ChatMediaTransferCoordinator {
         messageID: String
     ) {
         guard let context else { return }
+        guard !isInactiveGroup(peerID) else {
+            abortInactiveGroupTransfer(peerID: peerID, messageID: messageID)
+            return
+        }
         // Groups and remote (non-BLE-reachable) 1:1 DMs upload AES-256-GCM
         // encrypted blobs to Blossom and transmit the key+hash descriptor
         // inside the E2EE Nostr / GroupCrypto message envelope.
@@ -526,20 +672,36 @@ final class ChatMediaTransferCoordinator {
 
         let uploadID = UUID()
         remoteUploadTasks[transferId]?.task.cancel()
+        activeAsyncTransferTaskCount += 1
         remoteUploadTasks[transferId] = (
             id: uploadID,
             task: Task { @MainActor [weak self] in
                 defer {
+                    self?.finishAsyncTransferTask()
                     if self?.remoteUploadTasks[transferId]?.id == uploadID {
                         self?.remoteUploadTasks.removeValue(forKey: transferId)
                     }
                 }
-                guard !Task.isCancelled,
-                      self?.context != nil,
-                      barrier.isCurrent(generation),
-                      self?.isRegisteredTransfer(transferId, messageID: placeholderMessageID) == true else {
-                    return
-                }
+                // Validate transfer ownership synchronously so a strong
+                // reference to `self` is never held across the async upload.
+                let shouldUpload: Bool = {
+                    guard !Task.isCancelled,
+                          let self,
+                          self.context != nil,
+                          barrier.isCurrent(generation),
+                          self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                        return false
+                    }
+                    if self.isInactiveGroup(peerID) {
+                        self.abortInactiveGroupTransfer(
+                            peerID: peerID,
+                            messageID: placeholderMessageID
+                        )
+                        return false
+                    }
+                    return true
+                }()
+                guard shouldUpload else { return }
 
                 do {
                     let descriptor = try await blossomMediaService.uploadEncryptedBlob(
@@ -553,6 +715,13 @@ final class ChatMediaTransferCoordinator {
                           let context = self.context,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                        return
+                    }
+                    guard !self.isInactiveGroup(peerID) else {
+                        self.abortInactiveGroupTransfer(
+                            peerID: peerID,
+                            messageID: placeholderMessageID
+                        )
                         return
                     }
                     let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
@@ -576,6 +745,13 @@ final class ChatMediaTransferCoordinator {
                           let context = self.context,
                           barrier.isCurrent(generation),
                           self.isRegisteredTransfer(transferId, messageID: placeholderMessageID) else {
+                        return
+                    }
+                    guard !self.isInactiveGroup(peerID) else {
+                        self.abortInactiveGroupTransfer(
+                            peerID: peerID,
+                            messageID: placeholderMessageID
+                        )
                         return
                     }
                     // No descriptor has left this device. If this same DM now has
@@ -1144,6 +1320,7 @@ final class ChatMediaTransferCoordinator {
     /// is the last filesystem mutation before the transaction can complete.
     func resetForPanic() {
         imagePreparationBarrier.invalidateAndWait()
+        activeImagePreparationTokens.removeAll(keepingCapacity: false)
         deletionGeneration &+= 1
         peersResolvingReconnectRetry.removeAll(keepingCapacity: false)
         for task in reconnectRetryExpiryTasks.values {
