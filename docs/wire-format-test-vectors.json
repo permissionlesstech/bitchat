@@ -5,8 +5,9 @@
     "and bitchatTests (WireFormatAppVectorTests). All hex is lowercase; multi-byte",
     "frame integers are big-endian except PeerCapabilities (minimal little-endian).",
     "",
-    "DEFLATE interop vectors use raw-DEFLATE stored blocks (BFINAL=1, BTYPE=00)",
-    "and uncompressed-but-compressible payloads to verify the platform-independent",
+    "DEFLATE interop vectors include a stock java.util.zip.Deflater (zlib level 6,",
+    "BTYPE=01 Huffman) stream, raw-DEFLATE stored blocks (BFINAL=1, BTYPE=00), and",
+    "an uncompressed-but-compressible payload to verify the platform-independent",
     "invariant: decode any valid raw DEFLATE stream and preserve received wire",
     "payload bytes across signature verification and relay re-encoding."
   ],
@@ -380,6 +381,22 @@
         "type" : 2,
         "version" : 1,
         "wireFrameHex" : "0102070000019ad20f28000200fc1122334455667788746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d657368206973207570206e65617220746865206e6f72746820676174653b2072656c61792072756e6e696e6720616c6c206576656e696e672e20f9b6ccddb405f3b9992df38cf2a0550b46bec908d40dfebb5f55e7d92f3f33b60095dbc8b8350d2df98c1458a993966e4e40534fde442d8fb242a21859b01507"
+      },
+      {
+        "isCompressedOnWire" : true,
+        "name" : "v1_android_zlib_deflater_huffman",
+        "payloadUTF8" : "ABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBABBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "relayedWireFrameHex" : "0102060000019ad20f280016000c1122334455667788012c737422041c4755400100dd62522a8e1dde4e52c4ebd8e44f0726b02ebacc3b6ef9446cd9115d58a53d505b8d4eb528ad5ea022626818b2d184ad3a051526efd09b094af55644e4bc4e01",
+        "relayIsRSR" : true,
+        "relayTTL" : 6,
+        "senderID" : "1122334455667788",
+        "signatureHex" : "dd62522a8e1dde4e52c4ebd8e44f0726b02ebacc3b6ef9446cd9115d58a53d505b8d4eb528ad5ea022626818b2d184ad3a051526efd09b094af55644e4bc4e01",
+        "signingPreimageHex" : "0102000000019ad20f280004000c1122334455667788012c737422041c4755400100dededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededededede",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 7,
+        "type" : 2,
+        "version" : 1,
+        "wireFrameHex" : "0102070000019ad20f280006000c1122334455667788012c737422041c4755400100dd62522a8e1dde4e52c4ebd8e44f0726b02ebacc3b6ef9446cd9115d58a53d505b8d4eb528ad5ea022626818b2d184ad3a051526efd09b094af55644e4bc4e01"
       }
     ]
   }
