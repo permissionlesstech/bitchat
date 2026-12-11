@@ -360,6 +360,9 @@ final class AppRuntime {
         if !dependencies.isApplicationBackgrounded() && chatViewModel.networkActivationAllowed {
             dependencies.prefetchGeoRelays()
         }
+        appChromeModel.acceptCrewInvite = { [weak self] crewInvite in
+            self?.acceptCrewInvite(crewInvite)
+        }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
@@ -400,29 +403,33 @@ final class AppRuntime {
         Task { await refreshPush() }
     }
 
+    /// Adds the crew link's inviter as a favorite, so they can add us to the
+    /// crew. Runs from the Add button in Add Friend, not on opening the link.
+    private func acceptCrewInvite(_ crewInvite: CrewInvite) {
+        dependencies.addCrewInviteFavorite(
+            crewInvite.inviterNoisePublicKey,
+            crewInvite.inviterNostrNpub,
+            crewInvite.inviterNickname
+        )
+        chatViewModel.addSystemMessage(
+            String(
+                format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
+                locale: .current,
+                crewInvite.inviterNickname,
+                crewInvite.groupName
+            )
+        )
+    }
+
     func handleOpenURL(_ url: URL) {
         if url.scheme == "bitchat", url.host == "share" {
             checkForSharedContent()
             return
         }
-        if let invite = FriendInvite.parse(url: url) {
-            _ = chatViewModel.acceptFriendInvite(invite)
-            return
-        }
-        if let crewInvite = CrewInvite.parse(url: url) {
-            dependencies.addCrewInviteFavorite(
-                crewInvite.inviterNoisePublicKey,
-                crewInvite.inviterNostrNpub,
-                crewInvite.inviterNickname
-            )
-            chatViewModel.addSystemMessage(
-                String(
-                    format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
-                    locale: .current,
-                    crewInvite.inviterNickname,
-                    crewInvite.groupName
-                )
-            )
+        if FriendInvite.parse(url: url) != nil || CrewInvite.parse(url: url) != nil {
+            // Show the friend or crew invite in Add Friend; its Add button
+            // accepts it, the same step as for a pasted link.
+            appChromeModel.requestFriendInviteConfirmation(url.absoluteString)
             return
         }
         if url.scheme?.lowercased() == "bitchat",
