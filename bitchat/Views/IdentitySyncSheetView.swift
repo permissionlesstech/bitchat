@@ -5,7 +5,7 @@
 // Settings sheet for Identity Recovery Backup and Mac ↔ iPhone Device Linking:
 // - Export passphrase-encrypted identity kit (Noise + Ed25519 + Nostr + contacts + groups)
 // - Restore identity from an encrypted backup
-// - Link another device (Mac or iPhone) using a 5-minute 6-digit PIN + link code
+// - Link another device (Mac or iPhone) using a 5-minute link code + 24-character pairing code
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>

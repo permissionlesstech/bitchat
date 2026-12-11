@@ -213769,373 +213769,373 @@
       }
     },
     "identity.link.pin_placeholder": {
-      "comment": "Placeholder for entering the 6-digit device linking PIN",
+      "comment": "Placeholder for entering the device linking pairing code shown on the primary device",
       "extractionState": "manual",
       "localizations": {
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ባለ 6 አኃዝ ማጣመሪያ PIN"
+            "value": "ከዋናው መሣሪያ የተገኘ የማጣመሪያ ኮድ"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "رمز إقران مكوّن من 6 أرقام"
+            "value": "رمز الإقران من الجهاز الأساسي"
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 rəqəmli qoşulma PIN kodu"
+            "value": "Əsas cihazdan qoşulma kodu"
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-значны PIN-код спалучэння"
+            "value": "Код спалучэння з асноўнай прылады"
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-цифрен PIN за сдвояване"
+            "value": "Код за сдвояване от основното устройство"
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "৬-সংখ্যার পেয়ারিং PIN"
+            "value": "প্রাথমিক ডিভাইস থেকে পেয়ারিং কোড"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "کۆدی PIN ی 6 ژمارەیی بۆ جووتکردن"
+            "value": "کۆدی جووتکردن لە ئامێرە سەرەکییەکەوە"
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "6místný párovací PIN"
+            "value": "Párovací kód z hlavního zařízení"
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-cifret parrings-PIN"
+            "value": "Parringskode fra primær enhed"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-stellige Kopplungs-PIN"
+            "value": "Kopplungscode vom Hauptgerät"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-ψήφιο PIN ζευγοποίησης"
+            "value": "Κωδικός ζευγοποίησης από την κύρια συσκευή"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-digit pairing PIN"
+            "value": "Pairing code from primary device"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN de emparejamiento de 6 dígitos"
+            "value": "Código de emparejamiento del dispositivo principal"
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN de vinculación de 6 dígitos"
+            "value": "Código de vinculación del dispositivo principal"
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "پین جفت‌سازی ۶ رقمی"
+            "value": "کد جفت‌سازی از دستگاه اصلی"
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-numeroinen paritus-PIN"
+            "value": "Ensisijaisen laitteen parituskoodi"
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-digit na PIN sa pagpapares"
+            "value": "Code sa pagpapares mula sa pangunahing device"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Code PIN d’appairage à 6 chiffres"
+            "value": "Code d’appairage de l’appareil principal"
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-અંકનો પેરિંગ PIN"
+            "value": "પ્રાથમિક ડિવાઇસમાંથી પેરિંગ કોડ"
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN na haɗawa mai lambobi 6"
+            "value": "Lambar haɗawa daga babbar na'ura"
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "קוד צימוד בן 6 ספרות"
+            "value": "קוד צימוד מהמכשיר הראשי"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-अंकीय पेयरिंग PIN"
+            "value": "प्राथमिक डिवाइस से पेयरिंग कोड"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-znamenkasti PIN za uparivanje"
+            "value": "Kôd za uparivanje s primarnog uređaja"
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 jegyű párosítási PIN"
+            "value": "Párosítási kód az elsődleges eszközről"
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN pemasangan 6 digit"
+            "value": "Kode pemasangan dari perangkat utama"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN di abbinamento a 6 cifre"
+            "value": "Codice di abbinamento dal dispositivo principale"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "6桁のペアリング PIN"
+            "value": "メインデバイスのペアリングコード"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-ნიშნა დაწყვილების PIN"
+            "value": "დაწყვილების კოდი ძირითადი მოწყობილობიდან"
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 таңбалы жұптау PIN коды"
+            "value": "Негізгі құрылғыдан жұптау коды"
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "លេខ PIN ផ្គូផ្គង 6 ខ្ទង់"
+            "value": "កូដផ្គូផ្គងពីឧបករណ៍ចម្បង"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-ಅಂಕಿಯ ಜೋಡಣೆ PIN"
+            "value": "ಪ್ರಾಥಮಿಕ ಸಾಧನದಿಂದ ಜೋಡಣೆ ಕೋಡ್"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "6자리 페어링 PIN"
+            "value": "기본 기기의 페어링 코드"
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 അക്ക പെയറിംഗ് PIN"
+            "value": "പ്രധാന ഉപകരണത്തിൽ നിന്നുള്ള പെയറിംഗ് കോഡ്"
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-अंकी पेअरिंग PIN"
+            "value": "प्राथमिक डिव्हाइसवरील पेअरिंग कोड"
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN gandingan 6 digit"
+            "value": "Kod gandingan daripada peranti utama"
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ဂဏန်း 6 လုံး တွဲဖက်ချိတ်ဆက် PIN"
+            "value": "ပင်မစက်မှ တွဲဖက်ချိတ်ဆက် ကုဒ်"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-sifret parings-PIN"
+            "value": "Paringskode fra hovedenheten"
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "६-अङ्कको पेयरिङ PIN"
+            "value": "प्राथमिक उपकरणबाट पेयरिङ कोड"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-cijferige koppel-PIN"
+            "value": "Koppelcode van hoofdapparaat"
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-ਅੰਕਾਂ ਦਾ ਪੇਅਰਿੰਗ PIN"
+            "value": "ਮੁੱਖ ਡਿਵਾਈਸ ਤੋਂ ਪੇਅਰਿੰਗ ਕੋਡ"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-cyfrowy kod PIN parowania"
+            "value": "Kod parowania z głównego urządzenia"
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "۶-رقمي د یوځای کېدو PIN"
+            "value": "له اصلي وسیلې څخه د یوځای کېدو کوډ"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN de pareamento de 6 dígitos"
+            "value": "Código de pareamento do dispositivo principal"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN de emparelhamento de 6 dígitos"
+            "value": "Código de emparelhamento do dispositivo principal"
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN de asociere din 6 cifre"
+            "value": "Cod de asociere de pe dispozitivul principal"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-значный PIN-код сопряжения"
+            "value": "Код сопряжения с основного устройства"
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "අංක 6ක සම්බන්ධ කිරීමේ PIN"
+            "value": "ප්‍රධාන උපාංගයෙන් සම්බන්ධ කිරීමේ කේතය"
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Шестоцифрени PIN за упаривање"
+            "value": "Код за упаривање са примарног уређаја"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-siffrig parkopplings-PIN"
+            "value": "Parkopplingskod från primär enhet"
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN ya kuoanisha yenye tarakimu 6"
+            "value": "Msimbo wa kuoanisha kutoka kifaa kikuu"
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-இலக்க இணைப்பு PIN"
+            "value": "முதன்மைச் சாதனத்திலிருந்து இணைப்புக் குறியீடு"
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-అంకెల జతచేసే PIN"
+            "value": "ప్రాథమిక పరికరం నుండి జతచేసే కోడ్"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "PIN จับคู่ 6 หลัก"
+            "value": "รหัสจับคู่จากอุปกรณ์หลัก"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 haneli eşleştirme PIN'i"
+            "value": "Ana cihazdan eşleştirme kodu"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "6-значний PIN-код спарювання"
+            "value": "Код спарювання з основного пристрою"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 ہندسوں کا پیئرنگ PIN"
+            "value": "بنیادی ڈیوائس سے پیئرنگ کوڈ"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 xonali bog‘lash PIN kodi"
+            "value": "Asosiy qurilmadan bog‘lash kodi"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mã PIN ghép nối 6 chữ số"
+            "value": "Mã ghép nối từ thiết bị chính"
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 位數字配對 PIN 碼"
+            "value": "來自主要裝置的配對碼"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 位配对 PIN 码"
+            "value": "主设备的配对码"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "6 位數配對 PIN 碼"
+            "value": "主裝置的配對碼"
           }
         }
       }

@@ -19,7 +19,7 @@ bitchat is designed for private, account-free communication. This policy describ
 1. **Identity, cryptographic keys, and linked devices**
    - Noise, signing, group, prekey, and optional Nostr identity material is generated locally.
    - Secret keys and linked-device metadata are stored in the system keychain as device-only items. Public keys are shared when required for messaging, verification, groups, or Nostr events.
-   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted pairing code (`bitchat://link`) and 6-digit PIN. Keys are never uploaded to a Permissionless Tech server.
+   - If you use **Backup & Linked Devices**, you can export a passphrase-encrypted Recovery Kit or transfer your identity locally via a short-lived (5-minute) copy/paste encrypted link code (`bitchat://link`) and a 24-character pairing code shown on the primary device. Keys are never uploaded to a Permissionless Tech server.
    - Keys remain until they are rotated, removed by the relevant feature, or erased with panic wipe. Because operating-system keychains can outlive an uninstall, bitchat records a non-secret install marker and deletes surviving app keys before use after a later reinstall.
 
 2. **Nickname, preferences, and relationships**
