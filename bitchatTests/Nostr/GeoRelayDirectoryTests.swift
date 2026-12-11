@@ -190,6 +190,10 @@ final class GeoRelayDirectoryTests: XCTestCase {
             directory.closestRelays(toGeohash: geohash, count: 2),
             ["wss://close.example", "wss://medium.example"]
         )
+        XCTAssertEqual(directory.closestRelays(toGeohash: ""), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "!!!"), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "u4pr!!"), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "general"), [])
     }
 
     func test_closestRelays_breaksDistanceTiesDeterministicallyByHost() {
@@ -211,25 +215,36 @@ final class GeoRelayDirectoryTests: XCTestCase {
         )
     }
 
-    func test_closestRelays_rejectsAGeohashThatDoesNotDecode() {
+    func test_closestRelays_supportsHighPrecisionAndSharesCacheAcrossCase() {
         let harness = makeHarness(
             cacheCSV: """
             relay url,lat,lon
-            null.example,0,0
-            far.example,40,40
+            close.example,37.7749,-122.4194
+            far.example,40.7128,-74.0060
             """
         )
         let directory = GeoRelayDirectory(dependencies: harness.dependencies)
 
-        XCTAssertEqual(directory.closestRelays(toGeohash: "", count: 5), [])
-        XCTAssertEqual(directory.closestRelays(toGeohash: "!!!", count: 5), [])
-        XCTAssertEqual(directory.closestRelays(toGeohash: "u4pr!!", count: 5), [])
-
-        let geohash = Geohash.encode(latitude: 0, longitude: 0, precision: 4)
+        let p13 = Geohash.encode(latitude: 37.78, longitude: -122.41, precision: 13)
         XCTAssertEqual(
-            directory.closestRelays(toGeohash: geohash, count: 1),
-            ["wss://null.example"]
+            directory.closestRelays(toGeohash: p13, count: 1),
+            ["wss://close.example"]
         )
+
+        directory.resetForPanic()
+        XCTAssertEqual(directory.closestRelays(toGeohash: "9q8yyk", count: 0), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "9q8yyk", count: -1), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: ""), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "!!!"), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "u4pr!!"), [])
+        XCTAssertEqual(directory.closestRelays(toGeohash: "9q8yy\u{212A}"), [])
+        XCTAssertEqual(directory.debugClosestRelaysCacheCount, 0)
+
+        let lower = directory.closestRelays(toGeohash: "9q8yyk", count: 1)
+        let upper = directory.closestRelays(toGeohash: "9Q8YYK", count: 1)
+        XCTAssertEqual(lower, ["wss://close.example"])
+        XCTAssertEqual(upper, lower)
+        XCTAssertEqual(directory.debugClosestRelaysCacheCount, 1)
     }
 
     func test_fetchSuccess_postsDirectoryRefreshNotification() async {
