@@ -160,8 +160,11 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
     }
 
     @Test("AppRuntime start wires Tor status announcement, relay reconnect handling, and foreground Cashu/push refresh")
-    func startRelayReconnectAndDidBecomeActive() async {
-        let loc1 = makeLocationManager()
+    func startRelayReconnectAndDidBecomeActive() async throws {
+        let suite1 = "runtime-start-1-\(UUID().uuidString)"
+        let defaults1 = try #require(UserDefaults(suiteName: suite1))
+        defer { defaults1.removePersistentDomain(forName: suite1) }
+        let loc1 = LocationChannelManager(storage: defaults1)
         let nostrSubject = CurrentValueSubject<Bool, Never>(false)
         let refreshPushCalls = Box<Int>(0)
         let syncCashuCalls = Box<Int>(0)
@@ -177,7 +180,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 nostrConnected: nostrSubject.eraseToAnyPublisher(),
                 refreshPushCalls: refreshPushCalls,
                 syncCashuCalls: syncCashuCalls
-            )
+            ),
+            transport: MockTransport(),
+            userDefaults: defaults1
         )
 
         runtime.chatViewModel.setPanicRecoveryBlocked(false)
@@ -197,12 +202,15 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleDidBecomeActiveNotification()
         let synced = await TestHelpers.waitUntil(
             { syncCashuCalls.withLock { $0 } >= 1 && refreshPushCalls.withLock { $0 } >= 2 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(synced)
 
         // Dev-bypass Tor announcement branch on a fresh runtime.
-        let loc2 = makeLocationManager()
+        let suite2 = "runtime-start-2-\(UUID().uuidString)"
+        let defaults2 = try #require(UserDefaults(suiteName: suite2))
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        let loc2 = LocationChannelManager(storage: defaults2)
         let runtimeBypass = AppRuntime(
             keychain: MockKeychain(),
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
@@ -211,7 +219,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 torEnforced: false,
                 userTorEnabled: false,
                 torAutoStartAllowed: false
-            )
+            ),
+            transport: MockTransport(),
+            userDefaults: defaults2
         )
         runtimeBypass.chatViewModel.setPanicRecoveryBlocked(false)
         runtimeBypass.start()

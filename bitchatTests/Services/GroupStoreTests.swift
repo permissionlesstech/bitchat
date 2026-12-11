@@ -660,14 +660,31 @@ struct GroupStoreTests {
         }
 
         let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
-        _ = try #require(initial.createGroup(named: "pre-wipe", creator: makeMember(seed: 0x41)))
+        let preWipe = try #require(initial.createGroup(named: "pre-wipe", creator: makeMember(seed: 0x41)))
         AppSupportFileStore.drainPendingWrites()
+        let savedBytes = try Data(contentsOf: fileURL)
+        let savedStoreKey = try #require(keychain.getIdentityKey(forKey: "groupStoreEncryptionKey"))
+        let savedGroupKey = try #require(keychain.getIdentityKey(forKey: "groupKey-\(preWipe.groupID.hexEncodedString())"))
 
-        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: false,
+            readRosterAsync: { pendingRead = $0 }
+        )
+        let readCaptured = try #require(pendingRead)
         store.wipe()
 
-        // Allow any in-flight async load callback to run; generation mismatch must drop it.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        // Deliver the pre-wipe disk payload after wipe() with intact keys so only
+        // lifecycleGeneration fencing prevents resurrecting the wiped group.
+        _ = keychain.saveIdentityKey(savedStoreKey, forKey: "groupStoreEncryptionKey")
+        _ = keychain.saveIdentityKey(savedGroupKey, forKey: "groupKey-\(preWipe.groupID.hexEncodedString())")
+        readCaptured(.success(savedBytes))
+        await Task { @MainActor in }.value
+        await Task { @MainActor in }.value
         #expect(store.hasCompleteRosterState)
         #expect(store.groups.isEmpty)
     }
@@ -768,7 +785,9 @@ struct GroupStoreTests {
         try Data("not valid json".utf8).write(to: corruptURL)
 
         let corruptStore = GroupStore(keychain: keychain, fileURL: corruptURL, defaults: defaults, notificationCenter: notificationCenter, loadSynchronously: false)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let loaded = await corruptStore.waitForInboundState()
+        #expect(!loaded)
+        #expect(corruptStore.isInitialLoadSettled)
         #expect(!corruptStore.hasCompleteRosterState)
         #expect(corruptStore.groups.isEmpty)
     }
