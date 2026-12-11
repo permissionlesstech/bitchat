@@ -65,6 +65,11 @@ final class GeohashParticipantTracker: ObservableObject {
     private var refreshTimer: Timer?
     private var configuredRefreshInterval: TimeInterval? = 30.0
 
+    /// Snapshot this task and await its value to observe a completed batch,
+    /// even if a channel switch or clear cancels it before it runs.
+    private(set) var pendingRefreshTask: Task<Void, Never>?
+    private var pendingRefreshIncludesActive = false
+
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
     }
@@ -76,11 +81,15 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Set the currently active geohash
     func setActiveGeohash(_ geohash: String?) {
+        let hadPendingChanges = pendingRefreshTask != nil
+        cancelPendingRefresh()
         activeGeohash = geohash?.lowercased()
         if activeGeohash == nil {
             publishVisiblePeople([])
-        } else {
-            refresh()
+        } else if !refresh(), hadPendingChanges {
+            // A switch can leave the roster unchanged while sampled counts
+            // still need the notification from the cancelled batch.
+            objectWillChange.send()
         }
     }
 
@@ -121,18 +130,33 @@ final class GeohashParticipantTracker: ObservableObject {
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
         guard !wasActive else { return true }
-        // Someone newly counts as present here: participant counts for
-        // this geohash changed (sampled channels included). When this is the
-        // active geohash, `refresh()` publishes `visiblePeople` (which already
-        // emits `objectWillChange`), avoiding a double invalidation per join.
-        if activeGeohash == gh {
-            if !refresh() {
-                objectWillChange.send()
-            }
-        } else {
-            objectWillChange.send()
-        }
+        // Counts change immediately. Publish a burst of joins together
+        // so each batch needs at most one roster sort.
+        scheduleCoalescedRefresh(includesActive: activeGeohash == gh)
         return true
+    }
+
+    private func scheduleCoalescedRefresh(includesActive: Bool) {
+        pendingRefreshIncludesActive = pendingRefreshIncludesActive || includesActive
+        guard pendingRefreshTask == nil else { return }
+        pendingRefreshTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.pendingRefreshTask = nil
+            let shouldRefreshActive = self.pendingRefreshIncludesActive
+            self.pendingRefreshIncludesActive = false
+            // A roster publication already sends objectWillChange, including
+            // when the same batch contains updates for sampled channels.
+            if !shouldRefreshActive || !self.refresh() {
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    private func cancelPendingRefresh() {
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = nil
+        pendingRefreshIncludesActive = false
     }
 
     /// A participant's display name may have changed (a nickname was learned
@@ -154,14 +178,15 @@ final class GeohashParticipantTracker: ObservableObject {
                 }
             }
         }
+        if removedAny { cancelPendingRefresh() }
         if !refresh(), removedAny {
             objectWillChange.send()
         }
     }
 
     /// Get participant count for a specific geohash
-    func participantCount(for geohash: String) -> Int {
-        let cutoff = Date().addingTimeInterval(activityCutoff)
+    func participantCount(for geohash: String, now: Date = Date()) -> Int {
+        let cutoff = now.addingTimeInterval(activityCutoff)
         let map = participants[geohash.lowercased()] ?? [:]
         return map.reduce(0) { count, entry in
             guard entry.value >= cutoff else { return count }
@@ -288,6 +313,7 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Clear all participant data
     func clear() {
+        cancelPendingRefresh()
         participants.removeAll()
         invalidateTimerOnly()
         publishVisiblePeople([])
@@ -296,9 +322,13 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Clear participant data for a specific geohash
     func clear(geohash: String) {
         let gh = geohash.lowercased()
-        participants.removeValue(forKey: gh)
+        let removed = participants.removeValue(forKey: gh) != nil
+        if participants.isEmpty { invalidateTimerOnly() }
         if activeGeohash == gh {
+            cancelPendingRefresh()
             publishVisiblePeople([])
+        } else if removed {
+            scheduleCoalescedRefresh(includesActive: false)
         }
     }
 }

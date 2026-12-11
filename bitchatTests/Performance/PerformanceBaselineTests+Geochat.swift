@@ -26,8 +26,8 @@ extension PerformanceBaselineTests {
     // MARK: - Geochat people list colors
 
     /// One people-sheet render resolves a color for every row.
-    func testGeochatPeopleListColors() {
-        let fixture = GeochatPerfFixture(participants: Self.geochatParticipants)
+    func testGeochatPeopleListColors() async {
+        let fixture = await GeochatPerfFixture(participants: Self.geochatParticipants)
         let pubkeys = fixture.pubkeys
         var samples: [TimeInterval] = []
 
@@ -45,8 +45,8 @@ extension PerformanceBaselineTests {
     // MARK: - Geochat participant heartbeats
 
     /// Presence heartbeats and messages from people already in the room.
-    func testGeochatParticipantHeartbeats() {
-        let fixture = GeochatPerfFixture(participants: Self.geochatParticipants)
+    func testGeochatParticipantHeartbeats() async {
+        let fixture = await GeochatPerfFixture(participants: Self.geochatParticipants)
         let tracker = fixture.viewModel.participantTracker
         let pubkeys = fixture.pubkeys
         let events = 2_000
@@ -68,8 +68,8 @@ extension PerformanceBaselineTests {
 
     /// First render of new geochat messages (formatting cache miss), whose
     /// sender color comes from the roster palette.
-    func testGeochatFormatNewMessages() {
-        let fixture = GeochatPerfFixture(participants: Self.geochatParticipants)
+    func testGeochatFormatNewMessages() async {
+        let fixture = await GeochatPerfFixture(participants: Self.geochatParticipants)
         let batchCount = 16 // > XCTest's default 10 measure iterations
         let batchSize = 200
         let batches: [[BitchatMessage]] = (0..<batchCount).map { batch in
@@ -137,7 +137,7 @@ private final class GeochatPerfFixture {
     let viewModel: ChatViewModel
     let pubkeys: [String]
 
-    init(participants: Int) {
+    init(participants: Int) async {
         let keychain = MockKeychain()
         let locationSuite = "PerformanceBaselineTests.geochat.\(UUID().uuidString)"
         let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
@@ -154,7 +154,7 @@ private final class GeochatPerfFixture {
         // The view model delivers its initial (mesh) channel asynchronously,
         // which clears the tracker's active geohash. Let startup settle
         // before seeding the room so it can't empty mid-benchmark.
-        Self.drainMainQueue()
+        await TestHelpers.waitForMainQueueTurn()
 
         // In the channel the way a channel switch leaves the view model, so
         // display names and colors take their real paths (which compare
@@ -168,18 +168,7 @@ private final class GeochatPerfFixture {
             viewModel.setGeoNickname("peer\(index)", forPubkey: pubkey)
             tracker.recordParticipant(pubkeyHex: pubkey, geohash: Self.geohash)
         }
-    }
-
-    /// Runs the main run loop until it has been idle for a few polls.
-    private static func drainMainQueue() {
-        var idlePolls = 0
-        let deadline = Date().addingTimeInterval(10)
-        while idlePolls < 3, Date() < deadline {
-            if CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.001, true) == .handledSource {
-                idlePolls = 0
-            } else {
-                idlePolls += 1
-            }
-        }
+        await tracker.pendingRefreshTask?.value
+        XCTAssertEqual(tracker.visiblePeople.count, participants)
     }
 }

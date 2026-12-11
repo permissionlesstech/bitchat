@@ -22,8 +22,9 @@ struct ChatMessageFormatterCacheTests {
     /// sender in the roster, so their rows get the hash fallback color. Once
     /// they post live they get a palette slot, and their earlier rows (text
     /// and header) must show it too, as the people list does.
-    @Test func earlierRowsTakeTheSlotASenderGetsOnJoining() {
+    @Test func earlierRowsTakeTheSlotASenderGetsOnJoining() async {
         let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
         viewModel.participantTracker.setActiveGeohash(geohash)
         let pubkey = String(format: "%064x", 0xabcdef1)
         viewModel.registerNostrKeyMapping(pubkey, for: PeerID(nostr: pubkey))
@@ -47,6 +48,7 @@ struct ChatMessageFormatterCacheTests {
         #expect(senderColor(in: viewModel.formatMessageHeader(row, colorScheme: .dark)) == fallback)
 
         viewModel.participantTracker.recordParticipant(pubkeyHex: pubkey, geohash: geohash)
+        await viewModel.participantTracker.pendingRefreshTask?.value
         let slot = viewModel.colorForNostrPubkey(pubkey, isDark: true)
 
         #expect(slot != fallback)

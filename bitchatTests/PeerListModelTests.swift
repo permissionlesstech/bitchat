@@ -224,7 +224,8 @@ struct PeerListModelTests {
             pubkeyHex: String(repeating: "ab", count: 32),
             geohash: "u4pru"
         )
-        await drainMainQueue()
+        await viewModel.participantTracker.pendingRefreshTask?.value
+        await TestHelpers.waitForMainQueueTurn()
 
         #expect(joined)
         #expect(model.participantCount(for: "u4pru") == 1)
