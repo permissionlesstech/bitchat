@@ -88,12 +88,12 @@ public enum NIP98Verifier {
             return false
         }
         let digest = Data(SHA256.hash(data: jsonBytes))
-        let computedID = lowercaseHex(digest)
+        let computedID = Hex.lowercase(digest)
         guard computedID == id.lowercased() else {
             return false
         }
-        guard let sigData = hexData(sig), sigData.count == 64,
-              let pubData = hexData(pubkey), pubData.count == 32 else {
+        guard let sigData = Hex.data(sig), sigData.count == 64,
+              let pubData = Hex.data(pubkey), pubData.count == 32 else {
             return false
         }
         return BitSecp256k1.verifySchnorr(
@@ -254,7 +254,7 @@ public enum NIP98Verifier {
         let payloadTag = tags.first(where: { $0.count >= 2 && $0[0] == "payload" })?[1]
         let body = requestBody ?? Data()
         if let payloadTag {
-            let expectedHash = lowercaseHex(Data(SHA256.hash(data: body)))
+            let expectedHash = Hex.lowercase(SHA256.hash(data: body))
             guard payloadTag.lowercased() == expectedHash else {
                 throw NIP98Error.payloadMismatch
             }
@@ -276,50 +276,5 @@ public enum NIP98Verifier {
         }
 
         return VerifiedAuth(pubkey: pubkey.lowercased(), eventID: id.lowercased())
-    }
-
-    static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
-        let source = Array(bytes)
-        if source.isEmpty { return "" }
-        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
-            guard let dst = buffer.baseAddress else { return 0 }
-            var out = 0
-            for byte in source {
-                let hi = byte &>> 4
-                let lo = byte & 0x0F
-                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
-                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
-                out &+= 2
-            }
-            return out
-        }
-    }
-
-    /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
-    static func hexNibble(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 48...57: return byte &- 48
-        case 97...102: return byte &- 87
-        case 65...70: return byte &- 55
-        default: return nil
-        }
-    }
-
-    public static func hexData(_ hex: String) -> Data? {
-        let utf8 = hex.utf8
-        guard utf8.count & 1 == 0 else { return nil }
-        var out = Data()
-        out.reserveCapacity(utf8.count / 2)
-        var pending: UInt8?
-        for byte in utf8 {
-            guard let nibble = hexNibble(byte) else { return nil }
-            if let high = pending {
-                out.append(high &<< 4 | nibble)
-                pending = nil
-            } else {
-                pending = nibble
-            }
-        }
-        return out
     }
 }
