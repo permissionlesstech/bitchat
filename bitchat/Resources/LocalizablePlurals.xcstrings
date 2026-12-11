@@ -392,7 +392,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "celda de encuentro: %1$@ · %2$#@people@"
+            "value": "Celda de encuentro: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -504,7 +504,7 @@
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "sel ng tagpuan: %1$@ · %2$#@people@"
+            "value": "Sel ng tagpuan: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -532,7 +532,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "cellule de rendez-vous : %1$@ · %2$#@people@"
+            "value": "Cellule de rendez-vous : %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -746,7 +746,7 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "sel titik temu: %1$@ · %2$#@people@"
+            "value": "Sel titik temu: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -768,7 +768,7 @@
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "cella di incontro: %1$@ · %2$#@people@"
+            "value": "Cella di incontro: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1002,7 +1002,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "sel titik temu: %1$@ · %2$#@people@"
+            "value": "Sel titik temu: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1102,7 +1102,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "ontmoetingscel: %1$@ · %2$#@people@"
+            "value": "Ontmoetingscel: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1158,7 +1158,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "komórka spotkania: %1$@ · %2$#@people@"
+            "value": "Komórka spotkania: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1226,7 +1226,7 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "célula de encontro: %1$@ · %2$#@people@"
+            "value": "Célula de encontro: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1254,7 +1254,7 @@
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "célula de encontro: %1$@ · %2$#@people@"
+            "value": "Célula de encontro: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1316,7 +1316,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "ячейка встречи: %1$@ · %2$#@people@"
+            "value": "Ячейка встречи: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1418,7 +1418,7 @@
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "mötescell: %1$@ · %2$#@people@"
+            "value": "Mötescell: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1552,7 +1552,7 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "buluşma hücresi: %1$@ · %2$#@people@"
+            "value": "Buluşma hücresi: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1580,7 +1580,7 @@
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "комірка зустрічі: %1$@ · %2$#@people@"
+            "value": "Комірка зустрічі: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -1676,7 +1676,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "ô hẹn gặp: %1$@ · %2$#@people@"
+            "value": "Ô hẹn gặp: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -3933,7 +3933,7 @@
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "avalado por %#@people@ que verificaste"
+            "value": "Avalado por %#@people@ que verificaste"
           },
           "substitutions": {
             "people": {
@@ -4045,7 +4045,7 @@
         "fil": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "ginarantiyahan ng %#@people@ na na-verify mo"
+            "value": "Ginarantiyahan ng %#@people@ na na-verify mo"
           },
           "substitutions": {
             "people": {
@@ -4073,7 +4073,7 @@
         "fr": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "recommandé par %#@people@ que tu as vérifiées"
+            "value": "Recommandé par %#@people@ que tu as vérifiées"
           },
           "substitutions": {
             "people": {
@@ -4287,7 +4287,7 @@
         "id": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "dijamin oleh %#@people@ yang kamu verifikasi"
+            "value": "Dijamin oleh %#@people@ yang kamu verifikasi"
           },
           "substitutions": {
             "people": {
@@ -4315,7 +4315,7 @@
         "it": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "garantito da %#@people@ che hai verificato"
+            "value": "Garantito da %#@people@ che hai verificato"
           },
           "substitutions": {
             "people": {
@@ -4555,7 +4555,7 @@
         "ms": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "dijamin oleh %#@people@ yang anda sahkan"
+            "value": "Dijamin oleh %#@people@ yang anda sahkan"
           },
           "substitutions": {
             "people": {
@@ -4655,7 +4655,7 @@
         "nl": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "aanbevolen door %#@people@ die je hebt geverifieerd"
+            "value": "Aanbevolen door %#@people@ die je hebt geverifieerd"
           },
           "substitutions": {
             "people": {
@@ -4711,7 +4711,7 @@
         "pl": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "poręczone przez %#@people@, które zweryfikowano"
+            "value": "Poręczone przez %#@people@, które zweryfikowano"
           },
           "substitutions": {
             "people": {
@@ -4779,7 +4779,7 @@
         "pt-BR": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "avalizado por %#@people@ que você verificou"
+            "value": "Avalizado por %#@people@ que você verificou"
           },
           "substitutions": {
             "people": {
@@ -4807,7 +4807,7 @@
         "pt-PT": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "avalizado por %#@people@ que verificaste"
+            "value": "Avalizado por %#@people@ que verificaste"
           },
           "substitutions": {
             "people": {
@@ -4869,7 +4869,7 @@
         "ru": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "за него поручились %#@people@, кого ты проверил"
+            "value": "За него поручились %#@people@, кого ты проверил"
           },
           "substitutions": {
             "people": {
@@ -4971,7 +4971,7 @@
         "sv": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "intygad av %#@people@ som du har verifierat"
+            "value": "Intygad av %#@people@ som du har verifierat"
           },
           "substitutions": {
             "people": {
@@ -5105,7 +5105,7 @@
         "tr": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "doğruladığın %#@people@ kefil oldu"
+            "value": "Doğruladığın %#@people@ kefil oldu"
           },
           "substitutions": {
             "people": {
@@ -5133,7 +5133,7 @@
         "uk": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "за нього поручилися %#@people@, яких ти перевірив"
+            "value": "За нього поручилися %#@people@, яких ти перевірив"
           },
           "substitutions": {
             "people": {
@@ -5229,7 +5229,7 @@
         "vi": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "được bảo chứng bởi %#@people@ mà bạn đã xác minh"
+            "value": "Được bảo chứng bởi %#@people@ mà bạn đã xác minh"
           },
           "substitutions": {
             "people": {
