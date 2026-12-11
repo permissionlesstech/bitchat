@@ -858,6 +858,61 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
     }
 
+    @Test("AppRuntime without an explicit transport forwards userDefaults and wires idBridge and linked-device status into PrivateConversationModel")
+    func appRuntimeWithoutExplicitTransportForwardsUserDefaultsAndPrivateConversationSeams() throws {
+        let suiteName = "runtime-default-transport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridgeKeychain = MockKeychainHelper()
+        let customBridge = NostrIdentityBridge(keychain: bridgeKeychain)
+        let customIdentity = try #require(try customBridge.getCurrentNostrIdentity())
+
+        var deps = makeDeps(locationManager: LocationChannelManager(storage: defaults))
+        deps.hasLinkedDevices = { true }
+        deps.panicRecoveryOperations = .ephemeral()
+        deps.panicNetworkLifecycle = .noop
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: customBridge,
+            dependencies: deps,
+            userDefaults: defaults
+        )
+
+        #expect(runtime.chatViewModel.userDefaults === defaults)
+        #expect(runtime.chatViewModel.readReceiptsDefaults === defaults)
+        #expect(runtime.privateConversationModel.refreshMultiDeviceSelfCopySync())
+
+        _ = runtime.chatViewModel.groupCoordinator.createGroup(named: "Seam Check")
+        let createdGroup = try #require(runtime.chatViewModel.groupStore.groups.first)
+        let inviteURL = try #require(runtime.privateConversationModel.crewInviteURL(for: createdGroup))
+        let parsed = try #require(CrewInvite.parse(url: inviteURL))
+        #expect(parsed.inviterNostrNpub == customIdentity.npub)
+    }
+
+    @Test("AppRuntime leaves the default read receipt store isolated even with a default transport")
+    func runtimeDefaultReadReceiptStoresDoNotShareStandardDefaults() throws {
+        var deps = makeDeps(locationManager: makeLocationManager())
+        deps.panicRecoveryOperations = .ephemeral()
+        deps.panicNetworkLifecycle = .noop
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        let explicitTransportRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: MockTransport()
+        )
+        #expect(runtime.chatViewModel.userDefaults === UserDefaults.standard)
+        #expect(runtime.chatViewModel.readReceiptsDefaults !== UserDefaults.standard)
+        #expect(explicitTransportRuntime.chatViewModel.readReceiptsDefaults !== UserDefaults.standard)
+        #expect(runtime.chatViewModel.readReceiptsDefaults !== explicitTransportRuntime.chatViewModel.readReceiptsDefaults)
+    }
+
     #if os(macOS)
     @Test("handleMacDidBecomeActiveNotification prunes expired private messages before marking visible messages as read and guards on networkActivationAllowed")
     func macActivationPrunesExpiredPrivateMessagesBeforeMarkingRead() async {

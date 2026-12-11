@@ -925,29 +925,31 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         nostrTransport: NostrTransport? = nil,
-        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        panicRecoveryOperations: PanicRecoveryOperations? = nil,
+        panicNetworkLifecycle: PanicNetworkLifecycle = .live
     ) {
-        let livePanicRecoveryOperations = PanicRecoveryOperations.live()
+        let basePanicRecovery = panicRecoveryOperations ?? PanicRecoveryOperations.live()
         let startSuspendedForRecovery: Bool
         do {
             startSuspendedForRecovery =
-                try livePanicRecoveryOperations.isPending()
+                try basePanicRecovery.isPending()
         } catch {
             startSuspendedForRecovery = true
         }
         // Preserve the preflight decision used to defer CoreBluetooth. A
         // transiently successful second read must not skip recovery and leave
         // the service permanently suspended without running the wipe.
-        let panicRecoveryOperations = PanicRecoveryOperations(
+        let resolvedPanicRecovery = PanicRecoveryOperations(
             isPending: {
                 if startSuspendedForRecovery {
                     return true
                 }
-                return try livePanicRecoveryOperations.isPending()
+                return try basePanicRecovery.isPending()
             },
-            begin: livePanicRecoveryOperations.begin,
-            wipeMedia: livePanicRecoveryOperations.wipeMedia,
-            complete: livePanicRecoveryOperations.complete
+            begin: basePanicRecovery.begin,
+            wipeMedia: basePanicRecovery.wipeMedia,
+            complete: basePanicRecovery.complete
         )
         let meshService = BLEService(
             keychain: keychain,
@@ -969,8 +971,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             outboxStore: MessageOutboxStore(keychain: keychain),
             nostrTransport: nostrTransport,
             nostrActivationAllowed: nostrActivationAllowed,
-            panicRecoveryOperations: panicRecoveryOperations,
-            panicNetworkLifecycle: .live
+            panicRecoveryOperations: resolvedPanicRecovery,
+            panicNetworkLifecycle: panicNetworkLifecycle
         )
     }
 

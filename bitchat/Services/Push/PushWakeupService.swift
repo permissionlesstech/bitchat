@@ -44,7 +44,7 @@ final class PushWakeupService: ObservableObject {
         let torEnabled: Bool
     }
 
-    struct ExtensionBridgeSyncPayload: Equatable, Sendable {
+    struct ExtensionBridgeSyncPayload: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
         let nostrPrivateKey: Data
         let hideMessagePreviews: Bool
         let persistPrivateHistory: Bool
@@ -52,6 +52,12 @@ final class PushWakeupService: ObservableObject {
         let peerIDs: [String: String]
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
+
+        var description: String {
+            "ExtensionBridgeSyncPayload(nostrPrivateKey: <redacted \(nostrPrivateKey.count)B>, hideMessagePreviews: \(hideMessagePreviews), persistPrivateHistory: \(persistPrivateHistory), peers: \(peerNames.count), blocked: \(blockedPubkeys.count), muted: \(mutedPubkeys.count))"
+        }
+
+        var debugDescription: String { description }
     }
 
     struct Dependencies: Sendable {
@@ -624,7 +630,7 @@ final class PushWakeupService: ObservableObject {
         dependencies.syncExtensionBridge(
             ExtensionBridgeSyncPayload(
                 nostrPrivateKey: identity.privateKey,
-                hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews,
+                hideMessagePreviews: NotificationPrivacySettings.hideMessagePreviews(in: defaults),
                 persistPrivateHistory: PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults),
                 peerNames: names,
                 peerIDs: peerIDs,

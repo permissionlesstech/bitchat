@@ -119,6 +119,8 @@ struct AppRuntimeDependencies {
         guard duration > 0 else { return }
         try? await Task.sleep(for: .seconds(duration))
     }
+    var panicRecoveryOperations: PanicRecoveryOperations? = nil
+    var panicNetworkLifecycle: PanicNetworkLifecycle? = nil
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(
@@ -231,6 +233,9 @@ final class AppRuntime {
         let locationManager = dependencies.locationManager()
         let identityManager = SecureIdentityStateManager(keychain)
         self.conversations = conversations
+        // The default path owns the receipt store (a unique suite in tests).
+        // Explicit suites should still carry their own receipt state.
+        let readReceiptsDefaults = userDefaults === UserDefaults.standard ? nil : userDefaults
         if let transport {
             self.chatViewModel = ChatViewModel(
                 keychain: keychain,
@@ -242,11 +247,11 @@ final class AppRuntime {
                 locationPresenceStore: locationPresenceStore,
                 locationManager: locationManager,
                 userDefaults: userDefaults,
-                readReceiptsDefaults: userDefaults,
+                readReceiptsDefaults: readReceiptsDefaults,
                 nostrTransport: nostrTransport,
                 nostrActivationAllowed: dependencies.activationAllowed,
-                panicRecoveryOperations: .ephemeral(),
-                panicNetworkLifecycle: .noop
+                panicRecoveryOperations: dependencies.panicRecoveryOperations ?? .ephemeral(),
+                panicNetworkLifecycle: dependencies.panicNetworkLifecycle ?? .noop
             )
         } else {
             self.chatViewModel = ChatViewModel(
@@ -258,9 +263,11 @@ final class AppRuntime {
                 locationPresenceStore: locationPresenceStore,
                 locationManager: locationManager,
                 userDefaults: userDefaults,
-                readReceiptsDefaults: userDefaults,
+                readReceiptsDefaults: readReceiptsDefaults,
                 nostrTransport: nostrTransport,
-                nostrActivationAllowed: dependencies.activationAllowed
+                nostrActivationAllowed: dependencies.activationAllowed,
+                panicRecoveryOperations: dependencies.panicRecoveryOperations,
+                panicNetworkLifecycle: dependencies.panicNetworkLifecycle ?? .live
             )
         }
         if dependencies.isApplicationBackgrounded() {
@@ -291,7 +298,9 @@ final class AppRuntime {
             chatViewModel: self.chatViewModel,
             conversations: conversations,
             locationChannelsModel: self.locationChannelsModel,
-            peerIdentityStore: peerIdentityStore
+            peerIdentityStore: peerIdentityStore,
+            nostrIdentityBridge: idBridge,
+            hasLinkedDevicesProvider: dependencies.hasLinkedDevices
         )
         self.verificationModel = VerificationModel(
             chatViewModel: self.chatViewModel,
