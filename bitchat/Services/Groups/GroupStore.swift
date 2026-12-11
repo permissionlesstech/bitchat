@@ -36,16 +36,52 @@ final class GroupStore: ObservableObject {
     }
 
     /// An epoch floor without a group key, roster, or conversation history.
+    ///
+    /// A floor recorded from a group this device held has no creator fields.
+    /// The creator was pinned then, so the floor holds against any claimant.
+    /// A floor learned before any invite has both creator fields. It holds only
+    /// against state naming that creator, so no other signer can use it to
+    /// block the real invite for the same group ID. Both fields are optional on
+    /// disk, so files written before they existed still decode.
     private struct RemovedMembership: Codable, Sendable {
         let groupID: Data
         let epoch: UInt32
+        let creatorFingerprint: String?
+        let creatorSigningKey: Data?
+
+        init(groupID: Data, epoch: UInt32, creator: GroupMember? = nil) {
+            self.groupID = groupID
+            self.epoch = epoch
+            self.creatorFingerprint = creator?.fingerprint
+            self.creatorSigningKey = creator?.signingKey
+        }
+
+        var isCreatorScoped: Bool { creatorFingerprint != nil && creatorSigningKey != nil }
+
+        /// A floor without a creator binds every claimant. A creator-scoped
+        /// floor binds only a claim by that creator (fingerprint and signing key).
+        func applies(to creator: GroupMember?) -> Bool {
+            guard isCreatorScoped else { return true }
+            return creator?.fingerprint == creatorFingerprint && creator?.signingKey == creatorSigningKey
+        }
+
+        func hasSameScope(as other: RemovedMembership) -> Bool {
+            creatorFingerprint == other.creatorFingerprint && creatorSigningKey == other.creatorSigningKey
+        }
     }
+
+    /// Cap for creator-scoped floors, which a stranger can create. They are
+    /// evicted among themselves, so they never push out a floor from a held group.
+    private static let maxCreatorScopedRemovals = BitchatGroup.maxGroups
 
     private struct PersistedEnvelope: Codable, Sendable {
         static let currentVersion = 1
 
         let version: Int
+        // Older readers treat every entry in this field as an unconditional removal.
         let removedMemberships: [RemovedMembership]
+        let creatorScopedRemovals: [RemovedMembership]
+        var allRemovals: [RemovedMembership] { removedMemberships + creatorScopedRemovals }
         let groups: [BitchatGroup]
         let verifiedMemberBindingsByGroupHex: [String: [String: VerifiedMemberNostrBinding]]
         let locallyParticipatedGroupHexes: [String]
@@ -54,6 +90,7 @@ final class GroupStore: ObservableObject {
         private enum CodingKeys: String, CodingKey {
             case version
             case removedMemberships
+            case creatorScopedRemovals
             case groups
             case verifiedMemberBindingsByGroupHex
             case locallyParticipatedGroupHexes
@@ -69,7 +106,8 @@ final class GroupStore: ObservableObject {
             pendingKeyDeliveriesByGroupHex: [String: [String: PendingKeyDelivery]] = [:]
         ) {
             self.version = version
-            self.removedMemberships = removedMemberships
+            self.removedMemberships = removedMemberships.filter { !$0.isCreatorScoped }
+            self.creatorScopedRemovals = removedMemberships.filter(\.isCreatorScoped)
             self.groups = groups
             self.verifiedMemberBindingsByGroupHex = verifiedMemberBindingsByGroupHex
             self.locallyParticipatedGroupHexes = locallyParticipatedGroupHexes
@@ -78,7 +116,11 @@ final class GroupStore: ObservableObject {
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.removedMemberships = try container.decodeIfPresent([RemovedMembership].self, forKey: .removedMemberships) ?? []
+            let legacy = try container.decodeIfPresent([RemovedMembership].self, forKey: .removedMemberships) ?? []
+            let scoped = try container.decodeIfPresent([RemovedMembership].self, forKey: .creatorScopedRemovals) ?? []
+            self.removedMemberships = legacy.filter { $0.creatorFingerprint == nil && $0.creatorSigningKey == nil }
+            // Accept mixed arrays from earlier PR builds without promoting partial scopes to global floors.
+            self.creatorScopedRemovals = (scoped + legacy).filter(\.isCreatorScoped)
             self.version = try container.decode(Int.self, forKey: .version)
             self.groups = try container.decode([BitchatGroup].self, forKey: .groups)
             self.verifiedMemberBindingsByGroupHex = try container.decodeIfPresent(
@@ -107,6 +149,8 @@ final class GroupStore: ObservableObject {
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
     typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
+    typealias ScopedSaveCompletion = @MainActor @Sendable () -> Void
+    private let scheduleScopedSaveWindowEnd: @Sendable (@escaping ScopedSaveCompletion) -> Void
     private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
@@ -122,6 +166,8 @@ final class GroupStore: ObservableObject {
     private var locallyParticipatedGroupIDs: Set<Data> = []
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     private var removedMemberships: [RemovedMembership] = []
+    private var scopedSaveWindow: UUID?
+    private var scopedSaveDirty = false
     private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
@@ -162,7 +208,10 @@ final class GroupStore: ObservableObject {
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
         loadSynchronously: Bool = true,
-        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil
+        readRosterAsync: ((@escaping RosterReadCompletion) -> Void)? = nil,
+        scheduleScopedSaveWindowEnd: @escaping @Sendable (@escaping ScopedSaveCompletion) -> Void = { completion in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { completion() }
+        }
     ) {
         self.keychain = keychain
         self.defaults = defaults
@@ -177,6 +226,7 @@ final class GroupStore: ObservableObject {
         )
         self.fileStore = fileStore
         self.readRosterAsync = readRosterAsync ?? fileStore.readRawAsync
+        self.scheduleScopedSaveWindowEnd = scheduleScopedSaveWindowEnd
         if persistsToDisk {
             privacyModeObserver = notificationCenter.addObserver(
                 forName: PrivacyModeSettings.didChangeNotification,
@@ -242,8 +292,12 @@ final class GroupStore: ObservableObject {
         for waiter in waiters { waiter.resume(returning: ready) }
     }
 
-    func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
-        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch }
+    /// True when a recorded removal covers `epoch` of this group. A floor from
+    /// a held group covers any claimant. A floor learned before the invite
+    /// covers only `creator`, so a caller that has no creator to check (such as
+    /// a group message) ignores it.
+    func isRemoved(groupID: Data, throughEpoch epoch: UInt32, creator: GroupMember? = nil) -> Bool {
+        removedMemberships.contains { $0.groupID == groupID && epoch <= $0.epoch && $0.applies(to: creator) }
     }
 
     func group(withID groupID: Data) -> BitchatGroup? {
@@ -427,7 +481,7 @@ final class GroupStore: ObservableObject {
             removedGroupIDsWhileUnavailable.remove(group.groupID)
             loadFromDisk()
         }
-        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch) { return false }
+        if isRemoved(groupID: group.groupID, throughEpoch: group.epoch, creator: group.creator) { return false }
         let existingIndex = groups.firstIndex(where: { $0.groupID == group.groupID })
         if let existingIndex {
             let existing = groups[existingIndex]
@@ -451,7 +505,9 @@ final class GroupStore: ObservableObject {
                 return false
             }
         }
-        removedMemberships.removeAll { $0.groupID == group.groupID }
+        // The state passed the floor check above, so the floors that bind this
+        // creator are spent. Floors learned for other creators stay.
+        removedMemberships.removeAll { $0.groupID == group.groupID && $0.applies(to: group.creator) }
         keyCache[group.groupID] = key
         var sanitized = group
         reconcileVerifiedBindings(for: &sanitized)
@@ -622,10 +678,56 @@ final class GroupStore: ObservableObject {
         persist()
     }
 
+    /// Records that `creator` removed this device at `epoch` of a group it never
+    /// held, because the removal reached us before the invite. The floor binds
+    /// only state naming this creator (fingerprint and signing key), so a later
+    /// invite at a higher epoch, or from another creator, still goes through.
+    /// The caller must have authenticated `creator` as the signer of the removal.
+    func rememberRemovalBeforeInvite(groupID: Data, creator: GroupMember, epoch: UInt32) {
+        guard groupID.count == BitchatGroup.groupIDLength, creator.signingKey.count == 32 else { return }
+        if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            loadFromDisk()
+        }
+        guard group(withID: groupID) == nil,
+              !isRemoved(groupID: groupID, throughEpoch: epoch, creator: creator) else { return }
+        rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch, creator: creator))
+        scheduleScopedRemovalSave()
+    }
+
+    private func scheduleScopedRemovalSave() {
+        guard shouldPersistToDisk else { return }
+        if scopedSaveWindow != nil {
+            scopedSaveDirty = true
+            return
+        }
+        let window = UUID()
+        scopedSaveWindow = window
+        scopedSaveDirty = false
+        persist()
+        // The shared serial queue runs this marker AFTER the leading write. Even on
+        // slow storage only one scoped save is outstanding; nothing sleeps on the I/O queue.
+        AppSupportFileStore.performOffMain { [weak self, scheduleScopedSaveWindowEnd] in
+            scheduleScopedSaveWindowEnd { [weak self] in
+                guard let self, self.scopedSaveWindow == window else { return }
+                self.scopedSaveWindow = nil
+                if self.scopedSaveDirty { self.scheduleScopedRemovalSave() }
+            }
+        }
+    }
+
+    /// Lifecycle flush: include the trailing state before suspension or termination.
+    func flushPendingRemovalPersistence() {
+        guard scopedSaveWindow != nil, shouldPersistToDisk else { return }
+        if scopedSaveDirty { persist() }
+        AppSupportFileStore.drainPendingWrites()
+    }
+
     /// Panic wipe: drop all group keys and metadata from memory and disk.
     /// (The panic flow also nukes the whole keychain; deleting per-group keys
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
+        scopedSaveWindow = nil
+        scopedSaveDirty = false
         lifecycleGeneration &+= 1
         finishRosterWaiters(ready: false)
         isInitialLoadPending = false
@@ -748,6 +850,8 @@ final class GroupStore: ObservableObject {
         guard persistenceEnabled != lastPersistenceEnabled else { return }
         lastPersistenceEnabled = persistenceEnabled
         if !persistenceEnabled {
+            scopedSaveWindow = nil
+            scopedSaveDirty = false
             // Transitioning into Stealth / RAM-only mode: keep live groups in RAM
             // for the active session, but scrub durable disk and Keychain artifacts.
             lifecycleGeneration &+= 1
@@ -829,13 +933,25 @@ final class GroupStore: ObservableObject {
 
     private func rememberRemoval(_ removal: RemovedMembership) {
         guard removal.groupID.count == BitchatGroup.groupIDLength else { return }
-        if let previous = removedMemberships.firstIndex(where: { $0.groupID == removal.groupID }) {
+        // One floor per group and creator scope, keeping the higher epoch.
+        if let previous = removedMemberships.firstIndex(where: {
+            $0.groupID == removal.groupID && $0.hasSameScope(as: removal)
+        }) {
             guard removedMemberships[previous].epoch < removal.epoch else { return }
             removedMemberships.remove(at: previous)
         }
+        if !removal.isCreatorScoped {
+            // A floor from a held group binds every creator, so it replaces the
+            // creator floors it covers.
+            removedMemberships.removeAll {
+                $0.groupID == removal.groupID && $0.isCreatorScoped && $0.epoch <= removal.epoch
+            }
+        }
         removedMemberships.append(removal)
-        if removedMemberships.count > BitchatGroup.maxGroups * 2 {
-            removedMemberships.removeFirst()
+        let limit = removal.isCreatorScoped ? Self.maxCreatorScopedRemovals : BitchatGroup.maxGroups * 2
+        while removedMemberships.filter({ $0.isCreatorScoped == removal.isCreatorScoped }).count > limit,
+              let oldest = removedMemberships.firstIndex(where: { $0.isCreatorScoped == removal.isCreatorScoped }) {
+            removedMemberships.remove(at: oldest)
         }
     }
 
@@ -893,6 +1009,7 @@ final class GroupStore: ObservableObject {
             SecureLogger.error("Failed to obtain group store encryption key", category: .security)
             return
         }
+        scopedSaveDirty = false // This snapshot also includes every pending pre-invite floor.
         let envelope = makePersistedEnvelope()
         let store = fileStore
         AppSupportFileStore.performOffMain {
@@ -1088,7 +1205,7 @@ final class GroupStore: ObservableObject {
                     }
                     return .loaded(
                         pairs: pairs,
-                        removedMemberships: envelope.removedMemberships,
+                        removedMemberships: envelope.allRemovals,
                         verifiedBindings: decodedBindings,
                         participatedIDs: decodedParticipated,
                         pendingDeliveries: decodedPending,
@@ -1172,7 +1289,7 @@ final class GroupStore: ObservableObject {
     }
 
     private func applyLoadedEnvelope(_ envelope: PersistedEnvelope, migratedFromPlaintext: Bool) {
-        for removal in envelope.removedMemberships where group(withID: removal.groupID) == nil {
+        for removal in envelope.allRemovals where group(withID: removal.groupID) == nil {
             rememberRemoval(removal)
         }
         var decodedBindings: [Data: [String: VerifiedMemberNostrBinding]] = [:]

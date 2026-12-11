@@ -1821,6 +1821,19 @@ private extension ChatGroupCoordinator {
                     locale: .current,
                     existing.name
                 ))
+            } else if senderFingerprint == state.creatorFingerprint,
+                      let creator = state.members.first(where: { $0.fingerprint == state.creatorFingerprint }) {
+                // The removal outran its invite. Keep it as a floor so the
+                // delayed invite at this epoch or lower cannot add us back.
+                // Only the creator's own signed removal counts: for a group we
+                // do not hold, a co-admin has no pinned authority, and the
+                // floor binds only this creator, so another signer naming the
+                // same group ID cannot block the real invite.
+                context.groupStore.rememberRemovalBeforeInvite(
+                    groupID: state.groupID,
+                    creator: creator,
+                    epoch: state.epoch
+                )
             }
             return
         }
