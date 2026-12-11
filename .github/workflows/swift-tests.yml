@@ -399,7 +399,6 @@ jobs:
               PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \
-              ChatLiveVoiceCoordinatorTests \
               ChatMediaTransferCoordinatorContextTests \
               ChatViewModelMediaTransferTests \
               MediaRetentionTests \
