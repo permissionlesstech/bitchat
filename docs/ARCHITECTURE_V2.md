@@ -82,6 +82,17 @@ The old `IdentityResolver` and timeline synchronization bridges were removed.
 derived, read-only views. Use `privateMessages(for:)` to read one peer's
 timeline. Reading `privateChats` builds a dictionary for every direct chat.
 
+## Search in Places and chat
+
+The Places feed filters visible posts as the query changes. Use
+[`ChatSearchBar.feedFilter`](../bitchat/Views/Components/ChatSearchBar.swift)
+in both compact and split layouts. A chat timeline keeps its rows and
+provides a match count and jump buttons. The
+[compact header test](../bitchatTests/ViewSmokeTests.swift) renders both
+headers at 320 points and attaches this comparison to the iOS test result.
+
+![Places filter above chat navigation with the same query](places-and-chat-search.png)
+
 ## Further reading
 
 - [Conversation store design and migration history](CONVERSATION-STORE-DESIGN.md)

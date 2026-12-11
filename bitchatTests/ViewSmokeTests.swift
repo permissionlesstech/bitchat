@@ -246,6 +246,46 @@ private func makeTemporaryImageURL() throws -> URL {
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
+    #if os(iOS)
+    @Test("Places filtering and chat navigation fit the same compact header")
+    func compactSearchHeaders() {
+        let feed = ChatSearchBar.feedFilter(query: .constant("meetup"), onClose: {})
+        let chat = ChatSearchBar(
+            query: .constant("meetup"), matchCount: 2, activeMatchIndex: 0,
+            onPrevious: {}, onNext: {}, onClose: {}
+        )
+        let compact = CGSize(width: 320, height: 200)
+        let feedSize = UIHostingController(rootView: feed).sizeThatFits(in: compact)
+        let chatSize = UIHostingController(rootView: chat).sizeThatFits(in: compact)
+        #expect(feedSize.height > 0)
+        #expect(feedSize.height == chatSize.height)
+        #expect(feedSize.width <= compact.width)
+        #expect(chatSize.width <= compact.width)
+
+        #if compiler(>=6.2)
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            feed
+            chat
+        })
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: .zero)
+        window.frame = CGRect(x: 0, y: 0, width: compact.width, height: feedSize.height + chatSize.height)
+        host.safeAreaRegions = []
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let screenshot = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in
+            let rendered = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            #expect(rendered)
+        }
+        Attachment.record(screenshot, named: "places-and-chat-search.png")
+        #endif
+    }
+    #endif
+
     @Test
     func fingerprintView_renders_verifiedAndPendingStates() async {
         let (viewModel, transport, _) = makeSmokeViewModel()
