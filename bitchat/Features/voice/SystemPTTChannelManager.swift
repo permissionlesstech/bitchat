@@ -70,6 +70,9 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Island / headset PTT presses drive the exact same capture pipeline.
     var onSystemTransmitBegan: (@MainActor (VoiceNoteTarget?) -> Void)?
     var onSystemTransmitEnded: (@MainActor () -> Void)?
+    /// Test hook capturing `(redactedOrVisibleSpeakerName, channelUUID)` updates
+    /// that would be sent to `PTChannelManager.setActiveRemoteParticipant`.
+    var setRemoteParticipantHandler: ((String?, UUID) throws -> Void)?
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
@@ -98,6 +101,15 @@ final class SystemPTTChannelManager: ObservableObject {
     private var joinedChannelUUID: UUID?
     private var pendingLeaveUUIDs: Set<UUID> = []
     private var joinGeneration: UInt64 = 0
+    private var desiredRemoteSpeakerNickname: String?
+    private struct RemoteParticipantRequest {
+        let id = UUID()
+        let channelUUID: UUID
+        let speakerName: String?
+        var failed = false
+    }
+    private var latestRemoteParticipantRequest: RemoteParticipantRequest?
+    private var remoteParticipantTask: Task<Void, Never>?
 
     /// Returns `true` when Apple's iOS `PushToTalk` runtime classes are present.
     /// When the iOS binary runs on Apple Silicon macOS, macOS ships an empty
@@ -247,6 +259,8 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Dynamic Island Talk button).
     func joinChannel(_ info: SystemPTTChannelInfo) {
         guard isRuntimeAvailable() else {
+            clearRemoteParticipantIfNeeded()
+            desiredRemoteSpeakerNickname = nil
             activeChannel = nil
             joinedChannelUUID = nil
             status = .unavailable(reason: Self.iosOnlyUnavailableReason)
@@ -260,14 +274,23 @@ final class SystemPTTChannelManager: ObservableObject {
         pendingLeaveUUIDs.remove(info.channelUUID)
 
         guard !TestEnvironment.isRunningTests else {
+            if let currentUUID = activeChannel?.channelUUID, currentUUID != info.channelUUID {
+                clearRemoteParticipantIfNeeded(for: currentUUID)
+                desiredRemoteSpeakerNickname = nil
+            }
             cacheChannelName(descriptorName, for: info.channelUUID)
             activeChannel = info
             joinedChannelUUID = info.channelUUID
             status = .active(channelName: info.displayName)
+            reconcileActiveRemoteParticipant()
             return
         }
 
         #if canImport(PushToTalk)
+        if let currentUUID = activeChannel?.channelUUID, currentUUID != info.channelUUID {
+            clearRemoteParticipantIfNeeded(for: currentUUID)
+            desiredRemoteSpeakerNickname = nil
+        }
         joinGeneration &+= 1
         let generation = joinGeneration
         let previousUUID = activeChannel?.channelUUID ?? joinedChannelUUID
@@ -282,6 +305,7 @@ final class SystemPTTChannelManager: ObservableObject {
             switch result {
             case .success(let manager):
                 if let previousUUID, previousUUID != info.channelUUID {
+                    self.clearRemoteParticipantIfNeeded(for: previousUUID)
                     self.pendingLeaveUUIDs.insert(previousUUID)
                     self.requestSystemLeave(for: previousUUID)
                 }
@@ -289,11 +313,16 @@ final class SystemPTTChannelManager: ObservableObject {
                     name: descriptorName,
                     image: Self.channelAvatarImage()
                 )
+                if self.activeChannel?.channelUUID != info.channelUUID {
+                    self.desiredRemoteSpeakerNickname = nil
+                }
                 self.activeChannel = info
                 self.joinedChannelUUID = info.channelUUID
                 manager.requestJoinChannel(channelUUID: info.channelUUID, descriptor: descriptor)
             case .failure(let error):
                 SecureLogger.warning("PTT: system PushToTalk unavailable: \(error.localizedDescription)", category: .voice)
+                self.latestRemoteParticipantRequest = nil
+                self.desiredRemoteSpeakerNickname = nil
                 self.activeChannel = nil
                 self.joinedChannelUUID = nil
                 self.channelNameCache.removeAll()
@@ -316,6 +345,8 @@ final class SystemPTTChannelManager: ObservableObject {
     /// and when switching into Stealth Mode).
     func leaveCurrentChannel() {
         #if os(iOS) && canImport(PushToTalk)
+        clearRemoteParticipantIfNeeded()
+        desiredRemoteSpeakerNickname = nil
         joinGeneration &+= 1
         var uuidsToLeave = pendingLeaveUUIDs
         if let currentUUID = activeChannel?.channelUUID ?? joinedChannelUUID {
@@ -338,6 +369,8 @@ final class SystemPTTChannelManager: ObservableObject {
             requestSystemLeave(for: uuid)
         }
         #elseif os(iOS)
+        clearRemoteParticipantIfNeeded()
+        desiredRemoteSpeakerNickname = nil
         joinGeneration &+= 1
         var uuidsToLeave = pendingLeaveUUIDs
         if let currentUUID = activeChannel?.channelUUID ?? joinedChannelUUID {
@@ -357,29 +390,99 @@ final class SystemPTTChannelManager: ObservableObject {
 
     /// Updates the Dynamic Island / Lock Screen active remote speaker banner.
     func reportRemoteSpeaker(_ nickname: String?) {
-        #if os(iOS) && canImport(PushToTalk)
-        // Require `activeChannel` (known channel scope) so an iOS-restored
-        // channel never displays an unrelated conversation's speaker nickname.
-        guard !TestEnvironment.isRunningTests,
-              isRuntimeAvailable(),
-              let manager = channelManager,
-              let uuid = activeChannel?.channelUUID else { return }
-        let speakerName = Self.lockScreenSpeakerName(
-            for: nickname,
-            isStealthMode: isStealthModeProvider()
-        )
-        let participant: PTParticipant? = speakerName.map {
-            PTParticipant(name: $0, image: Self.speakerAvatarImage())
-        }
-        manager.setActiveRemoteParticipant(participant, channelUUID: uuid) { error in
-            if let error {
-                SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .voice)
-            }
-        }
+        #if os(iOS)
+        desiredRemoteSpeakerNickname = nickname
+        reconcileActiveRemoteParticipant()
         #else
         _ = nickname
         #endif
     }
+
+    #if os(iOS)
+    private func reconcileActiveRemoteParticipant() {
+        // Require an `.active` joined `activeChannel` (known channel scope, post-join)
+        // so neither `.connecting` pre-join channels nor iOS-restored channels with
+        // unknown targets receive premature or unredacted speaker updates.
+        guard isActive,
+              let uuid = activeChannel?.channelUUID,
+              joinedChannelUUID == uuid,
+              !pendingLeaveUUIDs.contains(uuid) else { return }
+        let speakerName = Self.lockScreenSpeakerName(
+            for: desiredRemoteSpeakerNickname,
+            isStealthMode: isStealthModeProvider()
+        )
+        let current = latestRemoteParticipantRequest
+        if let current, current.channelUUID == uuid,
+           current.speakerName == speakerName, !current.failed {
+            return
+        }
+        // A new channel has no speaker to clear. A failed nil request on the
+        // current channel still needs retrying: iOS may be showing the old name.
+        guard speakerName != nil || current?.channelUUID == uuid else { return }
+        let request = RemoteParticipantRequest(channelUUID: uuid, speakerName: speakerName)
+        latestRemoteParticipantRequest = request
+        sendRemoteParticipantUpdate(request, generation: joinGeneration)
+    }
+
+    private func clearRemoteParticipantIfNeeded(for specificUUID: UUID? = nil) {
+        guard let current = latestRemoteParticipantRequest else { return }
+        if let specificUUID, current.channelUUID != specificUUID { return }
+        latestRemoteParticipantRequest = nil
+        guard current.speakerName != nil || current.failed else { return }
+        sendRemoteParticipantUpdate(
+            RemoteParticipantRequest(channelUUID: current.channelUUID, speakerName: nil),
+            generation: joinGeneration
+        )
+    }
+
+    private func recordRemoteParticipantFailure(_ error: Error, requestID: UUID) {
+        if latestRemoteParticipantRequest?.id == requestID {
+            latestRemoteParticipantRequest?.failed = true
+        }
+        SecureLogger.debug("PTT: failed updating remote speaker on system banner: \(error.localizedDescription)", category: .voice)
+    }
+
+    private func sendRemoteParticipantUpdate(_ request: RemoteParticipantRequest, generation: UInt64) {
+        let speakerName = request.speakerName
+        let uuid = request.channelUUID
+        if let setRemoteParticipantHandler {
+            do {
+                try setRemoteParticipantHandler(speakerName, uuid)
+            } catch {
+                recordRemoteParticipantFailure(error, requestID: request.id)
+            }
+            return
+        }
+        #if canImport(PushToTalk)
+        guard !TestEnvironment.isRunningTests,
+              let manager = channelManager else { return }
+        let participant: PTParticipant? = speakerName.map {
+            PTParticipant(name: $0, image: Self.speakerAvatarImage())
+        }
+        let previousTask = remoteParticipantTask
+        remoteParticipantTask = Task { @MainActor [weak self] in
+            _ = await previousTask?.result
+            if speakerName != nil {
+                guard let self,
+                      self.joinGeneration == generation,
+                      self.isActive,
+                      self.activeChannel?.channelUUID == uuid,
+                      !self.pendingLeaveUUIDs.contains(uuid) else { return }
+            }
+            // Keep the Objective-C completion-handler API used by warmup;
+            // only the ordering of these updates is handled by Swift tasks.
+            let error: Error? = await withCheckedContinuation { continuation in
+                manager.setActiveRemoteParticipant(participant, channelUUID: uuid) { @Sendable error in
+                    continuation.resume(returning: error)
+                }
+            }
+            if let error {
+                self?.recordRemoteParticipantFailure(error, requestID: request.id)
+            }
+        }
+        #endif
+    }
+    #endif
 
     #if os(iOS)
     private func requestSystemLeave(for uuid: UUID) {
@@ -511,13 +614,18 @@ final class SystemPTTChannelManager: ObservableObject {
         joinedChannelUUID = channelUUID
         let name = activeChannel?.displayName ?? restoredChannelDescriptorName(for: channelUUID)
         status = .active(channelName: name)
+        reconcileActiveRemoteParticipant()
         SecureLogger.info("PTT: joined iOS system PushToTalk channel (uuid=\(channelUUID))", category: .voice)
     }
 
     internal func handleDidLeave(channelUUID: UUID) {
         pendingLeaveUUIDs.remove(channelUUID)
+        if latestRemoteParticipantRequest?.channelUUID == channelUUID {
+            latestRemoteParticipantRequest = nil
+        }
         if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID {
             let wasCapturing = hasStartedSystemCapture
+            desiredRemoteSpeakerNickname = nil
             activeChannel = nil
             joinedChannelUUID = nil
             channelNameCache.removeAll()
@@ -565,7 +673,11 @@ final class SystemPTTChannelManager: ObservableObject {
     fileprivate func handleFailedToJoin(channelUUID: UUID, error: Error) {
         SecureLogger.warning("PTT: failed to join system PushToTalk channel \(channelUUID): \(error.localizedDescription)", category: .voice)
         pendingLeaveUUIDs.remove(channelUUID)
+        if latestRemoteParticipantRequest?.channelUUID == channelUUID {
+            latestRemoteParticipantRequest = nil
+        }
         if (activeChannel?.channelUUID ?? joinedChannelUUID) == channelUUID || (activeChannel == nil && joinedChannelUUID == nil) {
+            desiredRemoteSpeakerNickname = nil
             activeChannel = nil
             joinedChannelUUID = nil
             channelNameCache.removeAll()
@@ -632,12 +744,22 @@ final class SystemPTTChannelManager: ObservableObject {
         onSystemTransmitBegan?(activeChannel?.target)
     }
 
+    private nonisolated static let cachedChannelAvatarImage: UIImage? = renderBadgeImage(
+        systemName: "radio.fill",
+        backgroundColor: .systemBlue
+    )
+
+    private nonisolated static let cachedSpeakerAvatarImage: UIImage? = renderBadgeImage(
+        systemName: "waveform",
+        backgroundColor: .systemGreen
+    )
+
     nonisolated fileprivate static func channelAvatarImage() -> UIImage? {
-        renderBadgeImage(systemName: "radio.fill", backgroundColor: .systemBlue)
+        cachedChannelAvatarImage
     }
 
     nonisolated private static func speakerAvatarImage() -> UIImage? {
-        renderBadgeImage(systemName: "waveform", backgroundColor: .systemGreen)
+        cachedSpeakerAvatarImage
     }
 
     nonisolated private static func renderBadgeImage(systemName: String, backgroundColor: UIColor) -> UIImage? {
