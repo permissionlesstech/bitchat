@@ -1538,6 +1538,10 @@ struct TorManagerDiagnosticsTests {
         manager.setAutoStartAllowed(true)
         manager.setAppForeground(true)
         manager.startIfNeeded()
+        // The start runs in a detached task. On a busy runner, going dormant
+        // can supersede it before it reaches Arti, and then only the restart
+        // below starts Arti. Let the first start land so the count reaches 2.
+        #expect(await waitForCondition { mock.snapshot().startCalls == 1 })
 
         @MainActor
         func expectImmediateWaiterDrain(
