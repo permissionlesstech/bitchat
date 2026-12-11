@@ -30,6 +30,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var forceCheckStatesUnspent = false
     var omittedFetchKeyAmounts: Set<Int> = []
     var onFetchKeysets: (@Sendable () async -> Void)?
+    var onSwapRequest: (@Sendable () async -> Void)?
     var onSwapAfterSigning: (@Sendable () async -> Void)?
     var onCheckStates: (@Sendable () async -> Void)?
     private var _fetchKeysCallCount = 0
@@ -120,6 +121,10 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     }
 
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
+        let requestHook = lock.withLock { onSwapRequest }
+        if let requestHook {
+            await requestHook()
+        }
         if isOffline { throw CashuMintError.torUnavailable }
         if let override = lock.withLock({ swapOverrideError }) {
             throw override
@@ -2600,6 +2605,120 @@ struct CashuWalletTests {
             timestamp: Date(),
             state: state
         )
+    }
+
+    /// Claims `token` online and returns a store opened on a copy of the wallet file taken
+    /// while the swap was in flight: the state a killed process leaves on disk. The swap
+    /// intent is there; the transaction `claimToken` records afterwards is not.
+    @MainActor private func storeKilledMidClaim(
+        of token: String,
+        mint: MockCashuMint,
+        mintRanSwap: Bool,
+        in directory: URL
+    ) async throws -> CashuWalletStore {
+        func fileStore(_ name: String) -> AppSupportFileStore {
+            AppSupportFileStore(
+                fileURL: directory.appendingPathComponent(name).appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            )
+        }
+        let keychain = PreviewKeychainManager()
+        let liveURL = directory.appendingPathComponent("live/wallet.sealed")
+        let killedURL = directory.appendingPathComponent("killed/wallet.sealed")
+        try FileManager.default.createDirectory(
+            at: killedURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let store = CashuWalletStore(keychain: keychain, fileStore: fileStore("live"), mintClient: mint)
+        let copyWalletFile: @Sendable () async -> Void = {
+            try? FileManager.default.copyItem(at: liveURL, to: killedURL)
+        }
+        if mintRanSwap {
+            mint.onSwapAfterSigning = copyWalletFile
+        } else {
+            mint.onSwapRequest = copyWalletFile
+            mint.swapOverrideError = .httpError(502)
+        }
+        _ = try await store.claimToken(token, attemptOnlineSwap: true)
+        mint.onSwapAfterSigning = nil
+        mint.onSwapRequest = nil
+        mint.swapOverrideError = nil
+
+        let relaunched = CashuWalletStore(keychain: keychain, fileStore: fileStore("killed"), mintClient: mint)
+        #expect(relaunched.pendingSwaps.count == 1)
+        #expect(relaunched.transactions.isEmpty)
+        #expect(relaunched.spendableBalance(unit: "sat") == 0)
+        return relaunched
+    }
+
+    @Test @MainActor func onlineClaimKilledAfterMintSignedRecoversWithHistoryEntry() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-kill-signed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let p8 = try mint.mintProof(amount: 8, secret: "kill-after-sign-8")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [p8])
+        )
+        let relaunched = try await storeKilledMidClaim(of: token, mint: mint, mintRanSwap: true, in: tempDir)
+        let claimTxID = try #require(relaunched.pendingSwaps.first?.claimTransactionID)
+
+        // While the mint is unreachable the claim shows as pending, as it does when the
+        // response is lost without a kill.
+        mint.isOffline = true
+        await relaunched.syncPendingWithMints()
+        #expect(relaunched.pendingSwaps.count == 1)
+        #expect(relaunched.transactions.map(\.id) == [claimTxID])
+        #expect(relaunched.transactions.first?.state == .pendingOffline)
+        #expect(relaunched.transactions.first?.amount == 8)
+
+        mint.isOffline = false
+        await relaunched.syncPendingWithMints()
+        #expect(relaunched.pendingSwaps.isEmpty)
+        #expect(relaunched.spendableBalance(unit: "sat") == 8)
+        #expect(relaunched.transactions.map(\.id) == [claimTxID])
+        #expect(relaunched.transactions.first?.direction == .received)
+        #expect(relaunched.transactions.first?.state == .confirmed)
+    }
+
+    @Test @MainActor func onlineClaimKilledBeforeMintRanSwapRecoversWithHistoryEntry() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-kill-unsigned-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let p8 = try mint.mintProof(amount: 8, secret: "kill-before-swap-8")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [p8])
+        )
+        let relaunched = try await storeKilledMidClaim(of: token, mint: mint, mintRanSwap: false, in: tempDir)
+        let claimTxID = try #require(relaunched.pendingSwaps.first?.claimTransactionID)
+
+        // The inputs are still unspent, so recovery returns them as a pending claim and
+        // the same sync swaps them.
+        await relaunched.syncPendingWithMints()
+        #expect(relaunched.pendingSwaps.isEmpty)
+        #expect(relaunched.spendableBalance(unit: "sat") == 8)
+        #expect(relaunched.transactions.map(\.id) == [claimTxID])
+        #expect(relaunched.transactions.first?.state == .confirmed)
+    }
+
+    @Test @MainActor func onlineClaimKilledMidSwapAndSpentElsewhereShowsFailedEntry() async throws {
+        let mint = try MockCashuMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-kill-spent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let p8 = try mint.mintProof(amount: 8, secret: "kill-spent-elsewhere-8")
+        let token = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: "sat", memo: nil, proofs: [p8])
+        )
+        let relaunched = try await storeKilledMidClaim(of: token, mint: mint, mintRanSwap: false, in: tempDir)
+        let claimTxID = try #require(relaunched.pendingSwaps.first?.claimTransactionID)
+
+        mint.markSpentElsewhere(secret: p8.secret)
+        await relaunched.syncPendingWithMints()
+        #expect(relaunched.pendingSwaps.isEmpty)
+        #expect(relaunched.spendableBalance(unit: "sat") == 0)
+        #expect(relaunched.transactions.map(\.id) == [claimTxID])
+        #expect(relaunched.transactions.first?.state == .failed)
     }
 }
 
