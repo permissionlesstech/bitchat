@@ -51,6 +51,23 @@ The settings UI states this while the toggle is off.
 
 Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` or `.onion` relays lets users work around filters blocking those hosts. Cleartext `ws://` is rejected on clearnet hosts and only permitted for `.onion` addresses; `arti-client` is built with `onion-service-client` (`allow_onion_addrs(true)`) so v3 `.onion` relays route natively over Tor.
 
+## Restart notifications and session rebuilds
+
+`TorManager` posts three notifications that other components act on: `.TorWillStart`, `.TorWillRestart`, and `.TorDidBecomeReady`. `NostrRelayManager` depends on the order of the restart pair:
+
+- **`.TorWillRestart` is posted on the main actor, in one synchronous step with the teardown.** `restartArti()` first clears `isReady`, then rebuilds `TorURLSession`, then posts. A subscriber that runs synchronously therefore sees Tor as not ready and runs before any cancellation callback of the old sessions reaches the main actor.
+- **`NostrRelayManager` handles it synchronously.** It disconnects every relay socket, clears relay backoff, keeps EOSE callbacks that were parked for Tor and restarts their fallback timers, and, when activation is allowed and the app is in the foreground, parks its relay keys. It does not dial: a socket opened now would go to the Arti instance that is about to stop. A change that posts `.TorWillRestart` off the main actor, or after a suspension, brings back false reconnect penalties for sockets that the rebuild cancelled.
+- **Reconnect is driven by `.TorDidBecomeReady`.** The notification is posted after the ready waiters are resumed and is delivered to `NostrRelayManager` asynchronously on the main queue. The handler does nothing if Tor is no longer ready by then. Parked relay keys have no timeout of their own; a restart that never completes shows as `.TorBootstrapDidStall`, and parked EOSE callbacks fire through their fallback timers.
+
+`TorURLSession.rebuild()` invalidates and cancels every cached session and rotates the SOCKS isolation nonce. It is safe to call more than once, and several owners call it:
+
+- `TorManager`: `restartArti()` before it posts `.TorWillRestart`, `shutdownCompletely()`, and `wipeStateDirectoryForPanic()`.
+- `NetworkActivationService.stopForPanic()`: explicitly, right before it calls `shutdownCompletely()`, which rebuilds again.
+- `TorURLSession.setProxyMode(useTor:)`: when the mode changes.
+- `AppRuntime`: on iOS foreground recovery and macOS system wake, before it waits for Tor, or before it reconnects directly when Tor is off. This is the only rebuild when no restart follows.
+
+Foreground recovery must not rebuild after Tor is ready: requests that start at that point would be cancelled. The background push wake is the exception. When Tor was not ready at the start of the wake, it rebuilds after its own wait and resets the relay connections right after.
+
 ## Artifact maintenance
 
 - Binary provenance, rebuild steps, and current hashes: `docs/ARTI-BINARY-PROVENANCE.md`, enforced by `.github/workflows/arti-provenance.yml`.
