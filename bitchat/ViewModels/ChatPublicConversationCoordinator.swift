@@ -55,6 +55,8 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     var geoNicknames: [String: String] { get }
     var isTeleported: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
+    /// Returns the geohash channel a GeoDM peer was opened in, if registered.
+    func geohashForGeoDM(_ peerID: PeerID) -> String?
     /// Drops every key mapping that resolves to the given (lowercased) Nostr pubkey.
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String)
     func visibleGeoPeople() -> [GeoPerson]
@@ -102,6 +104,10 @@ extension ChatPublicConversationContext {
 
     func notifyMention(from sender: String, message: String, channel: ChannelID) {
         notifyMention(from: sender, message: message)
+    }
+
+    func geohashForGeoDM(_ peerID: PeerID) -> String? {
+        nil
     }
 }
 
@@ -207,17 +213,53 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         context.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
     }
 
+    private func resolvedGeohashBlockDestination(
+        for pubkeyHexLowercased: String,
+        target: ConversationTarget?
+    ) -> (geohash: String?, conversation: ConversationID?) {
+        switch target {
+        case .privateChat(let peerID, _):
+            if let registered = context.geohashForGeoDM(peerID), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            // Unknown private origins must not emit a timeline notice. A
+            // later/current Place cannot be trusted to be this DM's origin.
+            return (nil, nil)
+
+        case .publicChannel(let channel):
+            if let explicitGeohash = target?.geohash, !explicitGeohash.isEmpty {
+                return (explicitGeohash, .geohash(explicitGeohash))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            return (nil, ConversationID(channelID: channel))
+
+        case nil:
+            if let current = context.currentGeohash, !current.isEmpty {
+                return (current, .geohash(current))
+            }
+            if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
+                return (registered, .geohash(registered))
+            }
+            return (nil, nil)
+        }
+    }
+
     func blockGeohashUser(
         pubkeyHexLowercased: String,
         displayName: String,
         target: ConversationTarget? = nil
     ) {
         let hex = pubkeyHexLowercased.lowercased()
+        let destination = resolvedGeohashBlockDestination(for: hex, target: target)
         context.setNostrBlocked(hex, isBlocked: true)
         context.removeGeoParticipant(pubkeyHex: hex)
 
-        let targetGeohash = target?.geohash ?? context.currentGeohash
-        if let gh = targetGeohash {
+        if let gh = destination.geohash {
             let predicate: (BitchatMessage) -> Bool = { [unowned context] message in
                 guard let senderPeerID = message.senderPeerID,
                       senderPeerID.isGeoDM || senderPeerID.isGeoChat else {
@@ -244,10 +286,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             locale: .current,
             displayName
         )
-        if let target {
-            addSystemMessage(confirmation, to: ConversationID(channelID: target.channel))
-        } else {
-            addSystemMessage(confirmation)
+        if let conversation = destination.conversation {
+            addSystemMessage(confirmation, to: conversation)
         }
     }
 
@@ -256,6 +296,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         displayName: String,
         target: ConversationTarget? = nil
     ) {
+        let hex = pubkeyHexLowercased.lowercased()
+        let destination = resolvedGeohashBlockDestination(for: hex, target: target)
         context.setNostrBlocked(pubkeyHexLowercased, isBlocked: false)
         let confirmation = String(
             format: String(
@@ -265,10 +307,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             locale: .current,
             displayName
         )
-        if let target {
-            addSystemMessage(confirmation, to: ConversationID(channelID: target.channel))
-        } else {
-            addSystemMessage(confirmation)
+        if let conversation = destination.conversation {
+            addSystemMessage(confirmation, to: conversation)
         }
     }
 

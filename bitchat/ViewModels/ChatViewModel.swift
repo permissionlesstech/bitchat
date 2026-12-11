@@ -637,11 +637,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     /// Drops every key mapping that resolves to the given (lowercased) Nostr pubkey.
+    /// Leaves `geoDMGeohashByPeerID` intact so blocking and immediately unblocking a
+    /// GeoDM peer still routes notices to the peer's origin geohash; panic wipe
+    /// (`clearNostrKeyMappingsForPanic`) and conversation deletion
+    /// (`removeGeoDMGeohash`) clear geohash bindings.
     @MainActor
     func removeNostrKeyMappings(matchingPubkeyHexLowercased hex: String) {
         for (key, value) in nostrKeyMapping where value.lowercased() == hex {
             nostrKeyMapping.removeValue(forKey: key)
-            geoDMGeohashByPeerID.removeValue(forKey: key)
         }
     }
 
