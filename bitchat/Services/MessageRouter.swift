@@ -1292,32 +1292,14 @@ final class MessageRouter {
                   queuedMessage(message.messageID, for: peerID) != nil else {
                 continue
             }
-            let targets = alternatePromptTargets(
+            outboxChanged = failOverRetainedMessage(
+                message,
                 for: peerID,
-                fallbackAliases: peerIDAliases,
-                excluding: disconnectedTransport
-            ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
-            guard !targets.isEmpty else { continue }
-
-            if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
-                outboxChanged = true
-                continue
-            }
-            let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-            secureTransmissions.remove(key)
-            connectedFailoverTasks.removeValue(forKey: key)?.cancel()
-            let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
-            for (transport, sendPeerID) in targets {
-                SecureLogger.debug(
-                    "Failover -> \(type(of: transport)) after disconnect for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
-                    category: .routing
-                )
-                transmit(message, for: peerID, using: transport, to: sendPeerID)
-            }
-            if nonNostrDelivered {
-                onMessageSent?(message.messageID, peerID)
-            }
-            outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
+                aliases: peerIDAliases,
+                excluding: disconnectedTransport,
+                now: currentDate,
+                reason: "after disconnect"
+            ) || outboxChanged
         }
 
         if outboxChanged {
@@ -1358,41 +1340,61 @@ final class MessageRouter {
     /// connected transport to any live alternate prompt transport. Receivers
     /// deduplicate by `messageID`, so this is safe even if the original link
     /// delivers late.
-    func failOverUnackedMessage(
+    private func failOverUnackedMessage(
         messageID: String,
         for peerID: PeerID,
         excluding staleTransport: Transport
     ) {
         guard let message = queuedMessage(messageID, for: peerID) else { return }
-        let aliases = outboxAliases(for: peerID)
+        if failOverRetainedMessage(
+            message,
+            for: peerID,
+            aliases: outboxAliases(for: peerID),
+            excluding: staleTransport,
+            now: now(),
+            reason: "after silent \(type(of: staleTransport))"
+        ) {
+            persistOutbox()
+        }
+    }
+
+    /// Sends one retained message over every live alternate prompt transport,
+    /// for both the disconnect failover and the unacked-timer failover.
+    /// Returns true when the outbox changed (dropped, or attempt counted);
+    /// the caller persists.
+    private func failOverRetainedMessage(
+        _ message: QueuedMessage,
+        for peerID: PeerID,
+        aliases: [PeerID],
+        excluding staleTransport: Transport,
+        now currentDate: Date,
+        reason: String
+    ) -> Bool {
         let targets = alternatePromptTargets(
             for: peerID,
             fallbackAliases: aliases,
             excluding: staleTransport
         ).filter { canTransmit(message, for: peerID, using: $0.0, to: $0.1) }
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return false }
 
-        if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now(), enforceAttemptCap: true) {
-            persistOutbox()
-            return
+        if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: currentDate, enforceAttemptCap: true) {
+            return true
         }
-        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         secureTransmissions.remove(key)
         connectedFailoverTasks.removeValue(forKey: key)?.cancel()
         let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
         for (transport, sendPeerID) in targets {
             SecureLogger.info(
-                "Unacked failover -> \(type(of: transport)) after silent \(type(of: staleTransport)) for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…",
+                "Failover -> \(type(of: transport)) \(reason) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
                 category: .routing
             )
             transmit(message, for: peerID, using: transport, to: sendPeerID)
         }
         if nonNostrDelivered {
-            onMessageSent?(messageID, peerID)
+            onMessageSent?(message.messageID, peerID)
         }
-        if incrementSendAttemptsIfQueued(messageID, for: peerID) {
-            persistOutbox()
-        }
+        return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
     }
 
     private func connectedSecureTarget(
