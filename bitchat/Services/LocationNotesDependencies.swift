@@ -46,7 +46,7 @@ struct LocationNotesDependencies: @unchecked Sendable {
     private static let idBridge = NostrIdentityBridge.shared
 
     /// Panic-wipe hook: drop cached per-geohash secp256k1 keys held by the
-    /// live dependencies bridge so post-panic notes/drops cannot sign with
+    /// live dependencies bridge so post-panic feed posts cannot sign with
     /// pre-panic identities.
     static func clearCachedIdentitiesForPanic() {
         idBridge.clearInMemoryCaches()

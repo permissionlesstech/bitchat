@@ -73,7 +73,6 @@ struct ContentView: View {
     #if os(iOS)
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(NearbyNotesCounter.self) private var nearbyNotes
     @ObservedObject private var bridgeService = BridgeService.shared
     private let pttPreferences = PTTPreferences.shared
     private let profileStore = NostrProfileStore.shared
@@ -752,13 +751,8 @@ struct ContentView: View {
         }
     }
 
-    private func railScopeHasNotices(geohash: String?) -> Bool {
+    private var railMeshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
-        if let geohash {
-            let isCurrentBuilding = geohash == locationChannelsModel.currentBuildingGeohash
-            return railBoardPosts.contains { $0.geohash == geohash && $0.expiresAt > nowMs }
-                || (isCurrentBuilding && nearbyNotes.noteCount > 0)
-        }
         return railBoardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
@@ -785,7 +779,7 @@ struct ContentView: View {
             let peerTint: Color = peerListModel.connectedMeshPeerCount > 0 ? palette.accentBlue : palette.secondary
             let someoneSpeaking = conversationUIModel.activeLiveVoiceTalker != nil
             let unseenNotices = boardAlertsModel.unseenCount(forGeohash: "")
-            let hasNotices = railScopeHasNotices(geohash: nil) || unseenNotices > 0
+            let hasNotices = railMeshHasNotices || unseenNotices > 0
 
             return [
                 DuoRailActionItem(
@@ -854,8 +848,6 @@ struct ContentView: View {
                 let peerCount = peerListModel.visibleGeohashPeerCount
                 let peerTint: Color = peerCount > 0 ? palette.locationAccent : palette.secondary
                 let isBookmarked = locationChannelsModel.isBookmarked(channel.geohash)
-                let unseenNotices = boardAlertsModel.unseenCount(forGeohash: channel.geohash)
-                let hasNotices = railScopeHasNotices(geohash: channel.geohash) || unseenNotices > 0
 
                 var items: [DuoRailActionItem] = [
                     DuoRailActionItem(
@@ -914,21 +906,6 @@ struct ContentView: View {
                         action: { placeShareRequestToken &+= 1 }
                     )
                 )
-                if isSplitLayout || activePlaceMode == .chat {
-                    items.append(
-                        DuoRailActionItem(
-                            id: "place.notices",
-                            systemImage: hasNotices ? "pin.fill" : "pin",
-                            accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
-                            tint: hasNotices ? Color.orange : palette.secondary,
-                            badgeCount: unseenNotices,
-                            action: {
-                                boardAlertsModel.markSeen(forScopes: [channel.geohash])
-                                appChromeModel.presentNotices()
-                            }
-                        )
-                    )
-                }
                 return items
             } else {
                 let isFeedMode = placesTabMode == .feed

@@ -27,10 +27,8 @@ struct PlaceFeedView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ThemedPalette private var palette
 
     @State private var liveManager: LocationNotesManager?
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
     /// Lifetime until the post fades; starts at permanent `∞` (see `PostExpiry.lastUsed`).
@@ -82,9 +80,7 @@ struct PlaceFeedView: View {
 
     var body: some View {
         Group {
-            if !locationNotesEnabled {
-                disabledView
-            } else if let manager = activeManager {
+            if let manager = activeManager {
                 PlaceFeedContent(
                     channel: channel,
                     senderNickname: senderNickname,
@@ -131,10 +127,6 @@ struct PlaceFeedView: View {
             // the signing identity; discard attachments uploaded under the
             // previous identity mode so switching personas never links them.
             resetPendingMediaUploads()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
-            locationNotesEnabled = LocationNotesSettings.enabled
-            reconcileManager()
         }
         .onDisappear {
             mediaUploadTask?.cancel()
@@ -274,10 +266,6 @@ struct PlaceFeedView: View {
 
     private func reconcileManager() {
         guard injectedNotesManager == nil else { return }
-        guard locationNotesEnabled else {
-            releaseLiveManager()
-            return
-        }
         if let existing = liveManager {
             if existing.geohash == geohash {
                 if existing.state == .idle {
@@ -295,37 +283,6 @@ struct PlaceFeedView: View {
         guard injectedNotesManager == nil, let existing = liveManager else { return }
         LocationNotesPool.shared.release(existing)
         liveManager = nil
-    }
-
-    private var disabledView: some View {
-        ScrollView {
-            ThemedCard {
-                Toggle(
-                    isOn: Binding(
-                        get: { locationNotesEnabled },
-                        set: { enabled in
-                            locationNotesEnabled = enabled
-                            LocationNotesSettings.enabled = enabled
-                        }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(String(localized: "app_info.location.notes.title"))
-                            .bitchatFont(size: 15, weight: .semibold)
-                            .foregroundColor(palette.primary)
-                        Text(String(localized: "app_info.location.notes.description"))
-                            .bitchatFont(size: 13)
-                            .foregroundColor(palette.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
-            .padding(16)
-            .padding(.top, usesOverlayChrome ? topContentInset : 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ThemedRootBackground())
     }
 }
 

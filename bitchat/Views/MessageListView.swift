@@ -60,10 +60,6 @@ struct PublicMessageListView: View {
     var highlightedMessageID: String? = nil
     var jumpRequestID: Int = 0
 
-    /// Whether this instance holds the nearby-notes counter active (mesh
-    /// public timeline only); balanced against activate/deactivate.
-    @State private var holdsNotesCounter = false
-
     var body: some View {
         MessageListContentView(
             privatePeer: nil,
@@ -87,30 +83,6 @@ struct PublicMessageListView: View {
             showSidebar: $showSidebar,
             isTextFieldFocused: isTextFieldFocused
         )
-        .onAppear { updateNotesCounterHold() }
-        .onDisappear { releaseNotesCounterHold() }
-        .onChange(of: locationChannelsModel.selectedChannel) { updateNotesCounterHold() }
-    }
-
-    /// The nearby-notes counter is held whenever the mesh public timeline is
-    /// showing — the strip needs a live count before it can decide to exist.
-    /// Holding is not subscribing: nothing hits the relays until an explicit
-    /// act reveals the counter (tap-to-reveal).
-    private func updateNotesCounterHold() {
-        let shouldHold = locationChannelsModel.selectedChannel.isMesh
-        guard shouldHold != holdsNotesCounter else { return }
-        holdsNotesCounter = shouldHold
-        if shouldHold {
-            NearbyNotesCounter.shared.activate()
-        } else {
-            NearbyNotesCounter.shared.deactivate()
-        }
-    }
-
-    private func releaseNotesCounterHold() {
-        guard holdsNotesCounter else { return }
-        holdsNotesCounter = false
-        NearbyNotesCounter.shared.deactivate()
     }
 }
 

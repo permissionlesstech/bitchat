@@ -157,7 +157,6 @@ extension ChatViewModel {
         // Live voice streams before release and plays strangers out loud, so a
         // wiped device comes back with it off, like a fresh install.
         PTTSettings.reset()
-        NearbyNotesCounter.shared.resetForPanic()
         HomeFeedManager.shared.resetForPanic()
         LocationNotesPool.shared.resetForPanic()
         LocationNotesDependencies.clearCachedIdentitiesForPanic()
