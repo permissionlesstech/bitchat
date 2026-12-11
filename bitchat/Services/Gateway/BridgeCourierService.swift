@@ -200,12 +200,14 @@ final class BridgeCourierService: ObservableObject {
             capacity: Limits.maxTrackedIDs,
             lifetime: CourierEnvelope.maxLifetimeSeconds,
             entries: snapshot.publishedDropKeys,
+            orderedKeys: snapshot.publishedDropOrder,
             now: date
         )
         self.seenDropEventIDs = ExpiringIDSet(
             capacity: Limits.maxTrackedIDs,
             lifetime: CourierEnvelope.maxLifetimeSeconds,
             entries: snapshot.seenDropEventIDs,
+            orderedKeys: snapshot.seenDropOrder,
             now: date
         )
         // A coalesced dedup write scheduled just before a background kill
@@ -241,9 +243,14 @@ final class BridgeCourierService: ObservableObject {
     /// a relay explicitly accepted; queued and in-flight keys
     /// live in `activeDropOperations` and are intentionally process-local.
     func flushDedupSnapshot() {
+        let currentDate = now()
+        let published = publishedDropKeys.liveSnapshot(now: currentDate)
+        let seen = seenDropEventIDs.liveSnapshot(now: currentDate)
         dedupStore.save(BridgeDropDedupStore.Snapshot(
-            publishedDropKeys: publishedDropKeys.entries,
-            seenDropEventIDs: seenDropEventIDs.entries
+            publishedDropKeys: published.entries,
+            seenDropEventIDs: seen.entries,
+            publishedDropOrder: published.orderedKeys,
+            seenDropOrder: seen.orderedKeys
         ))
     }
 
