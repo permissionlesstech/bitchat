@@ -289,6 +289,41 @@ struct LocalPrekeyStoreTests {
         #expect(store.privateKey(for: id) == nil)
     }
 
+    @Test func backwardClockStepKeepsThePublishedBatch() {
+        let clock = Clock(Date(timeIntervalSince1970: 10_000_000))
+        let keychain = MockKeychain()
+        let store = makeStore(clock: clock, keychain: keychain)
+        let (published, generatedAt) = store.currentBundlePrekeys()
+
+        // Far enough behind every stamp that the keys are not device skew.
+        // They are still the published bundle, so they must stay openable.
+        clock.now = clock.now.addingTimeInterval(-3_600)
+        let (afterStep, afterStepGeneratedAt) = store.currentBundlePrekeys()
+        #expect(afterStep.map(\.id) == published.map(\.id))
+        #expect(afterStep.map(\.publicKey) == published.map(\.publicKey))
+        #expect(afterStepGeneratedAt == generatedAt)
+        #expect(store.privateKey(for: published[0].id) != nil)
+
+        // The restarted stamp is persisted, not recomputed per launch.
+        let relaunched = makeStore(clock: clock, keychain: keychain)
+        #expect(relaunched.currentBundlePrekeys().prekeys.map(\.publicKey) == published.map(\.publicKey))
+    }
+
+    @Test func backwardClockStepDoesNotPinUnconsumedPrekeysPastRetention() {
+        let clock = Clock(Date(timeIntervalSince1970: 10_000_000))
+        let store = makeStore(clock: clock)
+        let (published, _) = store.currentBundlePrekeys()
+
+        clock.now = clock.now.addingTimeInterval(-3_600)
+        store.replenishIfNeeded()
+
+        // Retention runs from the step. Measured against the old stamp these
+        // keys would still be an hour short of it.
+        clock.now = clock.now.addingTimeInterval(LocalPrekeyStore.Policy.unconsumedRetentionSeconds + 60)
+        let (rotated, _) = store.currentBundlePrekeys()
+        #expect(Set(rotated.map(\.id)).isDisjoint(with: Set(published.map(\.id))))
+    }
+
     @Test func wipeRemovesEverything() {
         let keychain = MockKeychain()
         let store = LocalPrekeyStore(keychain: keychain)
