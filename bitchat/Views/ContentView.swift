@@ -1520,7 +1520,7 @@ struct ContentView: View {
             }
 
             if let issue = connectivityIssue {
-                ConnectivityStatusBanner(issue: issue)
+                ConnectivityStatusBanner(issue: issue, onRetryTor: appChromeModel.retryTor)
                     .transition(.opacity)
             }
         }

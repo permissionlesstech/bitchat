@@ -59,6 +59,7 @@ final class AppChromeModel {
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let onPanicWipe: () -> Void
+    @ObservationIgnored private var onRetryTorHandler: () -> Void
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// Per-window panic preparation hooks (voice capture + per-window composer
     /// draft). Keyed by window ID so closing one macOS window does not clear
@@ -71,10 +72,12 @@ final class AppChromeModel {
     init(
         chatViewModel: ChatViewModel,
         privateInboxModel: PrivateInboxModel,
-        onPanicWipe: @escaping () -> Void = {}
+        onPanicWipe: @escaping () -> Void = {},
+        onRetryTor: @escaping () -> Void = {}
     ) {
         self.chatViewModel = chatViewModel
         self.onPanicWipe = onPanicWipe
+        self.onRetryTorHandler = onRetryTor
         self.nickname = chatViewModel.nickname
         self.hasUnreadPrivateMessages = !privateInboxModel.unreadPeerIDs.isEmpty
         self.showBluetoothAlert = chatViewModel.showBluetoothAlert
@@ -147,6 +150,14 @@ final class AppChromeModel {
 
     func requestPlaceChatMode() {
         requestPlaceChatModeToken &+= 1
+    }
+
+    func setOnRetryTor(_ handler: @escaping () -> Void) {
+        onRetryTorHandler = handler
+    }
+
+    func retryTor() {
+        onRetryTorHandler()
     }
 
     /// Builds the mesh topology map model from the transport's gossiped

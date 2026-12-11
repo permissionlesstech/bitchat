@@ -96,6 +96,7 @@ struct AppRuntimeDependencies {
     var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
     var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
     var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var torRetryBootstrap: () -> Void = { TorManager.shared.retryBootstrap() }
     var notificationCenter: NotificationCenter = .default
     var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
         await TorManager.shared.awaitReady(timeout: timeout)
@@ -361,8 +362,45 @@ final class AppRuntime {
             dependencies.prefetchGeoRelays()
         }
         bindRuntimeObservers()
+        appChromeModel.setOnRetryTor { [weak self] in
+            self?.retryTorBootstrap()
+        }
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
+    }
+
+    func retryTorBootstrap() {
+        guard chatViewModel.networkActivationAllowed,
+              dependencies.activationAllowed(),
+              dependencies.userTorEnabled() else {
+            chatViewModel.handleTorDidStop()
+            return
+        }
+        guard dependencies.torEnforced() else { return }
+        cancelForegroundTorReconnectTask()
+        let reconnectGen = foregroundTorReconnectGeneration
+        dependencies.torRetryBootstrap()
+        foregroundTorReconnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.foregroundTorReconnectGeneration == reconnectGen {
+                    self.foregroundTorReconnectTask = nil
+                }
+            }
+            let ready = await self.dependencies.torAwaitReady(TorManager.defaultBootstrapTimeout)
+            guard !Task.isCancelled,
+                  ready,
+                  !self.isBackgroundedForWork,
+                  self.chatViewModel.networkActivationAllowed,
+                  self.dependencies.activationAllowed(),
+                  self.dependencies.userTorEnabled() else { return }
+            self.dependencies.prefetchGeoRelays()
+            self.dependencies.resetAllNostrConnections()
+            self.chatViewModel.ensureCurrentGeohashSubscribed()
+            self.chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+            self.chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
+            self.chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
+        }
     }
 
     func start() {

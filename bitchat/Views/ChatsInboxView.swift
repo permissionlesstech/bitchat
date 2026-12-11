@@ -127,7 +127,7 @@ struct ChatsInboxView: View {
             bluetoothState: appChromeModel.bluetoothState,
             torBlocked: appChromeModel.torBlocked
         ) {
-            ConnectivityStatusBanner(issue: issue)
+            ConnectivityStatusBanner(issue: issue, onRetryTor: appChromeModel.retryTor)
         }
     }
 
