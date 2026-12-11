@@ -241,8 +241,8 @@ struct MessageRouterTests {
         #expect(transport.sentPrivateMessages.allSatisfy { $0.peerID == securePeer })
     }
 
-    @Test @MainActor
-    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake() async {
+    @Test(arguments: [true, false]) @MainActor
+    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake(stillConnected: Bool) async {
         let peerID = PeerID(str: "0000000000000021")
         let transport = MockTransport()
         transport.connectedPeers.insert(peerID)
@@ -254,11 +254,17 @@ struct MessageRouterTests {
 
         // The session disappears before a normal outbox flush. That send is
         // now owned by BLE's pending-handshake queue, so it clears the
-        // router's secure-auth retry marker.
+        // router's secure-auth retry marker. It may still be reachable
+        // through a mesh hop even when the direct link has dropped.
         transport.securePeers = []
+        if !stillConnected {
+            transport.connectedPeers.remove(peerID)
+            transport.reachablePeers.insert(peerID)
+        }
         router.flushOutbox(for: peerID)
         #expect(transport.sentPrivateMessages.count == 2)
 
+        transport.connectedPeers.insert(peerID)
         transport.securePeers = [peerID]
         router.retrySecurePrivateMessagesAfterAuthentication(for: [peerID])
         #expect(transport.sentPrivateMessages.count == 2)
