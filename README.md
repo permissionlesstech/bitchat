@@ -172,3 +172,23 @@ SwiftPM suite and `just test-ios` runs the iPhone 17 simulator suite.
 - Share extension strings live in `bitchatShareExtension/Localization/Localizable.xcstrings` (61 locales), and Notification Service Extension strings live in `bitchatNotificationServiceExtension/Localization/Localizable.xcstrings` (61 locales).
 - Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the compressed and plural catalogs with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --zlib-out bitchat/Resources/Localizations.zlib --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
 - Run `xcodebuild -project bitchat.xcodeproj -scheme "bitchat (macOS)" -configuration Debug CODE_SIGNING_ALLOWED=NO build` to compile-check any localization updates.
+
+### Adding or changing a string
+
+- Put the key in the catalog of the target that shows the text: the app, the share extension, or the Notification Service Extension. Each target bundles only its own catalog.
+- Give the key a value in every locale of that catalog. The coverage tests fail on a missing or empty value, so no user falls back to English.
+- Keep every placeholder from the English value (`%@`, `%lld`, `%1$@`), and keep links and `#hashtag` tokens separated from the words around them.
+- A value in a non-Latin-script locale must not be a copy of the English text. Keys that are the same in every language, such as the app name, are listed in `allowedVerbatimKeys` in `bitchatTests/LocalizationCoverageTests.swift`.
+- For a plural key, give each locale the plural categories its language uses, then regenerate `LocalizablePlurals.xcstrings` with the command above.
+
+### Adding a locale
+
+- Add the locale to every key in the three `Localizable.xcstrings` catalogs and in `bitchat/Resources/InfoPlist.xcstrings`, then regenerate `LocalizablePlurals.xcstrings`.
+- Add the code to `knownRegions` in `bitchat.xcodeproj/project.pbxproj`.
+- Update the locale counts in this section.
+- The in-app language picker lists the locales of the built bundle, so it needs no change.
+
+### Review state and corrections
+
+- Nothing in this repository reads a value's `state`: not the runtime loader, not `scripts/compress_localizations.py`, not the tests. `needs_review` marks a value for a person to check; it does not fail a test.
+- Corrections from speakers of a language are welcome. A correction can change one locale and leave the others as they are.
