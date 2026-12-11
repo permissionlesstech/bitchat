@@ -577,7 +577,7 @@ struct PushGatewayTests {
         let event = try #require(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any])
         func onSubscription(_ id: String) throws -> String {
             let data = try JSONSerialization.data(withJSONObject: ["EVENT", id, event[2]])
-            return String(decoding: data, as: UTF8.self)
+            return try #require(String(bytes: data, encoding: .utf8))
         }
 
         watcher.handleRelayMessage(frame, fromRelay: relay)
