@@ -188,7 +188,7 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
         return sigs
     }
 
-    func checkStates(mintURL _: String, ys: [String]) async throws -> [String: CashuProofState] {
+    func checkStates(mintURL _: String, ys: [String]) async throws -> CashuCheckStates {
         if isOffline { throw CashuMintError.torUnavailable }
         let (spent, pending) = lock.withLock { (spentSecrets, pendingSecrets) }
         var spentYs = Set<String>()
@@ -214,7 +214,7 @@ private final class AuditTestMint: CashuMintClientProtocol, @unchecked Sendable 
                 states[lower] = .unspent
             }
         }
-        return states
+        return CashuCheckStates(rows: states.map { ($0.key, $0.value) })
     }
 
     func restore(

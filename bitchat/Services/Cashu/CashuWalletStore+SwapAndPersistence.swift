@@ -559,13 +559,13 @@ extension CashuWalletStore {
                     }
                     continue
                 }
-                let rawStates = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys)
+                let checked = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys)
                 guard wipeGeneration == gen else { return }
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                     continue
                 }
-
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
 
                 // Keep the intent for retry on next sync if any input is still `.pending` (or missing).
                 let hasPendingOrMissing = intent.inputProofs.contains { input in
@@ -963,6 +963,13 @@ extension CashuWalletStore {
         return proof
     }
 
+    /// Records a sync error when the mint's answer contradicted itself. The client keeps only
+    /// rows for the proofs it asked about, so every conflicted `Y` is one of this wallet's.
+    func noteConflictingProofStates(_ checked: CashuCheckStates) {
+        guard !checked.conflictedYs.isEmpty else { return }
+        lastSyncError = Self.conflictingProofStatesMessage
+    }
+
     private func confirmedSpentEntryIDs(
         _ entries: [StoredCashuProof],
         mintURL: String,
@@ -975,11 +982,12 @@ extension CashuWalletStore {
             }
         }
         guard !yToEntryIDs.isEmpty,
-              let rawStates = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)),
+              let checked = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)),
               wipeGeneration == gen else {
             return []
         }
-        let states = CashuMintClient.normalizeCheckStates(rawStates)
+        noteConflictingProofStates(checked)
+        let states = checked.states
         var spentIDs = Set<String>()
         for (yHex, state) in states where state == .spent {
             for entryID in yToEntryIDs[yHex] ?? [] {
@@ -1003,16 +1011,15 @@ extension CashuWalletStore {
             }
             ys.append(y.hexEncodedString().lowercased())
         }
-        let rawStates: [String: CashuProofState]
+        let states: [String: CashuProofState]
         do {
-            rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: ys)
+            states = try await mintClient.checkStates(mintURL: mintURL, ys: ys).states
         } catch {
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             return false
         }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-        let normalized = CashuMintClient.normalizeCheckStates(rawStates)
-        return Set(ys).allSatisfy { normalized[$0] == .unspent }
+        return Set(ys).allSatisfy { states[$0] == .unspent }
     }
 
     func isDefinitiveRejection(_ error: CashuMintError) -> Bool {
