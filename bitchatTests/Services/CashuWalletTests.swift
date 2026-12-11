@@ -1823,10 +1823,12 @@ struct CashuWalletTests {
         await store.syncPendingWithMints()
         #expect(store.pendingSwaps.count == 1)
         #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.lastSyncError == CashuWalletStore.conflictingProofStatesMessage)
 
         mint.setMixedCaseConflictingCheckState(secret: pStep0.secret, states: nil)
         await store.syncPendingWithMints()
         #expect(store.pendingSwaps.isEmpty)
+        #expect(store.lastSyncError == nil)
         #expect(store.spendableBalance(unit: "sat") == 4)
 
         // Step 1: mixed-case [.spent, .pending] keeps offline claim .pendingClaim while sibling settles.
@@ -1842,10 +1844,12 @@ struct CashuWalletTests {
         #expect(store.transactions.first { $0.tokenString == tokLocked }?.state == .pendingOffline)
         #expect(store.transactions.first { $0.tokenString == tokGood }?.state == .confirmed)
         #expect(store.spendableBalance(unit: "sat") == 12)
+        #expect(store.lastSyncError == CashuWalletStore.conflictingProofStatesMessage)
 
         mint.setMixedCaseConflictingCheckState(secret: pLocked.secret, states: nil)
         await store.syncPendingWithMints()
         #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.lastSyncError == nil)
 
         // Step 2: mixed-case [.spent, .pending] keeps sent proof .pendingSend while spent sibling confirms.
         let outbound4 = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: false)
@@ -1861,6 +1865,7 @@ struct CashuWalletTests {
         #expect(store.proofs.contains { $0.proof.secret == sent4Secret && $0.status == .pendingSend })
         #expect(store.transactions.first { $0.id == sent4TxID }?.state == .pendingRecipient)
         #expect(store.transactions.first { $0.id == sent8TxID }?.state == .confirmed)
+        #expect(store.lastSyncError == CashuWalletStore.conflictingProofStatesMessage)
     }
 
     @Test @MainActor func recoverPendingSwapsDefersFetchKeysUntilRestoreReturnsSignaturesAndPreservesCachedKeys() async throws {

@@ -215,6 +215,9 @@ final class CashuWalletStore: ObservableObject {
     var activeSwapIntentIDs: Set<String> = []
     @Published var isSyncing: Bool = false
     @Published var lastSyncError: String?
+    /// `lastSyncError` when a mint's `/v1/checkstate` answer contradicted itself for one of
+    /// our proofs. Such a proof reads as `.pending`, so nothing else says why it waits.
+    static let conflictingProofStatesMessage = "Mint returned conflicting proof states. Affected funds stay pending."
 
     var cachedKeysets: [String: [String: [Int: String]]] = [:]
     var cachedKeysetFees: [String: [String: Int]] = [:]
@@ -1082,8 +1085,10 @@ final class CashuWalletStore: ObservableObject {
                 }
             }
             if !yToEntryID.isEmpty,
-               let states = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)).states {
+               let checked = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
                 guard wipeGeneration == gen else { return }
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 let activeLockedClaimIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
@@ -1161,8 +1166,10 @@ final class CashuWalletStore: ObservableObject {
             }
             guard !yToProofID.isEmpty else { continue }
             do {
-                let states = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys)).states
+                let checked = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 let activeLockedSendIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var changed = false
                 var touchedTxIDs = Set<String>()

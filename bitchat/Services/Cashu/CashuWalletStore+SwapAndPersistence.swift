@@ -559,8 +559,10 @@ extension CashuWalletStore {
                     }
                     continue
                 }
-                let states = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys).states
+                let checked = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys)
                 guard wipeGeneration == gen else { return }
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                     continue
                 }
@@ -961,6 +963,13 @@ extension CashuWalletStore {
         return proof
     }
 
+    /// Records a sync error when the mint's answer contradicted itself. The client keeps only
+    /// rows for the proofs it asked about, so every conflicted `Y` is one of this wallet's.
+    func noteConflictingProofStates(_ checked: CashuCheckStates) {
+        guard !checked.conflictedYs.isEmpty else { return }
+        lastSyncError = Self.conflictingProofStatesMessage
+    }
+
     private func confirmedSpentEntryIDs(
         _ entries: [StoredCashuProof],
         mintURL: String,
@@ -973,10 +982,12 @@ extension CashuWalletStore {
             }
         }
         guard !yToEntryIDs.isEmpty,
-              let states = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)).states,
+              let checked = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)),
               wipeGeneration == gen else {
             return []
         }
+        noteConflictingProofStates(checked)
+        let states = checked.states
         var spentIDs = Set<String>()
         for (yHex, state) in states where state == .spent {
             for entryID in yToEntryIDs[yHex] ?? [] {
