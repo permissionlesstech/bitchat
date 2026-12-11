@@ -281,6 +281,36 @@ extension CashuWalletStore {
         }
     }
 
+    /// `claimToken` records a claim's transaction only after its swap returns or throws,
+    /// so a process that dies mid-swap leaves an intent whose `claimTransactionID` names
+    /// no transaction. Writes the `.pendingOffline` row that claim would have recorded,
+    /// so recovery settles or fails it like any other pending claim. The token's memo
+    /// and sender are not on the intent and stay empty.
+    private func restoreMissingClaimTransaction(for intent: PendingSwapIntent) -> Bool {
+        guard intent.origin == .claim,
+              let txID = intent.claimTransactionID,
+              !transactions.contains(where: { $0.id == txID }) else {
+            return false
+        }
+        let amount = intent.inputProofs.reduce(0) { $0 + $1.amount }
+        guard amount > 0 else { return false }
+        recordTransaction(
+            CashuWalletTransaction(
+                id: txID,
+                direction: .received,
+                amount: amount,
+                unit: intent.unit,
+                mintURL: intent.mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: intent.createdAt,
+                state: .pendingOffline
+            )
+        )
+        return true
+    }
+
     private static func hasCompleteValidKeys(
         _ keyMap: [Int: String],
         for requiredDenominations: Set<Int>
@@ -365,6 +395,9 @@ extension CashuWalletStore {
         for intent in intents {
             guard wipeGeneration == gen else { return }
             guard !isIntentActive(intent) else { continue }
+            if restoreMissingClaimTransaction(for: intent), !persistToDisk() {
+                SecureLogger.warning("CashuWallet: failed to persist restored claim transaction", category: .session)
+            }
             if respectingBackoff, let backoff = swapRecoveryBackoff[intent.id], now() < backoff.nextAttemptAt {
                 continue
             }
