@@ -595,6 +595,39 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(secondConfirmed)
     }
 
+    func test_sendEventImmediately_failedSupersededWriteDoesNotDelayRetryRejection() async throws {
+        for rejectFirst in [false, true] {
+            let relay = "wss://confirmed-inherited-write.example"
+            let context = makeContext(permission: .denied)
+            context.manager.ensureConnections(to: [relay])
+            let connected = await waitUntil {
+                context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+            }
+            XCTAssertTrue(connected)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+            let event = try makeSignedEvent(content: "same event id with pending write")
+            var firstResults: [Bool] = []
+            var retryResults: [Bool] = []
+
+            connection.deferSendCompletions = true
+            context.manager.sendEventImmediately(event, to: [relay]) { firstResults.append($0) }
+            connection.deferSendCompletions = false
+            context.manager.sendEventImmediately(event, to: [relay]) { retryResults.append($0) }
+            XCTAssertEqual(firstResults, [false])
+            XCTAssertTrue(retryResults.isEmpty)
+
+            if rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+            if !rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            let finished = await waitUntil { retryResults == [false] }
+            XCTAssertTrue(finished, "No ACK is outstanding, rejectFirst=\(rejectFirst)")
+        }
+    }
+
     func test_subscribe_emptyTargetSetDoesNotPoisonCoalesceWindow() async throws {
         let context = makeContext(permission: .denied, favorites: [])
         let filter = NostrFilter.giftWrapsFor(
@@ -4146,11 +4179,11 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         }
     }
 
-    func flushDeferredSendCompletions() {
+    func flushDeferredSendCompletions(errorOverride: Error? = nil) {
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, sendError)
+            return (copy, errorOverride ?? sendError)
         }
         pending.forEach { $0(error) }
     }

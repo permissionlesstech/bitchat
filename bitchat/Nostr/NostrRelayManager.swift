@@ -216,6 +216,9 @@ final class NostrRelayManager: ObservableObject {
         var awaitingPools: Set<RelayPoolKey>
         var awaitingConnectPools: Set<RelayPoolKey>
         var pendingOKCountByPool: [RelayPoolKey: Int]
+        // A replaced attempt's unfinished writes can still fail locally. Track
+        // their callbacks separately from relay OKs, which only carry an event ID.
+        var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>]
         let completion: (Bool) -> Void
     }
     var confirmedSends: [String: ConfirmedSendState] = [:]
@@ -933,8 +936,12 @@ final class NostrRelayManager: ObservableObject {
         replaced?.completion(false)
 
         var pendingOKCountByPool: [RelayPoolKey: Int] = [:]
+        var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>] = [:]
         for poolKey in connectedPoolSet {
             pendingOKCountByPool[poolKey] = (replaced?.pendingOKCountByPool[poolKey] ?? 0) + 1
+            var writes = replaced?.pendingWriteTokensByPool[poolKey] ?? []
+            writes.insert(token)
+            pendingWriteTokensByPool[poolKey] = writes
         }
 
         confirmedSends[eventID] = ConfirmedSendState(
@@ -943,6 +950,7 @@ final class NostrRelayManager: ObservableObject {
             awaitingPools: connectedPoolSet,
             awaitingConnectPools: awaitingConnectPools,
             pendingOKCountByPool: pendingOKCountByPool,
+            pendingWriteTokensByPool: pendingWriteTokensByPool,
             completion: completion
         )
         dependencies.scheduleAfter(TransportConfig.nostrConfirmedSendAckTimeoutSeconds) { [weak self] in
@@ -962,15 +970,7 @@ final class NostrRelayManager: ObservableObject {
                 connection: connection,
                 poolKey: poolKey
             ) { [weak self] succeeded in
-                guard let self else { return }
-                if !succeeded {
-                    self.resolveConfirmedSend(
-                        eventID: eventID,
-                        poolKey: poolKey,
-                        accepted: false,
-                        token: token
-                    )
-                }
+                self?.finishConfirmedWrite(eventID: eventID, poolKey: poolKey, token: token, succeeded: succeeded)
             }
         }
     }
@@ -994,35 +994,36 @@ final class NostrRelayManager: ObservableObject {
             }
             state.awaitingPools.insert(poolKey)
             state.pendingOKCountByPool[poolKey, default: 0] += 1
-            confirmedSends[eventID] = state
             let token = state.token
+            state.pendingWriteTokensByPool[poolKey, default: []].insert(token)
+            confirmedSends[eventID] = state
             sendEncodedToRelay(
                 event: state.event,
                 encodedMessage: encodedMessage,
                 connection: connection,
                 poolKey: poolKey
             ) { [weak self] succeeded in
-                guard let self else { return }
-                if !succeeded {
-                    self.resolveConfirmedSend(
-                        eventID: eventID,
-                        poolKey: poolKey,
-                        accepted: false,
-                        token: token
-                    )
-                }
+                self?.finishConfirmedWrite(eventID: eventID, poolKey: poolKey, token: token, succeeded: succeeded)
             }
         }
     }
 
-    func resolveConfirmedSend(
-        eventID: String,
-        poolKey: RelayPoolKey,
-        accepted: Bool,
-        token: UUID? = nil
-    ) {
+    private func finishConfirmedWrite(eventID: String, poolKey: RelayPoolKey, token: UUID, succeeded: Bool) {
         guard var state = confirmedSends[eventID],
-              token == nil || state.token == token else { return }
+              state.pendingWriteTokensByPool[poolKey]?.remove(token) != nil else { return }
+        if state.pendingWriteTokensByPool[poolKey]?.isEmpty == true {
+            state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
+        }
+        confirmedSends[eventID] = state
+        if !succeeded {
+            // No relay OK will arrive for this write, even if its caller was
+            // already superseded. Release exactly one outstanding ACK slot.
+            resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
+        }
+    }
+
+    func resolveConfirmedSend(eventID: String, poolKey: RelayPoolKey, accepted: Bool) {
+        guard var state = confirmedSends[eventID] else { return }
         let isAwaiting = state.awaitingPools.contains(poolKey)
         let isConnecting = state.awaitingConnectPools.contains(poolKey)
         guard isAwaiting || isConnecting else { return }
@@ -1046,6 +1047,7 @@ final class NostrRelayManager: ObservableObject {
         }
 
         state.pendingOKCountByPool.removeValue(forKey: poolKey)
+        state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
         state.awaitingPools.remove(poolKey)
         state.awaitingConnectPools.remove(poolKey)
         if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
