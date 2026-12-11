@@ -375,7 +375,7 @@ public final class APNSClient: @unchecked Sendable {
             return trimmed
         }
         let digest = SHA256.hash(data: Data(trimmed.utf8))
-        return NIP98Verifier.lowercaseHex(digest)
+        return Hex.lowercase(digest)
     }
 
     public static func base64URL(_ data: Data) -> String {

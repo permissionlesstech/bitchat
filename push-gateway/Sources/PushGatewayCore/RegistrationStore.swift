@@ -735,7 +735,7 @@ public final class RegistrationStore: @unchecked Sendable {
     /// token, which nobody can guess, so no secret key is needed.
     private static func digest(_ label: String, _ parts: String...) -> String {
         let input = (["bitchat-push-gateway", label] + parts).joined(separator: "\n")
-        return NIP98Verifier.lowercaseHex(SHA256.hash(data: Data(input.utf8)))
+        return Hex.lowercase(SHA256.hash(data: Data(input.utf8)))
     }
 
     /// Canonical per-device delivery dedup key. The event ID stays readable for
