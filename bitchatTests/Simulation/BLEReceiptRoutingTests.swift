@@ -5,6 +5,106 @@ import Testing
 
 @Suite(.serialized)
 struct BLEReceiptRoutingTests {
+    @Test @MainActor
+    func twoHopPrivateMessageIsVisibleOnceAndReceiptRetiresDurableOutbox() async throws {
+        let mesh = makeSerializedReceiptMesh()
+        let sender = mesh.addNode(nickname: "sender").service
+        let relay = mesh.addNode(nickname: "relay").service
+        let recipient = mesh.addNode(nickname: "recipient").service
+        let destination = PeerID(hexData: recipient.noiseStaticPublicKeyData())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("outbox.sealed")
+        let suite = "BLEReceiptRoutingTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func endpoint(_ service: BLEService, outbox: MessageOutboxStore? = nil) -> ChatViewModel {
+            ChatViewModel(
+                keychain: service.keychain,
+                idBridge: service.idBridge,
+                identityManager: service.identityManager,
+                transport: SimulatedDMTransport(service),
+                userDefaults: defaults,
+                readReceiptsDefaults: defaults,
+                outboxStore: outbox,
+                nostrActivationAllowed: { false }
+            )
+        }
+        func diskOutbox() -> MessageOutboxStore {
+            MessageOutboxStore(keychain: sender.keychain, fileURL: file)
+        }
+        let alice = endpoint(sender, outbox: diskOutbox())
+        let carol = endpoint(recipient)
+        let receipts = BLEReceiptCapture(forwardingTo: alice)
+        sender.eventDelegate = receipts
+
+        // A and C only share B. Give relay jitter and the main-actor event
+        // handlers a turn in each round, including the return path of the ACK.
+        func advance() async {
+            await onReceiptMeshQueue { mesh.advanceTime(by: 1) }
+            await sender._test_drainAllPipelines()
+            await relay._test_drainAllPipelines()
+            await recipient._test_drainAllPipelines()
+        }
+        await onReceiptMeshQueue {
+            mesh.connect(0, 1)
+            mesh.connect(1, 2)
+            mesh.announceAll()
+        }
+        for _ in 0..<20 {
+            if sender.isPeerReachable(destination) && recipient.isPeerReachable(sender.myPeerID) { break }
+            await advance()
+        }
+        try #require(sender.isPeerReachable(destination))
+        try #require(recipient.isPeerReachable(sender.myPeerID))
+        try #require(!sender.isPeerConnected(destination))
+        try #require(!recipient.isPeerConnected(sender.myPeerID))
+
+        let body = "private message across the relay"
+        alice.sendPrivateMessage(body, to: destination)
+        let outgoing = try #require(alice.privateMessages(for: destination).first { $0.content == body })
+        let id = outgoing.id
+        #expect(outgoing.deliveryStatus == .sending)
+        #expect(diskOutbox().load()[destination]?.map(\.messageID) == [id])
+        for _ in 0..<30 {
+            if receipts.contains(id, read: false, from: recipient.myPeerID) { break }
+            await advance()
+        }
+        try #require(receipts.contains(id, read: false, from: recipient.myPeerID))
+        guard case .delivered? = alice.conversations.deliveryStatus(forMessageID: id) else {
+            Issue.record("The recipient's delivery receipt did not update the sender's conversation")
+            return
+        }
+        #expect(diskOutbox().load().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        // A direct link appears after the relayed receipt. Neither the new
+        // connection nor late retry callbacks for either alias may resend.
+        await onReceiptMeshQueue {
+            mesh.connect(0, 2)
+            mesh.announceAll()
+        }
+        for _ in 0..<20 {
+            await advance()
+            if sender.isPeerConnected(destination) { break }
+        }
+        try #require(sender.isPeerConnected(destination))
+        alice.messageRouter.flushOutbox(for: recipient.myPeerID)
+        alice.messageRouter.retrySecurePrivateMessagesAfterAuthentication(for: [destination, recipient.myPeerID])
+        for _ in 0..<5 { await advance() }
+        let received = carol.conversations.conversationsByID.values
+            .flatMap(\.messages)
+            .filter { $0.id == id }
+        #expect(received.map(\.content) == [body])
+        #expect(received.first?.isPrivate == true)
+        #expect(received.first?.senderPeerID?.toShort() == sender.myPeerID)
+        #expect(receipts.count(id, read: false, from: recipient.myPeerID) == 1)
+        #expect(diskOutbox().load().isEmpty)
+    }
+
     @Test(arguments: [false, true], [false, true])
     func establishedSessionDeliversReceipt(fullKey: Bool, readReceipt: Bool) async throws {
         let (mesh, a, b) = await onReceiptMeshQueue {
@@ -109,7 +209,14 @@ struct BLEReceiptRoutingTests {
 private final class BLEReceiptCapture: TransportEventDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var receipts: [(String, Bool, PeerID)] = []
+    private let forwardingTo: TransportEventDelegate?
+
+    init(forwardingTo: TransportEventDelegate? = nil) {
+        self.forwardingTo = forwardingTo
+    }
+
     func didReceiveTransportEvent(_ event: TransportEvent) {
+        forwardingTo?.didReceiveTransportEvent(event)
         guard case let .noisePayloadReceived(peerID, type, payload, _) = event,
               type == .readReceipt || type == .delivered,
               let id = String(data: payload, encoding: .utf8) else { return }
@@ -118,9 +225,12 @@ private final class BLEReceiptCapture: TransportEventDelegate, @unchecked Sendab
         lock.unlock()
     }
     func contains(_ id: String, read: Bool, from peerID: PeerID) -> Bool {
+        count(id, read: read, from: peerID) > 0
+    }
+    func count(_ id: String, read: Bool, from peerID: PeerID) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return receipts.contains { $0.0 == id && $0.1 == read && $0.2 == peerID }
+        return receipts.filter { $0.0 == id && $0.1 == read && $0.2 == peerID }.count
     }
 }
 
