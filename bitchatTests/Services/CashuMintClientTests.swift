@@ -197,7 +197,7 @@ struct CashuMintClientTests {
             let body = #"{"states":[{"Y":"\#(yHex.uppercased())","state":"SPENT"}]}"#
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
-        let states = try await stateClient.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
+        let states = try await stateClient.checkStates(mintURL: "https://mint.example.com", ys: [yHex]).states
         #expect(states == [yHex: .spent])
 
         let out = CashuBlindedMessage(amount: 2, id: "00ad268c4d1f5826", B_: "02" + String(repeating: "4", count: 64))
@@ -249,25 +249,28 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let states = try await client.checkStates(
+        let checked = try await client.checkStates(
             mintURL: "https://mint.example.com",
             ys: [yPendingSpent, ySpentPending, yUnspentSpent, yIdenticalSpent]
         )
+        let states = checked.states
+        #expect(checked.conflictedYs == [yPendingSpent, ySpentPending, yUnspentSpent])
         #expect(states.count == 4)
         #expect(states[yPendingSpent] == .pending)
         #expect(states[ySpentPending] == .pending)
         #expect(states[yUnspentSpent] == .pending)
         #expect(states[yIdenticalSpent] == .spent)
 
-        let normalizedDict = CashuMintClient.normalizeCheckStates([
-            yPendingSpent: .spent,
-            yPendingSpent.uppercased(): .pending,
-            yUnspentSpent: .unspent,
-            yUnspentSpent.uppercased(): .spent,
-            yIdenticalSpent.uppercased(): .spent,
-            "": .spent
+        let folded = CashuCheckStates(rows: [
+            (yPendingSpent, .spent),
+            (yPendingSpent.uppercased(), .pending),
+            (yUnspentSpent, .unspent),
+            (yUnspentSpent.uppercased(), .spent),
+            (yIdenticalSpent.uppercased(), .spent),
+            ("", .spent)
         ])
-        #expect(normalizedDict == [
+        #expect(folded.conflictedYs == [yPendingSpent, yUnspentSpent])
+        #expect(folded.states == [
             yPendingSpent: .pending,
             yUnspentSpent: .pending,
             yIdenticalSpent: .spent
@@ -296,16 +299,17 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let states = try await client.checkStates(
+        let checked = try await client.checkStates(
             mintURL: "https://mint.example.com",
             ys: [yPaddedOnly, yPaddedConflict, yUppercase]
         )
         // A padded row is not an answer for the proof: it sets no state and creates no
         // conflict. Hex case still matches, and a row for another proof is dropped.
-        #expect(states == [
+        #expect(checked.states == [
             yPaddedConflict: .unspent,
             yUppercase: .spent
         ])
+        #expect(checked.conflictedYs.isEmpty)
     }
 
     @Test("HTTP error classification distinguishes 4xx mint rejections from ambiguous 5xx server failures")
