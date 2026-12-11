@@ -84,7 +84,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPO: ${{ github.repository }}
         run: |
@@ -103,7 +102,7 @@ jobs:
             exit 0
           fi
 
-          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$IS_FORK_PR" = "true" ] || [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; }; then
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; }; then
             echo "::error::Fork pull requests must not modify localPackages/Arti/Frameworks/arti.xcframework. Submit Rust changes as source-only; a maintainer will rebuild arti.xcframework on an audited host."
             exit 1
           fi
