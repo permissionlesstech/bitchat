@@ -652,40 +652,130 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(results, [false])
     }
 
-    func test_sendEventImmediately_fansOutConfirmedEventToLateConnectingRelays() async throws {
+    func test_sendEventImmediately_flushesToConnectingRelaysBeforeOKWithoutEnteringPendingQueue() async throws {
         let fastRelay = "wss://confirmed-fast.example"
         let slowRelay = "wss://confirmed-slow.example"
+        let deadRelay = "wss://confirmed-dead.example"
         let context = makeContext(permission: .denied)
-        context.sessionFactory.deferPingCompletionsByURL.insert(slowRelay)
+        context.sessionFactory.deferPingCompletionsByURL = [slowRelay, deadRelay]
         context.manager.ensureConnections(to: [fastRelay])
         let fastConnected = await waitUntil {
             context.manager.relays.first(where: { $0.url == fastRelay })?.isConnected == true
         }
         XCTAssertTrue(fastConnected)
 
-        let event = try makeSignedEvent(content: "fan out after OK")
-        var results: [Bool] = []
-        context.manager.sendEventImmediately(event, to: [fastRelay, slowRelay]) { results.append($0) }
+        // 1. If the already-connected relay rejects with OK=false while slowRelay
+        // is still handshaking, slowRelay flushes on connect and rescues the send,
+        // while an unreachable third relay never leaks into the volatile pending queue.
+        let rescueEvent = try makeSignedEvent(content: "rescue on slow relay")
+        var rescueResults: [Bool] = []
+        context.manager.sendEventImmediately(rescueEvent, to: [fastRelay, slowRelay, deadRelay]) {
+            rescueResults.append($0)
+        }
 
-        try context.sessionFactory.latestConnection(for: fastRelay)?.emitOK(
-            eventID: event.id,
+        let fastConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: fastRelay))
+        try fastConnection.emitOK(
+            eventID: rescueEvent.id,
+            success: false,
+            reason: "rate-limited"
+        )
+        XCTAssertTrue(rescueResults.isEmpty)
+
+        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
+        let completeSlowPing = try XCTUnwrap(slowConnection.popPendingPingHandler())
+        completeSlowPing(nil)
+        let slowSent = await waitUntil {
+            slowConnection.sentStrings.contains(where: { $0.contains(rescueEvent.id) })
+        }
+        XCTAssertTrue(slowSent)
+
+        try slowConnection.emitOK(
+            eventID: rescueEvent.id,
             success: true,
             reason: "accepted"
         )
-        let confirmed = await waitUntil { results == [true] }
-        XCTAssertTrue(confirmed)
-        // Slow relay is still connecting, so the confirmed event must be queued
-        // for it rather than stranded solely on fastRelay.
-        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+        let rescued = await waitUntil { rescueResults == [true] }
+        XCTAssertTrue(rescued)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
 
-        // When slowRelay completes its ping handshake, the queued event flushes to it.
-        let slowConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: slowRelay))
-        slowConnection.popPendingPingHandler()?(nil)
-        let slowFlushed = await waitUntil {
-            context.manager.debugPendingMessageQueueCount == 0
-                && slowConnection.sentStrings.contains(where: { $0.contains(event.id) })
+        // 2. When a connected relay confirms immediately while deadRelay never
+        // completes its handshake, the confirmed path still leaves messageQueue empty.
+        let directEvent = try makeSignedEvent(content: "non-queueing confirmed send")
+        var directResults: [Bool] = []
+        context.manager.sendEventImmediately(directEvent, to: [fastRelay, deadRelay]) {
+            directResults.append($0)
         }
-        XCTAssertTrue(slowFlushed)
+        try fastConnection.emitOK(
+            eventID: directEvent.id,
+            success: true,
+            reason: "accepted"
+        )
+        let directConfirmed = await waitUntil { directResults == [true] }
+        XCTAssertTrue(directConfirmed)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEventImmediately_staleRejectionFromReplacedAttemptDoesNotFailRetry() async throws {
+        let relay = "wss://confirmed-retry-race.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relay])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+        let event = try makeSignedEvent(content: "same event id retry")
+        var firstResults: [Bool] = []
+        var secondResults: [Bool] = []
+
+        context.manager.sendEventImmediately(event, to: [relay]) { firstResults.append($0) }
+        context.manager.sendEventImmediately(event, to: [relay]) { secondResults.append($0) }
+        XCTAssertEqual(firstResults, [false])
+        XCTAssertTrue(secondResults.isEmpty)
+
+        // Late OK=false from Attempt 1's frame must not prematurely fail Attempt 2.
+        try connection.emitOK(eventID: event.id, success: false, reason: "rate-limited")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(secondResults.isEmpty)
+
+        // Attempt 2's own OK=true succeeds cleanly.
+        try connection.emitOK(eventID: event.id, success: true, reason: "accepted")
+        let secondConfirmed = await waitUntil { secondResults == [true] }
+        XCTAssertTrue(secondConfirmed)
+    }
+
+    func test_sendEventImmediately_failedSupersededWriteDoesNotDelayRetryRejection() async throws {
+        for rejectFirst in [false, true] {
+            let relay = "wss://confirmed-inherited-write.example"
+            let context = makeContext(permission: .denied)
+            context.manager.ensureConnections(to: [relay])
+            let connected = await waitUntil {
+                context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+            }
+            XCTAssertTrue(connected)
+            let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+            let event = try makeSignedEvent(content: "same event id with pending write")
+            var firstResults: [Bool] = []
+            var retryResults: [Bool] = []
+
+            connection.deferSendCompletions = true
+            context.manager.sendEventImmediately(event, to: [relay]) { firstResults.append($0) }
+            connection.deferSendCompletions = false
+            context.manager.sendEventImmediately(event, to: [relay]) { retryResults.append($0) }
+            XCTAssertEqual(firstResults, [false])
+            XCTAssertTrue(retryResults.isEmpty)
+
+            if rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+            if !rejectFirst {
+                try connection.emitOK(eventID: event.id, success: false, reason: "rejected")
+            }
+            let finished = await waitUntil { retryResults == [false] }
+            XCTAssertTrue(finished, "No ACK is outstanding, rejectFirst=\(rejectFirst)")
+        }
     }
 
     func test_subscribe_emptyTargetSetDoesNotPoisonCoalesceWindow() async throws {
@@ -4315,11 +4405,11 @@ private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecke
         }
     }
 
-    func flushDeferredSendCompletions() {
+    func flushDeferredSendCompletions(errorOverride: Error? = nil) {
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, sendError)
+            return (copy, errorOverride ?? sendError)
         }
         pending.forEach { $0(error) }
     }

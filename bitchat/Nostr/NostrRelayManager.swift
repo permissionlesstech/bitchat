@@ -216,10 +216,12 @@ final class NostrRelayManager: ObservableObject {
     struct ConfirmedSendState {
         let token: UUID
         let event: NostrEvent
-        let encodedMessage: String
         var awaitingPools: Set<RelayPoolKey>
         var awaitingConnectPools: Set<RelayPoolKey>
-        var deferredPools: Set<RelayPoolKey>
+        var pendingOKCountByPool: [RelayPoolKey: Int]
+        // A replaced attempt's unfinished writes can still fail locally. Track
+        // their callbacks separately from relay OKs, which only carry an event ID.
+        var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>]
         let completion: (Bool) -> Void
     }
     var confirmedSends: [String: ConfirmedSendState] = [:]
@@ -944,31 +946,6 @@ final class NostrRelayManager: ObservableObject {
                 completion(false)
                 return
             }
-            guard let encodedMessage = encodeEventMessage(event) else {
-                completion(false)
-                return
-            }
-            let token = UUID()
-            let eventID = event.id
-            if let replaced = confirmedSends.removeValue(forKey: eventID) {
-                replaced.completion(false)
-            }
-            confirmedSends[eventID] = ConfirmedSendState(
-                token: token,
-                event: event,
-                encodedMessage: encodedMessage,
-                awaitingPools: [],
-                awaitingConnectPools: eligiblePoolSet,
-                deferredPools: [],
-                completion: completion
-            )
-            dependencies.scheduleAfter(TransportConfig.nostrConfirmedSendAckTimeoutSeconds) { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.timeoutConfirmedSend(eventID: eventID, token: token)
-                }
-            }
-            ensureConnections(to: eligiblePoolSet.map(\.url), isolationContext: context)
-            return
         }
 
         guard let encodedMessage = encodeEventMessage(event) else {
@@ -977,20 +954,33 @@ final class NostrRelayManager: ObservableObject {
         }
 
         let connectedPoolSet = Set(connectedTargets.map(\.0))
-        let deferredPools = eligiblePoolSet.subtracting(connectedPoolSet)
+        let awaitingConnectPools = eligiblePoolSet.subtracting(connectedPoolSet)
+        guard !connectedPoolSet.isEmpty || !awaitingConnectPools.isEmpty else {
+            completion(false)
+            return
+        }
 
         let token = UUID()
         let eventID = event.id
-        if let replaced = confirmedSends.removeValue(forKey: eventID) {
-            replaced.completion(false)
+        let replaced = confirmedSends.removeValue(forKey: eventID)
+        replaced?.completion(false)
+
+        var pendingOKCountByPool: [RelayPoolKey: Int] = [:]
+        var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>] = [:]
+        for poolKey in connectedPoolSet {
+            pendingOKCountByPool[poolKey] = (replaced?.pendingOKCountByPool[poolKey] ?? 0) + 1
+            var writes = replaced?.pendingWriteTokensByPool[poolKey] ?? []
+            writes.insert(token)
+            pendingWriteTokensByPool[poolKey] = writes
         }
+
         confirmedSends[eventID] = ConfirmedSendState(
             token: token,
             event: event,
-            encodedMessage: encodedMessage,
             awaitingPools: connectedPoolSet,
-            awaitingConnectPools: [],
-            deferredPools: deferredPools,
+            awaitingConnectPools: awaitingConnectPools,
+            pendingOKCountByPool: pendingOKCountByPool,
+            pendingWriteTokensByPool: pendingWriteTokensByPool,
             completion: completion
         )
         dependencies.scheduleAfter(TransportConfig.nostrConfirmedSendAckTimeoutSeconds) { [weak self] in
@@ -999,8 +989,8 @@ final class NostrRelayManager: ObservableObject {
             }
         }
 
-        if !deferredPools.isEmpty {
-            ensureConnections(to: deferredPools.map(\.url), isolationContext: context)
+        if !awaitingConnectPools.isEmpty {
+            ensureConnections(to: awaitingConnectPools.map(\.url), isolationContext: context)
         }
 
         for (poolKey, connection) in connectedTargets {
@@ -1010,15 +1000,7 @@ final class NostrRelayManager: ObservableObject {
                 connection: connection,
                 poolKey: poolKey
             ) { [weak self] succeeded in
-                guard let self else { return }
-                if !succeeded {
-                    self.resolveConfirmedSend(
-                        eventID: eventID,
-                        poolKey: poolKey,
-                        accepted: false,
-                        token: token
-                    )
-                }
+                self?.finishConfirmedWrite(eventID: eventID, poolKey: poolKey, token: token, succeeded: succeeded)
             }
         }
     }
@@ -1031,81 +1013,78 @@ final class NostrRelayManager: ObservableObject {
         for eventID in matchingIDs {
             guard var state = confirmedSends[eventID],
                   state.awaitingConnectPools.remove(poolKey) != nil else { continue }
+            guard let encodedMessage = encodeEventMessage(state.event) else {
+                if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+                    confirmedSends.removeValue(forKey: eventID)
+                    state.completion(false)
+                } else {
+                    confirmedSends[eventID] = state
+                }
+                continue
+            }
             state.awaitingPools.insert(poolKey)
-            confirmedSends[eventID] = state
+            state.pendingOKCountByPool[poolKey, default: 0] += 1
             let token = state.token
+            state.pendingWriteTokensByPool[poolKey, default: []].insert(token)
+            confirmedSends[eventID] = state
             sendEncodedToRelay(
                 event: state.event,
-                encodedMessage: state.encodedMessage,
+                encodedMessage: encodedMessage,
                 connection: connection,
                 poolKey: poolKey
             ) { [weak self] succeeded in
-                guard let self else { return }
-                if !succeeded {
-                    self.resolveConfirmedSend(
-                        eventID: eventID,
-                        poolKey: poolKey,
-                        accepted: false,
-                        token: token
-                    )
-                }
+                self?.finishConfirmedWrite(eventID: eventID, poolKey: poolKey, token: token, succeeded: succeeded)
             }
         }
     }
 
-    func resolveConfirmedSend(
-        eventID: String,
-        poolKey: RelayPoolKey,
-        accepted: Bool,
-        token: UUID? = nil
-    ) {
+    private func finishConfirmedWrite(eventID: String, poolKey: RelayPoolKey, token: UUID, succeeded: Bool) {
         guard var state = confirmedSends[eventID],
-              token == nil || state.token == token else { return }
-        let removedAwaiting = state.awaitingPools.remove(poolKey) != nil
-        let removedConnecting = state.awaitingConnectPools.remove(poolKey) != nil
-        guard removedAwaiting || removedConnecting else { return }
+              state.pendingWriteTokensByPool[poolKey]?.remove(token) != nil else { return }
+        if state.pendingWriteTokensByPool[poolKey]?.isEmpty == true {
+            state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
+        }
+        confirmedSends[eventID] = state
+        if !succeeded {
+            // No relay OK will arrive for this write, even if its caller was
+            // already superseded. Release exactly one outstanding ACK slot.
+            resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
+        }
+    }
+
+    func resolveConfirmedSend(eventID: String, poolKey: RelayPoolKey, accepted: Bool) {
+        guard var state = confirmedSends[eventID] else { return }
+        let isAwaiting = state.awaitingPools.contains(poolKey)
+        let isConnecting = state.awaitingConnectPools.contains(poolKey)
+        guard isAwaiting || isConnecting else { return }
 
         if accepted {
             confirmedSends.removeValue(forKey: eventID)
-            var fanOutState = state
-            fanOutState.deferredPools.formUnion(state.awaitingConnectPools)
-            fanOutConfirmedEventToDeferredRelays(fanOutState)
             state.completion(true)
-        } else if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+            return
+        }
+
+        // If the socket is still connected and an earlier replaced attempt left
+        // an unanswered write on this same pool, consume one pending rejection
+        // without failing the active attempt.
+        if isAwaiting,
+           connectedConnection(for: poolKey) != nil,
+           let pendingCount = state.pendingOKCountByPool[poolKey],
+           pendingCount > 1 {
+            state.pendingOKCountByPool[poolKey] = pendingCount - 1
+            confirmedSends[eventID] = state
+            return
+        }
+
+        state.pendingOKCountByPool.removeValue(forKey: poolKey)
+        state.pendingWriteTokensByPool.removeValue(forKey: poolKey)
+        state.awaitingPools.remove(poolKey)
+        state.awaitingConnectPools.remove(poolKey)
+        if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
             confirmedSends.removeValue(forKey: eventID)
             state.completion(false)
         } else {
             confirmedSends[eventID] = state
-        }
-    }
-
-    private func fanOutConfirmedEventToDeferredRelays(_ state: ConfirmedSendState) {
-        guard !state.deferredPools.isEmpty else { return }
-        let allowedURLs = Set(allowedRelayList(from: state.deferredPools.map(\.url)))
-        let allowedPools = state.deferredPools.filter {
-            allowedURLs.contains($0.url) && !isPermanentlyFailed($0)
-        }
-        guard !allowedPools.isEmpty else { return }
-
-        var stillPending = Set<RelayPoolKey>()
-        for poolKey in allowedPools {
-            if let connection = connectedConnection(for: poolKey) {
-                sendEncodedToRelay(
-                    event: state.event,
-                    encodedMessage: state.encodedMessage,
-                    connection: connection,
-                    poolKey: poolKey
-                )
-            } else {
-                stillPending.insert(poolKey)
-            }
-        }
-        if !stillPending.isEmpty {
-            enqueuePendingSend(
-                state.event,
-                pendingPools: stillPending,
-                requiresLocationAuthorization: false
-            )
         }
     }
 
@@ -1265,9 +1244,6 @@ final class NostrRelayManager: ObservableObject {
                 }
                 return
             }
-            subscribeCoalesce[id] = now
-            messageHandlers[id] = handler
-
             let targetPoolSet = Set(urls.map { RelayPoolKey(url: $0, context: resolvedContext) })
             if let previous = subscriptionRequestState[id] {
                 let previousPoolSet = Set(previous.relayURLs.map { RelayPoolKey(url: $0, context: previous.isolationContext) })
@@ -1293,10 +1269,11 @@ final class NostrRelayManager: ObservableObject {
             if targetSet.isEmpty {
                 subscriptionRequestState.removeValue(forKey: id)
                 messageHandlers.removeValue(forKey: id)
-                subscribeCoalesce.removeValue(forKey: id)
                 onEOSE?()
                 return
             }
+            subscribeCoalesce[id] = now
+            messageHandlers[id] = handler
             subscriptionRequestState[id] = requestState
 
             for poolKey in targetPoolSet {
@@ -1532,7 +1509,6 @@ final class NostrRelayManager: ObservableObject {
         let hasConfirmedSends = confirmedSends.values.contains {
             $0.awaitingPools.contains(poolKey)
                 || $0.awaitingConnectPools.contains(poolKey)
-                || $0.deferredPools.contains(poolKey)
         }
         return !hasActiveSubs && !hasPendingSubs && !hasConfirmedSends && !hasPendingMessages(for: poolKey)
     }
