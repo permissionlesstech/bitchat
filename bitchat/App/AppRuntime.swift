@@ -39,6 +39,9 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotifications: (Set<String>) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
     }
+    var clearDeliveredNotificationIDs: ([String]) -> Void = {
+        NotificationService.shared.removeDeliveredNotifications(withIdentifiers: $0)
+    }
     var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,
@@ -443,6 +446,7 @@ final class AppRuntime {
         guard chatViewModel.networkActivationAllowed else { return }
         chatViewModel.handleDidBecomeActive()
         drainPendingPushAuthenticatedHandoffs()
+        clearSuppressedExtensionNotifications()
         flushDeferredBackgroundGeoWorkIfNeeded()
         checkForSharedContent()
         let hasLinked = dependencies.hasLinkedDevices
@@ -998,15 +1002,31 @@ final class AppRuntime {
         return gh.isEmpty ? nil : gh
     }
 
+    private func clearSuppressedExtensionNotifications() {
+        let staleIDs = PushNotificationExtensionBridge.drainSuppressedRequestIDs()
+        if !staleIDs.isEmpty {
+            dependencies.clearDeliveredNotificationIDs(staleIDs)
+        }
+        dependencies.clearDeliveredNotifications([NotificationServiceProcessor.suppressedThreadID])
+    }
+
     private func clearDeliveredNotifications(forPrivatePeer peerID: PeerID) {
         var threads: Set<String> = [
             NotificationService.directThreadID(for: peerID.id),
-            NotificationService.verificationThreadID(for: peerID)
+            NotificationService.verificationThreadID(for: peerID),
+            NotificationServiceProcessor.suppressedThreadID
         ]
         if peerID.isGroup {
             threads.insert(NotificationService.groupThreadID(for: peerID))
         } else {
             threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
+        }
+        if privateInboxModel.unreadPeerIDs.isEmpty {
+            threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
+        }
+        let staleIDs = PushNotificationExtensionBridge.drainSuppressedRequestIDs()
+        if !staleIDs.isEmpty {
+            dependencies.clearDeliveredNotificationIDs(staleIDs)
         }
         dependencies.clearDeliveredNotifications(threads)
     }

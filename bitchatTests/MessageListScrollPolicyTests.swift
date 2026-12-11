@@ -660,4 +660,132 @@ struct MessageListScrollPolicyTests {
             ) == .follow
         )
     }
+
+    @Test
+    func shouldScrollToBottomForComposer_scrollsOnFocusReplyAndScrolledUpTypingWithoutFightingSplitOrBottom() {
+        // Inactive list (e.g. #mesh beside an open DM in Duo split mode) never scrolls.
+        #expect(!Policy.shouldScrollToBottomForComposer(
+            trigger: .focusGained,
+            actionsTargetThisList: false,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: false
+        ))
+        #expect(!Policy.shouldScrollToBottomForComposer(
+            trigger: .typing,
+            actionsTargetThisList: false,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: false
+        ))
+
+        // Focusing composer or picking a reply target scrolls even while landing is in flight
+        // (e.g. interrupting an unread-divider landing when the user immediately taps Reply).
+        #expect(Policy.shouldScrollToBottomForComposer(
+            trigger: .focusGained,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: true
+        ))
+        #expect(Policy.shouldScrollToBottomForComposer(
+            trigger: .replyTargetSelected,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: true
+        ))
+
+        // Typing scrolls whenever the viewport is not physically at the bottom.
+        #expect(Policy.shouldScrollToBottomForComposer(
+            trigger: .typing,
+            actionsTargetThisList: true,
+            isAtBottom: true,
+            isViewportAtBottom: false,
+            isLandingInFlight: false
+        ))
+        #expect(Policy.shouldScrollToBottomForComposer(
+            trigger: .typing,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: nil,
+            isLandingInFlight: false
+        ))
+        // Typing is a no-op when already at the bottom or while a landing pass is already running.
+        #expect(!Policy.shouldScrollToBottomForComposer(
+            trigger: .typing,
+            actionsTargetThisList: true,
+            isAtBottom: true,
+            isViewportAtBottom: true,
+            isLandingInFlight: false
+        ))
+        #expect(!Policy.shouldScrollToBottomForComposer(
+            trigger: .typing,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: true
+        ))
+
+        // Keyboard appearance respects manual drag interruption until the user resumes typing/focusing.
+        #expect(Policy.shouldScrollToBottomForComposer(
+            trigger: .keyboardShown,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: false,
+            userScrolledUpSinceComposerFocus: false
+        ))
+        #expect(!Policy.shouldScrollToBottomForComposer(
+            trigger: .keyboardShown,
+            actionsTargetThisList: true,
+            isAtBottom: false,
+            isViewportAtBottom: false,
+            isLandingInFlight: false,
+            userScrolledUpSinceComposerFocus: true
+        ))
+    }
+
+    @Test
+    func shouldPinBottomOnViewportResize_survivesPrematureOnDisappearWhenComposerShrinksViewport() {
+        // Already at bottom -> pins on resize unless a landing pass is already running.
+        #expect(Policy.shouldPinBottomOnViewportResize(
+            wasAtBottom: true,
+            isComposerFocusedForThisList: false,
+            didViewportShrink: true,
+            isLandingInFlight: false
+        ))
+        #expect(!Policy.shouldPinBottomOnViewportResize(
+            wasAtBottom: true,
+            isComposerFocusedForThisList: true,
+            didViewportShrink: true,
+            isLandingInFlight: true
+        ))
+
+        // Even if LazyVStack's onDisappear flipped `wasAtBottom` to false before geometry fired,
+        // shrinking while the composer is focused still pins the bottom.
+        #expect(Policy.shouldPinBottomOnViewportResize(
+            wasAtBottom: false,
+            isComposerFocusedForThisList: true,
+            didViewportShrink: true,
+            isLandingInFlight: false,
+            userScrolledUpSinceComposerFocus: false
+        ))
+
+        // Dismissing the keyboard (viewport expands) or manually dragging up does NOT yank back down.
+        #expect(!Policy.shouldPinBottomOnViewportResize(
+            wasAtBottom: false,
+            isComposerFocusedForThisList: true,
+            didViewportShrink: false,
+            isLandingInFlight: false,
+            userScrolledUpSinceComposerFocus: false
+        ))
+        #expect(!Policy.shouldPinBottomOnViewportResize(
+            wasAtBottom: false,
+            isComposerFocusedForThisList: true,
+            didViewportShrink: true,
+            isLandingInFlight: false,
+            userScrolledUpSinceComposerFocus: true
+        ))
+    }
 }
