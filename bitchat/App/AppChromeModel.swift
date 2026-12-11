@@ -34,6 +34,22 @@ final class AppChromeModel {
     private(set) var panicWipeBlocked = false
     /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
     var requestedRootTab: AppRootTab?
+    /// One-shot friend invite link opened from a URL (consumed by
+    /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
+    /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
+    struct PendingFriendInvite: Equatable {
+        let link: String
+        let sceneID: UUID?
+    }
+    private(set) var pendingFriendInvite: PendingFriendInvite?
+    /// True while that confirmation sheet is open.
+    var isConfirmingFriendInvite = false
+    /// The Bluetooth alert does not open while an invite link waits or its sheet
+    /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
+    /// the sheet while the alert closes. Either way the link is lost.
+    var isFriendInviteHoldingAlerts: Bool {
+        pendingFriendInvite != nil || isConfirmingFriendInvite
+    }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
@@ -145,6 +161,22 @@ final class AppChromeModel {
         return requestedRootTab
     }
 
+    func requestFriendInviteConfirmation(_ link: String, sceneID: UUID? = nil) {
+        pendingFriendInvite = PendingFriendInvite(link: link, sceneID: sceneID)
+    }
+
+    func consumePendingFriendInviteLink(sceneID: UUID? = nil, isKeyWindow: Bool = true) -> String? {
+        guard let pendingFriendInvite else { return nil }
+        if let target = pendingFriendInvite.sceneID {
+            guard target == sceneID else { return nil }
+        } else {
+            // Notification links have no receiving scene; use the focused window.
+            guard isKeyWindow else { return nil }
+        }
+        self.pendingFriendInvite = nil
+        return pendingFriendInvite.link
+    }
+
     func dismissWalkieTalkie() {
         dismissWalkieTalkieToken &+= 1
     }
@@ -219,6 +251,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        pendingFriendInvite = nil
 
         for preparation in panicPreparations.values {
             preparation()
