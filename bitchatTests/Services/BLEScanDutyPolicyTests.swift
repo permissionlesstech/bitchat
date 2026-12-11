@@ -18,8 +18,18 @@ struct BLEScanDutyPolicyTests {
     }
 
     @Test
-    func dutyCyclesWhenActiveAndIdleIncludingSoloAndSmallMeshes() {
-        for count in [0, 1, 2, 3] {
+    func continuousScanWhenActiveAndSolo() {
+        let plan = BLEScanDutyPolicy.plan(
+            appIsActive: true,
+            connectedCount: 0,
+            hasRecentTraffic: false
+        )
+        #expect(plan == .continuous)
+    }
+
+    @Test
+    func dutyCyclesWhenActiveAndIdleWithConnectedPeers() {
+        for count in [1, 2, 3] {
             let plan = BLEScanDutyPolicy.plan(
                 appIsActive: true,
                 connectedCount: count,
