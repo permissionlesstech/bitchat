@@ -696,6 +696,62 @@ struct ViewSmokeTests {
         )
     }
 
+    @Test("Share-import alert participates in root and people-sheet modal guards")
+    @MainActor
+    func shareImportAlertGuards_preventRootAndSheetModalCollisions() throws {
+        #expect(
+            ContentRootModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentRootModalPresentationState(
+                isAuxiliarySheetPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentPeopleSheetModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let defaultsSuite = "ViewSmokeTests.shareImport.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+        let store = SharedContentStore(
+            defaults: defaults,
+            keyStore: InMemorySharedContentKeyStore(scope: defaultsSuite)
+        )
+        let url = try #require(URL(string: "https://music.apple.com/fr/album/believe/73273758?i=73273491"))
+        try store.stage(SharedContentPayload(kind: .url, content: url.absoluteString, title: "Believe"))
+
+        let baseModels = makeSmokeFeatureModels(for: viewModel)
+        let importModel = SharedContentImportModel(store: store)
+        let peerID = PeerID(str: "5152535455565758")
+        baseModels.privateConversationModel.openConversation(for: peerID)
+        _ = importModel.refresh(
+            destination: .privateConversation(peerID: peerID, displayName: "lulu")
+        )
+        #expect(importModel.offer != nil)
+
+        let models = AppEnvironmentModels(
+            publicChatModel: baseModels.publicChatModel,
+            privateInboxModel: baseModels.privateInboxModel,
+            privateConversationModel: baseModels.privateConversationModel,
+            verificationModel: baseModels.verificationModel,
+            conversationUIModel: baseModels.conversationUIModel,
+            composerAutocompleteModel: baseModels.composerAutocompleteModel,
+            locationChannelsModel: baseModels.locationChannelsModel,
+            peerListModel: baseModels.peerListModel,
+            appChromeModel: baseModels.appChromeModel,
+            boardAlertsModel: baseModels.boardAlertsModel,
+            sharedContentImportModel: importModel
+        )
+        _ = mount(ContentView().installAppEnvironment(models))
+        _ = mount(ContentPeopleSheetHarness().installAppEnvironment(models))
+    }
+
     @Test
     func geohashAndTextMessageViews_renderCoreBranches() {
         let (viewModel, _, _) = makeSmokeViewModel()
@@ -1341,6 +1397,42 @@ struct ViewSmokeTests {
 
         _ = mount(ImagePreviewView(url: sampleURL))
         _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
+
+    @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")
+    func imagePreviewExportPolicy_guardsMissingAndInvalidURLs() async throws {
+        let sampleURL = try makeTemporaryImageURL()
+        #expect(ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        let directoryURL = sampleURL.deletingLastPathComponent()
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: directoryURL))
+
+        let remoteURL = try #require(URL(string: "https://example.com/image.jpg"))
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: remoteURL))
+
+        #if os(iOS)
+        var validTriggeredUnavailable = false
+        let validController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { validTriggeredUnavailable = true }
+        )
+        #expect(validController is UIDocumentPickerViewController)
+        #expect(!validTriggeredUnavailable)
+        #endif
+
+        try FileManager.default.removeItem(at: sampleURL)
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        #if os(iOS)
+        var missingTriggeredUnavailable = false
+        let fallbackController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { missingTriggeredUnavailable = true }
+        )
+        #expect(!(fallbackController is UIDocumentPickerViewController))
+        let notified = await TestHelpers.waitUntil { missingTriggeredUnavailable }
+        #expect(notified)
+        #endif
     }
 
     @Test("PrivateMessageListView advances timelineRevision across in-place delivery status transitions")

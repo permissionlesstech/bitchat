@@ -9,9 +9,13 @@ struct NostrEmbeddedBitChat {
         if recipientPeerID.isGeoDM {
             return encodePMForNostrNoRecipient(content: content, messageID: messageID, timestamp: timestamp)
         }
-        // TLV-encode the private message
+        // TLV-encode the private message. Extended `0x02` encoding is restricted
+        // to Nostr encrypted remote media markers (`[bitchat-media:v1:...]`) so
+        // regular text DMs keep the legacy 255-byte `0x01` limit until older
+        // iOS/Android clients understand `0x02`.
         let pm = PrivateMessagePacket(messageID: messageID, content: content)
-        guard let tlv = pm.encode(),
+        let allowExtended = PrivateMessagePacket.allowsExtendedEncodingOverNostr(content)
+        guard let tlv = pm.encode(allowExtendedContent: allowExtended),
               let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
 
         // Prefix with NoisePayloadType
@@ -87,7 +91,8 @@ struct NostrEmbeddedBitChat {
     /// The sender ID is random per envelope; see `unlinkableSenderID()`.
     static func encodePMForNostrNoRecipient(content: String, messageID: String, timestamp: Date = Date()) -> String? {
         let pm = PrivateMessagePacket(messageID: messageID, content: content)
-        guard let tlv = pm.encode(),
+        let allowExtended = PrivateMessagePacket.allowsExtendedEncodingOverNostr(content)
+        guard let tlv = pm.encode(allowExtendedContent: allowExtended),
               let milliseconds = UInt64(exactly: (timestamp.timeIntervalSince1970 * 1000).rounded(.down)) else { return nil }
 
         var payload = Data([NoisePayloadType.privateMessage.rawValue])

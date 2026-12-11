@@ -186,7 +186,11 @@ final class LiveNearbyInteractionBackend: UWBSessionBackend {
 
         func sessionWasSuspended(_ session: NISession) {
             Task { @MainActor in
-                self.onInvalidated("UWB session suspended")
+                self.onInvalidated(String(
+                    localized: "verification.uwb.error.session_suspended",
+                    defaultValue: "UWB session suspended",
+                    comment: "Error message when iOS suspends an active NearbyInteraction UWB session"
+                ))
             }
         }
 
@@ -419,20 +423,36 @@ final class UWBRangingService: ObservableObject {
     func startProximityVerification(with peerID: PeerID) -> Bool {
         let shortPeer = peerID.toShort()
         guard shouldAdvertiseCapability else {
-            verificationState = .failed(reason: "UWB is disabled or unsupported on this device.")
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.disabled_or_unsupported",
+                defaultValue: "UWB is disabled or unsupported on this device.",
+                comment: "Error message when attempting UWB verification while UWB is disabled or unavailable"
+            ))
             return false
         }
         guard !(isPeerBlocked?(shortPeer) ?? false) else {
-            verificationState = .failed(reason: "Cannot verify a blocked peer.")
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.blocked_peer",
+                defaultValue: "Cannot verify a blocked peer.",
+                comment: "Error message when attempting UWB verification with a blocked peer"
+            ))
             return false
         }
         guard hasEstablishedNoiseSession?(shortPeer) ?? true else {
-            verificationState = .failed(reason: "Establish an encrypted BLE session with this peer first.")
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.need_ble_session",
+                defaultValue: "Establish an encrypted BLE session with this peer first.",
+                comment: "Error message when UWB verification is attempted without an active Noise BLE session"
+            ))
             return false
         }
         guard let localFingerprint = localFingerprintProvider?(), !localFingerprint.isEmpty,
               let remoteFingerprint = peerFingerprintProvider?(shortPeer), !remoteFingerprint.isEmpty else {
-            verificationState = .failed(reason: "Cryptographic fingerprints are not ready yet.")
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.fingerprints_not_ready",
+                defaultValue: "Cryptographic fingerprints are not ready yet.",
+                comment: "Error message when UWB verification cannot start because static fingerprints are unavailable"
+            ))
             return false
         }
 
@@ -446,7 +466,11 @@ final class UWBRangingService: ObservableObject {
             challengeNonce: localNonce
         ) else {
             verificationProgress = nil
-            verificationState = .failed(reason: "Unable to initialize Ultra Wideband session.")
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.init_failed",
+                defaultValue: "Unable to initialize Ultra Wideband session.",
+                comment: "Error message when creating an iOS NearbyInteraction session fails"
+            ))
             return false
         }
         // Install verificationProgress BEFORE sending the handshake so even a

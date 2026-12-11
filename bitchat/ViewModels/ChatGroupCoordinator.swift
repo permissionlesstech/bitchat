@@ -890,6 +890,19 @@ final class ChatGroupCoordinator {
     }
 
     private func performLeaveGroup(_ group: BitchatGroup, closeChatAlways: Bool) -> CommandResult {
+        teardownLocalGroupState(group, closeChatAlways: closeChatAlways)
+        return .success(message: String(
+            format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
+            locale: .current,
+            group.name
+        ))
+    }
+
+    private func teardownLocalGroupState(
+        _ group: BitchatGroup,
+        throughRemovalEpoch removalEpoch: UInt32? = nil,
+        closeChatAlways: Bool = false
+    ) {
         // Close the chat window first so any confirmation message doesn't
         // resurrect the conversation we're about to remove.
         if closeChatAlways || context.selectedPrivateChatPeer == group.peerID {
@@ -897,14 +910,14 @@ final class ChatGroupCoordinator {
         }
         context.removePrivateChat(group.peerID)
         context.groupOutboxStore?.removeGroup(withID: group.groupID)
-        context.groupStore.removeGroup(withID: group.groupID)
+        if let removalEpoch {
+            context.groupStore.removeGroup(withID: group.groupID, throughEpoch: removalEpoch)
+        } else {
+            context.groupStore.removeGroup(withID: group.groupID)
+        }
         clearBufferedGroupMessages(forGroupID: group.groupID)
         CrewRadarStore.shared.removeGroup(group.groupID)
-        return .success(message: String(
-            format: String(localized: "system.group.left", comment: "System message after leaving a group; placeholder is the group name"),
-            locale: .current,
-            group.name
-        ))
+        PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
     }
 
     // MARK: - BLE Reconnect Key Replay & Sync
@@ -1802,14 +1815,7 @@ private extension ChatGroupCoordinator {
         // A creator-signed roster that no longer includes us is a removal.
         guard state.members.contains(where: { $0.fingerprint == myFingerprint }) else {
             if let existing {
-                if context.selectedPrivateChatPeer == existing.peerID {
-                    context.endPrivateChat()
-                }
-                context.removePrivateChat(existing.peerID)
-                context.groupOutboxStore?.removeGroup(withID: existing.groupID)
-                context.groupStore.removeGroup(withID: existing.groupID, throughEpoch: state.epoch)
-                clearBufferedGroupMessages(forGroupID: existing.groupID)
-                CrewRadarStore.shared.removeGroup(existing.groupID)
+                teardownLocalGroupState(existing, throughRemovalEpoch: state.epoch)
                 context.addSystemMessage(String(
                     format: String(localized: "system.group.removed_from", comment: "System message when removed from a group; placeholder is the group name"),
                     locale: .current,
