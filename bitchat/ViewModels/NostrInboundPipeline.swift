@@ -354,7 +354,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
     init(
         context: any NostrInboundPipelineContext,
         presence: GeoPresenceTracker,
-        peerInteropStore: NostrPeerInteropStore = .shared,
+        peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore(),
         linkingService: DeviceLinkingService? = nil
     ) {
         self.context = context
