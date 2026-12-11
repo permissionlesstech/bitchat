@@ -12,7 +12,7 @@ extension BLEService {
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: ContinuousClock.Instant? = nil
     ) {
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
@@ -182,7 +182,7 @@ extension BLEService {
         originatedFirstHop: PeerID? = nil,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: ContinuousClock.Instant? = nil
     ) {
         guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
         let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
@@ -373,7 +373,7 @@ extension BLEService {
         requireNoiseAuthenticatedPeerLink: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: ContinuousClock.Instant? = nil
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -405,7 +405,7 @@ extension BLEService {
                         packet,
                         recipientPeerID: only,
                         precomputedMessageID: precomputedMessageID,
-                        enqueuedAt: spoolEnqueuedAt ?? Date(),
+                        enqueuedAt: spoolEnqueuedAt ?? ContinuousClock.now,
                         ingressPeerID: extraExcludedPeerID
                     )
                 }
@@ -490,7 +490,7 @@ extension BLEService {
                 packet,
                 recipientPeerID: only,
                 precomputedMessageID: resolvedMessageID,
-                enqueuedAt: spoolEnqueuedAt ?? Date(),
+                enqueuedAt: spoolEnqueuedAt ?? ContinuousClock.now,
                 ingressPeerID: extraExcludedPeerID ?? ingressRecord?.peerID
             )
         }
@@ -569,7 +569,7 @@ extension BLEService {
         _ packet: BitchatPacket,
         recipientPeerID: PeerID,
         precomputedMessageID: String? = nil,
-        enqueuedAt: Date = Date(),
+        enqueuedAt: ContinuousClock.Instant = ContinuousClock.now,
         ingressPeerID: PeerID? = nil
     ) {
         let msgID = precomputedMessageID ?? BLEOutboundPacketPolicy.messageID(for: packet)
@@ -595,7 +595,7 @@ extension BLEService {
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
             let toSend = self.pendingDirectedRelays.drainUnexpired(
-                now: Date(),
+                now: ContinuousClock.now,
                 window: TransportConfig.bleDirectedSpoolWindowSeconds
             )
             for entry in toSend {

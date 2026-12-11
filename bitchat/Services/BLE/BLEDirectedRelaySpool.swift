@@ -4,13 +4,13 @@ import Foundation
 struct BLEDirectedRelaySpoolEntry {
     let recipient: PeerID
     let packet: BitchatPacket
-    let enqueuedAt: Date
+    let enqueuedAt: ContinuousClock.Instant
     let ingressPeerID: PeerID?
 
     init(
         recipient: PeerID,
         packet: BitchatPacket,
-        enqueuedAt: Date = Date(),
+        enqueuedAt: ContinuousClock.Instant = ContinuousClock.now,
         ingressPeerID: PeerID? = nil
     ) {
         self.recipient = recipient
@@ -26,6 +26,11 @@ struct BLEDirectedRelaySpoolEntry {
 /// spooled noiseEncrypted packet keeps the framed-file decompression cap, so
 /// a ~1 KB compressed frame can decode to ~1 MB, and a window-only bound let
 /// a stream of such frames pin gigabytes before the first entry expired.
+///
+/// Times come from `ContinuousClock`, not the wall clock: `enqueuedAt` is when
+/// this process spooled the packet. A forward wall-clock step (NTP, a manual
+/// change) can then not expire every spooled packet at once, and a backward
+/// step can not hold packets past the window.
 struct BLEDirectedRelaySpool {
     private struct Key: Hashable {
         let recipient: PeerID
@@ -37,7 +42,7 @@ struct BLEDirectedRelaySpool {
 
     private struct StoredPacket {
         let packet: BitchatPacket
-        let enqueuedAt: Date
+        let enqueuedAt: ContinuousClock.Instant
         let ingressPeerID: PeerID?
     }
 
@@ -76,7 +81,7 @@ struct BLEDirectedRelaySpool {
         packet: BitchatPacket,
         recipient: PeerID,
         messageID: String,
-        enqueuedAt: Date,
+        enqueuedAt: ContinuousClock.Instant,
         ingressPeerID: PeerID? = nil
     ) -> Bool {
         let key = Key(recipient: recipient, messageID: messageID)
@@ -105,13 +110,14 @@ struct BLEDirectedRelaySpool {
         return true
     }
 
-    mutating func drainUnexpired(now: Date, window: TimeInterval) -> [BLEDirectedRelaySpoolEntry] {
+    mutating func drainUnexpired(now: ContinuousClock.Instant, window: TimeInterval) -> [BLEDirectedRelaySpoolEntry] {
+        let window = Duration.seconds(window)
         var entries: [BLEDirectedRelaySpoolEntry] = []
         entries.reserveCapacity(activeOrderCount)
 
         for key in order[orderHead...] {
             guard let stored = packets[key],
-                  now.timeIntervalSince(stored.enqueuedAt) <= window else { continue }
+                  stored.enqueuedAt.duration(to: now) <= window else { continue }
             entries.append(BLEDirectedRelaySpoolEntry(
                 recipient: key.recipient,
                 packet: stored.packet,
@@ -124,14 +130,15 @@ struct BLEDirectedRelaySpool {
         return entries
     }
 
-    mutating func pruneExpired(now: Date, window: TimeInterval) {
+    mutating func pruneExpired(now: ContinuousClock.Instant, window: TimeInterval) {
         guard !packets.isEmpty else { return }
+        let window = Duration.seconds(window)
 
         var freshOrder: [Key] = []
         freshOrder.reserveCapacity(activeOrderCount)
         for key in order[orderHead...] {
             guard let stored = packets[key] else { continue }
-            if now.timeIntervalSince(stored.enqueuedAt) <= window {
+            if stored.enqueuedAt.duration(to: now) <= window {
                 freshOrder.append(key)
             } else {
                 packets.removeValue(forKey: key)

@@ -7,7 +7,7 @@ struct BLEDirectedRelaySpoolTests {
     @Test
     func enqueueDeduplicatesByRecipientAndMessageID() {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool()
 
         let inserted = spool.enqueue(
@@ -31,13 +31,13 @@ struct BLEDirectedRelaySpoolTests {
     @Test
     func drainUnexpiredReturnsFreshPacketsAndClearsSpool() {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool()
         let freshPacket = makePacket(payload: [0x01])
         let expiredPacket = makePacket(payload: [0x02])
 
-        spool.enqueue(packet: freshPacket, recipient: recipient, messageID: "fresh", enqueuedAt: now.addingTimeInterval(-1))
-        spool.enqueue(packet: expiredPacket, recipient: recipient, messageID: "old", enqueuedAt: now.addingTimeInterval(-20))
+        spool.enqueue(packet: freshPacket, recipient: recipient, messageID: "fresh", enqueuedAt: now.advanced(by: .seconds(-1)))
+        spool.enqueue(packet: expiredPacket, recipient: recipient, messageID: "old", enqueuedAt: now.advanced(by: .seconds(-20)))
 
         let drained = spool.drainUnexpired(now: now, window: 5)
 
@@ -51,12 +51,12 @@ struct BLEDirectedRelaySpoolTests {
     func pruneExpiredKeepsFreshPacketsAcrossRecipients() {
         let firstRecipient = PeerID(str: "1122334455667788")
         let secondRecipient = PeerID(str: "8877665544332211")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool()
 
         spool.enqueue(packet: makePacket(payload: [0x01]), recipient: firstRecipient, messageID: "fresh-1", enqueuedAt: now)
-        spool.enqueue(packet: makePacket(payload: [0x02]), recipient: secondRecipient, messageID: "fresh-2", enqueuedAt: now.addingTimeInterval(-2))
-        spool.enqueue(packet: makePacket(payload: [0x03]), recipient: secondRecipient, messageID: "old", enqueuedAt: now.addingTimeInterval(-10))
+        spool.enqueue(packet: makePacket(payload: [0x02]), recipient: secondRecipient, messageID: "fresh-2", enqueuedAt: now.advanced(by: .seconds(-2)))
+        spool.enqueue(packet: makePacket(payload: [0x03]), recipient: secondRecipient, messageID: "old", enqueuedAt: now.advanced(by: .seconds(-10)))
 
         spool.pruneExpired(now: now, window: 5)
 
@@ -73,7 +73,7 @@ struct BLEDirectedRelaySpoolTests {
             packet: makePacket(payload: [0x01]),
             recipient: PeerID(str: "1122334455667788"),
             messageID: "message-1",
-            enqueuedAt: Date()
+            enqueuedAt: ContinuousClock.now
         )
         spool.removeAll()
 
@@ -85,7 +85,7 @@ struct BLEDirectedRelaySpoolTests {
     @Test
     func enqueueEvictsOldestPastTheByteBudget() {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool(capacity: 10, byteBudget: 250)
 
         for index in 0..<3 {
@@ -93,7 +93,7 @@ struct BLEDirectedRelaySpoolTests {
                 packet: makePacket(payload: [UInt8](repeating: UInt8(index), count: 100)),
                 recipient: recipient,
                 messageID: "message-\(index)",
-                enqueuedAt: now.addingTimeInterval(Double(index))
+                enqueuedAt: now.advanced(by: .seconds(index))
             )
         }
 
@@ -106,7 +106,7 @@ struct BLEDirectedRelaySpoolTests {
 
     @Test
     func enqueueEvictsOldestPastTheCountCap() {
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool(capacity: 2, byteBudget: 1024)
 
         for index in 0..<3 {
@@ -126,7 +126,7 @@ struct BLEDirectedRelaySpoolTests {
     @Test
     func packetLargerThanTheWholeBudgetIsRefusedWithoutEvicting() {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool(capacity: 10, byteBudget: 250)
         spool.enqueue(packet: makePacket(payload: [0x01]), recipient: recipient, messageID: "small", enqueuedAt: now)
 
@@ -147,7 +147,7 @@ struct BLEDirectedRelaySpoolTests {
     @Test
     func defaultBoundsHoldAFramedFilePacketButNotAFloodOfThem() {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         var spool = BLEDirectedRelaySpool()
         let inflated = Data(repeating: 0x41, count: FileTransferLimits.maxFramedFileBytes)
 
@@ -169,7 +169,7 @@ struct BLEDirectedRelaySpoolTests {
     func drainPreservesOriginalEnqueuedAtAndIngressPeerID() {
         let recipient = PeerID(str: "1122334455667788")
         let ingressPeer = PeerID(str: "aabbccddeeff0011")
-        let t0 = Date(timeIntervalSince1970: 1_000)
+        let t0 = ContinuousClock.now
         var spool = BLEDirectedRelaySpool()
 
         spool.enqueue(
@@ -182,7 +182,7 @@ struct BLEDirectedRelaySpoolTests {
 
         // Drain mid-window and re-enqueue with the preserved metadata (as
         // flushDirectedSpool does when no forward link is available yet).
-        let firstDrain = spool.drainUnexpired(now: t0.addingTimeInterval(30), window: 60)
+        let firstDrain = spool.drainUnexpired(now: t0.advanced(by: .seconds(30)), window: 60)
         #expect(firstDrain.count == 1)
         #expect(firstDrain[0].enqueuedAt == t0)
         #expect(firstDrain[0].ingressPeerID == ingressPeer)
@@ -196,14 +196,14 @@ struct BLEDirectedRelaySpoolTests {
         )
 
         // Past the original 60s window, the entry expires instead of resetting.
-        let expiredDrain = spool.drainUnexpired(now: t0.addingTimeInterval(61), window: 60)
+        let expiredDrain = spool.drainUnexpired(now: t0.advanced(by: .seconds(61)), window: 60)
         #expect(expiredDrain.isEmpty)
     }
 
     @Test
     func enqueueChargesRetainedCompressedWireBytes() throws {
         let recipient = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
         let payload = Data(repeating: 0x41, count: 100)
         // Stored DEFLATE block is 105 bytes, so total retained memory is 205 bytes.
         let recipientID = try #require(Data(hexString: recipient.id))
