@@ -40,6 +40,28 @@ struct BLENoiseSessionQueuesTests {
     }
 
     @Test
+    func composeTimeSurvivesTheHandshakeQueueAndRequeue() {
+        let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let composed = Date(timeIntervalSince1970: 1_700_000_000)
+        var queues = BLENoiseSessionQueues()
+
+        queues.appendPrivateMessage(content: "old", messageID: "m1", composeTime: composed, for: peerID)
+        // Callers that pass no time (the legacy API) queue a nil time.
+        queues.appendPrivateMessage(content: "new", messageID: "m2", for: peerID)
+
+        let drained = queues.takePrivateMessages(for: peerID)
+        #expect(drained.map(\.composeTime) == [composed, nil])
+        #expect(drained == [
+            BLEPendingPrivateMessage(content: "old", messageID: "m1", composeTime: composed),
+            BLEPendingPrivateMessage(content: "new", messageID: "m2")
+        ])
+
+        // A failed send re-queues the same entries; the time must not reset.
+        queues.prependPrivateMessages(drained, for: peerID)
+        #expect(queues.takePrivateMessages(for: peerID).map(\.composeTime) == [composed, nil])
+    }
+
+    @Test
     func typedPayloadsDrainIndependentlyFromPrivateMessages() {
         let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
         var queues = BLENoiseSessionQueues()

@@ -4,6 +4,16 @@ import Foundation
 struct BLEPendingPrivateMessage: Equatable {
     let content: String
     let messageID: String
+    /// Compose time kept while the message waits for a handshake. Whether it
+    /// goes on the wire is decided when the queue drains, from the peer's
+    /// authenticated state at that moment.
+    let composeTime: Date?
+
+    init(content: String, messageID: String, composeTime: Date? = nil) {
+        self.content = content
+        self.messageID = messageID
+        self.composeTime = composeTime
+    }
 }
 
 struct BLEPendingTypedPayload: Equatable {
@@ -30,8 +40,15 @@ struct BLENoiseSessionQueues {
         typedPayloadsByPeerID.removeAll()
     }
 
-    mutating func appendPrivateMessage(content: String, messageID: String, for peerID: PeerID) {
-        privateMessagesByPeerID[peerID, default: []].append(BLEPendingPrivateMessage(content: content, messageID: messageID))
+    mutating func appendPrivateMessage(
+        content: String,
+        messageID: String,
+        composeTime: Date? = nil,
+        for peerID: PeerID
+    ) {
+        privateMessagesByPeerID[peerID, default: []].append(
+            BLEPendingPrivateMessage(content: content, messageID: messageID, composeTime: composeTime)
+        )
     }
 
     mutating func takePrivateMessages(for peerID: PeerID) -> [BLEPendingPrivateMessage] {

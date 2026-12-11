@@ -70,6 +70,71 @@ struct BLEPrivateMediaSessionStoreTests {
         #expect(store.proofTimeoutTarget(for: peer) == nil)
     }
 
+    @Test func authenticatedCapabilityGateReadsOnlyTheExactCurrentSessionProof() {
+        let store = BLEPrivateMediaSessionStore()
+        let generation = UUID()
+        let capability = PeerCapabilities.privateMessageComposeTime
+
+        // No session record at all.
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: generation))
+
+        // Authenticated session, but the peer's `0x21` has not arrived: no proof.
+        _ = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: generation
+        )
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: generation))
+
+        // A proof without the bit (an older build) stays false.
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: generation,
+            capabilities: [.privateMedia, .privateMediaReceipts]
+        )
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: generation))
+
+        // A proof with the bit is true, but only for the exact current generation.
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: generation,
+            capabilities: [.privateMedia, .privateMessageComposeTime]
+        )
+        #expect(store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: generation))
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: UUID()))
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: nil))
+        // Other bits are not implied.
+        #expect(!store.hasAuthenticatedCapability(.privateMediaReceipts, for: peer, currentNoiseGeneration: generation))
+        // Another peer has no proof.
+        #expect(!store.hasAuthenticatedCapability(
+            capability, for: PeerID(str: "bbbbbbbbbbbbbbbb"), currentNoiseGeneration: generation
+        ))
+    }
+
+    @Test func authenticatedCapabilityDoesNotSurviveAReplacementSessionOrClear() {
+        let store = BLEPrivateMediaSessionStore()
+        let first = UUID()
+        let capability = PeerCapabilities.privateMessageComposeTime
+        _ = store.beginAuthenticatedGeneration(for: peer, fingerprint: fingerprint, generation: first)
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: first,
+            capabilities: [.privateMessageComposeTime]
+        )
+        #expect(store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: first))
+
+        // The replacement session has proved nothing yet, even though the
+        // previous one did: a downgraded peer must not inherit the old proof.
+        let second = UUID()
+        _ = store.beginAuthenticatedGeneration(for: peer, fingerprint: fingerprint, generation: second)
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: second))
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: first))
+
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: second,
+            capabilities: [.privateMessageComposeTime]
+        )
+        #expect(store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: second))
+
+        _ = store.clearSession(for: peer)
+        #expect(!store.hasAuthenticatedCapability(capability, for: peer, currentNoiseGeneration: second))
+    }
+
     @Test func expiryRequiresTheLiveDeadlineIdentityAndPinsTheMarker() {
         let store = BLEPrivateMediaSessionStore()
         let generation = UUID()

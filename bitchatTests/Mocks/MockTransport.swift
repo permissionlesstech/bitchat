@@ -33,6 +33,8 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     private(set) var sentMessages: [(content: String, mentions: [String], messageID: String?, timestamp: Date?)] = []
     private(set) var sentPrivateMessages: [(content: String, peerID: PeerID, recipientNickname: String, messageID: String)] = []
+    /// The compose time the router passed with each private send, in send order.
+    private(set) var sentPrivateMessageTimestamps: [(messageID: String, timestamp: Date)] = []
     private(set) var sentReadReceipts: [(receipt: ReadReceipt, peerID: PeerID)] = []
     private(set) var sentDeliveryAcks: [(messageID: String, peerID: PeerID)] = []
     private(set) var sentFavoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
@@ -192,6 +194,11 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
                 onSendPrivateMessage(messageID)
             }
         }
+    }
+
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String, timestamp: Date) {
+        sentPrivateMessageTimestamps.append((messageID, timestamp))
+        sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
     }
 
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) {
@@ -376,6 +383,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     func resetRecordings() {
         sentMessages.removeAll()
         sentPrivateMessages.removeAll()
+        sentPrivateMessageTimestamps.removeAll()
         sentReadReceipts.removeAll()
         sentDeliveryAcks.removeAll()
         sentFavoriteNotifications.removeAll()

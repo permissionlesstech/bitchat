@@ -215,11 +215,25 @@ struct AuthenticatedPeerStatePacket: Equatable {
     }
 }
 
+/// Wire format: `[type][length][value]...` with one-byte lengths.
+/// - TLV `0x00`: message ID (UTF-8)
+/// - TLV `0x01`: content (UTF-8, at most 255 bytes)
+/// - TLV `0x02`: Nostr extended content (two-byte length)
+/// - TLV `0x03`: optional compose time, exactly 8 bytes, big-endian
+///   milliseconds since the Unix epoch
+///
+/// Decoders that predate `0x03` reject the whole packet on an unknown TLV, so
+/// an encoder must leave `composeTime` nil unless the peer proved
+/// `PeerCapabilities.privateMessageComposeTime` for the current session. With
+/// `composeTime == nil` the bytes are identical to the original two-field form.
+/// Nostr and courier encoders never set it.
 struct PrivateMessagePacket {
     /// Legacy 1-byte content TLV limit (`TLVType.content = 0x01`). Enforced on
     /// BLE mesh and standard text DMs for full backward compatibility with older
     /// BitChat iOS and Android decoders that reject unknown TLV tags.
     static let maxContentUTF8Bytes = 255
+    /// Compose-time value width. Any other length makes the packet invalid.
+    static let composeTimeFieldLength = MemoryLayout<UInt64>.size
 
     /// Maximum UTF-8 byte length supported by `TLVType.extendedContent` (`0x02`),
     /// used on decode and for Nostr (`bitchat1:`) encrypted remote media markers
@@ -232,6 +246,16 @@ struct PrivateMessagePacket {
     /// supported by every BitChat iOS and Android client (including BLE mesh).
     static func contentFitsOnWire(_ content: String) -> Bool {
         content.utf8.count <= maxContentUTF8Bytes
+    }
+
+    /// Wire milliseconds for `date`, or nil when it is before the epoch,
+    /// not finite, or does not fit in 64 bits.
+    static func wireMilliseconds(for date: Date) -> UInt64? {
+        let milliseconds = (date.timeIntervalSince1970 * 1000).rounded(.down)
+        guard milliseconds.isFinite,
+              milliseconds >= 0,
+              milliseconds < Double(UInt64.max) else { return nil }
+        return UInt64(milliseconds)
     }
 
     /// Returns `true` when `content` is a standalone `[bitchat-media:v1:...]`
@@ -256,11 +280,28 @@ struct PrivateMessagePacket {
 
     let messageID: String
     let content: String
+    /// When the sender composed the message. Nil on every legacy packet.
+    let composeTime: Date?
+
+    init(messageID: String, content: String, composeTime: Date? = nil) {
+        self.messageID = messageID
+        self.content = content
+        self.composeTime = composeTime
+    }
 
     private enum TLVType: UInt8 {
         case messageID = 0x00
         case content = 0x01
         case extendedContent = 0x02
+        case composeTime = 0x03
+    }
+
+    /// The time a live mesh receiver shows. The retained compose time is used
+    /// only when present, and never later than the time of the envelope that
+    /// carried it, so a sender cannot place a message in the future.
+    func displayTime(envelopeTime: Date) -> Date {
+        guard let composeTime else { return envelopeTime }
+        return min(composeTime, envelopeTime)
     }
 
     func encode(allowExtendedContent: Bool = false) -> Data? {
@@ -272,9 +313,12 @@ struct PrivateMessagePacket {
             return nil
         }
         let usesExtendedContent = contentData.count > Self.maxContentUTF8Bytes
+        // Extended content is Nostr-only; compose time is a negotiated mesh hint.
+        let composeMilliseconds = allowExtendedContent ? nil : composeTime.flatMap(Self.wireMilliseconds(for:))
         let contentHeaderBytes = usesExtendedContent ? 3 : 2
         var data = Data()
-        data.reserveCapacity(2 + messageIDData.count + contentHeaderBytes + contentData.count)
+        data.reserveCapacity(2 + messageIDData.count + contentHeaderBytes + contentData.count
+            + (composeMilliseconds == nil ? 0 : 2 + Self.composeTimeFieldLength))
         data.append(TLVType.messageID.rawValue)
         data.append(UInt8(messageIDData.count))
         data.append(messageIDData)
@@ -286,6 +330,11 @@ struct PrivateMessagePacket {
             data.append(UInt8(contentData.count))
         }
         data.append(contentData)
+        if let composeMilliseconds {
+            data.append(TLVType.composeTime.rawValue)
+            data.append(UInt8(Self.composeTimeFieldLength))
+            data.appendBigEndian(composeMilliseconds)
+        }
         return data
     }
 
@@ -293,6 +342,7 @@ struct PrivateMessagePacket {
         var cursor = data.startIndex
         var messageID: String?
         var content: String?
+        var composeTime: Date?
 
         while cursor < data.endIndex {
             let remaining = data.distance(from: cursor, to: data.endIndex)
@@ -306,7 +356,7 @@ struct PrivateMessagePacket {
 
             let length: Int
             switch type {
-            case .messageID, .content:
+            case .messageID, .content, .composeTime:
                 length = Int(data[cursor])
                 cursor = data.index(after: cursor)
             case .extendedContent:
@@ -332,10 +382,15 @@ struct PrivateMessagePacket {
                 guard content == nil,
                       let decoded = String(data: value, encoding: .utf8) else { return nil }
                 content = decoded
+            case .composeTime:
+                guard composeTime == nil,
+                      length == Self.composeTimeFieldLength,
+                      let milliseconds = value.readBigEndian(UInt64.self) else { return nil }
+                composeTime = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
             }
         }
 
         guard let messageID, let content else { return nil }
-        return PrivateMessagePacket(messageID: messageID, content: content)
+        return PrivateMessagePacket(messageID: messageID, content: content, composeTime: composeTime)
     }
 }
