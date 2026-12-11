@@ -265,12 +265,46 @@ struct CashuMintClientTests {
             yUnspentSpent: .unspent,
             yUnspentSpent.uppercased(): .spent,
             yIdenticalSpent.uppercased(): .spent,
-            "   ": .spent
+            "": .spent
         ])
         #expect(normalizedDict == [
             yPendingSpent: .pending,
             yUnspentSpent: .pending,
             yIdenticalSpent: .spent
+        ])
+    }
+
+    @Test("NUT-07 checkStates ignores rows whose Y is not a requested proof")
+    func checkStatesIgnoresRowsForProofsNotRequested() async throws {
+        let yPaddedOnly = "02" + String(repeating: "a", count: 64)
+        let yPaddedConflict = "02" + String(repeating: "b", count: 64)
+        let yUppercase = "02" + String(repeating: "c", count: 64)
+        let yNotRequested = "02" + String(repeating: "d", count: 64)
+
+        let client = makeClient { req in
+            #expect(req.url?.path == "/v1/checkstate")
+            let body = """
+            {"states":[
+                {"Y":" \(yPaddedOnly) ","state":"SPENT"},
+                {"Y":"\(yPaddedConflict)","state":"UNSPENT"},
+                {"Y":"\(yPaddedConflict)\\n","state":"SPENT"},
+                {"Y":"\(yUppercase.uppercased())","state":"SPENT"},
+                {"Y":"\(yNotRequested)","state":"SPENT"},
+                {"Y":"","state":"SPENT"}
+            ]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+
+        let states = try await client.checkStates(
+            mintURL: "https://mint.example.com",
+            ys: [yPaddedOnly, yPaddedConflict, yUppercase]
+        )
+        // A padded row is not an answer for the proof: it sets no state and creates no
+        // conflict. Hex case still matches, and a row for another proof is dropped.
+        #expect(states == [
+            yPaddedConflict: .unspent,
+            yUppercase: .spent
         ])
     }
 

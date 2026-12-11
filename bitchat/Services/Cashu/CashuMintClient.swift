@@ -301,8 +301,8 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         lhs == rhs ? lhs : .pending
     }
 
-    /// Normalizes `(Y, state)` entries by trimming whitespace, lowercasing `Y`, skipping
-    /// empty keys, and folding duplicate keys with `mergeCheckState`.
+    /// Normalizes `(Y, state)` entries by lowercasing `Y`, skipping empty keys, and
+    /// folding duplicate keys with `mergeCheckState`.
     static func normalizeCheckStates<S: Sequence>(
         _ entries: S
     ) -> [String: CashuProofState] where S.Element == (String, CashuProofState) {
@@ -317,20 +317,20 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         _ entries: S
     ) -> (states: [String: CashuProofState], conflictCount: Int) where S.Element == (String, CashuProofState) {
         var result: [String: CashuProofState] = [:]
-        var conflictCount = 0
+        var conflictedKeys = Set<String>()
         for (rawY, state) in entries {
-            let key = rawY.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key = rawY.lowercased()
             guard !key.isEmpty else { continue }
             if let existing = result[key] {
                 if existing != state {
-                    conflictCount += 1
+                    conflictedKeys.insert(key)
                 }
                 result[key] = mergeCheckState(existing, state)
             } else {
                 result[key] = state
             }
         }
-        return (result, conflictCount)
+        return (result, conflictedKeys.count)
     }
 
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState] {
@@ -349,10 +349,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         guard let decoded = try? JSONDecoder().decode(CheckResponse.self, from: data) else {
             throw CashuMintError.invalidResponse
         }
-        let normalized = Self.normalizeCheckStatesWithConflicts(decoded.states.map { ($0.Y, $0.state) })
-        if normalized.conflictCount > 0 {
+        // A row counts only when its `Y` is one of the requested proofs (hex case aside).
+        // Rows for other proofs, and rows whose `Y` is padded or empty, are ignored, so a
+        // malformed row can neither set a proof's state nor create a conflict for it.
+        let requested = Set(ys.map { $0.lowercased() })
+        let answered = decoded.states.filter { requested.contains($0.Y.lowercased()) }
+        let ignoredCount = decoded.states.count - answered.count
+        let normalized = Self.normalizeCheckStatesWithConflicts(answered.map { ($0.Y, $0.state) })
+        if normalized.conflictCount > 0 || ignoredCount > 0 {
             SecureLogger.warning(
-                "CashuMintClient: conflicting duplicate /v1/checkstate rows collapsed to pending (\(normalized.conflictCount))",
+                "CashuMintClient: /v1/checkstate had \(normalized.conflictCount) proof(s) with conflicting rows (collapsed to pending) and \(ignoredCount) row(s) for proofs not requested (ignored)",
                 category: .session
             )
         }
