@@ -457,87 +457,71 @@ struct ViewSmokeTests {
     }
 
     @Test
-    func noticesView_rendersNoRelayAndLoadedStates() throws {
+    func noticesView_rendersEmptyAndPopulatedMeshBoard() async throws {
         let (viewModel, transport, _) = makeSmokeViewModel()
-        let featureModels = makeSmokeFeatureModels(for: viewModel)
-        featureModels.locationChannelsModel.select(.location(GeohashChannel(level: .building, geohash: "u4pruydq")))
-        defer { featureModels.locationChannelsModel.select(.mesh) }
+        let now = Date()
+        let store = BoardStore(persistsToDisk: false, fileURL: nil, now: { now })
         let board = BoardManager(
             transport: transport,
-            store: BoardStore(persistsToDisk: false, fileURL: nil, now: { Date() }),
+            store: store,
+            now: { now },
             publishToNostr: { _, _, _, _, _ in nil },
             deleteFromNostr: { _, _ in }
         )
 
-        let noRelayManager = LocationNotesManager(
-            geohash: "u4pruydq",
-            dependencies: LocationNotesDependencies(
-                relayLookup: { _, _ in [] },
-                subscribe: { _, _, _, _, _ in },
-                unsubscribe: { _ in },
-                sendEvent: { _, _ in },
-                deriveIdentity: { _ in try NostrIdentity.generate() },
-                now: { Date() }
+        _ = mount(
+            NoticesView(
+                senderNickname: viewModel.nickname,
+                board: board
             )
         )
+        #expect(board.posts(forGeohash: "").isEmpty)
 
-        var noteHandler: ((NostrEvent) -> Void)?
-        var eose: (() -> Void)?
-        let loadedManager = LocationNotesManager(
-            geohash: "u4pruydq",
-            dependencies: LocationNotesDependencies(
-                relayLookup: { _, _ in ["wss://relay.one"] },
-                subscribe: { _, _, _, handler, onEOSE in
-                    noteHandler = handler
-                    eose = onEOSE
-                },
-                unsubscribe: { _ in },
-                sendEvent: { _, _ in },
-                deriveIdentity: { _ in try NostrIdentity.generate() },
-                now: { Date() }
-            )
+        let postID = Data(repeating: 0x42, count: BoardWireConstants.postIDLength)
+        let signingKey = transport.noiseSigningPublicKeyData()
+        let createdAt = UInt64(now.timeIntervalSince1970 * 1000)
+        let expiresAt = createdAt + 3_600_000
+        let signingBytes = BoardPostPacket.signingBytes(
+            postID: postID,
+            geohash: "",
+            content: "mesh notice",
+            authorSigningKey: signingKey,
+            authorNickname: viewModel.nickname,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            flags: BoardPostPacket.urgentFlag
         )
-
-        let identity = try NostrIdentity.generate()
-        let event = try NostrEvent(
-            pubkey: identity.publicKeyHex,
-            createdAt: Date(),
-            kind: .textNote,
-            tags: [["g", "u4pruydq"], ["n", "Builder"]],
-            content: "hello from a note"
-        ).sign(with: identity.schnorrSigningKey())
-        noteHandler?(event)
-        eose?()
+        let signature = try #require(transport.noiseSignData(signingBytes))
+        let post = BoardPostPacket(
+            postID: postID,
+            geohash: "",
+            content: "mesh notice",
+            authorSigningKey: signingKey,
+            authorNickname: viewModel.nickname,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            flags: BoardPostPacket.urgentFlag,
+            signature: signature
+        )
+        let wire = BoardWire.post(post)
+        let packet = BitchatPacket(
+            type: MessageType.boardPost.rawValue,
+            senderID: Data(repeating: 0x01, count: 8),
+            recipientID: nil,
+            timestamp: createdAt,
+            payload: wire.encode(),
+            signature: nil,
+            ttl: 3
+        )
+        _ = store.ingest(wire, packet: packet)
+        #expect(await TestHelpers.waitUntil { board.posts(forGeohash: "").count == 1 })
 
         _ = mount(
             NoticesView(
                 senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .geo,
-                notesManager: noRelayManager
+                board: board
             )
-            .environment(featureModels.locationChannelsModel)
         )
-        _ = mount(
-            NoticesView(
-                senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .geo,
-                notesManager: loadedManager
-            )
-            .environment(featureModels.locationChannelsModel)
-        )
-        _ = mount(
-            NoticesView(
-                senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .mesh
-            )
-            .environment(featureModels.locationChannelsModel)
-        )
-
-        #expect(loadedManager.notes.count == 1)
-        #expect(noRelayManager.state == .noRelays)
     }
 
     @Test
