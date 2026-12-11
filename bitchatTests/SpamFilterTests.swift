@@ -803,6 +803,103 @@ import Testing
             #expect(h.send(payload, sender: "spoof-\(idx)-s3") == .repeatedAcrossUsers)
         }
     }
+
+    @Test func linkCounterPrecheckMatchesRegexAcrossNoLinkAndSchemeInputs() {
+        #expect(LinkCounter.count("") == 0)
+        #expect(LinkCounter.count("hi") == 0)
+        #expect(LinkCounter.count("meet at 12:30 by the harbor") == 0)
+        #expect(LinkCounter.count("café crème brûlée 😀") == 0)
+        #expect(LinkCounter.count("http://localhost/health") == 1)
+        #expect(LinkCounter.count("https://example.org/a and http://localhost:8080/b") == 2)
+    }
+
+    @Test func asciiNormalizationMatchesUnicodeReferenceForAllASCIIBytes() {
+        func unicodeReference(_ text: String, maxLength: Int) -> [Int] {
+            let scalars = text.unicodeScalars
+            let head = scalars.count > maxLength * 4
+                ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
+                : text
+            var out: [Int] = []
+            var pendingSpace = false
+            for scalar in head.decomposedStringWithCompatibilityMapping.unicodeScalars {
+                if out.count >= maxLength { break }
+                switch scalar.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark, .format:
+                    continue
+                case .control where !scalar.properties.isWhitespace:
+                    continue
+                default:
+                    break
+                }
+                if scalar.properties.isWhitespace {
+                    pendingSpace = !out.isEmpty
+                    continue
+                }
+                if pendingSpace && out.count < maxLength - 1 { out.append(0x20) }
+                pendingSpace = false
+                let mapped = scalar.properties.lowercaseMapping.unicodeScalars
+                let ch = (mapped.count == 1 ? mapped.first : nil)?.value ?? scalar.value
+                out.append(Int(ch))
+            }
+            return out
+        }
+
+        // Sweep every single ASCII scalar 0x00...0x7F paired with surrounding text.
+        for codePoint in 0...127 {
+            let scalar = Unicode.Scalar(codePoint)!
+            let sample = "  Hello\t\(scalar)WORLD\r\nTest!  "
+            #expect(RepetitionDetector.normalize(sample, maxLength: 100) == unicodeReference(sample, maxLength: 100))
+        }
+
+        let longASCII = String(repeating: "AbC dEf ", count: 60)
+        for limit in [1, 2, 15, 100, 1000] {
+            #expect(RepetitionDetector.normalize(longASCII, maxLength: limit) == unicodeReference(longASCII, maxLength: limit))
+        }
+
+        let mixedTrailingUnicode = String(repeating: "a", count: 40) + "\u{0301} café"
+        #expect(RepetitionDetector.normalize(mixedTrailingUnicode, maxLength: 20) == unicodeReference(mixedTrailingUnicode, maxLength: 20))
+    }
+
+    @Test func crossUserRingEvictionAndCompactionPreservesWindow() {
+        var config = SpamFilterConfig()
+        config.repetition.crossUserHistorySize = 12
+        config.repetition.crossUserAllowedRepeats = 2
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let filter = SpamFilter(config: config, clock: { now })
+
+        let agedOut = "aged out broadcast from early window"
+        for i in 0..<3 {
+            #expect(filter.check(senderKey: "early-\(i)", messageID: "early-\(i)", content: agedOut, timestamp: now) == .allowed)
+        }
+
+        // Pump > 3x crossUserHistorySize distinct texts to trigger multiple ring
+        // compactions and trigram posting evictions.
+        var rng = SplitMix64(seed: 42)
+        for i in 0..<50 {
+            var line = "msg\(i)-"
+            for _ in 0..<6 {
+                line.append(" ")
+                for _ in 0..<5 {
+                    let c = UInt8(97 + Int.random(in: 0..<26, using: &rng))
+                    line.append(Character(Unicode.Scalar(c)))
+                }
+            }
+            #expect(filter.check(senderKey: "churn-\(i)", messageID: "churn-\(i)", content: line, timestamp: now) == .allowed)
+        }
+
+        // Evicted text is no longer in the cross-user window.
+        #expect(filter.check(senderKey: "early-late", messageID: "early-late", content: agedOut, timestamp: now) == .allowed)
+
+        // Fresh copies inside the post-compaction window are still caught.
+        let recent = "fresh scam message inside active ring"
+        for i in 0..<3 {
+            #expect(filter.check(senderKey: "recent-\(i)", messageID: "recent-\(i)", content: recent, timestamp: now) == .allowed)
+        }
+        #expect(filter.check(senderKey: "recent-3", messageID: "recent-3", content: recent, timestamp: now) == .repeatedAcrossUsers)
+
+        filter.reset()
+        #expect(filter.check(senderKey: "recent-4", messageID: "recent-4", content: recent, timestamp: now) == .allowed)
+    }
 }
 
 @Suite struct SpamFilterSettingsTests {
