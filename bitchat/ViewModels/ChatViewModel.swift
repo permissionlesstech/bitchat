@@ -229,7 +229,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// seed rebuilds on every row lookup.
     private(set) var meshPeerMembershipRevision: UInt64 = 0
     /// Monotonic counter incremented when either peer-ID membership OR any
-    /// peer's display nickname changes, so sender-name lookup indexes stay fresh.
+    /// peer's display nickname or connection changes, so name indexes stay fresh.
     private(set) var meshPeerDisplayNameRevision: UInt64 = 0
     @Published var allPeers: [BitchatPeer] = [] {
         didSet {
@@ -238,7 +238,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             if membershipChanged {
                 meshPeerMembershipRevision &+= 1
                 meshPeerDisplayNameRevision &+= 1
-            } else if zip(oldValue, allPeers).contains(where: { $0.nickname != $1.nickname }) {
+            } else if zip(oldValue, allPeers).contains(where: {
+                $0.nickname != $1.nickname || $0.isConnected != $1.isConnected
+            }) {
                 meshPeerDisplayNameRevision &+= 1
             }
         }

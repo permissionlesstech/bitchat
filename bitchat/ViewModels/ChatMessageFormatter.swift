@@ -31,6 +31,19 @@ final class ChatMessageFormatter {
     private var nostrHexByExactName: [String: String] = [:]
     private var nostrHexByNormalizedName: [String: String] = [:]
 
+    private struct MeshMentionKey: Equatable {
+        let revision: UInt64
+        let nickname: String
+        let peerID: PeerID
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.revision == rhs.revision && lhs.nickname == rhs.nickname && lhs.peerID == rhs.peerID
+        }
+    }
+
+    private var meshMentionKey: MeshMentionKey?
+    private var meshMentionContext: (tokens: Set<String>, cacheTag: String) = ([], "")
+
     private struct NostrPaletteKey: Equatable {
         // periphery:ignore - read only via the synthesized Equatable
         // conformance (the rebuild check), which the indexer cannot
@@ -61,6 +74,8 @@ final class ChatMessageFormatter {
         cachedOwnGeoChatPeerID = nil
         nostrPaletteKey = nil
         meshPaletteKey = nil
+        meshMentionKey = nil
+        meshMentionContext = ([], "")
         meshNameIndexRevision = .max
         meshPeerByExactName.removeAll(keepingCapacity: false)
         meshPeerByNormalizedName.removeAll(keepingCapacity: false)
@@ -79,12 +94,18 @@ final class ChatMessageFormatter {
         let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
         let selfColor = PeerColorContrast.selfColor(isDark: isDark)
         let baseColor: Color = isSelf ? selfColor : peerColor(for: message, isDark: isDark)
+        let mayContainMention = (message.mentions?.isEmpty == false)
+            || message.content.utf8.contains(UInt8(ascii: "@"))
+        let (selfTokens, mentionCacheTag) = mayContainMention
+            ? selfMentionContext(for: message)
+            : ([], "")
         // The text shows the sender's color and highlights mentions of my
         // nickname. Both can change after the first draw (a geochat sender
-        // joins the roster; a rename), so both are part of the key. The
-        // cache lives in memory only, so the color's hash can stand for it.
+        // joins the roster; a rename; a channel/collision suffix shift), so all
+        // are part of the key. The cache lives in memory only, so the color's
+        // hash can stand for it.
         let cacheVariant = theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
-            + "|\(baseColor.hashValue)|" + viewModel.nickname
+            + "|\(baseColor.hashValue)|" + viewModel.nickname + mentionCacheTag
         if let cachedText = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedText
         }
@@ -137,13 +158,7 @@ final class ChatMessageFormatter {
                 // and skips NSString bridging + all regex passes for plain chat
                 // messages (the common case in crowded rooms).
                 let hints = MessageFormattingEngine.scanContentHints(in: content)
-                let isMentioned: Bool
-                if let mentions = message.mentions, !mentions.isEmpty {
-                    let myNickname = viewModel.nickname.normalizedNickname
-                    isMentioned = mentions.contains { $0.normalizedNickname == myNickname }
-                } else {
-                    isMentioned = false
-                }
+                let isMentioned = isMessageMentioningSelf(message.mentions, selfTokens: selfTokens)
 
                 if !hints.any {
                     var plainFont: Font = isSelf
@@ -275,22 +290,7 @@ final class ChatMessageFormatter {
                         let matchText = String(content[swiftRange])
                         if type == "mention" {
                             let (mentionBase, mentionSuffix) = matchText.splitSuffix()
-                            let mySuffix: String? = {
-                                if case .location(let channel) = viewModel.activeChannel,
-                                   let identity = viewModel.geohashIdentity(for: channel.geohash) {
-                                    return String(identity.publicKeyHex.suffix(4))
-                                }
-                                return String(viewModel.meshService.myPeerID.id.prefix(4))
-                            }()
-                            let isMentionToMe: Bool = {
-                                if mentionBase == viewModel.nickname {
-                                    if let mySuffix, !mentionSuffix.isEmpty {
-                                        return mentionSuffix == "#\(mySuffix)"
-                                    }
-                                    return mentionSuffix.isEmpty
-                                }
-                                return false
-                            }()
+                            let isMentionToMe = matchesSelfMentionToken(matchText, selfTokens: selfTokens)
 
                             let mentionColor: Color = isMentionToMe ? selfColor : baseColor
                             let mentionStyle = AttributeContainer.chatStyle(
@@ -450,8 +450,13 @@ final class ChatMessageFormatter {
         let bodyColor: Color = isSelf ? palette.accentForeground : palette.primary
         let linkColor: Color = isSelf ? palette.accentForeground : palette.accentBlue
         let mentionHighlightColor: Color = isSelf ? palette.accentForeground : PeerColorContrast.selfColor(isDark: isDark)
+        let mayContainMention = (message.mentions?.isEmpty == false)
+            || message.content.utf8.contains(UInt8(ascii: "@"))
+        let (selfTokens, mentionCacheTag) = mayContainMention
+            ? selfMentionContext(for: message)
+            : ([], "")
         let cacheVariant = Self.bodyCacheNamespace + theme.formatCacheVariant
-            + "|\(bodyColor.hashValue)|" + viewModel.nickname
+            + "|\(bodyColor.hashValue)|" + viewModel.nickname + mentionCacheTag
         if let cached = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
         }
@@ -473,13 +478,7 @@ final class ChatMessageFormatter {
             result.append(AttributedString(content).mergingAttributes(plainStyle))
         } else {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
-            let isMentioned: Bool
-            if let mentions = message.mentions, !mentions.isEmpty {
-                let myNickname = viewModel.nickname.normalizedNickname
-                isMentioned = mentions.contains { $0.normalizedNickname == myNickname }
-            } else {
-                isMentioned = false
-            }
+            let isMentioned = isMessageMentioningSelf(message.mentions, selfTokens: selfTokens)
 
             if !hints.any {
                 let plainStyle = AttributeContainer.chatStyle(
@@ -591,22 +590,7 @@ final class ChatMessageFormatter {
                     let matchText = String(content[swiftRange])
                     if type == "mention" {
                         let (mentionBase, mentionSuffix) = matchText.splitSuffix()
-                        let mySuffix: String? = {
-                            if case .location(let channel) = viewModel.activeChannel,
-                               let identity = viewModel.geohashIdentity(for: channel.geohash) {
-                                return String(identity.publicKeyHex.suffix(4))
-                            }
-                            return String(viewModel.meshService.myPeerID.id.prefix(4))
-                        }()
-                        let isMentionToMe: Bool = {
-                            if mentionBase == viewModel.nickname {
-                                if let mySuffix, !mentionSuffix.isEmpty {
-                                    return mentionSuffix == "#\(mySuffix)"
-                                }
-                                return mentionSuffix.isEmpty
-                            }
-                            return false
-                        }()
+                        let isMentionToMe = matchesSelfMentionToken(matchText, selfTokens: selfTokens)
 
                         let color: Color = isMentionToMe ? mentionHighlightColor : linkColor
                         let mentionStyle = AttributeContainer.chatStyle(
@@ -932,6 +916,68 @@ private extension ChatMessageFormatter {
             return identity.publicKeyHex.lowercased()
         }
         return nil
+    }
+
+    func selfMentionContext(for message: BitchatMessage) -> (tokens: Set<String>, cacheTag: String) {
+        let myNickname = viewModel.nickname.normalizedNickname.lowercased()
+        guard !myNickname.isEmpty else { return ([], "") }
+
+        let useGeohashIdentity: Bool
+        if let senderPeerID = message.senderPeerID {
+            useGeohashIdentity = senderPeerID.isGeoChat
+        } else if case .location = viewModel.activeChannel {
+            useGeohashIdentity = true
+        } else {
+            useGeohashIdentity = false
+        }
+
+        if useGeohashIdentity {
+            let suffix: String?
+            if let hex = currentGeohashIdentityHex() {
+                suffix = String(hex.suffix(4))
+            } else if let geohash = viewModel.currentGeohash,
+                      let identity = viewModel.geohashIdentity(for: geohash) {
+                suffix = String(identity.publicKeyHex.suffix(4)).lowercased()
+            } else {
+                suffix = nil
+            }
+            var tokens: Set<String> = [myNickname]
+            if let suffix, !suffix.isEmpty {
+                tokens.insert(myNickname + "#" + suffix)
+            }
+            return (tokens, "|g:\(suffix ?? "")")
+        }
+
+        let key = MeshMentionKey(
+            revision: viewModel.meshPeerDisplayNameRevision,
+            nickname: myNickname,
+            peerID: viewModel.meshService.myPeerID
+        )
+        guard meshMentionKey != key else { return meshMentionContext }
+        let hasCollision = viewModel.meshService.getPeerNicknames().values.contains {
+            let normalized = $0.normalizedNickname.lowercased()
+            let (base, suffix) = normalized.splitSuffix()
+            return normalized == myNickname || (!suffix.isEmpty && base == myNickname)
+        }
+        let prefix = String(key.peerID.id.prefix(4)).lowercased()
+        var tokens: Set<String> = hasCollision ? [] : [myNickname]
+        if !prefix.isEmpty {
+            tokens.insert(myNickname + "#" + prefix)
+        }
+        meshMentionKey = key
+        meshMentionContext = (tokens, "|m:\(prefix):\(hasCollision ? 1 : 0)")
+        return meshMentionContext
+    }
+
+    func matchesSelfMentionToken(_ matchText: String, selfTokens: Set<String>) -> Bool {
+        guard !selfTokens.isEmpty else { return false }
+        let rawToken = matchText.hasPrefix("@") ? String(matchText.dropFirst()) : matchText
+        return selfTokens.contains(rawToken.normalizedNickname.lowercased())
+    }
+
+    func isMessageMentioningSelf(_ mentions: [String]?, selfTokens: Set<String>) -> Bool {
+        guard let mentions, !mentions.isEmpty, !selfTokens.isEmpty else { return false }
+        return mentions.contains { selfTokens.contains($0.normalizedNickname.lowercased()) }
     }
 }
 

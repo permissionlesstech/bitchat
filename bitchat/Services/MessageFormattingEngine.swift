@@ -19,12 +19,12 @@ enum MessageFormattingEngine {
         // token without fusing a leading mark/extender (e.g. U+0301, U+FF9E) into `@`
         // or splitting a `#abcd` suffix right before a trailing mark.
         static let mention = SafeRegex.compile(
-            "@(?!\\p{Grapheme_Extend})([\\p{L}0-9_][\\p{L}\\p{M}0-9_]*(?:#[a-fA-F0-9]{4})?)(?!\\p{M})"
+            "@(?!\\p{Grapheme_Extend})([\\p{L}0-9_][\\p{L}\\p{M}0-9_]*(?:#[a-fA-F0-9]{4})*)(?!\\p{M})"
         )
 
         /// Trailing partial `@nickname` at the composer cursor — autocomplete only.
         static let mentionAutocomplete = SafeRegex.compile(
-            "@(?!\\p{Grapheme_Extend})((?:[\\p{L}0-9_][\\p{L}\\p{M}0-9_]*)?)$"
+            "@(?!\\p{Grapheme_Extend})((?:[\\p{L}0-9_][\\p{L}\\p{M}0-9_]*(?:#[a-fA-F0-9]{4})*(?:#[a-fA-F0-9]{0,3})?)?)$"
         )
 
         static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{40,}\\b")
