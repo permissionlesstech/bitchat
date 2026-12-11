@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
 import Tor
@@ -157,6 +158,108 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].0 == inviterNoise)
         #expect(recorded[0].1 == inviter.npub)
         #expect(recorded[0].2 == "Alice")
+    }
+
+    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+        let member = GroupMember(
+            fingerprint: noiseKey.sha256Fingerprint(),
+            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nickname: nickname
+        )
+        let group = BitchatGroup(
+            groupID: Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
+            name: "crew",
+            epoch: 1,
+            members: [member],
+            creatorFingerprint: member.fingerprint,
+            crewModeEnabled: true
+        )
+        let invite = try #require(CrewInvite.makeSigned(
+            group: group,
+            inviterNickname: nickname,
+            inviterNoisePublicKey: noiseKey,
+            inviterSigningPublicKey: member.signingKey,
+            inviterNostrIdentity: nostr
+        ))
+        return try #require(invite.universalURL)
+    }
+
+    @Test("A crew link that pairs a favorite's Noise key with another npub adds nothing")
+    func crewLinkFromAnotherNpubKeepsFavoriteNpub() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites)
+            )
+            let favorites = FavoritesPersistenceService.shared
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            favorites.addFavorite(peerNoisePublicKey: bobNoise, peerNostrPublicKey: bob.npub, peerNickname: "Bob")
+            favorites.updatePeerFavoritedUs(peerNoisePublicKey: bobNoise, favorited: true)
+            defer {
+                favorites.updatePeerFavoritedUs(peerNoisePublicKey: bobNoise, favorited: false)
+                favorites.removeFavorite(peerNoisePublicKey: bobNoise)
+            }
+
+            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+
+            // Control: Bob's own crew link still adds him.
+            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob))
+            let recorded = crewInvites.withLock { $0 }
+            #expect(recorded.count == 1)
+            #expect(recorded.first?.1 == bob.npub)
+        }
+    }
+
+    @Test("A crew link with another npub adds nothing for a group member with a verified npub")
+    func crewLinkFromAnotherNpubKeepsVerifiedGroupBinding() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites)
+            )
+            let groupStore = runtime.chatViewModel.groupStore
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let me = GroupMember(
+                fingerprint: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.sha256Fingerprint(),
+                signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nickname: "me"
+            )
+            let bobMember = GroupMember(fingerprint: bobNoise.sha256Fingerprint(), signingKey: bobSigning, nickname: "Bob")
+            let group = BitchatGroup(
+                groupID: Data((0..<BitchatGroup.groupIDLength).map { _ in UInt8.random(in: 0...255) }),
+                name: "team",
+                epoch: 1,
+                members: [me, bobMember],
+                creatorFingerprint: me.fingerprint
+            )
+            #expect(groupStore.upsert(group, key: Data(repeating: 0x42, count: 32)))
+            defer { groupStore.removeGroup(withID: group.groupID) }
+            #expect(groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: group.groupID,
+                memberFingerprint: bobMember.fingerprint,
+                signingKey: bobSigning,
+                nostrPubkeyHex: bob.publicKeyHex
+            ))
+            // Bob is not a favorite, so only the group binding knows his npub.
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil)
+
+            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+
+            // Control: Bob's own crew link still adds him.
+            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob))
+            #expect(crewInvites.withLock { $0 }.count == 1)
+        }
     }
 
     @Test("AppRuntime start wires Tor status announcement, relay reconnect handling, and foreground Cashu/push refresh")

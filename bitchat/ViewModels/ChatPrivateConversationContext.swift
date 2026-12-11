@@ -143,7 +143,16 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Sends a signed Nostr route binding payload over the Noise session.
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID)
     /// Persists a verified mutual-DM Nostr route and refreshes transport routing.
-    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String)
+    /// Pass `authenticatedOverNoise: true` only when the binding arrived over a
+    /// Noise session for `noiseKey`; only then may it replace a different npub.
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool)
+    /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
+    /// Nostr route or verified group binding) that differs from `nostrPubkey`.
+    func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
+    /// True once the stores behind `storedNostrPubkeyDiffers` finished their first load.
+    var nostrBindingStoresLoaded: Bool { get }
+    /// Waits for that first load; `false` when a store stays unreadable.
+    func waitForNostrBindingStores() async -> Bool
     /// Known nickname from a learned mutual-DM route or shared group, if any.
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String?
     /// True when `peerID` has any 1:1 Nostr route (favorite, mutual DM, or shared group).
@@ -200,7 +209,7 @@ extension ChatPrivateConversationContext {
     func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
     func mySigningPublicKey() -> Data { Data() }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
-    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {}
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
     func isDeletedPrivateMessage(
@@ -318,8 +327,13 @@ extension ChatViewModel: ChatPrivateConversationContext {
         (meshService as? MeshGroupMessaging)?.sendNostrRouteExchange(payload, to: peerID)
     }
 
-    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String) {
-        if nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: nostrPubkey, nickname: nickname) {
+    func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {
+        if nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: nostrPubkey,
+            nickname: nickname,
+            authenticatedOverNoise: authenticatedOverNoise
+        ) {
             let stablePeerID = PeerID(hexData: noiseKey)
             if let accountPubkey = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey),
                nostrKeyMapping[PeerID(nostr_: accountPubkey)] != nil {

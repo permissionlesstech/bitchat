@@ -990,6 +990,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
         notificationService: NotificationService = .shared,
@@ -1024,7 +1025,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests
         )
-        self.nostrPeerRouteStore = NostrPeerRouteStore(
+        self.nostrPeerRouteStore = nostrPeerRouteStore ?? NostrPeerRouteStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests
         )

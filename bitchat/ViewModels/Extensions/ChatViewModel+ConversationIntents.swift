@@ -558,6 +558,65 @@ extension ChatViewModel {
         )
     }
 
+    /// True when this device already stores a Nostr pubkey for `noiseKey` that
+    /// differs from `nostrPubkey`: in Favorites, in the Nostr route store, or
+    /// as a verified group binding. Invite bundles, invite links and crew links
+    /// do not replace a stored npub. Only a Noise session for `noiseKey` may
+    /// change it.
+    /// While either store is still loading, it answers `true`: callers wait
+    /// for the load first (`runAfterNostrBindingStoresLoad`).
+    @MainActor
+    func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool {
+        guard nostrBindingStoresLoaded else { return true }
+        let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey)
+        var storedHexes: [String] = []
+        if let favoriteHex = FavoritesPersistenceService.nostrPubkeyHex(
+            from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+        ) {
+            storedHexes.append(favoriteHex)
+        }
+        if let routeHex = nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) {
+            storedHexes.append(routeHex)
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+               let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) {
+                storedHexes.append(verifiedHex)
+            }
+        }
+        return storedHexes.contains { $0 != incomingHex }
+    }
+
+    /// True once the Nostr route store and the group store finished their
+    /// first load, so `storedNostrPubkeyDiffers` sees every stored npub.
+    @MainActor
+    var nostrBindingStoresLoaded: Bool {
+        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
+    }
+
+    /// Waits for the first load of both stores. `false` when either stays unreadable.
+    @MainActor
+    func waitForNostrBindingStores() async -> Bool {
+        let routesReady = await nostrPeerRouteStore.waitForCompleteRouteState()
+        let groupsReady = await groupStore.waitForInboundState()
+        return routesReady && groupsReady
+    }
+
+    /// Runs `body` now when both stores have loaded; otherwise after their
+    /// first load. Drops `body` when either store stays unreadable.
+    @MainActor
+    func runAfterNostrBindingStoresLoad(_ body: @escaping @MainActor () -> Void) {
+        if nostrBindingStoresLoaded {
+            body()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, await self.waitForNostrBindingStores() else { return }
+            body()
+        }
+    }
+
     @MainActor
     func acceptFriendInvite(_ invite: FriendInvite) -> Result<PeerID, FriendInviteError> {
         let myNoiseKey = meshService.noiseStaticPublicKeyData()
@@ -566,6 +625,10 @@ extension ChatViewModel {
         }
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
+        }
+        if storedNostrPubkeyDiffers(forNoiseKey: invite.noisePublicKey, from: invite.nostrNpub) {
+            SecureLogger.warning("🚫 Rejecting invite link with a different npub for a known Noise key", category: .security)
+            return .failure(.invalidLink)
         }
 
         let fingerprint = invite.noiseFingerprint
