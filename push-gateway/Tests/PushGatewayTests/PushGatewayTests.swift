@@ -3418,6 +3418,44 @@ struct PushGatewayTests {
         #expect(capturedExpirations.snapshot == [expectedExpiration, expectedExpiration])
         #expect(expectedExpiration != "0")
     }
+
+    // The next three tests compare digests with fixed strings. Another machine or a
+    // later build must produce the same strings, so the tests must not compute the
+    // expected value with the code under test. Each string comes from `shasum -a 256`.
+
+    @Test func collapseIDForLongEventIDMatchesKnownAnswer() {
+        // printf 'ab%.0s' {1..40} | shasum -a 256
+        let eventID = String(repeating: "ab", count: 40)
+        #expect(
+            APNSClient.collapseID(forEventID: eventID)
+                == "a8a0b75e51495450c2ef1ff74df8020c2ce8da539413c543e85ff6bf69577568"
+        )
+    }
+
+    @Test func derivedClusterTokenMatchesKnownAnswer() {
+        // printf 'bitchat-push-cluster-v1:known-answer-pem' | shasum -a 256
+        #expect(
+            ClusterAuth.deriveToken(fromPrivateKeyPEM: "known-answer-pem")
+                == "09ea65a69755ff951fcf048295783ff82e37bf11d9d79d33328710ffe082fb50"
+        )
+    }
+
+    @Test func storedDeliveryAndTombstoneKeysMatchKnownAnswers() {
+        let eventID = String(repeating: "ab", count: 32)
+        let pubkey = String(repeating: "cd", count: 32)
+        let token = "aabbccdd11223344"
+
+        // printf 'bitchat-push-gateway\ndelivery\n%s\n%s' <eventID> <token> | shasum -a 256
+        #expect(
+            RegistrationStore.deliveryKey(eventID: eventID, deviceToken: token)
+                == "\(eventID):sha256-a92548beba05456e2ac22871605482827aee98aec9a41da3f2b33197ec1d4f0b"
+        )
+        // printf 'bitchat-push-gateway\ntombstone\n%s\n%s' <pubkey> <token> | shasum -a 256
+        #expect(
+            RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)
+                == "5506a4990d02fb389bc1e922e80f631506ae1434d03a217e7a97721d34e91c9b"
+        )
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {
