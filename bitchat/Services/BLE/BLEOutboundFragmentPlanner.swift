@@ -36,7 +36,8 @@ enum BLEOutboundFragmentPlanner {
             directedPeer: request.directedPeer,
             defaultChunkSize: defaultChunkSize,
             bleMaxMTU: bleMaxMTU,
-            fragmentID: fragmentID
+            fragmentID: fragmentID,
+            preEncodedData: request.preEncodedData
         )
     }
 
@@ -47,10 +48,11 @@ enum BLEOutboundFragmentPlanner {
         directedPeer: PeerID?,
         defaultChunkSize: Int,
         bleMaxMTU: Int,
-        fragmentID: Data = randomFragmentID()
+        fragmentID: Data = randomFragmentID(),
+        preEncodedData: Data? = nil
     ) -> BLEOutboundFragmentPlan? {
         guard fragmentID.count == fragmentIDLength,
-              let fullData = packet.toBinaryData(padding: pad) else {
+              let fullData = preEncodedData ?? packet.toBinaryData(padding: pad) else {
             return nil
         }
 
@@ -65,6 +67,7 @@ enum BLEOutboundFragmentPlanner {
         let chunkSize = sizing.chunkSize
         guard fullCount > 0 else { return nil }
         let totalFragments = (fullCount + chunkSize - 1) / chunkSize
+        guard totalFragments <= Int(UInt16.max) else { return nil }
 
         // Source-routed packets must preserve their final recipientID on every
         // fragment (SOURCE_ROUTING.md §5) even when `directedPeer` names an
@@ -83,23 +86,28 @@ enum BLEOutboundFragmentPlanner {
 
         var fragmentPackets: [BitchatPacket] = []
         fragmentPackets.reserveCapacity(totalFragments)
-        var offset = 0
-        var index = 0
-        while offset < fullCount {
-            let end = min(offset + chunkSize, fullCount)
-            fragmentPackets.append(
-                makeFragmentPacket(
-                    original: packet,
-                    fragmentID: fragmentID,
-                    index: index,
-                    total: totalFragments,
-                    fragmentSlice: fullData[offset..<end],
-                    fragmentRecipient: fragmentRecipient,
-                    fragmentVersion: sizing.fragmentVersion
+        fullData.withUnsafeBytes { raw in
+            let fullBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            var offset = 0
+            var index = 0
+            while offset < fullCount {
+                let end = min(offset + chunkSize, fullCount)
+                let sliceCount = end - offset
+                fragmentPackets.append(
+                    makeFragmentPacket(
+                        original: packet,
+                        fragmentID: fragmentID,
+                        index: index,
+                        total: totalFragments,
+                        fragmentBytes: fullBase?.advanced(by: offset),
+                        sliceCount: sliceCount,
+                        fragmentRecipient: fragmentRecipient,
+                        fragmentVersion: sizing.fragmentVersion
+                    )
                 )
-            )
-            offset = end
-            index += 1
+                offset = end
+                index += 1
+            }
         }
 
         return BLEOutboundFragmentPlan(
@@ -123,8 +131,27 @@ enum BLEOutboundFragmentPlanner {
         defaultChunkSize: Int,
         bleMaxMTU: Int
     ) -> Bool {
+        encodeIfPrivateMediaV1Compatible(
+            packet: packet,
+            pad: pad,
+            maxChunk: maxChunk,
+            defaultChunkSize: defaultChunkSize,
+            bleMaxMTU: bleMaxMTU
+        ) != nil
+    }
+
+    /// Encodes `packet` once and returns its wire bytes when it fits within
+    /// `privateMediaV1MaxFragments`, allowing callers to reuse the encoded
+    /// buffer directly when planning fragments instead of compressing twice.
+    static func encodeIfPrivateMediaV1Compatible(
+        packet: BitchatPacket,
+        pad: Bool,
+        maxChunk: Int?,
+        defaultChunkSize: Int,
+        bleMaxMTU: Int
+    ) -> Data? {
         guard let fullData = packet.toBinaryData(padding: pad), !fullData.isEmpty else {
-            return false
+            return nil
         }
         let sizing = sizingPolicy(
             for: packet,
@@ -133,7 +160,7 @@ enum BLEOutboundFragmentPlanner {
             bleMaxMTU: bleMaxMTU
         )
         let totalFragments = (fullData.count + sizing.chunkSize - 1) / sizing.chunkSize
-        return totalFragments <= privateMediaV1MaxFragments
+        return totalFragments <= privateMediaV1MaxFragments ? fullData : nil
     }
 
     private static func sizingPolicy(
@@ -163,20 +190,27 @@ enum BLEOutboundFragmentPlanner {
         fragmentID: Data,
         index: Int,
         total: Int,
-        fragmentSlice: Data.SubSequence,
+        fragmentBytes: UnsafePointer<UInt8>?,
+        sliceCount: Int,
         fragmentRecipient: Data?,
         fragmentVersion: UInt8
     ) -> BitchatPacket {
-        var payload = Data(capacity: fragmentIDLength + 5 + fragmentSlice.count)
+        var payload = Data()
+        payload.reserveCapacity(fragmentIDLength + 5 + sliceCount)
         payload.append(fragmentID)
         let idx = UInt16(index)
         let tot = UInt16(total)
-        payload.append(UInt8(idx >> 8))
-        payload.append(UInt8(idx & 0xFF))
-        payload.append(UInt8(tot >> 8))
-        payload.append(UInt8(tot & 0xFF))
-        payload.append(packet.type)
-        payload.append(contentsOf: fragmentSlice)
+        var meta = (
+            UInt8(idx >> 8),
+            UInt8(idx & 0xFF),
+            UInt8(tot >> 8),
+            UInt8(tot & 0xFF),
+            packet.type
+        )
+        withUnsafeBytes(of: &meta) { payload.append($0.bindMemory(to: UInt8.self)) }
+        if let fragmentBytes, sliceCount > 0 {
+            payload.append(fragmentBytes, count: sliceCount)
+        }
 
         return BitchatPacket(
             type: MessageType.fragment.rawValue,
@@ -201,6 +235,7 @@ enum BLEOutboundFragmentPlanner {
     }
 
     private static func randomFragmentID() -> Data {
-        Data((0..<fragmentIDLength).map { _ in UInt8.random(in: 0...255) })
+        var id = UInt64.random(in: UInt64.min...UInt64.max)
+        return withUnsafeBytes(of: &id) { Data($0) }
     }
 }
