@@ -914,8 +914,7 @@ extension ChatViewModel {
                 mentions: mentions.isEmpty ? nil : mentions
             )
             appendPublicMessage(message, to: .mesh)
-            let contentKey = normalizedContentKey(message.content)
-            recordContentKey(contentKey, timestamp: message.timestamp)
+            recordPublicContentKey(for: message, in: .mesh)
             sendMeshMessage(content, mentions: mentions, messageID: message.id, timestamp: message.timestamp)
             bridgeOutgoingPublicMessage(trimmed, senderPeerID: myPeerID, timestamp: message.timestamp)
 
@@ -940,9 +939,9 @@ extension ChatViewModel {
                     senderPeerID: senderPeerID,
                     mentions: mentions.isEmpty ? nil : mentions
                 )
-                appendPublicMessage(message, to: ConversationID(channelID: .location(geoChannel)))
-                let contentKey = normalizedContentKey(message.content)
-                recordContentKey(contentKey, timestamp: message.timestamp)
+                let conversationID = ConversationID(channelID: .location(geoChannel))
+                appendPublicMessage(message, to: conversationID)
+                recordPublicContentKey(for: message, in: conversationID)
                 sendGeohash(context: (
                     channel: geoChannel,
                     event: event,
@@ -962,9 +961,19 @@ extension ChatViewModel {
     func addPublicSystemMessage(_ content: String, to channel: ChannelID) {
         guard !isPanicResetting else { return }
         let conversationID = ConversationID(channelID: channel)
-        publicConversationCoordinator.addSystemMessage(content, to: conversationID)
-        let contentKey = normalizedContentKey(content)
-        recordContentKey(contentKey, timestamp: Date())
+        let message = publicConversationCoordinator.addSystemMessage(content, to: conversationID)
+        recordPublicContentKey(for: message, in: conversationID)
+    }
+
+    /// Records the key that the public message pipeline looks up for its
+    /// 1 s content-window dedup.
+    private func recordPublicContentKey(for message: BitchatMessage, in conversationID: ConversationID) {
+        let contentKey = PublicMessagePipeline.contentKey(
+            for: message,
+            normalizedContent: normalizedContentKey(message.content),
+            in: conversationID
+        )
+        recordContentKey(contentKey, timestamp: message.timestamp)
     }
 
     func sendPrivateEmote(
