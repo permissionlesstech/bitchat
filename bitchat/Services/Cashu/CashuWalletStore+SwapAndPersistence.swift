@@ -296,15 +296,30 @@ extension CashuWalletStore {
         }
     }
 
+    /// A keyset ID names one fixed set of keys (NUT-02), and the cached keys are what
+    /// offline DLEQ checks trust. So a fetched answer only adds amounts the cache lacks
+    /// and never replaces a valid cached key. A different key for a cached amount means
+    /// the answer is not this keyset: it is rejected and the cache stays as it is.
     private static func mergedValidKeys(
         existing: [Int: String]?,
         fetched: [Int: String]
-    ) -> [Int: String] {
+    ) throws -> [Int: String] {
         var merged = existing ?? [:]
         for (amount, pubHex) in fetched {
-            if let pubData = Data(hexString: pubHex),
-               BitSecp256k1.isValidCompressedPublicKey(pubData) {
-                merged[amount] = pubHex.lowercased()
+            guard let pubData = Data(hexString: pubHex),
+                  BitSecp256k1.isValidCompressedPublicKey(pubData) else {
+                continue
+            }
+            let fetchedKey = pubHex.lowercased()
+            if let cachedKey = merged[amount],
+               let cachedData = Data(hexString: cachedKey),
+               BitSecp256k1.isValidCompressedPublicKey(cachedData) {
+                guard cachedKey.lowercased() == fetchedKey else {
+                    SecureLogger.warning("CashuWallet: mint sent a different key for a cached keyset amount", category: .session)
+                    throw CashuMintError.invalidResponse
+                }
+            } else {
+                merged[amount] = fetchedKey
             }
         }
         return merged
@@ -405,16 +420,14 @@ extension CashuWalletStore {
                     } else {
                         let fetched = try await mintClient.fetchKeys(mintURL: canonicalMint, keysetID: intent.keysetID)
                         guard wipeGeneration == gen else { return }
-                        let merged = Self.mergedValidKeys(
+                        let merged = try Self.mergedValidKeys(
                             existing: cachedKeysets[canonicalMint]?[intent.keysetID],
                             fetched: fetched
                         )
-                        if !merged.isEmpty {
-                            cachedKeysets[canonicalMint, default: [:]][intent.keysetID] = merged
-                        }
                         guard Self.hasCompleteValidKeys(merged, for: neededAmounts) else {
                             throw CashuMintError.invalidResponse
                         }
+                        cachedKeysets[canonicalMint, default: [:]][intent.keysetID] = merged
                         keys = merged
                         guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                             continue
@@ -825,7 +838,7 @@ extension CashuWalletStore {
                 throw CashuWalletError.mintSwapFailed(error.localizedDescription)
             }
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-            let merged = Self.mergedValidKeys(
+            let merged = try Self.mergedValidKeys(
                 existing: cachedKeysets[mintURL]?[activeKeyset.id],
                 fetched: fetched
             )

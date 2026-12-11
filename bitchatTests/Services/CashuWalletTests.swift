@@ -1942,6 +1942,56 @@ struct CashuWalletTests {
         #expect(fetchKeysBefore >= 0)
     }
 
+    @Test @MainActor func fetchedKeysNeverReplaceACachedKeysetKey() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-keep-cached-key-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+        let otherKey = try BitSecp256k1.publicKeyFromPrivateKey(
+            BitSecp256k1.SchnorrPrivateKey().dataRepresentation
+        ).hexEncodedString()
+
+        // 1. Recovery of a committed swap needs the key for 8. The cache lacks it and holds
+        //    a different key for 16 than the mint sends: the answer is rejected whole.
+        let p8 = try mint.mintProof(amount: 8, secret: "keep-cached-key-8")
+        let token8 = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [p8]))
+        mint.dropNextSwapResponse = true
+        _ = try await store.claimToken(token8, attemptOnlineSwap: true)
+        #expect(store.pendingSwaps.count == 1)
+
+        store.cachedKeysets[mintURL] = [mint.keysetID: [16: otherKey]]
+        await store.syncPendingWithMints()
+        #expect(store.cachedKeysets[mintURL]?[mint.keysetID] == [16: otherKey])
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        #expect(store.lastSyncError != nil)
+
+        // 2. A cached value that is not a key at all is filled from the fetched answer.
+        store.cachedKeysets[mintURL] = [mint.keysetID: [8: "02zz"]]
+        await store.syncPendingWithMints()
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.spendableBalance(unit: "sat") == 8)
+        #expect(store.cachedKeysets[mintURL]?[mint.keysetID]?[8] == mint.keysetPublicKeys()[8])
+
+        // 3. The swap path follows the same rule: a claim that needs the key for 4 is kept
+        //    as an offline claim, and no cached key changes.
+        store.cachedKeysets[mintURL] = [mint.keysetID: [16: otherKey]]
+        let p4 = try mint.mintProof(amount: 4, secret: "keep-cached-key-4")
+        let token4 = try CashuProtocol.encodeV4Token(CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [p4]))
+        let outcome = try await store.claimToken(token4, attemptOnlineSwap: true)
+        #expect(outcome == .savedOfflinePendingSwap(amount: 4, unit: "sat", mintHost: "mint.example.com", dleqVerified: false))
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(store.cachedKeysets[mintURL]?[mint.keysetID] == [16: otherKey])
+        #expect(store.proofs.contains { $0.proof.secret == p4.secret && $0.status == .pendingClaim })
+    }
+
     @Test @MainActor func onlineClaimTransactionLinkageIsolatesIndependentClaimsAndPreservesAuditInvariants() async throws {
         let mint = try MockCashuMint()
         let mintURL = "https://mint.example.com"
