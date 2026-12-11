@@ -676,14 +676,8 @@ extension ChatViewModel {
                 schedulePersistPrivateHistory()
             }
         }
-        // Restore wire modes and geohash tags BEFORE key mappings so external
-        // standard NIP-17 account conversations immediately register direct Nostr routes.
-        for (pubkey, rawMode) in snapshot.nostrWireModesByPubkey {
-            if let mode = NostrPeerWireMode(rawValue: rawMode),
-               NostrPeerInteropStore.shared.mode(forPubkeyHex: pubkey) == nil {
-                NostrPeerInteropStore.shared.recordMode(mode, forPubkeyHex: pubkey)
-            }
-        }
+        // Restore geohash tags before key mappings so account and location
+        // threads with the same remote key keep distinct routing.
         for (rawPeerID, geohash) in snapshot.geoDMGeohashByPeerID {
             let peerID = PeerID(str: rawPeerID)
             if geoDMGeohashByPeerID[peerID] == nil {
@@ -692,8 +686,23 @@ extension ChatViewModel {
         }
         for (rawPeerID, nostrKey) in snapshot.nostrKeyMapping {
             let peerID = PeerID(str: rawPeerID)
+            let pubkey = nostrKey.lowercased()
+            let interop = NostrPeerInteropStore.shared
+            if let rawMode = snapshot.nostrWireModesByPubkey[pubkey],
+               let mode = NostrPeerWireMode(rawValue: rawMode),
+               interop.mode(forPubkeyHex: pubkey) == nil {
+                interop.recordMode(mode, forPubkeyHex: pubkey)
+            }
             if nostrKeyMapping[peerID] == nil {
                 registerNostrKeyMapping(nostrKey, for: peerID)
+            }
+            // Promote each restored thread before inserting the next key so
+            // even a history larger than the recent cache restores its modes.
+            if geoDMGeohashByPeerID[peerID] == nil,
+               !peerID.isGeoChat, !peerID.isGroup,
+               snapshot.messagesByPeerID[rawPeerID]?.isEmpty == false,
+               nostrKeyMapping[peerID]?.lowercased() == pubkey {
+                interop.setModeRetained(true, forPubkeyHex: pubkey, by: peerID)
             }
         }
         if !snapshot.sentReadReceipts.isEmpty {
@@ -706,6 +715,7 @@ extension ChatViewModel {
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
+            defer { updateNostrModeRetention(for: peerID) }
             let currentTimer = encryptedHistoryStore.timer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
             let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
@@ -798,6 +808,29 @@ extension ChatViewModel {
                 pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
             )
             self.historyPersistTask = nil
+        }
+    }
+
+    func updateNostrModeRetention(for peerID: PeerID) {
+        guard let pubkey = nostrKeyMapping[peerID] else { return }
+        let retained = !peerID.isGeoChat && !peerID.isGroup && geoDMGeohashByPeerID[peerID] == nil
+            && conversations.conversationsByID[.directPeer(peerID)]?.messages.isEmpty == false
+        NostrPeerInteropStore.shared.setModeRetained(retained, forPubkeyHex: pubkey, by: peerID)
+    }
+
+    func updateNostrModeRetention(for change: ConversationChange) {
+        func refresh(_ id: ConversationID) {
+            guard case .direct(let handle) = id else { return }
+            updateNostrModeRetention(for: handle.routingPeerID)
+        }
+        switch change {
+        case .appended(let id, _), .updated(let id, _), .messageRemoved(let id, _), .cleared(let id), .removed(let id):
+            refresh(id)
+        case .migrated(let source, let destination):
+            refresh(destination)
+            refresh(source)
+        case .statusChanged, .unreadChanged:
+            break
         }
     }
 

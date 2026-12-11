@@ -326,9 +326,11 @@ struct ChatViewModelEncryptedHistoryTests {
 
     @Test("ingestPushDecryptedStandardNIP17Message registers interop mode, inserts DM, and marks conversation read")
     func ingestPushDecryptedStandardNIP17Message() async throws {
-        try await SharedStateTestGate.shared.withSharedAccess {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
             let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let interop = NostrPeerInteropStore.shared
             defer {
+                interop.resetForPanic()
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 defaults.removePersistentDomain(forName: suiteName)
             }
@@ -344,7 +346,12 @@ struct ChatViewModelEncryptedHistoryTests {
                 timestamp: Date()
             )
 
-            #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
+            for index in 0..<1_100 {
+                let suffix = String(index, radix: 16)
+                let key = String(repeating: "0", count: 64 - suffix.count) + suffix
+                interop.recordMode(.bitchatNIP44v2, forPubkeyHex: key)
+            }
+            #expect(interop.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
             #expect(vm.nostrKeyMapping[peerID] == sender.publicKeyHex)
             let msgs = vm.conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
             #expect(msgs.contains { $0.id == "push-nip17-1" && $0.content == "hello from push" })

@@ -585,7 +585,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     @MainActor
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
-        nostrKeyMapping[peerID] = pubkey
+        if let previous = nostrKeyMapping.updateValue(pubkey, forKey: peerID),
+           previous.lowercased() != pubkey.lowercased() {
+            NostrPeerInteropStore.shared.setModeRetained(false, forPubkeyHex: previous, by: peerID)
+        }
+        updateNostrModeRetention(for: peerID)
         if NostrPeerInteropStore.shared.accountDMMode(
             for: peerID, mappedPubkey: pubkey, geohash: geoDMGeohashByPeerID[peerID]
         ) != nil {
@@ -598,6 +602,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         guard peerID.isGeoDM, !geohash.isEmpty else { return }
         geoDMGeohashByPeerID[peerID] = geohash
+        updateNostrModeRetention(for: peerID)
         if let pubkey = nostrKeyMapping[peerID],
            NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkey, geohash: nil) != nil {
             syncDirectNostrRoutes()
@@ -616,7 +621,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @MainActor
     func removeNostrKeyMapping(for peerID: PeerID) {
-        nostrKeyMapping.removeValue(forKey: peerID)
+        if let pubkey = nostrKeyMapping.removeValue(forKey: peerID) {
+            NostrPeerInteropStore.shared.setModeRetained(false, forPubkeyHex: pubkey, by: peerID)
+        }
     }
 
     @MainActor
@@ -1072,6 +1079,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
+                self.updateNostrModeRetention(for: change)
                 if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
