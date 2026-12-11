@@ -1082,9 +1082,8 @@ final class CashuWalletStore: ObservableObject {
                 }
             }
             if !yToEntryID.isEmpty,
-               let rawStates = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
+               let states = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)).states {
                 guard wipeGeneration == gen else { return }
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
                 let activeLockedClaimIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
@@ -1162,9 +1161,8 @@ final class CashuWalletStore: ObservableObject {
             }
             guard !yToProofID.isEmpty else { continue }
             do {
-                let rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
+                let states = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys)).states
                 guard wipeGeneration == gen else { return }
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
                 let activeLockedSendIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var changed = false
                 var touchedTxIDs = Set<String>()
