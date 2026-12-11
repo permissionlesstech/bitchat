@@ -69,33 +69,72 @@ enum LoRaRelayPolicy {
     static let maxCompactMessageBytes = 768
     static let maxBridgedInboundTTL: UInt8 = 3
 
-    /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
-    /// link and assigns its queue priority. Returns `nil` for ineligible types
-    /// (voice, media, fragments, sync, announces, handshakes, pings).
-    static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
-        guard packet.ttl > 0 else { return nil }
-        guard let rawBytes = packet.toBinaryData(padding: false),
-              !rawBytes.isEmpty,
-              rawBytes.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
-            return nil
-        }
-
-        guard let type = MessageType(rawValue: packet.type) else { return nil }
+    /// Maximum unpadded `BitchatPacket` byte count eligible for bridging,
+    /// or `nil` for packet types that never cross LoRa.
+    static func maxEncodedBytes(for type: MessageType) -> Int? {
         switch type {
         case .groupMessage:
-            return rawBytes.count <= maxGroupPayloadBytes ? .critical : nil
+            return maxGroupPayloadBytes
         case .courierEnvelope:
-            return rawBytes.count <= maxCourierPayloadBytes ? .high : nil
-        case .noiseEncrypted:
-            // Compact encrypted text/receipts only; reject padded media chunks.
-            return rawBytes.count <= maxCompactMessageBytes ? .high : nil
-        case .message, .boardPost:
-            return rawBytes.count <= maxCompactMessageBytes ? .normal : nil
+            return maxCourierPayloadBytes
+        case .noiseEncrypted, .message, .boardPost:
+            return maxCompactMessageBytes
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
              .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
              .nostrCarrier, .voiceFrame:
             return nil
         }
+    }
+
+    static func admissionPriority(forType rawType: UInt8, ttl: UInt8, encodedByteCount: Int) -> LoRaTrafficPriority? {
+        guard ttl > 0,
+              encodedByteCount > 0,
+              encodedByteCount <= LoRaChunkFrame.maxEncodedPacketBytes,
+              let type = MessageType(rawValue: rawType),
+              let maxBytes = maxEncodedBytes(for: type),
+              encodedByteCount <= maxBytes else {
+            return nil
+        }
+        switch type {
+        case .groupMessage:
+            return .critical
+        case .courierEnvelope, .noiseEncrypted:
+            return .high
+        case .message, .boardPost:
+            return .normal
+        default:
+            return nil
+        }
+    }
+
+    /// Evaluates eligibility and encodes the unpadded wire bytes in one pass
+    /// so callers do not serialize `packet` separately for size checks and
+    /// chunk framing. Checks TTL and `MessageType` before encoding so
+    /// ineligible packets (voice, files, fragments, announces) pay zero cost.
+    static func admittedPayload(for packet: BitchatPacket) -> (priority: LoRaTrafficPriority, rawBytes: Data)? {
+        guard packet.ttl > 0,
+              let type = MessageType(rawValue: packet.type),
+              let maxBytes = maxEncodedBytes(for: type) else {
+            return nil
+        }
+        guard let rawBytes = packet.toBinaryData(padding: false),
+              !rawBytes.isEmpty,
+              rawBytes.count <= min(LoRaChunkFrame.maxEncodedPacketBytes, maxBytes),
+              let priority = admissionPriority(
+                  forType: packet.type,
+                  ttl: packet.ttl,
+                  encodedByteCount: rawBytes.count
+              ) else {
+            return nil
+        }
+        return (priority, rawBytes)
+    }
+
+    /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
+    /// link and assigns its queue priority. Returns `nil` for ineligible types
+    /// (voice, media, fragments, sync, announces, handshakes, pings).
+    static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
+        admittedPayload(for: packet)?.priority
     }
 }
 
@@ -709,8 +748,7 @@ final class LoRaBridgeService: ObservableObject {
     private let now: () -> Date
     private let userDefaults: UserDefaults
     private var reassembler = LoRaReassemblyBuffer()
-    private var seenPacketIDs: [UInt32] = []
-    private var seenPacketIDSet: Set<UInt32> = []
+    private var seenPacketIDs = BoundedCache<UInt32, Void>(capacity: Limits.maxTrackedPacketIDs)
     private var outboundQueue: [OutboundQueueEntry] = []
     private var sentFrameTimestamps: [Date] = []
     private var drainTask: Task<Void, Never>?
@@ -829,21 +867,29 @@ final class LoRaBridgeService: ObservableObject {
     @discardableResult
     func enqueueForLoRaBridge(_ packet: BitchatPacket) -> Bool {
         guard isEnabled, connectionState.isConnected else { return false }
-        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet) else {
-            return false
-        }
-        guard let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
-              let firstFrame = frames.first else {
+        guard packet.ttl > 0,
+              let type = MessageType(rawValue: packet.type),
+              LoRaRelayPolicy.maxEncodedBytes(for: type) != nil else {
             return false
         }
 
-        let packetID = firstFrame.packetID
-        // Loop prevention: never re-transmit a packet we already bridged in or out.
-        guard !seenPacketIDSet.contains(packetID) else { return false }
+        let packetID = LoRaFrameCodec.stablePacketID(for: packet)
+        // Loop prevention: check before serializing/compressing so re-flooded
+        // inbound LoRa packets exit without encoding or chunking work.
+        guard !seenPacketIDs.contains(packetID) else { return false }
+
+        guard let admitted = LoRaRelayPolicy.admittedPayload(for: packet),
+              let frames = LoRaFrameCodec.encodeRawPayload(
+                  admitted.rawBytes,
+                  maxAirFrameBytes: regionPreset.maxAirFrameBytes,
+                  packetIDOverride: packetID
+              ) else {
+            return false
+        }
         recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
-            priority: priority,
+            priority: admitted.priority,
             enqueuedAt: now(),
             remainingChunks: frames
         )
@@ -856,7 +902,7 @@ final class LoRaBridgeService: ObservableObject {
                 let b = outboundQueue[rhs]
                 if a.priority != b.priority { return a.priority < b.priority }
                 return a.enqueuedAt > b.enqueuedAt
-            }), outboundQueue[victimIndex].priority >= priority {
+            }), outboundQueue[victimIndex].priority >= admitted.priority {
                 outboundQueue.remove(at: victimIndex)
             } else {
                 return false
@@ -929,7 +975,7 @@ final class LoRaBridgeService: ObservableObject {
             SecureLogger.debug("LoRa: dropped invalid or CRC-failed air frame", category: .ble)
             return
         }
-        guard !seenPacketIDSet.contains(chunk.packetID) else {
+        guard !seenPacketIDs.contains(chunk.packetID) else {
             return
         }
         guard let rawPacketBytes = reassembler.insert(chunk, now: now()) else {
@@ -939,13 +985,18 @@ final class LoRaBridgeService: ObservableObject {
             SecureLogger.warning("LoRa: reassembled frame failed BitchatPacket decode", category: .ble)
             return
         }
-        // Reject ineligible packet types from entering the mesh over LoRa.
-        guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+        // Reject ineligible packet types from entering the mesh over LoRa
+        // using the already-decoded wire byte count (no re-encoding).
+        guard LoRaRelayPolicy.admissionPriority(
+            forType: packet.type,
+            ttl: packet.ttl,
+            encodedByteCount: rawPacketBytes.count
+        ) != nil else {
             return
         }
 
         let canonicalPacketID = LoRaFrameCodec.stablePacketID(for: packet)
-        guard !seenPacketIDSet.contains(canonicalPacketID) else {
+        guard !seenPacketIDs.contains(canonicalPacketID) else {
             return
         }
         recordSeenPacketID(chunk.packetID)
@@ -966,7 +1017,6 @@ final class LoRaBridgeService: ObservableObject {
         clearQueues()
         discoveredDevices.removeAll()
         seenPacketIDs.removeAll(keepingCapacity: false)
-        seenPacketIDSet.removeAll(keepingCapacity: false)
         sentFrameTimestamps.removeAll(keepingCapacity: false)
         packetsBridgedOutbound = 0
         packetsBridgedInbound = 0
@@ -1026,14 +1076,18 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     private func recordSeenPacketID(_ id: UInt32) {
-        if seenPacketIDSet.insert(id).inserted {
-            seenPacketIDs.append(id)
-            if seenPacketIDs.count > Limits.maxTrackedPacketIDs {
-                let evicted = seenPacketIDs.removeFirst()
-                seenPacketIDSet.remove(evicted)
-            }
-        }
+        seenPacketIDs.set(id, value: (), refreshOrder: false)
     }
+
+    #if DEBUG
+    var trackedSeenPacketIDCount: Int {
+        seenPacketIDs.count
+    }
+
+    func hasSeenPacketID(_ id: UInt32) -> Bool {
+        seenPacketIDs.contains(id)
+    }
+    #endif
 
     private func pruneAirtimeWindow() {
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
