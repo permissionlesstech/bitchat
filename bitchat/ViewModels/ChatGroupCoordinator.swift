@@ -55,6 +55,7 @@ final class ChatGroupCoordinator {
     private var keyRetries: [GroupRecipient: KeyRetry] = [:]
     private var relayGeneration: UInt64 = 0
     private let scheduleRetry: RetryScheduler
+    private let crewRadarStore: CrewRadarStore
     private var keyRetryTask: Task<Void, Never>?
     private var keyRetryDeadline: Date?
     private var retryTask: Task<Void, Never>?
@@ -80,11 +81,13 @@ final class ChatGroupCoordinator {
                 guard !Task.isCancelled else { return }
                 action()
             }
-        }
+        },
+        crewRadarStore: CrewRadarStore? = nil
     ) {
         self.context = context
         self.now = now
         self.scheduleRetry = scheduleRetry
+        self.crewRadarStore = crewRadarStore ?? .shared
     }
 
     deinit {
@@ -594,7 +597,7 @@ final class ChatGroupCoordinator {
         let myFingerprint = context.myNoiseFingerprint()
 
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,
@@ -670,7 +673,7 @@ final class ChatGroupCoordinator {
             )
         }
 
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,
@@ -916,7 +919,7 @@ final class ChatGroupCoordinator {
             context.groupStore.removeGroup(withID: group.groupID)
         }
         clearBufferedGroupMessages(forGroupID: group.groupID)
-        CrewRadarStore.shared.removeGroup(group.groupID)
+        crewRadarStore.removeGroup(group.groupID)
         PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
     }
 
@@ -1138,7 +1141,7 @@ final class ChatGroupCoordinator {
         if plaintext.crewLocation != nil || plaintext.crewCheckIn != nil {
             let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
             let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
-            CrewRadarStore.shared.recordTelemetry(
+            crewRadarStore.recordTelemetry(
                 groupID: group.groupID,
                 memberFingerprint: member.fingerprint,
                 nickname: senderName,

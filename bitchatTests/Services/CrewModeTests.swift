@@ -295,6 +295,45 @@ struct CrewModeTests {
         #expect(store.nextExpiryDate(for: groupID) == nil)
     }
 
+    @Test @MainActor func crewRadarStoreSyncsCoordinateCaptureAcrossSharingLifecycle() {
+        var captureStates: [Bool] = []
+        let store = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            captureStates.append(enabled)
+        })
+        let groupA = Data(repeating: 0xA1, count: 16)
+        let groupB = Data(repeating: 0xB2, count: 16)
+        let nonSharingGroup = Data(repeating: 0xC3, count: 16)
+
+        store.setLocationSharing(true, for: groupA)
+        #expect(captureStates == [true])
+
+        store.setLocationSharing(true, for: groupB)
+        #expect(captureStates.last == true)
+
+        // Disabling one group keeps capture active while another group remains sharing.
+        store.setLocationSharing(false, for: groupA)
+        #expect(store.sharingGroupIDs == [groupB])
+        #expect(captureStates.last == true)
+
+        // Removing an unrelated non-sharing group leaves sharing and capture untouched.
+        let countBeforeUnrelatedRemove = captureStates.count
+        store.removeGroup(nonSharingGroup)
+        #expect(captureStates.count == countBeforeUnrelatedRemove)
+        #expect(store.sharingGroupIDs == [groupB])
+
+        // Removing the last sharing group disables capture.
+        store.removeGroup(groupB)
+        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(captureStates.last == false)
+
+        // Wiping clears sharing and disables capture.
+        store.setLocationSharing(true, for: groupA)
+        #expect(captureStates.last == true)
+        store.wipe()
+        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(captureStates.last == false)
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()

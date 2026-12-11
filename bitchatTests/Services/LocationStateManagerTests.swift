@@ -835,6 +835,125 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertNil(stale)
     }
 
+    func test_crewCoordinateCapture_clearsCachedCoordinateAndDropsSubsequentFixesWhenDisabled() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.setCrewCoordinateCaptureEnabled(true)
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let firstFix = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 10,
+            verticalAccuracy: 10,
+            timestamp: baseTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [firstFix])
+        let captured = await waitUntil { manager.latestCrewFixTimestamp == baseTime }
+        XCTAssertTrue(captured)
+        XCTAssertNotNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(5)))
+
+        manager.setCrewCoordinateCaptureEnabled(false)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(5)))
+        let cleared = await waitUntil {
+            manager.latestCrewCoordinate == nil
+                && manager.latestCrewAccuracyMeters == nil
+                && manager.latestCrewFixTimestamp == nil
+        }
+        XCTAssertTrue(cleared)
+
+        let laterTime = baseTime.addingTimeInterval(15)
+        let laterFix = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7800, longitude: -122.4100),
+            altitude: 0,
+            horizontalAccuracy: 8,
+            verticalAccuracy: 8,
+            timestamp: laterTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [laterFix])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(manager.latestCrewCoordinate)
+        XCTAssertNil(manager.latestCrewFixTimestamp)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: laterTime.addingTimeInterval(5)))
+    }
+
+    func test_crewRadarToggleSync_preservesCaptureWhileAnotherGroupSharesAndClearsOnLastOff() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        let radarStore = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            manager.setCrewCoordinateCaptureEnabled(enabled)
+        })
+        let groupA = Data(repeating: 0x1A, count: 16)
+        let groupB = Data(repeating: 0x2B, count: 16)
+
+        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupA, radarStore: radarStore, locationManager: manager)
+        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupB, radarStore: radarStore, locationManager: manager)
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_100)
+        let fix1 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 12,
+            verticalAccuracy: 12,
+            timestamp: baseTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [fix1])
+        let firstCaptured = await waitUntil { manager.latestCrewFixTimestamp == baseTime }
+        XCTAssertTrue(firstCaptured)
+
+        // Turning off Group A must NOT disable coordinate capture or wipe the fix while Group B still shares.
+        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupA, radarStore: radarStore, locationManager: manager)
+        XCTAssertFalse(radarStore.isSharingLocation(for: groupA))
+        XCTAssertTrue(radarStore.isSharingLocation(for: groupB))
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotNil(manager.latestCrewCoordinate)
+        XCTAssertNotNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(10)))
+
+        let secondTime = baseTime.addingTimeInterval(20)
+        let fix2 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7760, longitude: -122.4180),
+            altitude: 0,
+            horizontalAccuracy: 9,
+            verticalAccuracy: 9,
+            timestamp: secondTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [fix2])
+        let secondCaptured = await waitUntil { manager.latestCrewFixTimestamp == secondTime }
+        XCTAssertTrue(secondCaptured)
+
+        // Turning off Group B (the last sharing group) clears coordinates and stops capture.
+        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupB, radarStore: radarStore, locationManager: manager)
+        XCTAssertTrue(radarStore.sharingGroupIDs.isEmpty)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: secondTime.addingTimeInterval(5)))
+        let cleared = await waitUntil {
+            manager.latestCrewCoordinate == nil
+                && manager.latestCrewAccuracyMeters == nil
+                && manager.latestCrewFixTimestamp == nil
+        }
+        XCTAssertTrue(cleared)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping @MainActor () -> Bool

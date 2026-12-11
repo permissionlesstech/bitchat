@@ -81,7 +81,11 @@ struct CrewRelativeVector: Equatable, Sendable {
 
 @MainActor
 final class CrewRadarStore: ObservableObject {
-    static let shared = CrewRadarStore()
+    static let shared = CrewRadarStore(
+        onCoordinateCaptureChanged: { enabled in
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(enabled)
+        }
+    )
 
     /// Group ID -> (Member Fingerprint -> Latest Pin)
     @Published private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
@@ -94,6 +98,7 @@ final class CrewRadarStore: ObservableObject {
 
     private let now: () -> Date
     private let sleepForInterval: @Sendable (TimeInterval) async -> Void
+    private let onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)?
     private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
     private var scheduledDeadline: Date?
 
@@ -103,10 +108,12 @@ final class CrewRadarStore: ObservableObject {
             guard interval > 0 else { return }
             let clamped = min(interval + 0.01, 3600.0)
             try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
-        }
+        },
+        onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)? = nil
     ) {
         self.now = now
         self.sleepForInterval = sleepForInterval
+        self.onCoordinateCaptureChanged = onCoordinateCaptureChanged
     }
 
     deinit {
@@ -362,6 +369,10 @@ final class CrewRadarStore: ObservableObject {
         }
     }
 
+    private func syncCoordinateCapture() {
+        onCoordinateCaptureChanged?(!sharingGroupIDs.isEmpty)
+    }
+
     func setLocationSharing(_ enabled: Bool, for groupID: Data) {
         if enabled {
             guard PrivacyModeSettings.mode != .stealth else { return }
@@ -369,6 +380,7 @@ final class CrewRadarStore: ObservableObject {
         } else {
             sharingGroupIDs.remove(groupID)
         }
+        syncCoordinateCapture()
     }
 
     func isSharingLocation(for groupID: Data) -> Bool {
@@ -377,8 +389,11 @@ final class CrewRadarStore: ObservableObject {
 
     func removeGroup(_ groupID: Data) {
         pinsByGroupID.removeValue(forKey: groupID)
-        sharingGroupIDs.remove(groupID)
+        let removedSharing = sharingGroupIDs.remove(groupID) != nil
         rescheduleExpiryTimerIfNeeded()
+        if removedSharing {
+            syncCoordinateCapture()
+        }
     }
 
     func wipe() {
@@ -386,6 +401,7 @@ final class CrewRadarStore: ObservableObject {
         pinsByGroupID.removeAll(keepingCapacity: false)
         sharingGroupIDs.removeAll(keepingCapacity: false)
         uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
+        syncCoordinateCapture()
     }
 
     func resetForPanic() {
