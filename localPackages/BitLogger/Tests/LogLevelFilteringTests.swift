@@ -88,13 +88,38 @@ final class LogLevelFilteringTests: XCTestCase {
         XCTAssertEqual(routingOnly.count, 1)
         XCTAssertEqual(routingOnly[0].message, "Routing fallback")
 
-        let exported = SecureLogger.exportLogText(header: "# test-header", minLevel: .info, category: "ble")
+        let bleOnly = SecureLogger.recentEntries(minLevel: .info, category: "ble")
+        let exported = SecureLogger.exportLogText(entries: bleOnly, header: "# test-header")
         XCTAssertTrue(exported.contains("# test-header"))
         XCTAssertTrue(exported.contains("[INFO] [ble]"))
         XCTAssertFalse(exported.contains("Routing fallback"))
 
         SecureLogger.clearBuffer()
         XCTAssertEqual(SecureLogger.bufferedEntryCount, 0)
+    }
+
+    func testExportContainsOnlyTheGivenEntries() {
+        SecureLogger.minimumLevel = .debug
+        SecureLogger.info("shown line", category: .ble)
+        SecureLogger.info("hidden line", category: .ble)
+        let shown = SecureLogger.recentEntries().filter { $0.message.contains("shown") }
+
+        let exported = SecureLogger.exportLogText(entries: shown)
+
+        XCTAssertTrue(exported.contains("entries=1 "))
+        XCTAssertTrue(exported.contains("shown line"))
+        XCTAssertFalse(exported.contains("hidden line"))
+    }
+
+    func testExportOfNoEntriesHasOnlyHeaderAndSummary() {
+        SecureLogger.minimumLevel = .debug
+        SecureLogger.info("buffered line", category: .ble)
+
+        let exported = SecureLogger.exportLogText(entries: [], header: "# header")
+
+        XCTAssertEqual(exported.split(separator: "\n").count, 2)
+        XCTAssertTrue(exported.contains("entries=0 "))
+        XCTAssertFalse(exported.contains("buffered line"))
     }
 
     func testAllBuiltInCategoriesResolveToKnownNames() {
