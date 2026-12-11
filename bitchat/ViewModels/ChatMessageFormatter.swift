@@ -35,6 +35,10 @@ final class ChatMessageFormatter {
         let revision: UInt64
         let nickname: String
         let peerID: PeerID
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.revision == rhs.revision && lhs.nickname == rhs.nickname && lhs.peerID == rhs.peerID
+        }
     }
 
     private var meshMentionKey: MeshMentionKey?
