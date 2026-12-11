@@ -258,7 +258,7 @@ enum NotificationServiceProcessor {
         lockFileURL: URL? = nil,
         _ body: (Int32) throws -> T
     ) rethrows -> SharedStateLockResult<T> {
-        try withSharedStateLockAllowingFailure(defaults: defaults, lockFileURL: lockFileURL) { lockFD in
+        try withSharedStateLockCore(defaults: defaults, lockFileURL: lockFileURL, maxWait: nil) { lockFD in
             guard let lockFD else {
                 return .lockFailed
             }
@@ -266,12 +266,34 @@ enum NotificationServiceProcessor {
         }
     }
 
-    /// Variant for panic-wipe cleanup (`clearAll`) that still runs under the
-    /// in-process `NSLock` with `nil` descriptor when a lock file cannot be
-    /// opened or locked, so `UserDefaults` and Keychain wipes never stall.
+    /// How long a caller that must not stall waits for another process to
+    /// release the lock file before it goes ahead without it.
+    static let boundedLockWait: TimeInterval = 0.25
+    private static let lockRetryMicroseconds: useconds_t = 5_000
+
+    /// Variant for work that must neither stall nor be skipped: panic-wipe
+    /// cleanup (`clearAll`) and privacy-tightening preference writes. It still
+    /// runs under the in-process `NSLock`, with a `nil` descriptor when the
+    /// lock file cannot be opened or locked, or when another process holds it
+    /// for longer than `maxWait`.
     static func withSharedStateLockAllowingFailure<T>(
         defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil,
+        maxWait: TimeInterval = boundedLockWait,
+        _ body: (Int32?) throws -> T
+    ) rethrows -> T {
+        try withSharedStateLockCore(
+            defaults: defaults,
+            lockFileURL: lockFileURL,
+            maxWait: maxWait,
+            body
+        )
+    }
+
+    private static func withSharedStateLockCore<T>(
+        defaults: UserDefaults?,
+        lockFileURL: URL?,
+        maxWait: TimeInterval?,
         _ body: (Int32?) throws -> T
     ) rethrows -> T {
         let lock = sharedLockRegistry.lock(
@@ -287,10 +309,7 @@ enum NotificationServiceProcessor {
         guard fd >= 0 else {
             return try body(nil)
         }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno == EINTR {
-                continue
-            }
+        guard lockFile(fd, maxWait: maxWait) else {
             close(fd)
             return try body(nil)
         }
@@ -299,6 +318,34 @@ enum NotificationServiceProcessor {
             close(fd)
         }
         return try body(fd)
+    }
+
+    /// Takes the exclusive `flock`. With `maxWait == nil` it blocks until the
+    /// holder releases. Otherwise it polls without blocking and gives up once
+    /// `maxWait` has passed, so a stalled holder cannot hold the caller up.
+    private static func lockFile(_ fd: Int32, maxWait: TimeInterval?) -> Bool {
+        guard let maxWait else {
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return false
+            }
+            return true
+        }
+        let waitNanoseconds = UInt64(max(0, maxWait) * 1_000_000_000)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ waitNanoseconds
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            guard code == EWOULDBLOCK, DispatchTime.now().uptimeNanoseconds < deadline else {
+                return false
+            }
+            usleep(lockRetryMicroseconds)
+        }
+        return true
     }
 
     private static func openSharedLockFile(at url: URL) -> Int32 {
