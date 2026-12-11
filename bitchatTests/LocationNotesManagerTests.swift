@@ -347,6 +347,57 @@ struct LocationNotesManagerTests {
         }
     }
 
+    /// The expiry is author-chosen, like created_at. A value centuries away
+    /// rendered as "fades in 504,686y" and kept the prune timer armed for a
+    /// note that never expires in practice.
+    @Test
+    func ingestTreatsAnExpiryBeyondTenYearsAsNoExpiry() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in
+                storedHandler = handler
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+        let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+        let identity = try NostrIdentity.generate()
+        let nowEpoch = Int(now.timeIntervalSince1970)
+        let tenYears = 10 * 365 * 24 * 60 * 60
+
+        func storedExpiry(forExpiration rawExpiry: String, createdAt: Date? = nil) throws -> Date? {
+            let event = try NostrEvent(
+                pubkey: identity.publicKeyHex,
+                createdAt: createdAt ?? now,
+                kind: .textNote,
+                tags: [["g", "u4pruydq"], ["expiration", rawExpiry]],
+                content: "expires-\(rawExpiry)"
+            ).sign(with: identity.schnorrSigningKey())
+            storedHandler?(event)
+            return try #require(manager.notes.first(where: { $0.id == event.id.lowercased() })).expiresAt
+        }
+
+        // The last second inside the horizon keeps its expiry.
+        #expect(try storedExpiry(forExpiration: String(nowEpoch + tenYears))
+            == Date(timeIntervalSince1970: TimeInterval(nowEpoch + tenYears)))
+
+        // Anything later is shown as a note without expiry.
+        for rawExpiry in [String(nowEpoch + tenYears + 1), "99999999999", "9223372036854775807"] {
+            #expect(try storedExpiry(forExpiration: rawExpiry) == nil)
+        }
+
+        // The horizon is measured from now, not from created_at: an old note
+        // that expires in an hour still expires.
+        let longAgo = now.addingTimeInterval(TimeInterval(-2 * tenYears))
+        #expect(try storedExpiry(forExpiration: String(nowEpoch + 3600), createdAt: longAgo)
+            == Date(timeIntervalSince1970: TimeInterval(nowEpoch + 3600)))
+        #expect(manager.notes.count == 5)
+    }
+
     /// created_at is author-chosen: a note dated 2100 used to sort above
     /// every real note forever and survive the newest-first memory cap.
     @Test
