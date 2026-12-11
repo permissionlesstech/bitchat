@@ -226,6 +226,7 @@ private struct MessageListContentView: View {
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
     @State private var reactionCache = MessageReactionSummaryCache()
+    @State private var groupingCache = MessageGroupingPolicy.TimelineCache()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -257,15 +258,20 @@ private struct MessageListContentView: View {
             message.content.hasNonWhitespaceContent
                 && !reactionSummary.consumedControlMessageIDs.contains(message.id)
         }
-        let groupPositions = MessageGroupingPolicy.positions(
-            for: filteredMessages,
-            isSelf: { conversationUIModel.isSentByCurrentUser($0) }
+        let senderIDs = conversationUIModel.currentSenderPeerIDs
+        let _ = groupingCache.update(
+            context: contextKey,
+            revision: timelineRevision,
+            messages: messages,
+            consumedMessageIDs: reactionSummary.consumedControlMessageIDs,
+            meshPeerID: senderIDs.mesh,
+            geoPeerID: senderIDs.geo
         )
-        let messageItems: [MessageDisplayItem] = zip(filteredMessages, groupPositions).map { message, groupPosition in
+        let messageItems: [MessageDisplayItem] = filteredMessages.enumerated().map { index, message in
             MessageDisplayItem(
                 id: "\(contextKey)|\(message.id)",
                 message: message,
-                groupPosition: groupPosition
+                groupPosition: groupingCache.position(for: message.id, isFirstVisible: index == 0)
             )
         }
         let hasEarlierMessages = messages.count > windowedSlice.count

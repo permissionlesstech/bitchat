@@ -106,6 +106,28 @@ final class MessageGroupingPolicyTests: XCTestCase {
         }
     }
 
+    func test_slidingRenderWindowDoesNotReanchorInteriorBursts() {
+        let alice = PeerID(str: "1111111111111111")
+        let local = PeerID(str: "2222222222222222")
+        let messages = (0...150).map {
+            makeMessage(id: String($0), sender: "alice", senderPeerID: alice, seconds: Double($0 * 100))
+        }
+        let cache = MessageGroupingPolicy.TimelineCache()
+        cache.update(context: "mesh", revision: 1, messages: Array(messages.dropLast()), consumedMessageIDs: [], meshPeerID: local, geoPeerID: nil)
+        let before = messages.dropFirst(2).dropLast().map { cache.position(for: $0.id, isFirstVisible: false) }
+        cache.update(context: "mesh", revision: 2, messages: messages, consumedMessageIDs: [], meshPeerID: local, geoPeerID: nil)
+        let after = messages.dropFirst(2).dropLast().map { cache.position(for: $0.id, isFirstVisible: false) }
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(cache.position(for: "1", isFirstVisible: true), .standalone)
+        XCTAssertEqual(cache.position(for: "2", isFirstVisible: false), .init(isFirstInGroup: true, isLastInGroup: false))
+
+        // Also simulate the underlying retained timeline evicting its oldest
+        // row at capacity rather than only sliding the render window.
+        cache.update(context: "mesh", revision: 3, messages: Array(messages.dropFirst()), consumedMessageIDs: [], meshPeerID: local, geoPeerID: nil)
+        let afterEviction = messages.dropFirst(2).dropLast().map { cache.position(for: $0.id, isFirstVisible: false) }
+        XCTAssertEqual(before, afterEviction)
+    }
+
     func test_negativeTimestampDeltaBreaksGroup() {
         let aliceID = PeerID(str: "1111111111111111")
         let messages = [

@@ -73,12 +73,13 @@ enum MessageGroupingPolicy {
     static func positions(
         for messages: [BitchatMessage],
         isSelf: (BitchatMessage) -> Bool,
-        maxInterval: TimeInterval = groupIntervalSeconds
+        maxInterval: TimeInterval = groupIntervalSeconds,
+        firstBurstStart: Date? = nil
     ) -> [MessageGroupPosition] {
         guard !messages.isEmpty else { return [] }
         let selfFlags = messages.map(isSelf)
         var linkedToPrevious = Array(repeating: false, count: messages.count)
-        var burstStart = messages[0].timestamp
+        var burstStart = firstBurstStart ?? messages[0].timestamp
         for index in 1..<messages.count {
             let linked = continuesGroup(
                 previous: messages[index - 1],
@@ -96,6 +97,72 @@ enum MessageGroupingPolicy {
             let isFirst = !linkedToPrevious[index]
             let isLast = (index + 1 == messages.count) || !linkedToPrevious[index + 1]
             return MessageGroupPosition(isFirstInGroup: isFirst, isLastInGroup: isLast)
+        }
+    }
+
+    /// Compute from the full visible timeline once per revision, not once
+    /// per render. Window changes must not re-anchor interior bursts.
+    final class TimelineCache {
+        private struct Key: Equatable {
+            let context: String
+            let revision: UInt64
+            let meshPeerID: PeerID
+            let geoPeerID: PeerID?
+        }
+
+        private var key: Key?
+        private var rowsByID: [String: (position: MessageGroupPosition, burstStart: Date)] = [:]
+
+        func update(
+            context: String,
+            revision: UInt64,
+            messages: [BitchatMessage],
+            consumedMessageIDs: Set<String>,
+            meshPeerID: PeerID,
+            geoPeerID: PeerID?
+        ) {
+            let nextKey = Key(context: context, revision: revision, meshPeerID: meshPeerID, geoPeerID: geoPeerID)
+            guard nextKey != key else { return }
+            let visible = messages.filter {
+                $0.content.hasNonWhitespaceContent && !consumedMessageIDs.contains($0.id)
+            }
+            guard let first = visible.first else {
+                rowsByID.removeAll(keepingCapacity: true)
+                key = nextKey
+                return
+            }
+            // The retained timeline itself can roll over at its capacity.
+            // Preserve a clipped head burst's original time as well, so cap
+            // evictions do not move every later boundary.
+            let canReuseAnchor = key?.context == context && key?.meshPeerID == meshPeerID && key?.geoPeerID == geoPeerID
+            let oldStart = canReuseAnchor ? rowsByID[first.id]?.burstStart : nil
+            let firstStart = oldStart.flatMap { start in
+                let elapsed = first.timestamp.timeIntervalSince(start)
+                return (0...MessageGroupingPolicy.groupIntervalSeconds).contains(elapsed) ? start : nil
+            } ?? first.timestamp
+            let positions = MessageGroupingPolicy.positions(
+                for: visible,
+                isSelf: { $0.isOwn(myPeerID: meshPeerID, myGeoChatPeerID: geoPeerID) },
+                firstBurstStart: firstStart
+            )
+            rowsByID.removeAll(keepingCapacity: true)
+            var start = firstStart
+            for (index, row) in zip(visible, positions).enumerated() {
+                let (message, position) = row
+                if index > 0 && position.isFirstInGroup { start = message.timestamp }
+                rowsByID[message.id] = (position, start)
+            }
+            key = nextKey
+        }
+
+        func position(for id: String, isFirstVisible: Bool) -> MessageGroupPosition {
+            let position = rowsByID[id]?.position ?? .standalone
+            // Give the visible remainder of a clipped burst a sender header,
+            // without re-anchoring any later groups in the window.
+            return MessageGroupPosition(
+                isFirstInGroup: isFirstVisible || position.isFirstInGroup,
+                isLastInGroup: position.isLastInGroup
+            )
         }
     }
 
