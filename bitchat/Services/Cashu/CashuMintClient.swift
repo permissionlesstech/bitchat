@@ -79,6 +79,11 @@ protocol CashuMintClientProtocol: Sendable {
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
+    /// NUT-07 `/v1/checkstate`. The mint is the only authority on proof state, so the answer
+    /// cannot be verified, only made consistent: read it through
+    /// `CashuMintClient.normalizeCheckStates`, which folds rows that disagree for one `Y`
+    /// into `.pending`. Treat `.pending` as "do nothing yet". A missing `Y` means the mint
+    /// gave no answer for that proof.
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
 }
