@@ -90,6 +90,9 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
     var state: State
     var settledClaimAmount: Int?
 
+    /// A send the recipient has not claimed yet, so its proofs can still be reclaimed.
+    var isReclaimablePendingSend: Bool { direction == .sent && state == .pendingRecipient }
+
     init(
         id: String,
         direction: Direction,

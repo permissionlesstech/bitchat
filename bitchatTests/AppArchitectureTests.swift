@@ -2499,6 +2499,9 @@ struct AppArchitectureTests {
             shouldRequestNotificationsAtStart: { false },
             clearDeliveredNotifications: { _ in }
         )
+        var handoffWaitTimeout: TimeInterval = 0
+        deps.pushHandoffStoreWaitTimeout = { handoffWaitTimeout }
+        deps.drainPushAuthenticatedHandoffs = { _, _ in [] }
         deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, _ in
             guard id == "cold-handoff-1" else { return nil }
             consumedHandoffCount += 1
@@ -2575,6 +2578,15 @@ struct AppArchitectureTests {
             "bitchat_wakeup": true,
             "bitchat_handoff_id": "cold-handoff-1"
         ])
+        await runtime.handleNotificationResponse(
+            identifier: "timed-out-handoff",
+            payload: coldHandoffPayload,
+            isRemote: true
+        )
+        #expect(consumedHandoffCount == 0)
+        #expect(runtime.conversations.selectedPrivatePeerID == dmPeer)
+        handoffWaitTimeout = 1.5
+
         var handoffFinishedOnMain: Bool?
         delegate.handleReceivedNotification(
             identifier: "cold-handoff-check",

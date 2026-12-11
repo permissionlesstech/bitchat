@@ -156,6 +156,7 @@ actor VoiceRecorder {
             guard audioRecorder.record(forDuration: maxRecordingDuration) else {
                 throw RecorderError.failedToStartRecording
             }
+            BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: newURL)
 
             recorder = audioRecorder
             currentURL = newURL
@@ -210,6 +211,9 @@ actor VoiceRecorder {
 
         if activeRecorder.isRecording {
             activeRecorder.stop()
+        }
+        if let sessionURL {
+            BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: sessionURL)
         }
         releaseSessionToken()
         self.recorder = nil
@@ -297,23 +301,12 @@ actor VoiceRecorder {
         let baseDirectory: URL
         if let outputDirectory {
             baseDirectory = outputDirectory
+            try BLEIncomingFileStore.createProtectedDirectory(at: baseDirectory)
         } else {
-            let appSupport = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
+            baseDirectory = try BLEIncomingFileStore.createMediaDirectoryTree(
+                subdirectory: "voicenotes/outgoing"
             )
-            baseDirectory = appSupport
-                .appendingPathComponent("files", isDirectory: true)
-                .appendingPathComponent("voicenotes/outgoing", isDirectory: true)
         }
-        try FileManager.default.createDirectory(
-            at: baseDirectory,
-            withIntermediateDirectories: true,
-            attributes: BLEIncomingFileStore.mediaProtectionAttributes
-        )
-        AppSupportFileStore.excludeFromBackup(baseDirectory)
         return baseDirectory.appendingPathComponent(fileName)
     }
 
