@@ -1608,7 +1608,10 @@ struct AppArchitectureTests {
             nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
             torEnforced: { false },
             torIsAutoStartAllowed: { false },
-            performMediaMaintenance: { mediaMaintenanceCount += 1 }
+            performMediaMaintenance: { mediaMaintenanceCount += 1 },
+            // The simulator may background the test host. This fixture models
+            // a foreground launch, which prefetches relays immediately.
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1733,7 +1736,8 @@ struct AppArchitectureTests {
                     pendingContinuations.append(continuation)
                 }
             },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1804,7 +1808,8 @@ struct AppArchitectureTests {
             torGoDormantOnBackground: {},
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in false },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1860,7 +1865,8 @@ struct AppArchitectureTests {
                     pendingContinuations.append(continuation)
                 }
             },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1933,7 +1939,8 @@ struct AppArchitectureTests {
             torGoDormantOnBackground: {},
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in true },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(

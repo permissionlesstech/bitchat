@@ -1890,22 +1890,35 @@ struct ViewSmokeTests {
         let maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
         #expect(sv.contentOffset.y < maxYBefore - 100, "Expected initial unread landing to sit above bottom")
 
+        // A scroll animation can still be in flight after a fixed delay.
+        // Require the same tolerance through subsequent layout passes.
+        func expectSettledAtBottom(after action: String) async {
+            var arrived: ContinuousClock.Instant?
+            var bottom = maxYBefore
+            let settled = await TestHelpers.waitUntil {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                bottom = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+                guard abs(bottom - sv.contentOffset.y) <= 32 else {
+                    arrived = nil
+                    return false
+                }
+                guard let start = arrived else {
+                    arrived = .now
+                    return false
+                }
+                return start.duration(to: .now) >= .milliseconds(100)
+            }
+            #expect(settled, "Expected bottom after \(action) (offsetY=\(sv.contentOffset.y), maxY=\(bottom))")
+        }
+
         // 1. Typing a reply in the composer scrolls the list to the bottom.
         draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
         draftModel.replaceText("On my way!")
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterType = -sv.adjustedContentInset.top
-        let maxYAfterType = max(minYAfterType, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterType - sv.contentOffset.y <= 32,
-            "Expected typing a reply to scroll to bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterType))"
-        )
+        await expectSettledAtBottom(after: "typing a reply")
 
         // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
-        sv.setContentOffset(CGPoint(x: 0, y: minYAfterType), animated: false)
+        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -1925,16 +1938,7 @@ struct ViewSmokeTests {
             ),
             to: convID
         )
-        try? await Task.sleep(nanoseconds: 400_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterSend = -sv.adjustedContentInset.top
-        let maxYAfterSend = max(minYAfterSend, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterSend - sv.contentOffset.y <= 32,
-            "Expected sending own reply from scrolled-up position to land at bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterSend))"
-        )
+        await expectSettledAtBottom(after: "sending a reply")
         window.isHidden = true
     }
     #endif

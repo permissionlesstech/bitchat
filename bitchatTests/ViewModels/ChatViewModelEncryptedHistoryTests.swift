@@ -1471,6 +1471,14 @@ struct ChatViewModelEncryptedHistoryTests {
 
     @Test("Pending push-handoff DELIVERED ACK persists across restarts, skips ephemeral chats, and clears after replay")
     func pushHandoffPendingDeliveryAckSurvivesRestartAndClearsAfterReplay() async throws {
+        // Cleanup resets the process-wide ACK queue. Reserve it for the
+        // entire replay so we cannot cancel another fixture's pending ACK.
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await verifyPushHandoffReplay()
+        }
+    }
+
+    private func verifyPushHandoffReplay() async throws {
         let keychain = MockKeychain()
         let (vm1, _, url, d1, s1) = makeViewModel(keychain: keychain)
         defer {
