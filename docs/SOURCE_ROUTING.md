@@ -188,3 +188,8 @@ authored by the recipient within 10 s counts as a route failure, and directed
 sends to that recipient fall back to flooding for the next 60 s before
 routing is attempted again. Retransmission of the payload itself stays where
 it always was (MessageRouter and higher layers).
+
+Both timers run on a monotonic clock (`ContinuousClock`), sampled on the
+engine queue that owns the cache. A wall-clock step (NTP, a manual change)
+can therefore neither hold a dead route past the 10 s window nor end the
+60 s flood fallback early. The clock keeps counting while the device sleeps.

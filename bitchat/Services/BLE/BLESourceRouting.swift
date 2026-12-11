@@ -31,6 +31,16 @@ enum BLESourceRouteOriginationPolicy {
 
 /// Tracks whether source-routed sends to a recipient appear to be working,
 /// falling back to flooding when a routed send goes unconfirmed.
+///
+/// Times come from `ContinuousClock`, not the wall clock. A wall-clock step
+/// (NTP, a manual change) can then neither pin a pending send in the future,
+/// which kept a dead route from falling back to flooding, nor end a
+/// suppression early. The clock keeps counting while the device sleeps, so a
+/// suppression ends `suppressionSeconds` of real time after it starts.
+///
+/// Production callers omit `now`: the default is then sampled on the engine
+/// queue that owns the cache, so the instants it sees never go backward. A
+/// `now` captured before the hop onto that queue is stale. Tests pass it.
 struct BLESourceRouteFailureCache {
     struct Config {
         var confirmationWindowSeconds: TimeInterval = TransportConfig.bleSourceRouteConfirmationWindowSeconds
