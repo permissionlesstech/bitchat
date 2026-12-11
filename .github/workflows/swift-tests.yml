@@ -389,6 +389,7 @@ jobs:
             # (scripts/tests/test_ios_pr_suite_list.py checks this), plus
             # iOS framework suites (AVFoundation, CoreLocation,
             # UserNotifications, CoreBluetooth, Share Extension).
+            # LocalizationCoverageTests also checks resources in the host app.
             # Cross-platform tests already ran in parallel in Run Swift Tests;
             # pushes to main run the full suite.
             for suite in \
@@ -396,6 +397,7 @@ jobs:
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \
+              LocalizationCoverageTests \
               PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \

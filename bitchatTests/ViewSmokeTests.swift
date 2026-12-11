@@ -336,8 +336,6 @@ struct ViewSmokeTests {
         let myQR = MyQRView(qrString: "bitchat://verify?name=alice&npub=npub1test")
         let qrCode = QRCodeImage(data: "bitchat://verify?hello=world", size: 96)
 
-        _ = myQR.body
-        _ = qrCode.body
         _ = mount(myQR)
         _ = mount(qrCode)
         _ = mount(
@@ -541,16 +539,16 @@ struct ViewSmokeTests {
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
         let paymentLightning = PaymentChipView(paymentType: .lightning("lightning:lnbc1test"))
 
-        _ = header.body
-        _ = featureRow.body
-        _ = paymentCashu.body
-        _ = paymentLightning.body
-        _ = DeliveryStatusView(status: .sending).body
-        _ = DeliveryStatusView(status: .sent).body
-        _ = DeliveryStatusView(status: .delivered(to: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .read(by: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .failed(reason: "offline")).body
-        _ = DeliveryStatusView(status: .partiallyDelivered(reached: 2, total: 3)).body
+        // SwiftUI supplies state and environment only to mounted views.
+        let statuses: [DeliveryStatus] = [
+            .notSentYet, .sending, .carried, .sent,
+            .delivered(to: "Alice", at: Date()), .read(by: "Alice", at: Date()),
+            .failed(reason: "offline"), .partiallyDelivered(reached: 2, total: 3)
+        ]
+        for status in statuses {
+            _ = mount(DeliveryStatusView(status: status))
+            #expect(!status.bitchatDescription.isEmpty)
+        }
         _ = mount(appInfo)
         _ = mount(header)
         _ = mount(featureRow)
@@ -821,8 +819,6 @@ struct ViewSmokeTests {
         )
         let playback = VoiceNotePlaybackController(url: audioURL)
 
-        _ = waveformView.body
-        _ = imageView.body
         _ = mount(waveformView)
         _ = mount(imageView)
         _ = mount(voiceNoteView)

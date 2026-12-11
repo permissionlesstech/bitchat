@@ -1018,7 +1018,7 @@ struct TorManagerDiagnosticsTests {
                         }
                         usleep(5_000)
                     }
-                    removedInsidePanicTransaction.withLock { $0 = removed }
+                    removedInsidePanicTransaction.withLock { [removed] result in result = removed }
                 }
                 return mock.snapshot().running ? 1 : 0
             },
@@ -1732,9 +1732,9 @@ struct TorManagerDiagnosticsTests {
         )
 
         let center = NotificationCenter()
-        var stopCount = 0
+        let stopCount = OSAllocatedUnfairLock(initialState: 0)
         let token = center.addObserver(forName: .TorDidStop, object: nil, queue: nil) { _ in
-            stopCount += 1
+            stopCount.withLock { $0 += 1 }
         }
         defer { center.removeObserver(token) }
 
@@ -1742,7 +1742,7 @@ struct TorManagerDiagnosticsTests {
 
         // Idle shutdown does not emit `.TorDidStop`.
         manager.shutdownCompletely()
-        #expect(stopCount == 0)
+        #expect(stopCount.withLock { $0 } == 0)
 
         // Active bootstrap shut down by reachability loss emits `.TorDidStop` synchronously.
         manager.setAutoStartAllowed(true)
@@ -1751,7 +1751,7 @@ struct TorManagerDiagnosticsTests {
         #expect(await waitForCondition { mock.snapshot().startCalls == 1 })
 
         manager.shutdownCompletely()
-        #expect(stopCount == 1)
+        #expect(stopCount.withLock { $0 } == 1)
         #expect(await waitForCondition { mock.snapshot().stopCalls == 1 })
     }
 }
