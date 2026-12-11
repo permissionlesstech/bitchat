@@ -607,12 +607,12 @@ struct LocalizationCoverageTests {
     private static let infoPlistCatalogPath = "bitchat/Resources/InfoPlist.xcstrings"
     private static let shareExtensionCatalogPath =
         "bitchatShareExtension/Localization/Localizable.xcstrings"
-    private static let nonLatinLocales: [String] = [
-        "am", "ar", "be", "bg", "bn", "ckb", "el", "fa", "gu", "he",
-        "hi", "ja", "ka", "kk", "km", "kn", "ko", "ml", "mr", "my",
-        "ne", "pa", "ps", "ru", "si", "sr", "ta", "te", "th", "uk",
-        "ur", "zh-HK", "zh-Hans", "zh-Hant"
-    ]
+    /// Derived from the main catalog's own locales, so a new locale gets the
+    /// untranslated-text guards without an edit here.
+    /// `nonLatinLocalesAreDerivedFromTheMainCatalog` fails if this is empty.
+    private static let nonLatinLocales: [String] = LocaleScript.nonLatin(
+        among: (try? loadCatalog(mainCatalogPath))?.allLocales ?? []
+    )
     private static let pluralPlaceholderRegexPattern = #"%(\d+\$)?#@([^@]+)@"#
 
     /// Ensures `LocalizablePlurals.xcstrings` stays strictly in sync with all
@@ -1114,6 +1114,24 @@ struct LocalizationCoverageTests {
         }
 
         return issues
+    }
+
+    /// The untranslated-text guards below only look at `nonLatinLocales`, so
+    /// they pass with nothing checked if that list comes out empty or wrong.
+    @Test func nonLatinLocalesAreDerivedFromTheMainCatalog() throws {
+        let catalogLocales = try Self.loadCatalog(Self.mainCatalogPath).allLocales
+        let nonLatin = Set(Self.nonLatinLocales)
+
+        #expect(nonLatin.isSubset(of: catalogLocales))
+        // One locale per script family the catalog ships, including the ones
+        // whose bare code does not name its script.
+        let expectedNonLatin = ["am", "ar", "ckb", "el", "hi", "ja", "ka", "ko", "sr", "th", "zh-HK", "zh-Hans"]
+        #expect(nonLatin.isSuperset(of: expectedNonLatin), "missing: \(Set(expectedNonLatin).subtracting(nonLatin).sorted())")
+        let expectedLatin = ["az", "en", "es-419", "ha", "pt-PT", "uz", "vi"]
+        #expect(nonLatin.isDisjoint(with: expectedLatin), "wrongly non-Latin: \(nonLatin.intersection(expectedLatin).sorted())")
+
+        // An unknown code is guarded, not skipped.
+        #expect(LocaleScript.nonLatin(among: ["qqq", "en"]) == ["qqq"])
     }
 
     /// Guards against English placeholder text being copied verbatim into
