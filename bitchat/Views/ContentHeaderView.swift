@@ -182,7 +182,9 @@ struct ContentHeaderView: View {
                     if let onToggleSearch, (!usesVerticalChromeRail || placeMode == nil) {
                         TopBarIconButton(
                             systemImage: "magnifyingglass",
-                            accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
+                            accessibilityLabel: placeMode?.wrappedValue == .feed
+                                ? ChatSearchBar.feedSearchLabel
+                                : String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
                             color: isSearchActive ? palette.accent : palette.secondary,
                             action: onToggleSearch
                         )

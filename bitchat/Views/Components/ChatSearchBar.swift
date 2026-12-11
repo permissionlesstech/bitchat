@@ -22,6 +22,24 @@ struct ChatSearchBar: View {
     let onNext: () -> Void
     let onClose: () -> Void
 
+    /// A feed filters visible posts directly. Chat match counts and jumps only
+    /// apply to the message timeline, even when both share a room header.
+    static func feedFilter(query: Binding<String>, onClose: @escaping () -> Void) -> Self {
+        Self(
+            query: query,
+            matchCount: 0,
+            activeMatchIndex: nil,
+            showNavigationControls: false,
+            onPrevious: {},
+            onNext: {},
+            onClose: onClose
+        )
+    }
+
+    static var feedSearchLabel: String {
+        String(localized: "place_feed.search", defaultValue: "Search posts", comment: "Search button and field in the Places feed")
+    }
+
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
@@ -31,7 +49,9 @@ struct ChatSearchBar: View {
                 .foregroundColor(palette.secondary)
 
             TextField(
-                String(localized: "chat.search.placeholder", defaultValue: "Search in chat", comment: "Placeholder in the in-chat search bar"),
+                showNavigationControls
+                    ? String(localized: "chat.search.placeholder", defaultValue: "Search in chat", comment: "Placeholder in the in-chat search bar")
+                    : Self.feedSearchLabel,
                 text: $query
             )
             .textFieldStyle(.plain)

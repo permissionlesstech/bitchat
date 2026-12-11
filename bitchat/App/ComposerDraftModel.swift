@@ -109,18 +109,22 @@ final class ComposerDraftModel {
         replaceText(messageText + separator + "@\(sender) ")
     }
 
-    /// Returns the trimmed message (with quoted reply prefix if replying) when
-    /// non-empty, clearing the draft, reply target, and persisted draft store before sending.
-    func takeMessageToSend() -> String? {
+    /// Ask the sender to accept the encoded message before clearing anything.
+    /// A preparation failure leaves the original whitespace, caret and quoted
+    /// reply intact, so retrying won't quote the same message twice.
+    func takeMessageToSend(ifAcceptedBy submit: (String) -> Bool = { _ in true }) -> String? {
         guard let trimmed = messageText.trimmedOrNilIfEmpty else { return nil }
-        let activeReply = replyTarget
+        let payload: String
+        if let replyTarget, !trimmed.hasPrefix("/") {
+            payload = MessageInteractionCodec.encodeReply(to: replyTarget, body: trimmed)
+        } else {
+            payload = trimmed
+        }
+        guard submit(payload) else { return nil }
         replaceText("")
         replyTarget = nil
         ComposerDraftStore.save("", for: activeDraftKey, scope: id)
-        if let activeReply, !trimmed.hasPrefix("/") {
-            return MessageInteractionCodec.encodeReply(to: activeReply, body: trimmed)
-        }
-        return trimmed
+        return payload
     }
 
     func resetForPanic() {

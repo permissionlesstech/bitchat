@@ -68,7 +68,8 @@ final class ConversationUIModel {
         chatViewModel.currentTheme = theme
     }
 
-    func sendMessage(_ message: String) {
+    @discardableResult
+    func sendMessage(_ message: String) -> Bool {
         chatViewModel.sendMessage(message)
     }
 

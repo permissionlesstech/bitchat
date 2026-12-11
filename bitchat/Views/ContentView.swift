@@ -19,7 +19,6 @@ import BitFoundation
 private struct NotificationRoutingObserversModifier: ViewModifier {
     let appChromeModel: AppChromeModel
     @Binding var selectedTab: AppRootTab
-    let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
     let activePlaceChannel: GeohashChannel?
     @Binding var activePlaceMode: PlaceRoomMode
@@ -47,18 +46,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: activePlaceChannel) { _, _ in
                 onSyncViewingState()
             }
-            #if os(macOS)
-            .onReceive(NotificationCenter.default.publisher(for: .bitchatSelectRootTab)) { note in
-                guard let raw = note.object as? String,
-                      let tab = AppRootTab(rawValue: raw) else { return }
-                onSelectRootTab(tab)
-            }
-            #endif
     }
-}
-
-extension Notification.Name {
-    static let bitchatSelectRootTab = Notification.Name("chat.bitchat.selectRootTab")
 }
 
 struct ContentView: View {
@@ -343,6 +331,7 @@ struct ContentView: View {
         .foregroundColor(palette.primary)
         #if os(macOS)
         .frame(minWidth: 600, minHeight: 400)
+        .focusedSceneValue(\.selectBitchatTab, selectRootTab)
         #endif
         .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
             if newValue == nil && !showSidebar {
@@ -359,12 +348,7 @@ struct ContentView: View {
             )
         }
         .onChange(of: locationChannelsModel.selectedChannel) { _, newChannel in
-            isPublicSearchPresented = false
-            publicSearchTask?.cancel()
-            publicSearchQuery = ""
-            publicSearchMatches = []
-            publicSearchMatchIndex = nil
-            publicSearchPendingJump = false
+            closePublicSearch()
             sharedContentImportModel.updateDestination(sharedContentDestination)
             switch newChannel {
             case .mesh:
@@ -400,12 +384,7 @@ struct ContentView: View {
                 appChromeModel.clearFingerprint()
             }
             syncNearbyViewingState()
-            isPublicSearchPresented = false
-            publicSearchTask?.cancel()
-            publicSearchQuery = ""
-            publicSearchMatches = []
-            publicSearchMatchIndex = nil
-            publicSearchPendingJump = false
+            closePublicSearch()
             if shouldPersistSelection {
                 AppRootTab.persist(newTab)
             }
@@ -432,7 +411,6 @@ struct ContentView: View {
         .modifier(NotificationRoutingObserversModifier(
             appChromeModel: appChromeModel,
             selectedTab: $selectedTab,
-            onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
             activePlaceChannel: activePlaceChannel,
             activePlaceMode: $activePlaceMode,
@@ -722,6 +700,26 @@ struct ContentView: View {
         syncNearbyViewingState()
     }
 
+    private func closePublicSearch() {
+        publicSearchTask?.cancel()
+        publicSearchTask = nil
+        isPublicSearchPresented = false
+        publicSearchQuery = ""
+        publicSearchMatches = []
+        publicSearchMatchIndex = nil
+        publicSearchPendingJump = false
+    }
+
+    private func togglePublicSearch() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            if isPublicSearchPresented {
+                closePublicSearch()
+            } else {
+                isPublicSearchPresented = true
+            }
+        }
+    }
+
     #if os(iOS)
     @ViewBuilder
     private func withVerticalRailEdge<Content: View>(
@@ -736,19 +734,6 @@ struct ContentView: View {
         #else
         content(nil)
         #endif
-    }
-
-    private func togglePublicSearch() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            isPublicSearchPresented.toggle()
-            if !isPublicSearchPresented {
-                publicSearchTask?.cancel()
-                publicSearchQuery = ""
-                publicSearchMatches = []
-                publicSearchMatchIndex = nil
-                publicSearchPendingJump = false
-            }
-        }
     }
 
     private var railMeshHasNotices: Bool {
@@ -876,7 +861,9 @@ struct ContentView: View {
                         DuoRailActionItem(
                             id: "place.search",
                             systemImage: "magnifyingglass",
-                            accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
+                            accessibilityLabel: activePlaceMode == .feed
+                                ? ChatSearchBar.feedSearchLabel
+                                : String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
                             tint: isPublicSearchPresented ? palette.accent : palette.secondary,
                             isSelected: isPublicSearchPresented,
                             action: togglePublicSearch
@@ -1408,6 +1395,42 @@ struct ContentView: View {
         }
     }
 
+    private var publicChatSearchBar: some View {
+        let matches = publicSearchMatches
+        let publicMessages = appEnvironmentModels.require("ContentView.publicSearchQuery")?.publicChatModel.messages ?? []
+        let timelineToken = "\(String(describing: locationChannelsModel.selectedChannel))|\(publicMessages.count)|\(publicMessages.first?.id ?? "")|\(publicMessages.last?.id ?? "")|\(publicMessages.last?.content.utf8.count ?? 0)"
+        return ChatSearchBar(
+            query: $publicSearchQuery,
+            matchCount: matches.count,
+            activeMatchIndex: publicSearchMatchIndex,
+            onPrevious: {
+                guard !matches.isEmpty else { return }
+                if let current = publicSearchMatchIndex {
+                    publicSearchMatchIndex = (current - 1 + matches.count) % matches.count
+                } else {
+                    publicSearchMatchIndex = matches.count - 1
+                }
+                publicSearchJumpNonce &+= 1
+            },
+            onNext: {
+                guard !matches.isEmpty else { return }
+                if let current = publicSearchMatchIndex {
+                    publicSearchMatchIndex = (current + 1) % matches.count
+                } else {
+                    publicSearchMatchIndex = 0
+                }
+                publicSearchJumpNonce &+= 1
+            },
+            onClose: togglePublicSearch
+        )
+        .onChange(of: publicSearchQuery) { _, newQuery in
+            schedulePublicSearch(for: newQuery, jumpToLatest: true)
+        }
+        .onChange(of: timelineToken) { _, _ in
+            schedulePublicSearch(for: publicSearchQuery, jumpToLatest: false)
+        }
+    }
+
     private func headerView(
         onBack: (() -> Void)?,
         placeTitle: String?,
@@ -1415,7 +1438,6 @@ struct ContentView: View {
         isLocationRoom: Bool,
         isBookSplit: Bool = false
     ) -> some View {
-        let matches = publicSearchMatches
         let connectivityIssue = ConnectivityIssue.resolve(
             bluetoothState: appChromeModel.bluetoothState,
             torBlocked: appChromeModel.torBlocked,
@@ -1429,18 +1451,7 @@ struct ContentView: View {
             placeTitle: placeTitle,
             placeMode: placeMode,
             isSearchActive: isPublicSearchPresented,
-            onToggleSearch: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isPublicSearchPresented.toggle()
-                    if !isPublicSearchPresented {
-                        publicSearchTask?.cancel()
-                        publicSearchQuery = ""
-                        publicSearchMatches = []
-                        publicSearchMatchIndex = nil
-                        publicSearchPendingJump = false
-                    }
-                }
-            },
+            onToggleSearch: togglePublicSearch,
             onOpenWalkieTalkie: {
                 isTextFieldFocused = false
                 if isBookSplit && selectedTab == .nearby && selectedPrivatePeerID == nil {
@@ -1470,46 +1481,10 @@ struct ContentView: View {
             #endif
 
             if isPublicSearchPresented {
-                let publicMessages = appEnvironmentModels.require("ContentView.publicSearchQuery")?.publicChatModel.messages ?? []
-                let timelineToken = "\(String(describing: locationChannelsModel.selectedChannel))|\(publicMessages.count)|\(publicMessages.first?.id ?? "")|\(publicMessages.last?.id ?? "")|\(publicMessages.last?.content.utf8.count ?? 0)"
-                ChatSearchBar(
-                    query: $publicSearchQuery,
-                    matchCount: matches.count,
-                    activeMatchIndex: publicSearchMatchIndex,
-                    onPrevious: {
-                        guard !matches.isEmpty else { return }
-                        if let current = publicSearchMatchIndex {
-                            publicSearchMatchIndex = (current - 1 + matches.count) % matches.count
-                        } else {
-                            publicSearchMatchIndex = matches.count - 1
-                        }
-                        publicSearchJumpNonce &+= 1
-                    },
-                    onNext: {
-                        guard !matches.isEmpty else { return }
-                        if let current = publicSearchMatchIndex {
-                            publicSearchMatchIndex = (current + 1) % matches.count
-                        } else {
-                            publicSearchMatchIndex = 0
-                        }
-                        publicSearchJumpNonce &+= 1
-                    },
-                    onClose: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            publicSearchTask?.cancel()
-                            isPublicSearchPresented = false
-                            publicSearchQuery = ""
-                            publicSearchMatches = []
-                            publicSearchMatchIndex = nil
-                            publicSearchPendingJump = false
-                        }
-                    }
-                )
-                .onChange(of: publicSearchQuery) { _, newQuery in
-                    schedulePublicSearch(for: newQuery, jumpToLatest: true)
-                }
-                .onChange(of: timelineToken) { _, _ in
-                    schedulePublicSearch(for: publicSearchQuery, jumpToLatest: false)
+                if placeMode?.wrappedValue == .feed {
+                    ChatSearchBar.feedFilter(query: $publicSearchQuery, onClose: togglePublicSearch)
+                } else {
+                    publicChatSearchBar
                 }
             }
 
@@ -1523,6 +1498,11 @@ struct ContentView: View {
                 ConnectivityStatusBanner(issue: issue)
                     .transition(.opacity)
             }
+        }
+        .onChange(of: placeMode?.wrappedValue == .feed) { _, _ in
+            // A query belongs to the surface it was entered on. Cancel pending
+            // chat jumps when the compact header changes to a feed filter.
+            closePublicSearch()
         }
         .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: connectivityIssue)
     }
@@ -1561,13 +1541,10 @@ struct ContentView: View {
 
     private func sendMessage() {
         guard let models = appEnvironmentModels.require("ContentView.sendMessage") else { return }
-        guard let trimmed = draftModel.takeMessageToSend() else { return }
+        // Resolve the destination and accept the draft in the same main-actor
+        // turn as the tap, before any pending navigation changes the selection.
+        guard draftModel.takeMessageToSend(ifAcceptedBy: models.conversationUIModel.sendMessage) != nil else { return }
         models.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
-
-        let uiModel = models.conversationUIModel
-        DispatchQueue.main.async {
-            uiModel.sendMessage(trimmed)
-        }
     }
 
     enum SystemPTTOwner: Hashable, Sendable {
