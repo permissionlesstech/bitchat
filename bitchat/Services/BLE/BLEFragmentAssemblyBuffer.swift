@@ -105,6 +105,13 @@ struct BLEFragmentHeader: Equatable {
     }
 }
 
+/// In-flight fragment reassemblies, bounded by count and by total bytes.
+///
+/// Times come from `ContinuousClock`, not the wall clock: every stamp is when
+/// this process received a fragment or asked for a resync. A forward
+/// wall-clock step (NTP, a manual change) can then not expire every in-flight
+/// transfer at once, and a backward step can not stop the idle expiry or the
+/// stalled-stream resync for the size of the step.
 struct BLEFragmentAssemblyBuffer {
     enum AppendResult: Equatable {
         case stored(header: BLEFragmentHeader, started: Bool)
@@ -126,10 +133,10 @@ struct BLEFragmentAssemblyBuffer {
     private struct Assembly {
         let total: Int
         let originalType: UInt8
-        let timestamp: Date
+        let timestamp: ContinuousClock.Instant
         let isBroadcast: Bool
-        var lastFragmentAt: Date
-        var lastResyncRequestAt: Date?
+        var lastFragmentAt: ContinuousClock.Instant
+        var lastResyncRequestAt: ContinuousClock.Instant?
         var totalBytes: Int = 0
         /// Sparse chunk storage prevents a single forged fragment with `total = 10_000`
         /// from pre-allocating a 160 KiB array on arrival.
@@ -150,15 +157,19 @@ struct BLEFragmentAssemblyBuffer {
     }
 
     @discardableResult
-    mutating func removeExpired(before cutoff: Date) -> Int {
+    mutating func removeExpired(
+        idleFor lifetime: TimeInterval,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) -> Int {
         guard !assembliesByKey.isEmpty else { return 0 }
+        let lifetime = Duration.seconds(lifetime)
         let beforeCount = assembliesByKey.count
         var expiredBytes = 0
         assembliesByKey = assembliesByKey.filter { entry in
             // `timestamp` is the first fragment. A transfer still receiving
             // new indexes stays alive via `lastFragmentAt`; a 1 MiB file needs
             // longer than 30s from the first byte just to finish.
-            if entry.value.lastFragmentAt >= cutoff {
+            if entry.value.lastFragmentAt.duration(to: now) <= lifetime {
                 return true
             }
             expiredBytes += entry.value.totalBytes
@@ -172,7 +183,7 @@ struct BLEFragmentAssemblyBuffer {
         _ header: BLEFragmentHeader,
         maxInFlightAssemblies: Int,
         maxTotalBufferedBytes: Int = defaultMaxTotalBufferedBytes,
-        now: Date = Date()
+        now: ContinuousClock.Instant = ContinuousClock.now
     ) -> AppendResult {
         var started = false
         var assembly: Assembly
@@ -359,16 +370,18 @@ struct BLEFragmentAssemblyBuffer {
     mutating func stalledBroadcastFragmentIDs(
         stalledAfter: TimeInterval,
         retryAfter: TimeInterval,
-        now: Date = Date()
+        now: ContinuousClock.Instant = ContinuousClock.now
     ) -> [Data] {
-        var candidates: [(key: BLEFragmentKey, lastFragmentAt: Date)] = []
+        let stalledAfter = Duration.seconds(stalledAfter)
+        let retryAfter = Duration.seconds(retryAfter)
+        var candidates: [(key: BLEFragmentKey, lastFragmentAt: ContinuousClock.Instant)] = []
         for (key, assembly) in assembliesByKey {
             guard assembly.isBroadcast,
                   assembly.originalType != MessageType.requestSync.rawValue,
                   assembly.receivedCount < assembly.total,
-                  now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
+                  assembly.lastFragmentAt.duration(to: now) >= stalledAfter else { continue }
             if let lastRequest = assembly.lastResyncRequestAt,
-               now.timeIntervalSince(lastRequest) < retryAfter { continue }
+               lastRequest.duration(to: now) < retryAfter { continue }
             candidates.append((key: key, lastFragmentAt: assembly.lastFragmentAt))
         }
 

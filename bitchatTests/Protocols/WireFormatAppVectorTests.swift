@@ -229,7 +229,7 @@ struct WireFormatAppVectorTests {
 
         var buffer = BLEFragmentAssemblyBuffer()
         var reassembled: Data?
-        let now = Date(timeIntervalSince1970: 1_000)
+        let now = ContinuousClock.now
         for fragment in plan.fragmentPackets {
             let header = try #require(BLEFragmentHeader(packet: fragment))
             switch buffer.append(header, maxInFlightAssemblies: 8, now: now) {
