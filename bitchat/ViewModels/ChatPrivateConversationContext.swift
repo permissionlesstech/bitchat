@@ -108,6 +108,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     // MARK: Nostr identity
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String
+    func cachedNostrProfileName(for pubkeyHex: String) -> String?
+    func hasKnownGeohashNickname(for pubkeyHex: String) -> Bool
+    func hasKnownBLEPeerNickname(for peerID: PeerID) -> Bool
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
     func currentNostrIdentity() -> NostrIdentity?
     /// Originating geohash bound to a GeoDM conversation, if recorded.
@@ -196,6 +199,11 @@ extension ChatPrivateConversationContext {
     var usesConfirmedNostrPrivateSend: Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
+    func cachedNostrProfileName(for pubkeyHex: String) -> String? { nil }
+    func hasKnownGeohashNickname(for pubkeyHex: String) -> Bool { false }
+    func hasKnownBLEPeerNickname(for peerID: PeerID) -> Bool {
+        peerNickname(for: peerID)?.trimmedOrNilIfEmpty != nil
+    }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
     func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
     func mySigningPublicKey() -> Data { Data() }
@@ -273,6 +281,19 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+    }
+
+    func cachedNostrProfileName(for pubkeyHex: String) -> String? {
+        NostrProfileStore.shared.profile(for: pubkeyHex)?.preferredName?.trimmedOrNilIfEmpty
+    }
+
+    func hasKnownGeohashNickname(for pubkeyHex: String) -> Bool {
+        geoNicknames[pubkeyHex.lowercased()]?.trimmedOrNilIfEmpty != nil
+    }
+
+    func hasKnownBLEPeerNickname(for peerID: PeerID) -> Bool {
+        unifiedPeerService.getPeer(by: peerID)?.nickname.trimmedOrNilIfEmpty != nil
+            || meshService.peerNickname(peerID: peerID)?.trimmedOrNilIfEmpty != nil
     }
 
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool {

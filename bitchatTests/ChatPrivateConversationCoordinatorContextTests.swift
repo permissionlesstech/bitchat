@@ -346,6 +346,17 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         return shouldAbsorbPrivateVoiceNote(message)
     }
 
+    var cachedNostrProfilesByPubkey: [String: String] = [:]
+    var knownGeohashPubkeys: Set<String> = []
+
+    func cachedNostrProfileName(for pubkeyHex: String) -> String? {
+        cachedNostrProfilesByPubkey[pubkeyHex.lowercased()] ?? cachedNostrProfilesByPubkey[pubkeyHex]
+    }
+
+    func hasKnownGeohashNickname(for pubkeyHex: String) -> Bool {
+        displayNamesByPubkey[pubkeyHex] != nil || knownGeohashPubkeys.contains(pubkeyHex.lowercased())
+    }
+
     static let dummyIdentity = NostrIdentity(
         privateKey: Data(repeating: 0x11, count: 32),
         publicKey: Data(repeating: 0x22, count: 32),
@@ -2274,15 +2285,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.nicknamesByPeerID[blePeerID] = "jack"
 
         // 1. BLE inbound screenshot notice becomes a system line while notifications keep the peer's display name.
-        let bleScreenshot = BitchatMessage(
+        let bleScreenshot = makeIncomingMessage(
             id: "ble-ss-1",
             sender: "jack",
             content: "* jack took a screenshot *",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: context.nickname,
-            senderPeerID: blePeerID
+            senderPeerID: blePeerID,
+            recipientNickname: context.nickname
         )
         coordinator.handlePrivateMessage(bleScreenshot)
 
@@ -2294,15 +2302,12 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateMessageNotifications.last?.message == "jack took a screenshot")
 
         // 2. Spoofed actor name over BLE stays a regular peer message.
-        let spoofedBLE = BitchatMessage(
+        let spoofedBLE = makeIncomingMessage(
             id: "ble-ss-spoof",
             sender: "jack",
             content: "* alice took a screenshot *",
-            timestamp: Date(),
-            isRelay: false,
-            isPrivate: true,
-            recipientNickname: context.nickname,
-            senderPeerID: blePeerID
+            senderPeerID: blePeerID,
+            recipientNickname: context.nickname
         )
         coordinator.handlePrivateMessage(spoofedBLE)
 
@@ -2403,6 +2408,119 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.absorbedPrivateVoiceNotes.map(\.id) == ["nostr-voice-1", "nip17-voice-2"])
         #expect(context.privateChats[nostrConvKey] == nil)
         #expect(context.privateMessageNotifications.isEmpty)
+    }
+
+    @Test @MainActor
+    func dmActionParsing_rejectsUnresolvedPlaceholdersAndFormatsSelfCopiesAndCachedProfiles() async throws {
+        let context = MockChatPrivateConversationContext()
+        context.nickname = "alice"
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        // 1. Unknown NIP-17 stranger resolving to synthesized `anon#<4hex>` cannot inject a system line.
+        let unknownPubkey = String(repeating: "c", count: 60) + "1234"
+        let unknownConvKey = PeerID(nostr_: unknownPubkey)
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-anon-spoof",
+            content: "* anon took a screenshot *",
+            senderPubkey: unknownPubkey,
+            convKey: unknownConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+        let storedUnknown = try #require(context.privateChats[unknownConvKey]?.first)
+        #expect(storedUnknown.sender == "anon")
+        #expect(storedUnknown.content == "* anon took a screenshot *")
+
+        // 2. Unannounced BLE peer (`Unknown` fallback) cannot inject a system line.
+        let unannouncedBLEPeer = PeerID(str: "9988776655443322")
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: "ble-unknown-spoof",
+                sender: "Unknown",
+                content: "* Unknown took a screenshot *",
+                senderPeerID: unannouncedBLEPeer,
+                recipientNickname: context.nickname
+            )
+        )
+        let storedUnannounced = try #require(context.privateChats[unannouncedBLEPeer]?.first)
+        #expect(storedUnannounced.sender == "Unknown")
+        #expect(storedUnannounced.content == "* Unknown took a screenshot *")
+
+        // 3. Account NIP-17 peer with cached kind-0 profile formats action while keeping `#<4hex>` sender tag.
+        let bobPubkey = String(repeating: "d", count: 60) + "abcd"
+        let bobConvKey = PeerID(nostr_: bobPubkey)
+        context.cachedNostrProfilesByPubkey[bobPubkey] = "bob"
+        context.nostrKeyMapping[bobConvKey] = bobPubkey
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-bob-hug",
+            content: "* 🫂 bob hugs you *",
+            senderPubkey: bobPubkey,
+            convKey: bobConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
+            messageTimestamp: Date(),
+            isSelfCopy: false
+        )
+        let storedBobAction = try #require(context.privateChats[bobConvKey]?.first(where: { $0.id == "nip17-bob-hug" }))
+        #expect(storedBobAction.sender == "system")
+        #expect(storedBobAction.content == "🫂 bob hugs you")
+        #expect(context.privateMessageNotifications.last?.senderName == "bob#abcd")
+        #expect(context.privateMessageNotifications.last?.message == "🫂 bob hugs you")
+
+        // 4. Multi-device NIP-17 self-copy resolves peer pubkey from `nostrKeyMapping` and formats in second person.
+        let alicePubkey = String(repeating: "e", count: 60) + "9999"
+        let selfActions = [
+            ("nip17-self-hug", "* 🫂 oldAlice hugs you *", "🫂 you hugged bob#abcd"),
+            ("nip17-self-slap", "* 🐟 oldAlice slaps you around a bit with a large trout *", "🐟 you slapped bob#abcd around a bit with a large trout"),
+            ("nip17-self-screenshot", "* oldAlice took a screenshot *", "you took a screenshot")
+        ]
+        for (messageID, content, expected) in selfActions {
+            coordinator.handleStandardNIP17Message(
+                messageID: messageID,
+                content: content,
+                senderPubkey: alicePubkey,
+                convKey: bobConvKey,
+                recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
+                messageTimestamp: Date(),
+                isSelfCopy: true
+            )
+            let stored = try #require(context.privateChats[bobConvKey]?.first(where: { $0.id == messageID }))
+            #expect(stored.sender == "system")
+            #expect(stored.content == expected)
+            #expect(stored.recipientNickname == "bob#abcd")
+            #expect(stored.deliveryStatus == .sent)
+        }
+
+        // Regular text self-copy stays attributed to `alice` with `.sent` status and peer `recipientNickname`.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-self-text",
+            content: "hello from device A",
+            senderPubkey: alicePubkey,
+            convKey: bobConvKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
+            messageTimestamp: Date(),
+            isSelfCopy: true
+        )
+        let storedSelfText = try #require(context.privateChats[bobConvKey]?.first(where: { $0.id == "nip17-self-text" }))
+        #expect(storedSelfText.sender == "alice")
+        #expect(storedSelfText.recipientNickname == "bob#abcd")
+        #expect(storedSelfText.deliveryStatus == .sent)
+
+        // 5. A real peer who explicitly announced the nickname `"anon"` still formats valid actions.
+        let realAnonBLEPeer = PeerID(str: "1122334455667788")
+        context.nicknamesByPeerID[realAnonBLEPeer] = "anon"
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: "ble-real-anon",
+                sender: "anon",
+                content: "* anon took a screenshot *",
+                senderPeerID: realAnonBLEPeer,
+                recipientNickname: context.nickname
+            )
+        )
+        let storedRealAnon = try #require(context.privateChats[realAnonBLEPeer]?.first)
+        #expect(storedRealAnon.sender == "system")
+        #expect(storedRealAnon.content == "anon took a screenshot")
     }
 
     @Test @MainActor
