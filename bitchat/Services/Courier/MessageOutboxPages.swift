@@ -3,9 +3,9 @@ import BitLogger
 import CryptoKit
 import Foundation
 
-/// Large queues use immutable sealed pages. The existing outbox file is the
-/// sole commit point: write the changed pages first, atomically replace the
-/// sealed index, then retire superseded pages. Called under the store lock.
+/// Each save has one atomic commit point. Replace a single sealed page if
+/// the index stays identical. Otherwise stage new pages, commit the index,
+/// then retire superseded pages. Called under the store lock.
 struct MessageOutboxPages {
     typealias Snapshot = MessageOutboxStore.Snapshot
     typealias Message = MessageOutboxStore.QueuedMessage
@@ -21,6 +21,7 @@ struct MessageOutboxPages {
 
     private static let pageSize = 12
     private var committed: [PeerID: [Page]] = [:]
+    private var needsIndexRepair = false
     private let directory: URL?
 
     init(fileURL: URL?) {
@@ -78,6 +79,8 @@ struct MessageOutboxPages {
             if !pages.isEmpty { loaded[PeerID(str: peer)] = pages }
         }
         committed = loaded
+        needsIndexRepair = index.pagesByPeer.values.reduce(0) { $0 + $1.count }
+            != loaded.values.reduce(0) { $0 + $1.count }
         // A crash on either side of the index replacement can strand pages.
         if let directory, let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
             let live = Set(loaded.values.joined().map(\.id))
@@ -99,39 +102,30 @@ struct MessageOutboxPages {
             return
         }
 
-        var next: [PeerID: [Page]] = [:]
+        func writePage(_ page: Page) throws {
+            let data = try encoder.encode(page.messages)
+            let sealed = try ChaChaPoly.seal(data, using: key, authenticating: Data(page.id.uuidString.utf8))
+            try pageStore(page.id).writeRaw(sealed.combined, write: writeData)
+        }
+
+        let (next, changes) = plan(snapshot)
+        // A growing tail or a receipt often changes just one page. Keep
+        // that page's identity only when every other reference, including
+        // its position and peer, is unchanged. No index write is needed.
+        if !needsIndexRepair, changes.count == 1, let change = changes.first,
+           let previous = committed[change.peer], sameIndex(as: next, replacing: change) {
+            let replacement = Page(id: previous[change.offset].id, messages: change.page.messages)
+            try writePage(replacement)
+            committed[change.peer]?[change.offset] = replacement
+            return
+        }
+        if changes.isEmpty, !needsIndexRepair, sameIndex(as: next) { return }
+
         var created: [UUID] = []
         do {
-            for (peer, messages) in snapshot {
-                // Preserve page boundaries by ID. An ACK for the first item
-                // must not shift and rewrite every subsequent page.
-                var previous: [String: Page] = [:]
-                for page in committed[peer] ?? [] {
-                    if let first = page.messages.first { previous[first.messageID] = page }
-                }
-                var pages: [Page] = []
-                var start = 0
-                while start < messages.count {
-                    var end = start + 1
-                    while end < messages.count && end - start < Self.pageSize && previous[messages[end].messageID] == nil {
-                        end += 1
-                    }
-                    let chunk = messages[start..<end]
-                    let oldPage = previous[messages[start].messageID]
-                    start = end
-                    if let oldPage, chunk.elementsEqual(oldPage.messages) {
-                        pages.append(oldPage)
-                        continue
-                    }
-                    let id = UUID()
-                    let page = Page(id: id, messages: Array(chunk))
-                    let data = try encoder.encode(page.messages)
-                    let sealed = try ChaChaPoly.seal(data, using: key, authenticating: Data(id.uuidString.utf8))
-                    created.append(id)
-                    try pageStore(id).writeRaw(sealed.combined, write: writeData)
-                    pages.append(page)
-                }
-                next[peer] = pages
+            for change in changes {
+                created.append(change.page.id)
+                try writePage(change.page)
             }
             let index = Index(pagesByPeer: Dictionary(uniqueKeysWithValues: next.map { ($0.key.id, $0.value.map(\.id)) }))
             let sealed = try ChaChaPoly.seal(encoder.encode(index), using: key).combined
@@ -144,10 +138,56 @@ struct MessageOutboxPages {
         let live = Set(next.values.joined().map(\.id))
         remove(committed.values.joined().map(\.id).filter { !live.contains($0) })
         committed = next
+        needsIndexRepair = false
+    }
+
+    private func sameIndex(as next: [PeerID: [Page]], replacing change: Change? = nil) -> Bool {
+        guard next.count == committed.count else { return false }
+        return next.allSatisfy { peer, pages in
+            guard let old = committed[peer], old.count == pages.count else { return false }
+            return pages.indices.allSatisfy { i in
+                pages[i].id == old[i].id || (peer == change?.peer && i == change?.offset)
+            }
+        }
+    }
+
+    private typealias Change = (peer: PeerID, offset: Int, page: Page)
+
+    /// Preserve page boundaries by ID so an acknowledgment at the front
+    /// of a queue leaves later pages intact.
+    private func plan(_ snapshot: Snapshot) -> ([PeerID: [Page]], [Change]) {
+        var next: [PeerID: [Page]] = [:]
+        var changes: [Change] = []
+        for (peer, messages) in snapshot {
+            var previous: [String: Page] = [:]
+            for page in committed[peer] ?? [] {
+                if let first = page.messages.first { previous[first.messageID] = page }
+            }
+            var pages: [Page] = []
+            var start = 0
+            while start < messages.count {
+                var end = start + 1
+                while end < messages.count && end - start < Self.pageSize && previous[messages[end].messageID] == nil {
+                    end += 1
+                }
+                let chunk = messages[start..<end]
+                if let old = previous[messages[start].messageID], chunk.elementsEqual(old.messages) {
+                    pages.append(old)
+                } else {
+                    let page = Page(id: UUID(), messages: Array(chunk))
+                    changes.append((peer, pages.count, page))
+                    pages.append(page)
+                }
+                start = end
+            }
+            next[peer] = pages
+        }
+        return (next, changes)
     }
 
     mutating func removeAll() {
         committed.removeAll()
+        needsIndexRepair = false
         if let directory { try? FileManager.default.removeItem(at: directory) }
     }
 

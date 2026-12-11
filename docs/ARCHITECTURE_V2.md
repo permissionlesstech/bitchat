@@ -47,14 +47,22 @@ that copy. BLE reports a send when it dispatches the packet. A bridge
 confirmation also counts as sent and survives restart. Neither confirms
 that the recipient read the message.
 
+[PrivateDeliveryAttempt](../bitchat/Services/PrivateDeliveryAttempt.swift)
+groups the failover timer, secure session retry flag and pending relay
+callbacks for one peer and message ID. Removing this entry cancels the
+timer and invalidates outstanding callbacks. A bridge deposit can complete
+independently while a direct relay publish is still waiting for a response.
+
 [MessageOutboxStore](../bitchat/Services/Courier/MessageOutboxStore.swift)
 reads existing sealed snapshots and keeps queues of up to 12 messages
 inline. Larger snapshots migrate on their next write to
 [sealed pages](../bitchat/Services/Courier/MessageOutboxPages.swift) in
-`outbox.sealed.pages/`. Changed pages are written first. Replacing
-`outbox.sealed` atomically commits the new index, then the store removes
-superseded pages. A temporary file access failure defers loading. When a
-page is missing or corrupt, the store logs the loss and recovers the others.
+`outbox.sealed.pages/`. If only one page changes and all references stay
+the same, the store atomically replaces just that page. For a layout change
+or a multi-page update it writes new pages first, atomically replaces
+`outbox.sealed` and then removes superseded pages. A temporary file access
+failure defers loading. When a page is missing or corrupt, the store logs
+the loss and recovers the others.
 The panic wipe removes both the index and its page directory.
 
 **Downgrades.** Older versions cannot read the paged format. Allow pending

@@ -151,6 +151,10 @@ struct MessageOutboxPageTests {
         var recovered = store.load()
         #expect(!store.hasDeferredDiskState)
         #expect(recovered[peer]?.count == 24)
+        let damagedIndex = try Data(contentsOf: file)
+        store.save(recovered)
+        #expect(try Data(contentsOf: file) != damagedIndex)
+        #expect(reopen().load() == recovered)
         let other = PeerID(str: "0000000000000002")
         recovered[other] = messages(2)
         store.save(recovered)
@@ -158,21 +162,81 @@ struct MessageOutboxPageTests {
     }
 
     @Test
-    func firstAcknowledgementRewritesOnlyOnePageAndIndex() {
+    func firstAcknowledgementAtomicallyReplacesOnePageAndKeepsIndex() throws {
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let keychain = MockKeychain()
-        var writes = 0
+        var writes: [URL] = []
         let store = MessageOutboxStore(keychain: keychain, fileURL: file, writeData: { data, url, options in
-            writes += 1
+            #expect(options.contains(.atomic))
+            writes.append(url)
             try data.write(to: url, options: options)
         })
         let queue = messages(100)
         store.save([peer: queue])
-        writes = 0
+        let index = try Data(contentsOf: file)
+        writes.removeAll()
         let remaining = [peer: Array(queue.dropFirst())]
         store.save(remaining)
-        #expect(writes == 2)
+        store.save(remaining)
+        #expect(writes.count == 1)
+        #expect(writes.first != file)
+        #expect(try Data(contentsOf: file) == index)
         #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load() == remaining)
+    }
+
+    @Test(arguments: [true, false])
+    func failedSinglePageEditPreservesPriorCommitUntilRetry(removeOtherPeer: Bool) throws {
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let keychain = MockKeychain()
+        let other = PeerID(str: "0000000000000002")
+        let original = [peer: messages(29), other: messages(12)]
+        var updated = original
+        updated[peer]?[13].bridgeAccepted = true
+        if removeOtherPeer { updated[other] = nil }
+        MessageOutboxStore(keychain: keychain, fileURL: file).save(original)
+        var rejected: URL?
+        var fail = true
+        let store = MessageOutboxStore(keychain: keychain, fileURL: file, writeData: { data, url, options in
+            // Removing another peer makes this a layout change. A failure at
+            // index commit must leave the edited peer's old page untouched.
+            if fail && (url == file) == removeOtherPeer {
+                rejected = url
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            try data.write(to: url, options: options)
+        })
+        #expect(store.load() == original)
+        store.save(updated)
+        let failedURL = try #require(rejected)
+        #expect((failedURL == file) == removeOtherPeer)
+        #expect(store.hasDeferredDiskState)
+        #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load() == original)
+        fail = false
+        store.retryDeferredLoad()
+        #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load() == updated)
+    }
+
+    @Test
+    func outOfOrderReceiptsAndRestartKeepPeerQueuesIndependent() throws {
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let keychain = MockKeychain()
+        let other = PeerID(str: "0000000000000002")
+        // Both peers use the same IDs. Alternate receipts across page
+        // boundaries and reopen after each edit, down to the inline format.
+        var expected = [peer: messages(25), other: messages(25)]
+        var store = MessageOutboxStore(keychain: keychain, fileURL: file)
+        store.save(expected)
+        for step in 0..<40 {
+            let recipient = step.isMultiple(of: 2) ? peer : other
+            var queue = try #require(expected[recipient])
+            queue.remove(at: (step * 7) % queue.count)
+            queue[queue.count / 2].bridgeAccepted = true
+            expected[recipient] = queue
+            store.save(expected)
+            store = MessageOutboxStore(keychain: keychain, fileURL: file)
+            #expect(store.load() == expected, "After receipt \(step)")
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 
     @Test @MainActor
@@ -196,8 +260,8 @@ struct MessageOutboxPageTests {
         }
         // Full snapshots previously wrote 17,769,274 bytes for this fixture.
         print("Offline outbox bytes written for 400 messages: \(totalBytes) in \(writes) writes")
-        #expect(writes <= 800)
-        #expect(totalBytes < 2_000_000)
+        #expect(writes <= 450)
+        #expect(totalBytes < 800_000)
         let reloaded = MessageOutboxStore(keychain: keychain, fileURL: file).load()
         for (index, peer) in peers.enumerated() {
             let expected = stride(from: index, to: 400, by: 4).map { String(format: "%08d", $0) }
