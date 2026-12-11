@@ -13,6 +13,7 @@ struct BLEFragmentHandlerTests {
         var appendedHeaders: [BLEFragmentHeader] = []
         var ingressChecks: [(packet: BitchatPacket, validationPeer: PeerID)] = []
         var reinjectedPackets: [(packet: BitchatPacket, from: PeerID)] = []
+        var purgedStreamKeys: [BLEFragmentKey] = []
     }
 
     private let localPeerID = PeerID(str: "0102030405060708")
@@ -28,12 +29,15 @@ struct BLEFragmentHandlerTests {
                 recorder.appendedHeaders.append(header)
                 return recorder.appendResult?(header) ?? .stored(header: header, started: true)
             },
-            isAcceptedIngressPayload: { packet, validationPeer in
+            isAcceptedIngressPayload: { packet, validationPeer, _ in
                 recorder.ingressChecks.append((packet, validationPeer))
                 return recorder.accepted
             },
             processReassembledPacket: { packet, from in
                 recorder.reinjectedPackets.append((packet, from))
+            },
+            purgeCorruptedBroadcastStream: { key in
+                recorder.purgedStreamKeys.append(key)
             }
         )
         return BLEFragmentHandler(environment: environment)
@@ -510,11 +514,13 @@ struct BLEFragmentHandlerTests {
         }
 
         #expect(recorder.ingressChecks.count == 1)
-        #expect(recorder.ingressChecks[0].packet.isRSR == true)
-        #expect(recorder.ingressChecks[0].validationPeer == syncResponder)
+        let rsrCheck = try #require(recorder.ingressChecks.first)
+        #expect(rsrCheck.packet.isRSR == true)
+        #expect(rsrCheck.validationPeer == syncResponder)
         #expect(recorder.reinjectedPackets.count == 1)
-        #expect(recorder.reinjectedPackets[0].packet.isRSR == true)
-        #expect(recorder.reinjectedPackets[0].from == syncResponder)
+        let rsrReinjected = try #require(recorder.reinjectedPackets.first)
+        #expect(rsrReinjected.packet.isRSR == true)
+        #expect(rsrReinjected.from == syncResponder)
     }
 
     @Test
@@ -550,8 +556,9 @@ struct BLEFragmentHandlerTests {
         }
 
         #expect(recorder.ingressChecks.count == 1)
-        #expect(recorder.ingressChecks[0].packet.isRSR == false)
-        #expect(recorder.ingressChecks[0].validationPeer == originalAuthor)
+        let mixedCheck = try #require(recorder.ingressChecks.first)
+        #expect(mixedCheck.packet.isRSR == false)
+        #expect(mixedCheck.validationPeer == originalAuthor)
         #expect(recorder.reinjectedPackets.count == 1)
     }
 
@@ -758,21 +765,21 @@ struct BLEFragmentHandlerTests {
 
     @Test
     func reassemblyFollowsDirectPathAcceptanceRuleAcrossBoundAndUnboundLinks() throws {
-        // Across all 256 unique combinations of author, inner/outer RSR flags,
-        // age, request state, link binding, and outer claimedSender:
+        // Across all 384 unique combinations of author (including localPeerID),
+        // inner/outer RSR flags, age, request state, link binding, and outer
+        // claimedSender:
         // - Reassembly never accepts a packet that single-frame ingress refuses.
-        // - Whenever all fragments are admitted, reassembly runs ingress
-        //   validation and matches single-frame ingress exactly whenever
-        //   outerFlagged covers innerFlagged (`!innerFlagged || outerFlagged`);
-        //   inner-only RSR without an outer RSR fragment intentionally fails
-        //   closed and is dropped before ingress validation.
+        // - Whenever all fragments are admitted, reassembly matches single-frame
+        //   ingress acceptance unless inner-only RSR without outer RSR fails
+        //   closed early (or non-RSR self-loopback drops before ingress payload
+        //   validation, matching single-frame `packetContext` self-loopback).
         let servingPeer = remotePeerID
         let otherAuthor = PeerID(str: "99AABBCCDDEEFF00")
         let requestStates: [[PeerID]] = [[], [servingPeer], [otherAuthor], [servingPeer, otherAuthor]]
         var comparisons = 0
         var fullyAdmitted = 0
 
-        for author in [otherAuthor, servingPeer] {
+        for author in [otherAuthor, servingPeer, localPeerID] {
             for innerFlagged in [false, true] {
                 for outerFlagged in [false, true] {
                     for timestamp in [SyncReplyRig.nowMs - 1_000, SyncReplyRig.nowMs - 3_600_000] {
@@ -804,16 +811,19 @@ struct BLEFragmentHandlerTests {
                                     let admitted = ingest(train, boundPeerID: boundPeer, rig: rig, handler: handler)
                                     let reassemblyAccepted = !rig.reinjectedPackets.isEmpty
 
-                                    let label = "author=\(author == servingPeer ? "servingPeer" : "other") inner=\(innerFlagged) outer=\(outerFlagged) age=\(SyncReplyRig.nowMs - timestamp)ms requested=\(requested.map { $0 == servingPeer ? "servingPeer" : "other" }) bound=\(boundPeer == nil ? "none" : "servingPeer") claimed=\(claimedSender == servingPeer ? "servingPeer" : "other")"
+                                    let authorLabel = author == localPeerID ? "local" : (author == servingPeer ? "servingPeer" : "other")
+                                    let label = "author=\(authorLabel) inner=\(innerFlagged) outer=\(outerFlagged) age=\(SyncReplyRig.nowMs - timestamp)ms requested=\(requested.map { $0 == servingPeer ? "servingPeer" : "other" }) bound=\(boundPeer == nil ? "none" : "servingPeer") claimed=\(claimedSender == servingPeer ? "servingPeer" : "other")"
                                     #expect(!reassemblyAccepted || directAccepted, "reassembly accepted a packet the direct path refuses: \(label)")
                                     if admitted == train.count {
                                         fullyAdmitted += 1
-                                        if !innerFlagged || outerFlagged {
+                                        let dropsBeforeIngressValidation = (innerFlagged && !outerFlagged)
+                                            || (author == localPeerID && !outerFlagged)
+                                        if !dropsBeforeIngressValidation {
                                             #expect(rig.ingressChecks.count == 1, "expected reassembly ingress check on fully admitted train: \(label)")
                                             #expect(reassemblyAccepted == directAccepted, "reassembly and direct path disagree on a fully admitted train: \(label)")
                                         } else {
-                                            #expect(rig.ingressChecks.isEmpty, "inner-RSR without outer RSR should drop before ingress validation: \(label)")
-                                            #expect(!reassemblyAccepted, "inner-RSR without outer RSR must be dropped: \(label)")
+                                            #expect(rig.ingressChecks.isEmpty, "early security gate should drop before ingress validation: \(label)")
+                                            #expect(!reassemblyAccepted, "early security gate must drop: \(label)")
                                         }
                                     }
                                     comparisons += 1
@@ -825,8 +835,8 @@ struct BLEFragmentHandlerTests {
             }
         }
 
-        #expect(comparisons == 256)
-        #expect(fullyAdmitted == 128)
+        #expect(comparisons == 384)
+        #expect(fullyAdmitted == 192)
     }
 
     @Test
@@ -853,6 +863,289 @@ struct BLEFragmentHandlerTests {
                     #expect(recorder.reinjectedPackets.isEmpty)
                 }
             }
+        }
+    }
+
+    @Test
+    func nonRSRSelfAuthoredInnerPacketWrappedInForeignOuterSenderIsDropped() throws {
+        // An attacker wrapping our own recent signed packet inside non-RSR fragments
+        // claiming a foreign outer sender bypasses outer self-loopback (`peerID == localPeerID`).
+        // Reassembly must drop non-RSR self-authored inner payloads before zeroing `ttl = 0`
+        // (and `BLEReceivePipeline.context` must require `isRSR` before disabling dedup).
+        let selfPacket = makeSyncReply(author: localPeerID, isRSR: false, timestamp: SyncReplyRig.nowMs - 1_000)
+        let nonRSRZeroTTL = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: localPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: SyncReplyRig.nowMs - 1_000,
+            payload: Data([0x01, 0x02]),
+            signature: nil,
+            ttl: 0,
+            isRSR: false
+        )
+        #expect(BLEReceivePipeline.context(for: nonRSRZeroTTL, localPeerID: localPeerID).shouldDeduplicate == true)
+
+        var rsrZeroTTL = nonRSRZeroTTL
+        rsrZeroTTL.isRSR = true
+        #expect(BLEReceivePipeline.context(for: rsrZeroTTL, localPeerID: localPeerID).shouldDeduplicate == false)
+
+        let rig = SyncReplyRig()
+        let handler = makeHandler(rig: rig)
+        let forgedTrain = try fragments(
+            of: selfPacket,
+            claimedSender: remotePeerID,
+            isRSR: false,
+            servedTo: nil
+        )
+        let admitted = ingest(forgedTrain, boundPeerID: nil, rig: rig, handler: handler)
+        #expect(admitted == forgedTrain.count)
+        #expect(rig.reinjectedPackets.isEmpty)
+
+        // Positive control: a solicited bound-RSR sync restore of our own message still delivers.
+        let rsrRig = SyncReplyRig()
+        rsrRig.requestSyncManager.registerRequest(to: remotePeerID)
+        let rsrHandler = makeHandler(rig: rsrRig)
+        let rsrTrain = try fragments(
+            of: selfPacket,
+            claimedSender: remotePeerID,
+            isRSR: true,
+            servedTo: localPeerID
+        )
+        let rsrAdmitted = ingest(rsrTrain, boundPeerID: remotePeerID, rig: rsrRig, handler: rsrHandler)
+        #expect(rsrAdmitted == rsrTrain.count)
+        #expect(rsrRig.reinjectedPackets.count == 1)
+        #expect(rsrRig.reinjectedPackets.first?.packet.isRSR == true)
+    }
+
+    @Test
+    func foreignDirectedOuterFragmentsSkipLocalAssemblyWhileRemainingRelayable() {
+        let thirdPeer = PeerID(str: "99AABBCCDDEEFF00")
+        let recorder = Recorder()
+        let handler = makeHandler(recorder: recorder)
+        let foreignDirected = makeFragmentPacket(
+            sender: remotePeerID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.noiseEncrypted.rawValue,
+            recipientID: thirdPeer.routingData
+        )
+
+        #expect(handler.handle(foreignDirected, from: remotePeerID))
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.appendedHeaders.isEmpty)
+        #expect(recorder.reinjectedPackets.isEmpty)
+
+        // Foreign-directed REQUEST_SYNC fragments remain strictly link-local and are dropped (not relayed).
+        let foreignSync = makeFragmentPacket(
+            sender: remotePeerID,
+            index: 0,
+            total: 2,
+            originalType: MessageType.requestSync.rawValue,
+            recipientID: thirdPeer.routingData,
+            ttl: 0
+        )
+        #expect(!handler.handle(foreignSync, from: remotePeerID))
+        #expect(recorder.appendedHeaders.isEmpty)
+    }
+
+    @Test
+    func corruptedCompletedBroadcastStreamPurgesCachedFragmentsFromGossip() throws {
+        // 1. Decode failure, inner-RSR smuggling, and originalType mismatch on a broadcast
+        //    stream must purge `(sender, id)` so poisoned chunks do not blackhole GCS resync
+        //    or get re-served to peers; directed failures do not touch broadcast gossip.
+        let innerMessage = makeSyncReply(author: remotePeerID, isRSR: false, timestamp: SyncReplyRig.nowMs)
+        let validBytes = try #require(innerMessage.toBinaryData(padding: false))
+        let innerRSRBytes = try #require(makeSyncReply(author: remotePeerID, isRSR: true, timestamp: SyncReplyRig.nowMs).toBinaryData(padding: false))
+
+        let cases: [(bytes: Data, claimedType: UInt8, isBroadcast: Bool, expectsPurge: Bool)] = [
+            (Data([0xFF, 0x00, 0xAA]), MessageType.message.rawValue, true, true),
+            (innerRSRBytes, MessageType.message.rawValue, true, true),
+            (validBytes, MessageType.fileTransfer.rawValue, true, true),
+            (Data([0xFF, 0x00, 0xAA]), MessageType.noiseEncrypted.rawValue, false, false)
+        ]
+
+        for (caseIndex, testCase) in cases.enumerated() {
+            let recorder = Recorder()
+            recorder.appendResult = { header in
+                .complete(header: header, reassembledData: testCase.bytes, started: false)
+            }
+            let handler = makeHandler(recorder: recorder)
+            let packet = makeFragmentPacket(
+                sender: remotePeerID,
+                index: 0,
+                total: 2,
+                originalType: testCase.claimedType,
+                recipientID: testCase.isBroadcast ? nil : localPeerID.routingData
+            )
+            let expectedKey = try #require(BLEFragmentHeader.fragmentKey(for: packet))
+
+            #expect(!handler.handle(packet, from: remotePeerID), "case \(caseIndex)")
+            if testCase.expectsPurge {
+                #expect(recorder.purgedStreamKeys == [expectedKey], "case \(caseIndex)")
+            } else {
+                #expect(recorder.purgedStreamKeys.isEmpty, "case \(caseIndex)")
+            }
+        }
+
+        // 2. GossipSyncManager.removeFragments(forKey:) purges only the poisoned `(sender, id)`
+        //    stream and never deletes another sender's fragments sharing the same 64-bit stream ID.
+        var config = GossipSyncManager.Config()
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.fileTransferSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        config.boardSyncIntervalSeconds = 0
+        let manager = GossipSyncManager(
+            myPeerID: localPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager()
+        )
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let otherPeerID = PeerID(str: "99AABBCCDDEEFF00")
+        func makeGossipFragment(sender: PeerID = remotePeerID, streamByte: UInt8) -> BitchatPacket {
+            var payload = Data(repeating: streamByte, count: 8)
+            payload.append(contentsOf: [0, 0, 0, 2, MessageType.message.rawValue, 0xAA, 0xBB])
+            return BitchatPacket(
+                type: MessageType.fragment.rawValue,
+                senderID: sender.routingData ?? Data(),
+                recipientID: nil,
+                timestamp: nowMs,
+                payload: payload,
+                signature: nil,
+                ttl: 3
+            )
+        }
+        let poisoned = makeGossipFragment(sender: remotePeerID, streamByte: 0x41)
+        let healthySameSender = makeGossipFragment(sender: remotePeerID, streamByte: 0x42)
+        let healthyOtherSenderSameStreamID = makeGossipFragment(sender: otherPeerID, streamByte: 0x41)
+        manager.onPublicPacketSeen(poisoned)
+        manager.onPublicPacketSeen(healthySameSender)
+        manager.onPublicPacketSeen(healthyOtherSenderSameStreamID)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let poisonedKey = try #require(BLEFragmentHeader.fragmentKey(for: poisoned))
+        manager.removeFragments(forKey: poisonedKey)
+        manager._performMaintenanceSynchronously(now: Date())
+
+        final class BoxDelegate: GossipSyncManager.Delegate {
+            var served: [BitchatPacket] = []
+            func sendPacket(_ packet: BitchatPacket) {}
+            func sendPacket(to peerID: PeerID, packet: BitchatPacket) { served.append(packet) }
+            func signPacketForBroadcast(_ packet: BitchatPacket) -> BitchatPacket { packet }
+            func getConnectedPeers() -> [PeerID] { [] }
+        }
+        let delegate = BoxDelegate()
+        manager.delegate = delegate
+        manager.handleRequestSync(
+            from: PeerID(str: "AAAAAAAAAAAAAAAA"),
+            request: RequestSyncPacket(p: 4, m: 1, data: Data(), types: [.fragment])
+        )
+        manager._performMaintenanceSynchronously(now: Date())
+
+        let servedKeys = Set(delegate.served.compactMap { BLEFragmentHeader.fragmentKey(for: $0) })
+        let expectedKeys = Set([
+            try #require(BLEFragmentHeader.fragmentKey(for: healthySameSender)),
+            try #require(BLEFragmentHeader.fragmentKey(for: healthyOtherSenderSameStreamID))
+        ])
+        #expect(servedKeys == expectedKeys)
+    }
+
+    @Test
+    func stalledBroadcastRecoveryPastLiveSkewWindowValidatesAgainstAssemblyStart() throws {
+        let author = PeerID(str: "99AABBCCDDEEFF00")
+        let servingPeer = remotePeerID
+
+        // 1. Live broadcast chunks 0..<(N-1) arrive while inner timestamp is fresh (-60 s),
+        //    then the final chunk arrives via targeted `fragmentIdFilter` RSR 150 s later
+        //    (total age 210 s > 120 s live skew, assembly duration 150 s <= 300 s cap).
+        //    Because live chunks remain non-RSR (`completedHeader.isRSR == false`), validation
+        //    must check past-skew against `assemblyStartedAt` without mutating `packet.timestamp`.
+        do {
+            let rig = SyncReplyRig()
+            let handler = makeHandler(rig: rig)
+            let originalTimestamp = SyncReplyRig.nowMs - 60_000
+            let inner = makeSyncReply(author: author, isRSR: false, timestamp: originalTimestamp)
+            let liveTrain = try fragments(
+                of: inner,
+                claimedSender: author,
+                isRSR: false,
+                outerTimestamp: SyncReplyRig.nowMs - 1_000,
+                servedTo: nil
+            )
+            #expect(liveTrain.count >= 2)
+            let livePrefix = Array(liveTrain.dropLast())
+            #expect(ingest(livePrefix, boundPeerID: nil, rig: rig, handler: handler) == livePrefix.count)
+
+            rig.currentNowMs = SyncReplyRig.nowMs + 150_000
+            rig.requestSyncManager.registerRequest(to: servingPeer)
+            var recoveredTail = try #require(liveTrain.last)
+            recoveredTail.isRSR = true
+            recoveredTail.ttl = 0
+            #expect(ingest([recoveredTail], boundPeerID: servingPeer, rig: rig, handler: handler) == 1)
+
+            let reinjected = try #require(rig.reinjectedPackets.first)
+            #expect(reinjected.packet.isRSR == false)
+            #expect(reinjected.packet.timestamp == originalTimestamp)
+        }
+
+        // 2. An inner packet that was already > 120 s stale when chunk 0 arrived is still rejected.
+        do {
+            let rig = SyncReplyRig()
+            let handler = makeHandler(rig: rig)
+            let alreadyStaleInner = makeSyncReply(author: author, isRSR: false, timestamp: SyncReplyRig.nowMs - 180_000)
+            let train = try fragments(
+                of: alreadyStaleInner,
+                claimedSender: author,
+                isRSR: false,
+                outerTimestamp: SyncReplyRig.nowMs - 1_000,
+                servedTo: nil
+            )
+            #expect(ingest(Array(train.dropLast()), boundPeerID: nil, rig: rig, handler: handler) == train.count - 1)
+            rig.currentNowMs = SyncReplyRig.nowMs + 10_000
+            rig.requestSyncManager.registerRequest(to: servingPeer)
+            var tail = try #require(train.last)
+            tail.isRSR = true
+            tail.ttl = 0
+            #expect(ingest([tail], boundPeerID: servingPeer, rig: rig, handler: handler) == 1)
+            #expect(rig.reinjectedPackets.isEmpty)
+        }
+
+        // 3. Assembly-duration credit is bounded by `maxReassemblyDurationAllowanceMs` (300 s),
+        //    and future-dated inner timestamps (`> nowMs + 120 s`) remain rejected.
+        do {
+            let rig = SyncReplyRig()
+            let handler = makeHandler(rig: rig)
+            let inner = makeSyncReply(author: author, isRSR: false, timestamp: SyncReplyRig.nowMs)
+            let train = try fragments(
+                of: inner,
+                claimedSender: author,
+                isRSR: false,
+                outerTimestamp: SyncReplyRig.nowMs,
+                servedTo: nil
+            )
+            #expect(ingest(Array(train.dropLast()), boundPeerID: nil, rig: rig, handler: handler) == train.count - 1)
+            rig.currentNowMs = SyncReplyRig.nowMs + 450_000
+            rig.requestSyncManager.registerRequest(to: servingPeer)
+            var tail = try #require(train.last)
+            tail.isRSR = true
+            tail.ttl = 0
+            #expect(ingest([tail], boundPeerID: servingPeer, rig: rig, handler: handler) == 1)
+            #expect(rig.reinjectedPackets.isEmpty)
+        }
+
+        do {
+            let rig = SyncReplyRig()
+            let handler = makeHandler(rig: rig)
+            let futureInner = makeSyncReply(author: author, isRSR: false, timestamp: SyncReplyRig.nowMs + 200_000)
+            let train = try fragments(
+                of: futureInner,
+                claimedSender: author,
+                isRSR: false,
+                outerTimestamp: SyncReplyRig.nowMs,
+                servedTo: nil
+            )
+            #expect(ingest(train, boundPeerID: nil, rig: rig, handler: handler) == train.count)
+            #expect(rig.reinjectedPackets.isEmpty)
         }
     }
 
@@ -926,9 +1219,12 @@ struct BLEFragmentHandlerTests {
 
     private final class SyncReplyRig {
         static let nowMs: UInt64 = 1_800_000_000_000
-        static var now: Date { Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000) }
+        var currentNowMs: UInt64 = SyncReplyRig.nowMs
+        var currentNow: Date { Date(timeIntervalSince1970: TimeInterval(currentNowMs) / 1000) }
 
-        let requestSyncManager = RequestSyncManager(now: { TimeInterval(SyncReplyRig.nowMs) / 1000 })
+        lazy var requestSyncManager = RequestSyncManager(now: { [unowned self] in
+            TimeInterval(self.currentNowMs) / 1000
+        })
         var buffer = BLEFragmentAssemblyBuffer()
         var ingressChecks: [(packet: BitchatPacket, peer: PeerID, accepted: Bool)] = []
         var reinjectedPackets: [(packet: BitchatPacket, from: PeerID)] = []
@@ -946,14 +1242,19 @@ struct BLEFragmentHandlerTests {
                 rig.buffer.append(
                     header,
                     maxInFlightAssemblies: TransportConfig.bleMaxInFlightAssemblies,
-                    now: SyncReplyRig.now
+                    now: rig.currentNow
                 )
             },
-            isAcceptedIngressPayload: { packet, peer in
+            isAcceptedIngressPayload: { packet, peer, assemblyStartedAt in
+                let validationNowMs = BLEFragmentHandler.effectiveValidationNowMs(
+                    for: packet,
+                    assemblyStartedAt: assemblyStartedAt,
+                    nowMs: rig.currentNowMs
+                )
                 let result = BLEIngressPacketGuard.validatePayload(
                     packet,
                     from: peer,
-                    nowMs: SyncReplyRig.nowMs,
+                    nowMs: validationNowMs,
                     isValidSyncResponse: rig.isValidSyncResponse
                 )
                 let accepted: Bool
@@ -974,7 +1275,7 @@ struct BLEFragmentHandlerTests {
     private func makeSyncReply(author: PeerID, isRSR: Bool, timestamp: UInt64) -> BitchatPacket {
         BitchatPacket(
             type: MessageType.message.rawValue,
-            senderID: Data(hexString: author.id) ?? Data(),
+            senderID: author.routingData ?? Data(),
             recipientID: nil,
             timestamp: timestamp,
             payload: Self.incompressiblePayload(count: 1_200),
@@ -1007,7 +1308,7 @@ struct BLEFragmentHandlerTests {
         return plan.fragmentPackets.map { fragment in
             BitchatPacket(
                 type: fragment.type,
-                senderID: claimedSender.flatMap { Data(hexString: $0.id) } ?? fragment.senderID,
+                senderID: claimedSender?.routingData ?? fragment.senderID,
                 recipientID: fragment.recipientID,
                 timestamp: outerTimestamp ?? fragment.timestamp,
                 payload: fragment.payload,
@@ -1061,7 +1362,7 @@ struct BLEFragmentHandlerTests {
             boundPeerID: boundPeerID,
             localPeerID: localPeerID,
             directAnnounceTTL: TransportConfig.messageTTLDefault,
-            nowMs: SyncReplyRig.nowMs,
+            nowMs: rig.currentNowMs,
             isValidSyncResponse: rig.isValidSyncResponse
         )
     }
