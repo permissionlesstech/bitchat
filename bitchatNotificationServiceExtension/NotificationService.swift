@@ -127,8 +127,9 @@ final class NotificationService: UNNotificationServiceExtension {
     // MARK: - Keychain
 
     private static func loadNostrPrivateKey(mainBundleID: String) -> Data? {
-        let candidateBundleIDs = Array(NSOrderedSet(array: [mainBundleID, NotificationServiceProcessor.defaultBundleID]))
-            .compactMap { $0 as? String }
+        let candidateBundleIDs = mainBundleID == NotificationServiceProcessor.defaultBundleID
+            ? [mainBundleID]
+            : [mainBundleID, NotificationServiceProcessor.defaultBundleID]
         let prefix = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)
             .flatMap { $0.isEmpty ? nil : $0 }
 

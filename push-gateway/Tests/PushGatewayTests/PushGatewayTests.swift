@@ -3376,6 +3376,123 @@ struct PushGatewayTests {
         #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
     }
 
+    @Test func unmatchedUnregisterSurvivesRestartWithoutBecomingVerified() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pubkey = String(repeating: "a", count: 64)
+        let token = String(repeating: "b", count: 64)
+        let deletedAt = now.addingTimeInterval(-1)
+        let device = Self.hashDevice(token, updatedAt: now.addingTimeInterval(-2))
+        let pairKey = RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)
+
+        for source in ["local", "event", "snapshot"] {
+            let url = dir.appendingPathComponent(source + ".json")
+            func open() -> RegistrationStore {
+                RegistrationStore(persistenceURL: url, maxTombstones: 1, now: { now })
+            }
+            let store = open()
+            switch source {
+            case "local": #expect(!store.unregister(pubkeyHex: pubkey, token: token, now: deletedAt))
+            case "event": #expect(!store.applyRemoteUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt))
+            default: #expect(!store.merge(snapshot: RegistrationSnapshot(tombstones: [pairKey: deletedAt])))
+            }
+            store.flush()
+            let oldReader = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
+            #expect(oldReader.tombstones.isEmpty)
+
+            let restored = open()
+            #expect(restored.snapshot().tombstones[pairKey] == deletedAt)
+            #expect(!restored.applyRemoteRegister(pubkeyHex: pubkey, device: device))
+            #expect(restored.devices(forPubkeyHex: pubkey).isEmpty)
+            restored.flush()
+            let promoted = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
+            #expect(promoted.tombstones[pairKey] == deletedAt)
+        }
+    }
+
+    @Test func unverifiedUnregisterFloodCannotEvictVerifiedTombstonesOrDirtyDisk() throws {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sybil-unreg-\(UUID().uuidString)", isDirectory: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = RegistrationStore(
+            persistenceURL: url,
+            maxPubkeys: 4,
+            maxTombstones: 2,
+            persistDebounceInterval: 0.01,
+            now: { baseNow }
+        )
+
+        let pub1 = String(repeating: "1", count: 64)
+        let pub2 = String(repeating: "2", count: 64)
+        let tok1 = String(repeating: "a1", count: 32)
+        let tok2 = String(repeating: "b2", count: 32)
+
+        #expect(store.register(pubkeyHex: pub1, device: Self.hashDevice(tok1, updatedAt: baseNow), now: baseNow))
+        #expect(store.register(pubkeyHex: pub2, device: Self.hashDevice(tok2, updatedAt: baseNow), now: baseNow))
+        store.flush()
+
+        let tWipe = baseNow.addingTimeInterval(10)
+        #expect(store.unregister(pubkeyHex: pub1, token: tok1, now: tWipe))
+        #expect(store.unregister(pubkeyHex: pub2, token: tok2, now: tWipe))
+        store.flush()
+        let writesAfterVerifiedUnregister = store.diskWriteCount
+
+        // Flood unregistered synthetic (pubkey, token) pairs via both local unregister and peer replication.
+        for i in 0..<25 {
+            let sybilPub = String(format: "%064x", i + 100)
+            let sybilTok = String(format: "%064x", i + 10_000)
+            let tSybil = tWipe.addingTimeInterval(TimeInterval(i + 1))
+            #expect(!store.unregister(pubkeyHex: sybilPub, token: sybilTok, now: tSybil))
+            #expect(!store.applyRemoteUnregister(
+                pubkeyHex: sybilPub,
+                token: sybilTok,
+                deletedAt: tSybil.addingTimeInterval(0.5),
+                now: tSybil.addingTimeInterval(0.5)
+            ))
+        }
+        store.flush()
+        #expect(store.diskWriteCount == writesAfterVerifiedUnregister)
+
+        let tomb1 = RegistrationStore.tombstoneKey(pubkeyHex: pub1, token: tok1)
+        let tomb2 = RegistrationStore.tombstoneKey(pubkeyHex: pub2, token: tok2)
+        let checkNow = tWipe.addingTimeInterval(60)
+        let activeTombstones = store.snapshot(now: checkNow).tombstones
+        #expect(activeTombstones[tomb1] == tWipe)
+        #expect(activeTombstones[tomb2] == tWipe)
+
+        // Stale cluster peer snapshot carrying pre-wipe registrations must NOT resurrect wiped devices.
+        let stalePeer = RegistrationSnapshot(devicesByPubkey: [
+            pub1: [Self.hashDevice(tok1, updatedAt: baseNow)],
+            pub2: [Self.hashDevice(tok2, updatedAt: baseNow)]
+        ])
+        #expect(!store.merge(snapshot: stalePeer, now: checkNow))
+        #expect(store.devices(forPubkeyHex: pub1, now: checkNow).isEmpty)
+        #expect(store.devices(forPubkeyHex: pub2, now: checkNow).isEmpty)
+
+        // Out-of-order region sync: an unregister arriving before its peer registration promotes to
+        // verified once the older registration arrives, surviving later unverified floods and restarts.
+        let oooStore = RegistrationStore(
+            persistenceURL: tempDir.appendingPathComponent("ooo.json"),
+            maxPubkeys: 4,
+            maxTombstones: 1,
+            persistDebounceInterval: 0.01,
+            now: { baseNow }
+        )
+        #expect(!oooStore.unregister(pubkeyHex: pub1, token: tok1, now: tWipe))
+        #expect(!oooStore.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pub1: [Self.hashDevice(tok1, updatedAt: baseNow)]]),
+            now: tWipe.addingTimeInterval(1)
+        ))
+        oooStore.flush()
+        #expect(oooStore.diskWriteCount == 1)
+        #expect(!oooStore.unregister(pubkeyHex: String(repeating: "9", count: 64), token: String(repeating: "f", count: 64), now: tWipe.addingTimeInterval(2)))
+        #expect(oooStore.snapshot(now: tWipe.addingTimeInterval(3)).tombstones[tomb1] == tWipe)
+    }
+
     @Test func apnsClientSets24HourExpirationSoOfflineDevicesReceiveStoredAlerts() async throws {
         let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
         let expectedExpiration = String(Int(fixedNow.addingTimeInterval(APNSClient.defaultExpirationSeconds).timeIntervalSince1970))

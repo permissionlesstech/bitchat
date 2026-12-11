@@ -299,6 +299,65 @@ struct NotificationServiceProcessorTests {
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
 
+        // 1c. Stripping `signatureV3` on a co-admin-signed state must NOT let a non-admin
+        //     roster member or out-of-roster fingerprint rewrite `creatorFingerprint` on invite.
+        let memberKey = Curve25519.Signing.PrivateKey()
+        let memberFP = Data(repeating: 0x44, count: 32).hexEncodedString()
+        let outsiderFP = Data(repeating: 0x99, count: 32).hexEncodedString()
+        let threeMemberGroup = BitchatGroup(
+            groupID: group.groupID,
+            name: group.name,
+            epoch: 2,
+            members: [
+                GroupMember(fingerprint: creatorFP, signingKey: creatorKey.publicKey.rawRepresentation, nickname: "Alice"),
+                GroupMember(fingerprint: coAdminFP, signingKey: coAdminKey.publicKey.rawRepresentation, nickname: "Bob"),
+                GroupMember(fingerprint: memberFP, signingKey: memberKey.publicKey.rawRepresentation, nickname: "Mallory")
+            ],
+            creatorFingerprint: creatorFP,
+            adminFingerprints: [creatorFP, coAdminFP],
+            crewModeEnabled: false
+        )
+        let coAdminSigned3 = try #require(GroupStatePayload.makeSigned(
+            group: threeMemberGroup,
+            key: epochKey,
+            signerFingerprint: coAdminFP,
+            sign: { try? coAdminKey.signature(for: $0) }
+        ))
+        let nonAdminCreatorTakeover = GroupStatePayload(
+            groupID: coAdminSigned3.groupID,
+            name: coAdminSigned3.name,
+            key: coAdminSigned3.key,
+            epoch: coAdminSigned3.epoch,
+            members: coAdminSigned3.members,
+            creatorFingerprint: memberFP,
+            adminFingerprints: coAdminSigned3.adminFingerprints,
+            signerFingerprint: coAdminSigned3.signerFingerprint,
+            crewModeEnabled: coAdminSigned3.crewModeEnabled,
+            signature: coAdminSigned3.signature,
+            signatureV3: nil
+        )
+        #expect(!nonAdminCreatorTakeover.verifyAuthorizedSignature())
+        if let rawTakeover = nonAdminCreatorTakeover.encode() {
+            #expect(GroupStatePayload.decode(rawTakeover) == nil)
+        }
+        let missingCreatorTakeover = GroupStatePayload(
+            groupID: coAdminSigned3.groupID,
+            name: coAdminSigned3.name,
+            key: coAdminSigned3.key,
+            epoch: coAdminSigned3.epoch,
+            members: coAdminSigned3.members,
+            creatorFingerprint: outsiderFP,
+            adminFingerprints: [outsiderFP, coAdminFP],
+            signerFingerprint: coAdminSigned3.signerFingerprint,
+            crewModeEnabled: coAdminSigned3.crewModeEnabled,
+            signature: coAdminSigned3.signature,
+            signatureV3: nil
+        )
+        #expect(!missingCreatorTakeover.verifyAuthorizedSignature())
+        if let rawMissingCreator = missingCreatorTakeover.encode() {
+            #expect(GroupStatePayload.decode(rawMissingCreator) == nil)
+        }
+
         // 2. Co-admin signing key substitution is rejected when pinnedSignerSigningKey is enforced
         var substitutedGroup = group
         substitutedGroup.members[1] = GroupMember(

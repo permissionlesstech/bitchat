@@ -816,7 +816,7 @@ struct GroupStoreTests {
             adminFingerprints: [coAdmin.fingerprint],
             crewModeEnabled: true
         ))
-        #expect(r1.group.adminFingerprints == [coAdmin.fingerprint])
+        #expect(r1.group.adminFingerprints == [creator.fingerprint, coAdmin.fingerprint])
         #expect(r1.group.crewModeEnabled)
 
         // Removing the sole admin falls back to creatorFingerprint.
