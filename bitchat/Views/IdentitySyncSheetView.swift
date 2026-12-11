@@ -107,6 +107,7 @@ struct IdentitySyncSheetView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)

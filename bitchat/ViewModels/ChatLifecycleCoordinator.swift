@@ -16,20 +16,26 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     var selectedPrivateChatPeer: PeerID? { get }
     var isAppActive: Bool { get }
     var sendReadReceiptsEnabled: Bool { get }
-    var sentReadReceipts: Set<String> { get }
     var nostrKeyMapping: [PeerID: String] { get }
     /// Originating geohash bound to a GeoDM conversation, if recorded.
     func geohashForGeoDM(_ peerID: PeerID) -> String?
+    /// Authenticated aliases bound to `peerID` (unprefixed 64-hex Noise key and
+    /// non-GeoDM `nostr_<16hex>` account-DM alias), matching unread badge resolution.
+    func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?)
     /// Whether Nostr network activation permits sending a GeoDM read receipt now.
     var canSendGeohashReadReceipt: Bool { get }
-    /// Records that a read receipt is being sent for `messageID`.
+    /// Whether the read of `messageID` in `peerID`'s thread is handled (READ
+    /// sent or withheld). Location and account Nostr threads keep their own
+    /// records, so the same ID in another identity's thread is a separate read.
+    func hasHandledRead(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records that a READ for `messageID` in `peerID`'s thread is being sent.
     /// Returns `false` when one was already recorded — the caller must skip sending.
     @discardableResult
-    func markReadReceiptSent(_ messageID: String) -> Bool
-    /// Records the read of `messageID` as handled without a READ (receipts off).
-    /// Returns `false` when the read was already recorded.
+    func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Records the read of `messageID` in `peerID`'s thread as handled without
+    /// a READ (receipts off). Returns `false` when the read was already recorded.
     @discardableResult
-    func markReadReceiptWithheld(_ messageID: String) -> Bool
+    func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
@@ -67,9 +73,9 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
 
 extension ChatViewModel: ChatLifecycleContext {
     // `messages`, `privateMessages(for:)`, `unreadPrivateMessages`,
-    // `selectedPrivateChatPeer`, `sentReadReceipts`, `nickname`, `myPeerID`,
-    // `activeChannel`, `nostrKeyMapping`, `markReadReceiptSent(_:)`,
-    // `markReadReceiptWithheld(_:)`, `markPrivateMessagesAsRead(from:)`,
+    // `selectedPrivateChatPeer`, `nickname`, `myPeerID`, `activeChannel`,
+    // `nostrKeyMapping`, `hasHandledRead(_:in:)`, `markReadReceiptSent(_:in:)`,
+    // `markReadReceiptWithheld(_:in:)`, `markPrivateMessagesAsRead(from:)`,
     // `appendPrivateMessage(_:to:)`, `markPrivateChatRead(_:)`,
     // `peerNickname(for:)`, `unifiedPeer(for:)`, `noiseSessionState(for:)`,
     // the routing/ack members, and
@@ -82,6 +88,10 @@ extension ChatViewModel: ChatLifecycleContext {
         privateChatManager.markAsRead(from: peerID)
     }
 
+    func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
+        peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+    }
+
     var canSendGeohashReadReceipt: Bool {
         // Require network activation AND at least one connected DM relay so
         // offline GeoDM reads stay unmarked instead of entering
@@ -89,9 +99,7 @@ extension ChatViewModel: ChatLifecycleContext {
         // evicted or pre-termination receipts would be permanently lost.
         // ChatViewModelBootstrapper re-scans the open chat when
         // `$isDMRelayConnected` or `$activationAllowed` becomes true.
-        networkActivationAllowed
-            && NetworkActivationService.shared.activationAllowed
-            && NostrRelayManager.shared.isDMRelayConnected
+        isNostrDMRelayConnected()
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
@@ -128,6 +136,8 @@ final class ChatLifecycleCoordinator {
     private unowned let context: any ChatLifecycleContext
     private let now: () -> Date
     private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
+    private var activeReadPassGeneration: UInt64 = 0
+    private var pendingActiveReadPeer: PeerID?
 
     init(
         context: any ChatLifecycleContext,
@@ -139,6 +149,8 @@ final class ChatLifecycleCoordinator {
 
     func handleDidBecomeActive() {
         context.refreshBluetoothState()
+        activeReadPassGeneration &+= 1
+        pendingActiveReadPeer = nil
 
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
@@ -147,16 +159,31 @@ final class ChatLifecycleCoordinator {
         // Group chats have no wire read receipts; local unread was cleared above.
         guard !peerID.isGroup else { return }
 
+        pendingActiveReadPeer = peerID
+        let generation = activeReadPassGeneration
         let context = self.context
-        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak context] in
+        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self, weak context] in
+            guard let self,
+                  self.activeReadPassGeneration == generation,
+                  let scheduledPeerID = self.pendingActiveReadPeer else { return }
+            self.pendingActiveReadPeer = nil
             guard let context,
                   context.isAppActive,
-                  context.selectedPrivateChatPeer == peerID else { return }
-            context.markPrivateMessagesAsRead(from: peerID)
+                  context.selectedPrivateChatPeer == scheduledPeerID else { return }
+            context.markPrivateMessagesAsRead(from: scheduledPeerID)
         }
     }
 
+    func resetForPanic() {
+        activeReadPassGeneration &+= 1
+        pendingActiveReadPeer = nil
+        lastScreenshotNotificationAtByPeer.removeAll(keepingCapacity: false)
+    }
+
     func handleScreenshotCaptured() {
+        let currentTime = now()
+        pruneExpiredScreenshotNotifications(at: currentTime)
+
         // Public channels never announce screenshots. The old broadcast told
         // everyone in radio range — and, on geohash channels, public Nostr
         // relays, permanently — that this nickname was present and active
@@ -165,10 +192,11 @@ final class ChatLifecycleCoordinator {
         // notices remain a DM-only courtesy between the two people involved.
         guard let peerID = context.selectedPrivateChatPeer else { return }
 
-        let currentTime = now()
-        if let lastSent = lastScreenshotNotificationAtByPeer[peerID],
-           currentTime.timeIntervalSince(lastSent) < Self.screenshotDebounceSeconds {
-            return
+        if let lastSent = lastScreenshotNotificationAtByPeer[peerID] {
+            let elapsed = currentTime.timeIntervalSince(lastSent)
+            if elapsed >= 0, elapsed < Self.screenshotDebounceSeconds {
+                return
+            }
         }
 
         let screenshotMessage = "* \(context.nickname) took a screenshot *"
@@ -176,11 +204,26 @@ final class ChatLifecycleCoordinator {
         // notified — the unconditional echo used to imply a notice that
         // frequently was never sent (no established session).
         if sendPrivateScreenshotNotificationIfPossible(screenshotMessage, to: peerID) {
-            lastScreenshotNotificationAtByPeer = lastScreenshotNotificationAtByPeer.filter {
-                currentTime.timeIntervalSince($0.value) < Self.screenshotDebounceSeconds
-            }
             lastScreenshotNotificationAtByPeer[peerID] = currentTime
             appendPrivateScreenshotNotice(for: peerID)
+        }
+    }
+
+    private func pruneExpiredScreenshotNotifications(at currentTime: Date) {
+        guard !lastScreenshotNotificationAtByPeer.isEmpty else { return }
+        var expiredPeers: [PeerID] = []
+        for (peer, sentAt) in lastScreenshotNotificationAtByPeer {
+            let elapsed = currentTime.timeIntervalSince(sentAt)
+            if elapsed < 0 || elapsed >= Self.screenshotDebounceSeconds {
+                expiredPeers.append(peer)
+            }
+        }
+        if expiredPeers.count == lastScreenshotNotificationAtByPeer.count {
+            lastScreenshotNotificationAtByPeer.removeAll(keepingCapacity: true)
+        } else {
+            for peer in expiredPeers {
+                lastScreenshotNotificationAtByPeer.removeValue(forKey: peer)
+            }
         }
     }
 
@@ -204,6 +247,12 @@ final class ChatLifecycleCoordinator {
         // receipt matching can't silently start leaking receipts into groups.
         guard !peerID.isGroup else { return }
 
+        let resolvedAliases = resolvedReadAliases(for: peerID)
+        for alias in resolvedAliases.allUnreadAliases
+        where alias != peerID && context.unreadPrivateMessages.contains(alias) {
+            context.markPrivateChatRead(alias)
+        }
+
         let accountMode = NostrPeerInteropStore.shared.accountDMMode(
             for: peerID, mappedPubkey: context.nostrKeyMapping[peerID], geohash: context.geohashForGeoDM(peerID)
         )
@@ -219,7 +268,7 @@ final class ChatLifecycleCoordinator {
                 // READ for it after the fact.
                 for message in context.privateMessages(for: peerID)
                 where message.senderPeerID == peerID && !message.isRelay {
-                    context.markReadReceiptWithheld(message.id)
+                    context.markReadReceiptWithheld(message.id, in: peerID)
                 }
                 return
             }
@@ -241,7 +290,7 @@ final class ChatLifecycleCoordinator {
 
             let messages = context.privateMessages(for: peerID)
             for message in messages where message.senderPeerID == peerID && !message.isRelay {
-                guard !context.sentReadReceipts.contains(message.id) else { continue }
+                guard !context.hasHandledRead(message.id, in: peerID) else { continue }
 
                 SecureLogger.debug(
                     "GeoDM: sending READ for mid=\(message.id.prefix(8))… to=\(recipientHex.prefix(8))…",
@@ -252,28 +301,14 @@ final class ChatLifecycleCoordinator {
                     toRecipientHex: recipientHex,
                     from: identity
                 )
-                context.markReadReceiptSent(message.id)
+                context.markReadReceiptSent(message.id, in: peerID)
             }
             return
         }
 
-        var noiseKeyHex: PeerID?
-
-        if peerID.noiseKey != nil {
-            noiseKeyHex = peerID
-            let shortAlias = peerID.toShort()
-            if shortAlias != peerID, context.unreadPrivateMessages.contains(shortAlias) {
-                context.markPrivateChatRead(shortAlias)
-            }
-        } else if let peer = context.unifiedPeer(for: peerID),
-                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            let derivedNoiseKeyHex = PeerID(hexData: peer.noisePublicKey)
-            noiseKeyHex = derivedNoiseKeyHex
-
-            if context.unreadPrivateMessages.contains(derivedNoiseKeyHex) {
-                context.markPrivateChatRead(derivedNoiseKeyHex)
-            }
-        }
+        let noiseKeyHex = resolvedAliases.noiseKeyPeerID
+        let shortAlias = resolvedAliases.shortAlias
+        let nostrAlias = resolvedAliases.nostrAlias
 
         // Unread state is already cleared above; only emit wire read receipts
         // when the app is active in the foreground and the user's privacy
@@ -291,14 +326,19 @@ final class ChatLifecycleCoordinator {
         let shortPeerID = peerID.toShort()
         for message in getPrivateChatMessages(for: peerID) {
             guard let senderPeerID = message.senderPeerID,
-                  senderPeerID == peerID || senderPeerID == noiseKeyHex || senderPeerID == shortPeerID,
+                  senderPeerID == peerID || senderPeerID == noiseKeyHex
+                      || senderPeerID == shortPeerID || senderPeerID == shortAlias
+                      || senderPeerID == nostrAlias,
                   !message.isRelay else {
                 continue
             }
 
-            guard !context.sentReadReceipts.contains(message.id) else { continue }
+            // A row from a not yet folded account Nostr alias keeps that
+            // thread's READ scope.
+            let readThread = senderPeerID == nostrAlias ? senderPeerID : peerID
+            guard !context.hasHandledRead(message.id, in: readThread) else { continue }
             guard sendsReadReceipts else {
-                context.markReadReceiptWithheld(message.id)
+                context.markReadReceiptWithheld(message.id, in: readThread)
                 continue
             }
 
@@ -307,35 +347,26 @@ final class ChatLifecycleCoordinator {
                 readerID: context.myPeerID,
                 readerNickname: context.nickname
             )
-            let recipientPeerID = peerID.isHex
+            let recipientPeerID = (peerID.prefix == .empty && peerID.isHex)
                 ? peerID
-                : (context.unifiedPeer(for: peerID)?.peerID ?? peerID)
+                : (context.unifiedPeer(for: peerID)?.peerID ?? noiseKeyHex ?? peerID)
 
             // Only record the receipt as sent when it actually left via a
             // reachable transport; a dropped receipt stays unmarked so the
             // next read scan retries it instead of burning it forever.
             if context.routeReadReceipt(receipt, to: recipientPeerID) {
-                context.markReadReceiptSent(message.id)
+                context.markReadReceiptSent(message.id, in: readThread)
             }
         }
     }
 
     func getPrivateChatMessages(for peerID: PeerID) -> [BitchatMessage] {
         var combined: [BitchatMessage] = []
-
+        var visited: Set<PeerID> = [peerID]
         combined.append(contentsOf: context.privateMessages(for: peerID))
 
-        if peerID.noiseKey != nil {
-            let shortPeerID = peerID.toShort()
-            if shortPeerID != peerID {
-                combined.append(contentsOf: context.privateMessages(for: shortPeerID))
-            }
-        } else if let peer = context.unifiedPeer(for: peerID),
-                  peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
-            if noiseKeyHex != peerID {
-                combined.append(contentsOf: context.privateMessages(for: noiseKeyHex))
-            }
+        for alias in resolvedReadAliases(for: peerID).allUnreadAliases where visited.insert(alias).inserted {
+            combined.append(contentsOf: context.privateMessages(for: alias))
         }
 
         var bestByID: [String: BitchatMessage] = [:]
@@ -356,6 +387,39 @@ final class ChatLifecycleCoordinator {
 }
 
 private extension ChatLifecycleCoordinator {
+    struct ResolvedReadAliases {
+        let noiseKeyPeerID: PeerID?
+        let shortAlias: PeerID?
+        let nostrAlias: PeerID?
+
+        var allUnreadAliases: [PeerID] {
+            [noiseKeyPeerID, shortAlias, nostrAlias].compactMap { $0 }
+        }
+    }
+
+    func resolvedReadAliases(for peerID: PeerID) -> ResolvedReadAliases {
+        let contextAliases = context.peerUnreadAliases(for: peerID)
+        let noiseKeyPeerID: PeerID? = contextAliases.noiseKeyPeerID ?? {
+            if (peerID.prefix == .empty || peerID.prefix == .noise),
+               peerID.isNoiseKeyHex,
+               let noiseKey = peerID.noiseKey,
+               noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return PeerID(hexData: noiseKey)
+            }
+            if let peer = context.unifiedPeer(for: peerID),
+               peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return PeerID(hexData: peer.noisePublicKey)
+            }
+            return nil
+        }()
+        let shortAlias = noiseKeyPeerID?.toShort()
+        return ResolvedReadAliases(
+            noiseKeyPeerID: noiseKeyPeerID,
+            shortAlias: shortAlias,
+            nostrAlias: contextAliases.nostrPeerID
+        )
+    }
+
     /// Returns whether the notice actually went out, so the caller can keep
     /// the local echo honest.
     func sendPrivateScreenshotNotificationIfPossible(_ message: String, to peerID: PeerID) -> Bool {
@@ -401,8 +465,8 @@ private extension ChatLifecycleCoordinator {
         case .notSentYet: return 0
         case .failed: return 1
         case .sending: return 2
-        case .sent: return 3
-        case .carried: return 4
+        case .carried: return 3
+        case .sent: return 4
         case .partiallyDelivered: return 5
         case .delivered: return 6
         case .read: return 7

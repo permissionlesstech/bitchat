@@ -185,7 +185,7 @@ struct MeshPeerList: View {
                     Image(systemName: "info.circle")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(palette.secondary)
-                        .frame(width: 34, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

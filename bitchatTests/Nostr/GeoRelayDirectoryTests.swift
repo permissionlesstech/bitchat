@@ -1112,6 +1112,187 @@ final class GeoRelayDirectoryTests: XCTestCase {
         }
     }
 
+    func test_isDisallowedRemoteHost_rejectsSpecialIPv6RangesZoneIDsAndSingleLabelHosts() {
+        let disallowedURLs = [
+            // Single-label / dotless intranet & local hosts (with and without trailing dot)
+            "https://intranet/file",
+            "https://intranet./file",
+            "https://metadata/computeMetadata/v1/",
+            "https://router/admin",
+            "https://local/file",
+            "https://internal/file",
+            "https://home.arpa/file",
+            "https://home.arpa./file",
+            "https://localhost./file",
+            "https://printer.local./file",
+            "https://svc.internal./file",
+            // IPv4-compatible IPv6 ::/96
+            "https://[::]/file",
+            "https://[::1]/file",
+            "https://[::127.0.0.1]/file",
+            "https://[::169.254.169.254]/file",
+            "https://[::1.1.1.1]/file",
+            // IPv4-translated IPv6 ::ffff:0:0:0/96
+            "https://[::ffff:0:127.0.0.1]/file",
+            "https://[::ffff:0:169.254.169.254]/file",
+            "https://[::ffff:0:1.1.1.1]/file",
+            // Discard-only 100::/64
+            "https://[100::1]/file",
+            // NAT64 well-known (private IPv4) & local-use 64:ff9b:1::/48
+            "https://[64:ff9b::127.0.0.1]/file",
+            "https://[64:ff9b::10.0.0.1]/file",
+            "https://[64:ff9b:1::127.0.0.1]/file",
+            "https://[64:ff9b:1::1.1.1.1]/file",
+            // Teredo 2001::/32
+            "https://[2001::1]/file",
+            "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/file",
+            // Benchmarking 2001:2::/48
+            "https://[2001:2::1]/file",
+            // ORCHID 2001:10::/28 & ORCHIDv2 2001:20::/28
+            "https://[2001:10::1]/file",
+            "https://[2001:1f:ffff::1]/file",
+            "https://[2001:20::1]/file",
+            "https://[2001:2f:ffff::1]/file",
+            // Documentation 2001:db8::/32
+            "https://[2001:db8::1]/file",
+            // 6to4 2002::/16 embedding private/loopback IPv4
+            "https://[2002:7f00:0001::1]/file",
+            "https://[2002:a9fe:a9fe::1]/file",
+            "https://[2002:0a00:0001::1]/file",
+            // Deprecated site-local fec0::/10
+            "https://[fec0::1]/file",
+            "https://[feff::1]/file",
+            // Zone-scoped IPv6
+            "https://[fe80::1%25en0]/file"
+        ]
+        for raw in disallowedURLs {
+            XCTAssertNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected rejection for \(raw)")
+        }
+
+        // Direct host checks including unencoded IPv6 zone IDs and bare single-label names
+        for host in [
+            "intranet",
+            "metadata",
+            "router",
+            "home.arpa",
+            "fe80::1%en0",
+            "[fe80::1%25en0]",
+            "2606:4700:4700::1111%en0",
+            "foo:bar"
+        ] {
+            XCTAssertTrue(NostrProtocol.isDisallowedRemoteHost(host), "Expected host rejection for \(host)")
+        }
+
+        // Legitimate public IPv6, public domains, and `.onion` (with allowOnion: true) remain allowed
+        for raw in [
+            "https://[2606:4700:4700::1111]/file",
+            "https://[2001:4860:4860::8888]/file",
+            "https://blossom.primal.net/upload",
+            "https://blossom.primal.net./upload",
+            "https://1.1.1.1/file"
+        ] {
+            XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected acceptance for \(raw)")
+        }
+        XCTAssertNotNil(
+            CashuMintClient.validatedMintBaseURL("http://example1234567.onion", allowOnion: true)
+        )
+        XCTAssertNotNil(
+            CashuMintClient.validatedMintBaseURL("https://example1234567.onion", allowOnion: true)
+        )
+        XCTAssertNil(
+            CashuMintClient.validatedMintBaseURL("https://intranet", allowOnion: true)
+        )
+        XCTAssertNotNil(
+            NostrRelayURL.normalized("ws://exampleonionaddressxyz234567.onion")
+        )
+    }
+
+    func test_remoteHostFilter_rejectsNamesThatTheNetworkStackWouldRemap() {
+        // `URL.host` decodes percent escapes. The network stack then drops or
+        // folds characters, so these names can reach a local host.
+        for raw in [
+            "https://a.local%C2%ADhost/file",
+            "https://a.localhost%C2%AD/file",
+            "https://a.%EF%BD%8Cocalhost/file",
+            "https://a.local%CD%8Fhost/file",
+            "https://printer.loc%C2%ADal/file",
+            "https://metadata.google.intern%C2%ADal/file",
+            "https://router.home.ar%C2%ADpa/file",
+            "https://127.0.0.%C2%AD1/file",
+            "https://%C2%AD192.168.1.1/file",
+            // 2^32 + 127.0.0.1 as one number
+            "https://6425673729/file"
+        ] {
+            XCTAssertNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected rejection for \(raw)")
+        }
+
+        for raw in [
+            "wss://%C2%AD192.168.1.1",
+            "wss://%C2%AD127.0.0.1",
+            "wss://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1",
+            "wss://a.local%C2%ADhost"
+        ] {
+            XCTAssertNil(NostrRelayURL.normalized(raw), "Expected rejection for \(raw)")
+        }
+
+        for host in [
+            "a.local\u{AD}host",
+            "a.local\u{FF0E}host",
+            "2606:4700:4700::1111\u{0}.example",
+            "evil:example.com"
+        ] {
+            XCTAssertTrue(NostrProtocol.isDisallowedRemoteHost(host), "Expected host rejection for \(host)")
+        }
+
+        // Punycode, underscore and IPv6 names stay allowed.
+        XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL("https://xn--bcher-kva.example/file"))
+        XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL("https://my_host.example-site.com/file"))
+        XCTAssertEqual(
+            NostrRelayURL.normalized("wss://xn--bcher-kva.example"),
+            "wss://xn--bcher-kva.example"
+        )
+        XCTAssertEqual(
+            NostrRelayURL.normalized("wss://[2606:4700:4700::ABCD]"),
+            "wss://[2606:4700:4700::abcd]"
+        )
+    }
+
+    func test_validatedRemoteHTTPSURL_allowsNumericPrefixPublicDomainsWhileRejectingPrivateIPs() {
+        let allowedDomains = [
+            "https://0.pool.ntp.org/file",
+            "https://10.example.com/file",
+            "https://127.example.com/file",
+            "https://169.254.example.com/file",
+            "https://192.168.example.com/file"
+        ]
+        for raw in allowedDomains {
+            XCTAssertNotNil(NostrProtocol.validatedRemoteHTTPSURL(raw), "Expected acceptance for \(raw)")
+        }
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("0.pool.ntp.org"))
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("10.example.com"))
+        XCTAssertFalse(NostrProtocol.isDisallowedRemoteHost("127.example.com"))
+
+        let rejectedIPs = [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:0001::1"
+        ]
+        for host in rejectedIPs {
+            XCTAssertTrue(NostrProtocol.isDisallowedRemoteHost(host), "Expected rejection for \(host)")
+        }
+    }
+
     func test_boundedHTTPDataReader_propagatesTaskCancellation() async {
         let url = makeStubURL()
         let session = makeStubSession()

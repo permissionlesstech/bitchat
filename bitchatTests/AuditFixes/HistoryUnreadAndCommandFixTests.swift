@@ -864,19 +864,16 @@ struct HistoryUnreadAndCommandFixTests {
             }
             func markPrivateChatUnread(_: PeerID) {}
             func migratePrivateChat(from _: PeerID, to _: PeerID) {}
-            func privateChatsContainMessage(withID messageID: String) -> Bool {
-                privateChats.values.contains { $0.contains { $0.id == messageID } }
-            }
-            func markReadReceiptSent(_: String) -> Bool { true }
-            func markReadReceiptWithheld(_: String) -> Bool { true }
-            func markGeoDeliveryAckSent(_: String) -> Bool { true }
+            func hasHandledRead(_: String, in _: PeerID) -> Bool { false }
+            func markReadReceiptSent(_: String, in _: PeerID) -> Bool { true }
+            func markReadReceiptWithheld(_: String, in _: PeerID) -> Bool { true }
+            func markGeoDeliveryAckSent(_: String, fromIdentity _: String) -> Bool { true }
             func handOffSelectedPrivateChat(from _: [PeerID], to _: PeerID) {}
             func peerNickname(for _: PeerID) -> String? { "Alice" }
             func isPeerConnected(_: PeerID) -> Bool { false }
             func isPeerReachable(_: PeerID) -> Bool { false }
             func isPeerBlocked(_: PeerID) -> Bool { false }
             func noisePublicKey(for peerID: PeerID) -> Data? { peerID.noiseKey }
-            func ephemeralPeerID(forNoiseKey _: Data) -> PeerID? { nil }
             func getFingerprint(for peerID: PeerID) -> String? { peerID.noiseKey?.sha256Fingerprint() }
             func storedFingerprint(for _: PeerID) -> String? { nil }
             func clearStoredFingerprint(for _: PeerID) {}

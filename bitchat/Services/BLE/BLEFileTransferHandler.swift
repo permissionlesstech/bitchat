@@ -62,6 +62,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
         _ completion: @escaping @Sendable () -> Void,
         _ finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) -> Void
+    /// Current wall-clock time used for broadcast file-transfer freshness enforcement.
+    var now: () -> Date = { Date() }
 }
 
 /// Process-lifetime reservation cache for stable private-media IDs.
@@ -133,6 +135,27 @@ final class BLEFileTransferHandler {
     func handle(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         let env = environment
         let localPeerID = env.localPeerID()
+        let isBroadcast = BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+
+        if !isBroadcast && packet.isRSR {
+            SecureLogger.warning("🚫 Dropping RSR-flagged directed raw file transfer from \(peerID.id.prefix(8))…", category: .security)
+            return false
+        }
+
+        if isBroadcast,
+           BLEPacketFreshnessPolicy.isStale(
+               timestampMilliseconds: packet.timestamp,
+               now: env.now(),
+               maxAgeSeconds: TransportConfig.syncMaxMessageAgeSeconds
+           ) {
+            let ageSeconds = BLEPacketFreshnessPolicy.ageSeconds(
+                timestampMilliseconds: packet.timestamp,
+                now: env.now()
+            )
+            SecureLogger.debug("⏰ Ignoring stale broadcast file transfer from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .ble)
+            return false
+        }
+
         let peersSnapshot = env.peersSnapshot()
 
         guard let senderNickname = authenticatedRawSenderNickname(

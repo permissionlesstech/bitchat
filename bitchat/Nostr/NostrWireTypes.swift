@@ -62,12 +62,16 @@ struct NostrFilter: Encodable {
     }
 
     // For NIP-17 gift wraps
-    static func giftWrapsFor(pubkey: String, since: Date? = nil) -> NostrFilter {
+    static func giftWrapsFor(
+        pubkey: String,
+        since: Date? = nil,
+        limit: Int = TransportConfig.nostrRelayDefaultFetchLimit
+    ) -> NostrFilter {
         var filter = NostrFilter()
         filter.kinds = [1059] // Gift wrap kind
         filter.since = since?.timeIntervalSince1970.toInt()
         filter.tagFilters = ["p": [pubkey]]
-        filter.limit = TransportConfig.nostrRelayDefaultFetchLimit // reasonable limit
+        filter.limit = limit
         return filter
     }
 

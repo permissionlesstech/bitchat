@@ -165,6 +165,7 @@ enum TransportConfig {
     static let uiAnimationMediumSeconds: TimeInterval = 0.2
     static let uiRecentCutoffFiveMinutesSeconds: TimeInterval = 5 * 60
     static let uiMeshEmptyConfirmationSeconds: TimeInterval = 30.0
+    static let uiTorTransientBannerDebounceSeconds: TimeInterval = 1.5
 
     // BLE maintenance & thresholds
     static let bleMaintenanceInterval: TimeInterval = 5.0
@@ -234,15 +235,19 @@ enum TransportConfig {
     static let nostrGeohashSampleLookbackSeconds: TimeInterval = 300
     static let nostrGeohashSampleLimit: Int = 100
     static let nostrDMSubscribeLookbackSeconds: TimeInterval = 86400
-    // NIP-59 gift-wrap outer timestamps are randomized up to 48 hours in the past
-    // by standard NIP-17 clients (Damus, Amethyst, Primal); widen the relay-side
-    // `since` filter so standard envelopes are never dropped while keeping the
-    // inner rumor timestamp check tight.
-    static let nostrNIP59SubscribeLookbackSeconds: TimeInterval = 48 * 60 * 60 + 900
     // Tolerated clock skew for the client-side rumor-timestamp window on
     // inbound Nostr DMs (senders stamp the inner rumor with real time; only
     // the outer gift wrap is randomized per NIP-17).
     static let nostrDMMaxClockSkewSeconds: TimeInterval = 900
+    // NIP-59 back-dates gift wraps up to 48 h, so the relay `since` must cover
+    // the accepted rumor window plus that back-date, or recent DMs are missed.
+    static let nostrNIP59MaxBackdateSeconds: TimeInterval = 48 * 60 * 60
+    static let nostrNIP59SubscribeLookbackSeconds: TimeInterval =
+        nostrDMSubscribeLookbackSeconds + nostrDMMaxClockSkewSeconds
+        + nostrNIP59MaxBackdateSeconds + nostrDMMaxClockSkewSeconds
+    // The wider window holds more wraps, so ask for more than 100, but stay under
+    // nostrInboundPerRelayBufferCap so a burst reply is not shed before verify.
+    static let nostrAccountInboxFetchLimit: Int = 200
     // A sampled chat message this recent means "a conversation is happening
     // there" for the empty-timeline nearby-activity hint.
     static let uiGeohashChatActivityWindowSeconds: TimeInterval = 900

@@ -31,8 +31,11 @@ struct NoticesView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @State private var tab: Tab
     @State private var urgent = false
-    /// Lifetime until the notice fades; defaults to the user's last choice
-    /// (`.permanent` on geo, `.days7` on mesh).
+    /// Owned here, not in the bar: the bar leaves the view on a geo tab
+    /// without a location, and its own state would lose the text.
+    @State private var draft = ComposerTextDraft()
+    /// Lifetime until the notice fades: `.permanent` on geo, the last mesh
+    /// choice (else `.days7`) on mesh.
     @State private var expiry: PostExpiry
     /// Mirrors the app-info kill switch so its notification produces an
     /// immediate presentation update as well as tearing down subscriptions.
@@ -319,8 +322,7 @@ struct NoticesView: View {
                 }
             }
             reconcileGeoSession()
-            // Each tab restores its own last-used expiry (defaulting to ∞ on
-            // geo and 7d on mesh).
+            // Geo starts at ∞; mesh restores its last choice (else 7d).
             expiry = PostExpiry.lastUsed(allowsPermanent: newTab == .geo)
             urgent = false
         }
@@ -491,6 +493,7 @@ struct NoticesView: View {
         NoticesComposerBar(
             tab: tab,
             maxDraftLines: maxDraftLines,
+            draft: draft,
             urgent: $urgent,
             expiry: $expiry,
             onSubmit: { content in send(content) }
@@ -534,15 +537,15 @@ struct NoticesView: View {
 private struct NoticesComposerBar: View {
     let tab: NoticesView.Tab
     let maxDraftLines: Int
+    @Bindable var draft: ComposerTextDraft
     @Binding var urgent: Bool
     @Binding var expiry: PostExpiry
     let onSubmit: (String) -> Bool
 
     @ThemedPalette private var palette
-    @State private var draft: String = ""
 
     private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
+        let trimmed = draft.text.trimmed
         return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes
     }
 
@@ -580,7 +583,7 @@ private struct NoticesComposerBar: View {
             .padding(.horizontal, 14)
 
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(NoticesView.Strings.placeholder, text: $draft, axis: .vertical)
+                TextField(NoticesView.Strings.placeholder, text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
@@ -595,9 +598,9 @@ private struct NoticesComposerBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
-                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    guard let content = draft.text.trimmedOrNilIfEmpty else { return }
                     if onSubmit(content) {
-                        draft = ""
+                        draft.text = ""
                     }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")

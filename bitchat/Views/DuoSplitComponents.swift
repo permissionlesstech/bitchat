@@ -93,6 +93,191 @@ struct SplitEmptyDetailView: View {
     }
 }
 
+#if os(iOS)
+/// Descriptor for one contextual action rendered inside iPhone Duo's system
+/// vertical bar rail (placed directly beneath the vertical clock & status dial).
+struct DuoRailActionItem: Identifiable {
+    let id: String
+    let systemImage: String
+    let accessibilityLabel: String
+    var accessibilityValue: String = ""
+    var tint: Color? = nil
+    var isSelected: Bool = false
+    var badgeCount: Int = 0
+    /// Optional compact numeric count stacked beneath the glyph (e.g. live BLE
+    /// or geohash peer count, monospaced so live ticks never jitter).
+    var countLabel: Int? = nil
+    var isPulsing: Bool = false
+    let action: () -> Void
+}
+
+/// Vertical chrome rail hosted inside iPhone Duo's 84pt system vertical bar
+/// column (`toolbarVerticalEdge`). Places contextual tab actions right below
+/// the vertical status dial and a thumb-reachable 4-tab vertical capsule at
+/// the bottom corner — matching native Duo apps (Files, Contacts, Messages)
+/// in Liquid Glass and preserving Matrix's terminal styling.
+struct DuoVerticalRail<Tab: Hashable>: View {
+    let layout: DuoVerticalRailLayout
+    let currentTab: Tab
+    let navItems: [SectionNavItem<Tab>]
+    let actions: [DuoRailActionItem]
+    let onSelectTab: (Tab) -> Void
+    let onTripleTapPanic: () -> Void
+
+    @ThemedPalette private var palette
+
+    private var buttonSize: CGFloat { 40 }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let availableHeight = max(0, proxy.size.height - layout.topClearance - layout.bottomPadding)
+            let showsTabs = availableHeight >= DuoVerticalRailLayout.minimumHeightForTabs
+            let showsActions = !actions.isEmpty && availableHeight >= 56
+
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: layout.topClearance)
+                    .allowsHitTesting(false)
+
+                if showsActions {
+                    actionsCapsule(maxHeight: showsTabs ? max(56, availableHeight - 192) : availableHeight)
+                }
+
+                Spacer(minLength: 10)
+
+                if showsTabs {
+                    tabSwitcherCapsule
+                }
+            }
+            .padding(.leading, layout.leadingPadding)
+            .padding(.trailing, layout.trailingPadding)
+            .padding(.bottom, layout.bottomPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(width: layout.width)
+    }
+
+    @ViewBuilder
+    private func actionsCapsule(maxHeight: CGFloat) -> some View {
+        let stack = VStack(spacing: 2) {
+            ForEach(actions) { item in
+                actionButton(item)
+            }
+        }
+        .padding(4)
+        .frame(width: DuoVerticalRailLayout.capsuleWidth)
+        .themedVerticalRailCapsule()
+
+        if CGFloat(actions.count) * (buttonSize + 2) + 8 > maxHeight {
+            ScrollView(.vertical, showsIndicators: false) {
+                stack
+            }
+            .frame(maxHeight: maxHeight)
+        } else {
+            stack
+        }
+    }
+
+    private func actionButton(_ item: DuoRailActionItem) -> some View {
+        let foreground = item.tint ?? (item.isSelected ? palette.accent : palette.primary)
+        return Button(action: item.action) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let count = item.countLabel {
+                        VStack(spacing: 1) {
+                            Image(systemName: item.systemImage)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(count, format: .number)
+                                .bitchatFont(size: 10, weight: .bold)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .foregroundColor(foreground)
+                        .frame(width: buttonSize, height: buttonSize)
+                        .background(
+                            Circle()
+                                .fill(count > 0 ? foreground.opacity(0.16) : Color.clear)
+                        )
+                        .transaction { tx in
+                            tx.animation = nil
+                        }
+                    } else {
+                        Image(systemName: item.systemImage)
+                            .font(.system(size: 17, weight: item.isSelected ? .semibold : .medium))
+                            .foregroundColor(foreground)
+                            .frame(width: buttonSize, height: buttonSize)
+                            .background(
+                                Circle()
+                                    .fill(item.isSelected ? foreground.opacity(0.18) : Color.clear)
+                            )
+                    }
+                }
+                .modifier(PulsingOpacityModifier(active: item.isPulsing))
+
+                if item.badgeCount > 0 {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                        .offset(x: -5, y: 6)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.accessibilityLabel)
+        .accessibilityValue(
+            !item.accessibilityValue.isEmpty
+                ? item.accessibilityValue
+                : (item.badgeCount > 0 ? "\(item.badgeCount)" : "")
+        )
+        .accessibilityAddTraits(item.isSelected ? .isSelected : [])
+    }
+
+    private var tabSwitcherCapsule: some View {
+        VStack(spacing: 2) {
+            ForEach(navItems) { item in
+                let isSelected = item.tab == currentTab
+                Button {
+                    onSelectTab(item.tab)
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: item.systemImage)
+                            .font(.system(size: 17, weight: isSelected ? .semibold : .medium))
+                            .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
+                            .frame(width: buttonSize, height: buttonSize)
+                            .background(
+                                Circle()
+                                    .fill(isSelected ? palette.accent : Color.clear)
+                            )
+
+                        if item.showsAlertDot && !isSelected {
+                            Circle()
+                                .fill(palette.alertRed)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -6, y: 7)
+                        }
+                    }
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityValue(
+                    item.showsAlertDot && !isSelected
+                        ? String(localized: "content.accessibility.unread", defaultValue: "Unread", comment: "Accessibility value announcing unread activity on a navigation tab")
+                        : ""
+                )
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .frame(width: DuoVerticalRailLayout.capsuleWidth)
+        .themedVerticalRailCapsule()
+        .stealthTripleTapPanicWipe(action: onTripleTapPanic)
+    }
+}
+#endif
+
 /// Trailing pane for the `Nearby` tab on iPhone Duo: a Live Mesh Cockpit that
 /// switches cleanly between Nearby Peers, live Canvas Mesh Topology, and an
 /// embedded Push-to-Talk Walkie-Talkie radio deck beside `#mesh`.
@@ -101,11 +286,13 @@ struct NearbyCockpitPane: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
+    @ThemedPalette private var palette
 
     @Binding var mode: NearbyCockpitMode
     @Binding var showSidebar: Bool
     @Binding var showVerifySheet: Bool
     var voiceRecordingVM: VoiceRecordingViewModel
+    @State private var topologyRefreshNonce = 0
 
     var body: some View {
         let topBar = AppTopBar {
@@ -127,6 +314,13 @@ struct NearbyCockpitPane: View {
                     accessibilityLabel: String(localized: "content.accessibility.verification", comment: "Accessibility label for the verification QR button"),
                     action: { showVerifySheet = true }
                 )
+            } else if mode == .topology {
+                TopBarIconButton(
+                    systemImage: "arrow.clockwise",
+                    accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                    color: palette.secondary,
+                    action: { topologyRefreshNonce &+= 1 }
+                )
             }
         }
 
@@ -142,7 +336,8 @@ struct NearbyCockpitPane: View {
                 MeshTopologyView(
                     provider: { appChromeModel.meshTopologyDisplayModel() },
                     isEmbedded: true,
-                    refreshToken: peerListModel.reachableMeshPeerCount
+                    showsEmbeddedRefreshButton: false,
+                    refreshToken: peerListModel.reachableMeshPeerCount &+ topologyRefreshNonce
                 )
             case .walkieTalkie:
                 WalkieTalkieSheetView(
@@ -179,6 +374,7 @@ struct PlaceFeedTrailingPane: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appTheme) private var theme
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ScaledMetric(relativeTo: .body) private var scaledTopBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
 
@@ -204,10 +400,12 @@ struct PlaceFeedTrailingPane: View {
                         .bitchatFont(size: 17, weight: .bold)
                         .foregroundColor(palette.primary)
                         .lineLimit(1)
-                    Text(verbatim: "#\(channel.geohash)")
-                        .bitchatFont(size: 12, weight: .medium)
-                        .foregroundColor(palette.locationAccent)
-                        .lineLimit(1)
+                    if !usesVerticalChromeRail {
+                        Text(verbatim: "#\(channel.geohash)")
+                            .bitchatFont(size: 12, weight: .medium)
+                            .foregroundColor(palette.locationAccent)
+                            .lineLimit(1)
+                    }
                 }
             } trailing: {
                 TopBarIconButton(
@@ -224,28 +422,30 @@ struct PlaceFeedTrailingPane: View {
                     }
                 )
 
-                let peerCount = peerListModel.visibleGeohashPeerCount
-                Button(action: onOpenPeople) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(peerCount, format: .number)
-                            .bitchatFont(size: 12, weight: .semibold)
+                if !usesVerticalChromeRail {
+                    let peerCount = peerListModel.visibleGeohashPeerCount
+                    Button(action: onOpenPeople) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(peerCount, format: .number)
+                                .bitchatFont(size: 12, weight: .semibold)
+                        }
+                        .foregroundColor(palette.locationAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.locationAccent.opacity(0.14))
+                        .clipShape(Capsule())
                     }
-                    .foregroundColor(palette.locationAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(palette.locationAccent.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    String(
-                        format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
-                        locale: .current,
-                        peerCount
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        String(
+                            format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
+                            locale: .current,
+                            peerCount
+                        )
                     )
-                )
+                }
             }
 
             if isSearchPresented {
