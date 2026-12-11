@@ -61,6 +61,9 @@ final class SpamFilter: @unchecked Sendable {
         var rate: TokenBucketSchedule
         var history: [Fingerprint] = []
         var lastActive: UInt64
+        /// Arrival-time budget for synced history (`SpamFilterConfig.syncedHistoryBucket`); nil = full.
+        var syncedHistoryTokens: Double?
+        var syncedHistoryRefilledAt: TimeInterval = 0
     }
 
     private let lock = NSLock()
@@ -193,7 +196,7 @@ final class SpamFilter: @unchecked Sendable {
             } else if repeatsOtherSenders(senderKey, length: text.count, message: fingerprint, config: repetition) {
                 verdict = .repeatedAcrossUsers
             } else {
-                verdict = admitRate(&state, content: content, time: time, isText: effectiveIsText)
+                verdict = admitRate(&state, content: content, time: time, now: now, isText: effectiveIsText, config: config)
             }
             state.history.append(fingerprint)
             if state.history.count > repetition.historySize {
@@ -203,7 +206,7 @@ final class SpamFilter: @unchecked Sendable {
                 rememberRecentText(SharedEntry(senderKey: senderKey, fingerprint: fingerprint), limit: repetition.crossUserHistorySize)
             }
         } else {
-            verdict = admitRate(&state, content: content, time: time, isText: effectiveIsText)
+            verdict = admitRate(&state, content: content, time: time, now: now, isText: effectiveIsText, config: config)
         }
 
         senders[senderKey] = state
@@ -402,11 +405,31 @@ final class SpamFilter: @unchecked Sendable {
         return Double(min(a, b)) / Double(max(a, b)) >= config.repeatedMessageSimilarity
     }
 
-    private func admitRate(_ state: inout SenderState, content: String, time: TimeInterval, isText: Bool) -> SpamVerdict {
+    private func admitRate(
+        _ state: inout SenderState,
+        content: String,
+        time: TimeInterval,
+        now: TimeInterval,
+        isText: Bool,
+        config: SpamFilterConfig
+    ) -> SpamVerdict {
+        // Synced history is judged on its message time, which the sender chose, so it also
+        // spends an arrival-time budget: backdating then buys little over the live rate.
+        let isSyncedHistory = now - time > config.syncedHistoryAge
+        if isSyncedHistory {
+            let bucket = config.syncedHistoryBucket
+            let refill = max(0, now - state.syncedHistoryRefilledAt) * bucket.refillPerSecond
+            let tokens = min(bucket.capacity, (state.syncedHistoryTokens ?? bucket.capacity) + refill)
+            state.syncedHistoryTokens = tokens
+            state.syncedHistoryRefilledAt = now
+            guard tokens >= 1 else { return .messageRate }
+        }
         let characters = isText ? Double(content.unicodeScalars.count) : 0
         let links = isText ? Double(LinkCounter.count(content)) : 0
         switch state.rate.tryAdmit(at: time, costs: [1, characters, links]) {
-        case nil: return .allowed
+        case nil:
+            if isSyncedHistory { state.syncedHistoryTokens = (state.syncedHistoryTokens ?? 1) - 1 }
+            return .allowed
         case 0: return .messageRate
         case 1: return .characterRate
         default: return .linkRate

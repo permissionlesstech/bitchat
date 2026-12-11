@@ -814,6 +814,59 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.enqueuedMessageIDs.count == 10)
     }
 
+    private static let historyLines = [
+        "anyone near the north gate right now",
+        "the coffee truck by stage two is open again",
+        "lost a blue jacket somewhere near the food court",
+        "battery at ten percent, heading to the charging tent",
+        "rain is starting, bring a poncho if you have one",
+        "who is going to the late set tonight",
+        "the shuttle back to town leaves every half hour",
+        "found some keys on a red lanyard, at the info desk",
+        "water refill station near camp b is working",
+        "great show, the drummer was amazing"
+    ]
+
+    /// Ten distinct lines from one sender, one every 20 minutes, from 300 to
+    /// 120 minutes ago (history a sync or a relay can deliver in one burst).
+    @MainActor
+    private func ingestHistory(from senderPeerID: PeerID, into coordinator: ChatPublicConversationCoordinator) {
+        for (i, line) in Self.historyLines.enumerated() {
+            coordinator.handlePublicMessage(BitchatMessage(
+                id: "history-\(i)",
+                sender: "alice",
+                content: line,
+                timestamp: Date().addingTimeInterval(-(300 - Double(i) * 20) * 60),
+                isRelay: false,
+                isPrivate: false,
+                senderPeerID: senderPeerID
+            ))
+        }
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_syncedMeshHistoryHoursOld_isJudgedOnItsOwnTime() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+
+        ingestHistory(from: PeerID(str: "aabbccddeeff0011"), into: coordinator)
+
+        #expect(context.enqueuedMessageIDs.count == 10)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_geohashHistoryOlderThanAnHour_keepsTheOneHourWindow() async {
+        let context = MockChatPublicConversationContext()
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pruy"))
+        context.currentGeohash = "u4pruy"
+
+        ingestHistory(from: PeerID(nostr: String(repeating: "a1", count: 32)), into: coordinator)
+
+        // Clamped to one hour ago, ten lines are one burst: 6 pass.
+        #expect(context.enqueuedMessageIDs.count == 6)
+    }
+
     @Test @MainActor
     func clearCurrentPublicTimeline_meshPurgesArchiveButLocationPreservesMeshArchive() async {
         let context = MockChatPublicConversationContext()
