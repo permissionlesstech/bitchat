@@ -1305,11 +1305,21 @@ struct CommandProcessorTests {
             }
         }
 
-        _ = processor.process("/group create alpha")
-        _ = processor.process("/group invite @bob")
-        _ = processor.process("/group remove @bob")
-        _ = processor.process("/group leave")
-        _ = processor.process("/group list")
+        for valid in [
+            "/group create alpha",
+            "/group invite @bob",
+            "/group remove @bob",
+            "/group leave",
+            "/group list"
+        ] {
+            if case .handled = processor.process(valid) {
+                // Expected delegation to context
+            } else {
+                Issue.record("Expected .handled for \(valid)")
+            }
+        }
+        #expect(context.groupCommands.map(\.subcommand) == ["create", "invite", "remove", "leave", "list"])
+        #expect(context.groupCommands.map(\.argument) == ["alpha", "@bob", "@bob", "", ""])
 
         // Verify /help also returns help text without crashing.
         if case .success(let help) = processor.process("/help") {

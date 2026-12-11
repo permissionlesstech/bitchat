@@ -47,7 +47,7 @@ struct CashuMintClientTests {
 
     @Test("Fail-closed network and Tor gates abort before issuing HTTP requests")
     func failClosedNetworkAndTorGates() async {
-        let called = CallCounter()
+        let called = ObservationCounter()
         let disabledClient = makeClient(networkAllowed: false, handler: { req in
             called.increment()
             return (Data(), makeHTTPResponse(url: req.url!, statusCode: 200))
@@ -173,8 +173,7 @@ struct CashuMintClientTests {
             let sentJSON = String(data: req.httpBody ?? Data(), encoding: .utf8) ?? ""
             #expect(!sentJSON.contains("secret-blinding-factor"))
             #expect(!sentJSON.contains("dleq"))
-            struct Resp: Encodable { let signatures: [CashuBlindSignature] }
-            let resp = try JSONEncoder().encode(Resp(signatures: [sig]))
+            let resp = try JSONEncoder().encode(["signatures": [sig]])
             return (resp, self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
         let sigs = try await okClient.swap(mintURL: "https://mint.example.com", inputs: [proof], outputs: [output])
@@ -202,10 +201,13 @@ struct CashuMintClientTests {
 
         let out = CashuBlindedMessage(amount: 2, id: "00ad268c4d1f5826", B_: "02" + String(repeating: "4", count: 64))
         let sig = CashuBlindSignature(amount: 2, id: "00ad268c4d1f5826", C_: "02" + String(repeating: "5", count: 64), dleq: nil)
+        struct RestoreFixture: Encodable {
+            let outputs: [CashuBlindedMessage]
+            let signatures: [CashuBlindSignature]
+        }
         let restoreClient = makeClient { req in
             #expect(req.url?.path == "/v1/restore")
-            struct Resp: Encodable { let outputs: [CashuBlindedMessage]; let signatures: [CashuBlindSignature] }
-            let data = try JSONEncoder().encode(Resp(outputs: [out], signatures: [sig]))
+            let data = try JSONEncoder().encode(RestoreFixture(outputs: [out], signatures: [sig]))
             return (data, self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
         let restored = try await restoreClient.restore(mintURL: "https://mint.example.com", outputs: [out])
@@ -215,8 +217,7 @@ struct CashuMintClientTests {
 
         // Mismatched restore array lengths must throw .invalidResponse.
         let badRestore = makeClient { req in
-            struct Resp: Encodable { let outputs: [CashuBlindedMessage]; let signatures: [CashuBlindSignature] }
-            let data = try JSONEncoder().encode(Resp(outputs: [out], signatures: []))
+            let data = try JSONEncoder().encode(RestoreFixture(outputs: [out], signatures: []))
             return (data, self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
         await #expect(throws: CashuMintError.invalidResponse) {
@@ -302,7 +303,7 @@ struct CashuMintClientTests {
 
     @Test("Revalidates network activation after Tor readiness so a temporary Tor lease cannot release a pre-wipe request")
     func revalidatesActivationAfterTorReadiness() async {
-        let called = CallCounter()
+        let called = ObservationCounter()
         let allowed = AtomicBoolBox(true)
         let client = CashuMintClient(
             dependencies: CashuMintClient.Dependencies(
@@ -330,7 +331,7 @@ struct CashuMintClientTests {
 
     @Test("resetForPanic aborts an in-flight mint request even if network activation remains allowed")
     func resetForPanicAbortsInFlightMintRequest() async {
-        let called = CallCounter()
+        let called = ObservationCounter()
         let clientBox = ClientBox()
         let client = CashuMintClient(
             dependencies: CashuMintClient.Dependencies(
@@ -354,13 +355,6 @@ struct CashuMintClientTests {
         }
         #expect(called.value == 0)
     }
-}
-
-private final class CallCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage = 0
-    var value: Int { lock.withLock { storage } }
-    func increment() { lock.withLock { storage += 1 } }
 }
 
 private final class AtomicBoolBox: @unchecked Sendable {

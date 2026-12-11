@@ -19,7 +19,7 @@ struct HomeFeedManagerTests {
     @Test("sendGlobalPost validates input/network/identity, publishes kind-1, tracks ownership, and delete tombstones replays")
     func sendGlobalPostAndDeleteLifecycle() throws {
         let me = try NostrIdentity.generate()
-        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
         var networkAllowed = false
         var hasIdentity = false
         var sentEvents: [NostrEvent] = []
@@ -75,11 +75,10 @@ struct HomeFeedManagerTests {
         #expect(sentEvents[1].kind == NostrProtocol.EventKind.deletion.rawValue)
         #expect(manager.items.isEmpty)
 
-        followingHandler?(sentEvents[0])
+        let handler = try #require(followingHandler)
+        handler(sentEvents[0])
         #expect(manager.items.isEmpty)
 
-        _ = now
-        now = now.addingTimeInterval(1)
         manager.deactivate()
     }
 
@@ -139,9 +138,10 @@ struct HomeFeedManagerTests {
             createdAt: now.addingTimeInterval(10)
         )
 
-        followingHandler?(expiringRoot)
-        followingHandler?(permanentRoot)
-        followingHandler?(reply)
+        let handler = try #require(followingHandler)
+        handler(expiringRoot)
+        handler(permanentRoot)
+        handler(reply)
 
         // In tests, scheduleRebuildItems() rebuilds synchronously.
         #expect(manager.items.count == 2)
