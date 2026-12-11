@@ -79,9 +79,17 @@ struct Phase2ProtocolTests {
             #expect(NostrProtocol.parseExpirationDate(from: invalid) == nil)
         }
         #expect(NostrProtocol.parseExpirationDate(from: "1700003600") == Date(timeIntervalSince1970: 1_700_003_600))
-        #expect(NostrProtocol.parseExpirationDate(from: "1700003600.5") == Date(timeIntervalSince1970: 1_700_003_600.5))
         #expect(NostrProtocol.parseExpirationDate(from: "0") == Date(timeIntervalSince1970: 0))
         #expect(NostrProtocol.parseExpirationDate(from: "-60") == Date(timeIntervalSince1970: -60))
+    }
+
+    /// NIP-40 gives the value in the `created_at` format: whole Unix seconds.
+    /// Other number spellings are not an expiry and must not parse as one.
+    @Test
+    func parseExpirationDate_acceptsOnlyWholeDecimalSeconds() {
+        for invalid in ["1700003600.5", "1700003600.0", "1e9", "1.7e9", "0x1p31", " 1700003600", "1700003600 "] {
+            #expect(NostrProtocol.parseExpirationDate(from: invalid) == nil)
+        }
     }
 }
 
