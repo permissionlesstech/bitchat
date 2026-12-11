@@ -316,8 +316,39 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertEqual(scheduler.timers.count, 3)
     }
 
+    func test_locationPublisherAndTimersDrivePresenceHeartbeats() async {
+        let scheduler = MockGeohashPresenceScheduler()
+        let updates = PassthroughSubject<[GeohashChannel], Never>()
+        let channels = [GeohashChannel(level: .city, geohash: "9q8yy")]
+        var sendCount = 0
+        let service = makeService(
+            scheduler: scheduler,
+            locationSubject: updates,
+            availableChannels: channels,
+            relaySender: { _, _ in sendCount += 1 }
+        )
+        service.start()
+        defer { service.stopForPanic() }
+
+        updates.send(channels) // the initial publisher value is skipped
+        XCTAssertEqual(scheduler.intervals, [40])
+        updates.send(channels)
+        updates.send(channels)
+        XCTAssertEqual(scheduler.intervals, [40, 5])
+        XCTAssertTrue(scheduler.timers[0].isValid == false)
+        scheduler.timers.last?.fire()
+        let settleBroadcast = await waitUntil { sendCount == 1 }
+        XCTAssertTrue(settleBroadcast)
+        XCTAssertEqual(scheduler.intervals, [40, 5, 40])
+
+        scheduler.timers.last?.fire()
+        let scheduledBroadcast = await waitUntil { sendCount == 2 }
+        XCTAssertTrue(scheduledBroadcast)
+    }
+
     private func makeService(
         scheduler: MockGeohashPresenceScheduler,
+        locationSubject: PassthroughSubject<[GeohashChannel], Never> = .init(),
         availableChannels: [GeohashChannel] = [
             GeohashChannel(level: .city, geohash: "9q8yy")
         ],
@@ -334,7 +365,6 @@ final class GeohashPresenceServiceTests: XCTestCase {
         burstMinDelay: TimeInterval = 0,
         burstMaxDelay: TimeInterval = 0
     ) -> GeohashPresenceService {
-        let locationSubject = PassthroughSubject<[GeohashChannel], Never>()
         let torReadySubject = PassthroughSubject<Void, Never>()
         return GeohashPresenceService(
             availableChannelsProvider: { availableChannels },
@@ -390,6 +420,12 @@ private final class MockGeohashPresenceTimer: GeohashPresenceTimerProtocol {
 
     init(handler: @escaping () -> Void) {
         self.handler = handler
+    }
+
+    func fire() {
+        guard isValid else { return }
+        isValid = false
+        handler()
     }
 
     func invalidate() {
