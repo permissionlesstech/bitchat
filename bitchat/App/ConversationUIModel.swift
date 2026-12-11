@@ -175,11 +175,13 @@ final class ConversationUIModel {
     /// `BitchatMessage.isOwn`), never by its display name: a namesake, an
     /// `anon#xxxx` stranger next to a reader named "anon", and my own rows
     /// from before a rename are all told apart correctly.
+    var currentSenderPeerIDs: (mesh: PeerID, geo: PeerID?) {
+        (chatViewModel.meshService.myPeerID, ownGeoChatPeerID())
+    }
+
     func isSentByCurrentUser(_ message: BitchatMessage) -> Bool {
-        message.isOwn(
-            myPeerID: chatViewModel.meshService.myPeerID,
-            myGeoChatPeerID: ownGeoChatPeerID()
-        )
+        let identity = currentSenderPeerIDs
+        return message.isOwn(myPeerID: identity.mesh, myGeoChatPeerID: identity.geo)
     }
 
     func isMediaMessageFromCurrentUser(_ message: BitchatMessage) -> Bool {
