@@ -1702,6 +1702,8 @@ struct AppArchitectureTests {
         let locationManager = makeArchitectureLocationManager()
         var rebuildCount = 0
         var resetCount = 0
+        var connectCount = 0
+        var recoverCount = 0
         var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
 
         let deps = AppRuntimeDependencies(
@@ -1722,6 +1724,8 @@ struct AppArchitectureTests {
             activationAllowed: { true },
             userTorEnabled: { true },
             disconnectNostrRelays: {},
+            connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
             torIsReady: { false },
@@ -1759,18 +1763,77 @@ struct AppArchitectureTests {
 
         // Even if both Tor readiness waiters resolve `true`, the first task was
         // cancelled on backgrounding so only the active foreground task reconnects,
-        // and neither task rebuilds TorURLSession after Tor becomes ready.
+        // and neither task rebuilds TorURLSession after Tor becomes ready. Tor was
+        // not ready on entry, so the task only dials missing relays: a reset would
+        // disconnect again and fire EOSE callbacks parked during the bootstrap.
         let continuations = pendingContinuations
         pendingContinuations.removeAll()
         for continuation in continuations {
             continuation.resume(returning: true)
         }
 
-        await waitUntil { resetCount == 1 }
+        await waitUntil { connectCount == 1 }
         try? await Task.sleep(nanoseconds: 50_000_000)
 
         #expect(rebuildCount == 2)
-        #expect(resetCount == 1)
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
+        #expect(resetCount == 0)
+    }
+
+    @Test("AppRuntime foreground with Tor already ready resets relay sockets after the session rebuild")
+    @MainActor
+    func appRuntimeForegroundWithTorAlreadyReadyKeepsFullReset() async {
+        let locationManager = makeArchitectureLocationManager()
+        var events: [String] = []
+        var ensureForegroundCount = 0
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            connectNostrRelays: { events.append("connect") },
+            recoverFailedNostrRelays: { events.append("recover") },
+            resetAllNostrConnections: { events.append("reset") },
+            rebuildTorURLSession: { events.append("rebuild") },
+            torIsReady: { true },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: { ensureForegroundCount += 1 },
+            torAwaitReady: { _ in true },
+            endLocationLiveRefresh: {}
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        // No Tor restart follows when Tor is already ready, so nothing else drops
+        // the sockets that the session rebuild just invalidated.
+        runtime.handleScenePhaseChange(.background)
+        events.removeAll()
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { events.contains("reset") }
+
+        #expect(events == ["rebuild", "reset"])
+        #expect(ensureForegroundCount == 0)
     }
 
     @Test("AppRuntime restores Tor foreground flag on active even when network activation is blocked")
@@ -1828,6 +1891,8 @@ struct AppArchitectureTests {
         var rebuildCount = 0
         var ensureForegroundCount = 0
         var resetCount = 0
+        var connectCount = 0
+        var recoverCount = 0
         var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
 
         let deps = AppRuntimeDependencies(
@@ -1848,6 +1913,8 @@ struct AppArchitectureTests {
             activationAllowed: { true },
             userTorEnabled: { true },
             disconnectNostrRelays: {},
+            connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
             torIsReady: { false },
@@ -1889,12 +1956,15 @@ struct AppArchitectureTests {
             return pendingContinuations.count == 1
         }
         #expect(resetCount == 0)
+        #expect(connectCount == 0)
         #expect(rebuildCount == 2)
         #expect(ensureForegroundCount == 2)
 
         pendingContinuations.removeFirst().resume(returning: true)
-        await waitUntil { resetCount == 1 }
-        #expect(resetCount == 1)
+        await waitUntil { connectCount == 1 }
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
+        #expect(resetCount == 0)
     }
 
     @Test("AppRuntime active transition recovers failed DM relays when Tor is ready and no relays are connected")
@@ -1959,6 +2029,7 @@ struct AppArchitectureTests {
         var connectCount = 0
         var disconnectCount = 0
         var resetCount = 0
+        var recoverCount = 0
         var torReady = false
         var isForeground = true
 
@@ -1981,6 +2052,7 @@ struct AppArchitectureTests {
             userTorEnabled: { true },
             disconnectNostrRelays: { disconnectCount += 1 },
             connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
             performPushBackgroundWakeFetch: { _, work in
@@ -2035,10 +2107,13 @@ struct AppArchitectureTests {
         #expect(disconnectCount == 2)
         #expect(dormantCount == 2)
 
-        // 3. User returns to foreground -> Tor wakes again, rebuilds session, and resets Nostr.
+        // 3. User returns to foreground -> Tor wakes again, rebuilds session before the wait,
+        //    and only dials missing relays once Tor is ready (no second disconnect).
         runtime.handleScenePhaseChange(.active)
-        await waitUntil { resetCount == 2 }
-        #expect(resetCount == 2)
+        await waitUntil { connectCount == 1 }
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
+        #expect(resetCount == 1)
         #expect(foregroundEvents == [false, true, false, true])
         #expect(ensureForegroundCount == 2)
         #expect(rebuildCount == 2)
@@ -2056,6 +2131,7 @@ struct AppArchitectureTests {
         var rebuildCount = 0
         var connectCount = 0
         var resetCount = 0
+        var recoverCount = 0
         var disconnectCount = 0
         var dormantCount = 0
         var acceptContinuations = true
@@ -2083,6 +2159,7 @@ struct AppArchitectureTests {
             userTorEnabled: { true },
             disconnectNostrRelays: { disconnectCount += 1 },
             connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
             performPushBackgroundWakeFetch: { _, work in
@@ -2134,7 +2211,8 @@ struct AppArchitectureTests {
         // Geo prefetch flushes on foreground activation.
         #expect(prefetchCount == 1)
 
-        // Resume both continuations with `true`: only `foregroundTorReconnectTask` may rebuild & reset.
+        // Resume both continuations with `true`: only `foregroundTorReconnectTask` may rebuild, and
+        // because Tor was not ready on entry it reconnects without a second disconnect.
         torReady = true
         acceptContinuations = false
         let waiters = pendingContinuations
@@ -2145,10 +2223,11 @@ struct AppArchitectureTests {
 
         let wakeOutcome = await wakeTask.value
         #expect(wakeOutcome == .noData)
-        await waitUntil { resetCount == 1 }
+        await waitUntil { connectCount == 1 }
         #expect(rebuildCount == 1)
-        #expect(connectCount == 0)
-        #expect(resetCount == 1)
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
+        #expect(resetCount == 0)
         #expect(disconnectCount == 0)
         #expect(dormantCount == 0)
 
@@ -2172,6 +2251,8 @@ struct AppArchitectureTests {
         var dormantCount = 0
         var ensureForegroundCount = 0
         var resetCount = 0
+        var connectCount = 0
+        var recoverCount = 0
         var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
 
         let deps = AppRuntimeDependencies(
@@ -2192,6 +2273,8 @@ struct AppArchitectureTests {
             activationAllowed: { true },
             userTorEnabled: { true },
             disconnectNostrRelays: { disconnectCount += 1 },
+            connectNostrRelays: { connectCount += 1 },
+            recoverFailedNostrRelays: { recoverCount += 1 },
             resetAllNostrConnections: { resetCount += 1 },
             rebuildTorURLSession: { rebuildCount += 1 },
             torGoDormantOnBackground: { dormantCount += 1 },
@@ -2218,15 +2301,20 @@ struct AppArchitectureTests {
         #expect(rebuildCount == 1)
         #expect(dormantCount == 1)
         #expect(ensureForegroundCount == 1)
+        #expect(connectCount == 0)
         #expect(resetCount == 0)
 
         let continuation = pendingContinuations.removeFirst()
         continuation.resume(returning: true)
-        await waitUntil { resetCount == 1 }
+        await waitUntil { connectCount == 1 }
 
         // Must not rebuild again after Tor becomes ready (would cancel freshly-started requests).
         #expect(rebuildCount == 1)
-        #expect(resetCount == 1)
+        // Relays were disconnected on wake entry; a reset here would disconnect a second time.
+        #expect(disconnectCount == 1)
+        #expect(recoverCount == 1)
+        #expect(connectCount == 1)
+        #expect(resetCount == 0)
     }
 
     @Test("AppRuntime macOS wake direct mode rebuilds TorURLSession before reconnecting relays")
