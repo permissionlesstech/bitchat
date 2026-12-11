@@ -1235,7 +1235,12 @@ extension BLEService {
         SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)
         for pending in payloads {
             let isPrivateMedia = NoisePayloadType.isPrivateFile(rawValue: pending.payload.first)
+            let isTriBandControl = NoisePayloadType.isTriBandControl(rawValue: pending.payload.first)
             let privateMediaTransferId = isPrivateMedia ? pending.transferId : nil
+
+            if isTriBandControl, isMeshPeerBlocked(peerID) {
+                continue
+            }
 
             if isPrivateMedia {
                 switch privateMediaSendPolicy(to: peerID) {

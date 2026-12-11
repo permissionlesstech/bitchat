@@ -104,4 +104,11 @@ struct BLENoiseSessionQueues {
         }
         return false
     }
+
+    mutating func removeTriBandPayloads(for peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        guard var payloads = typedPayloadsByPeerID[shortPeer] else { return }
+        payloads.removeAll { NoisePayloadType.isTriBandControl(rawValue: $0.payload.first) }
+        typedPayloadsByPeerID[shortPeer] = payloads.isEmpty ? nil : payloads
+    }
 }

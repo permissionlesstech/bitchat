@@ -41,6 +41,28 @@ extension BLEService {
         sendNoisePayload(NoisePayload(type: .wifiBulkAccept, data: payload).encode(), to: peerID)
     }
 
+    func cancelPendingTriBandPayloads(for peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        messageQueue.async { [weak self] in
+            self?.pendingNoiseSessionQueues.removeTriBandPayloads(for: shortPeer)
+        }
+    }
+
+    func isMeshPeerBlocked(_ peerID: PeerID) -> Bool {
+        let shortPeer = peerID.toShort()
+        if let staticKey = noiseService.getPeerPublicKeyData(shortPeer)
+            ?? peerRegistry.read({ $0.info(for: shortPeer)?.noisePublicKey }),
+           identityManager.isBlocked(fingerprint: staticKey.sha256Fingerprint()) {
+            return true
+        }
+        if let fingerprint = peerRegistry.fingerprint(for: shortPeer),
+           identityManager.isBlocked(fingerprint: fingerprint) {
+            return true
+        }
+        return identityManager.getCryptoIdentitiesByPeerIDPrefix(shortPeer)
+            .contains { identityManager.isBlocked(fingerprint: $0.fingerprint) }
+    }
+
     // MARK: - Band 2: P2P Wi-Fi Verified Private Media Delivery
 
     func deliverExternalPrivateFile(
