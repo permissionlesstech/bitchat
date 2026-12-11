@@ -46,6 +46,8 @@ final class NostrPeerRouteStore: ObservableObject {
     private var needsPersistAfterLoad = false
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
+    private var lastPersistenceEnabled: Bool
+    private var privacySettingsChanges: AnyCancellable?
 
     var isInitialLoadSettled: Bool {
         !isInitialLoadPending
@@ -56,10 +58,12 @@ final class NostrPeerRouteStore: ObservableObject {
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         loadSynchronously: Bool = TestEnvironment.isRunningTests,
+        notificationCenter: NotificationCenter = .default,
         persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.shouldPersistPrivateHistory() }
     ) {
         self.keychain = keychain
         self.persistenceEnabledProvider = persistenceEnabledProvider
+        self.lastPersistenceEnabled = persistenceEnabledProvider()
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -68,7 +72,15 @@ final class NostrPeerRouteStore: ObservableObject {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            if persistenceEnabledProvider() {
+            privacySettingsChanges = notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
+                .sink { [weak self] _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.syncPersistencePreference() }
+                    } else {
+                        Task { @MainActor [weak self] in self?.syncPersistencePreference() }
+                    }
+                }
+            if lastPersistenceEnabled {
                 if loadSynchronously {
                     loadFromDisk()
                 } else {
@@ -77,6 +89,17 @@ final class NostrPeerRouteStore: ObservableObject {
             } else {
                 clearPersistedData()
             }
+        }
+    }
+
+    private func syncPersistencePreference() {
+        let enabled = persistenceEnabledProvider()
+        guard lastPersistenceEnabled != enabled else { return }
+        lastPersistenceEnabled = enabled
+        if enabled {
+            persist()
+        } else {
+            clearPersistedData()
         }
     }
 

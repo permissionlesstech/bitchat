@@ -1,0 +1,87 @@
+//
+// BLEService+TriBandRadio.swift
+// bitchat
+//
+// Implements `MeshTriBandTransporting` on `BLEService` so Band 1 (UWB),
+// Band 2 (P2P Wi-Fi bulk bursts), and Band 3 (LoRa long-range bridge) ride
+// cleanly on top of the BLE mesh's Noise sessions, capability announces,
+// private media pipeline, and deduplicated packet ingress.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import BitLogger
+import Foundation
+
+extension BLEService {
+    func peerAdvertisesCapability(_ capability: PeerCapabilities, peerID: PeerID) -> Bool {
+        let shortPeer = peerID.toShort()
+        return peerRegistry.read { registry in
+            registry.info(for: shortPeer)?.capabilities.contains(capability) ?? false
+        }
+    }
+
+    func reachablePeers(advertising capability: PeerCapabilities) -> [PeerID] {
+        peerRegistry.reachablePeers(advertising: capability, now: Date())
+    }
+
+    // MARK: - Authenticated Noise Control Plane (0x23 / 0x24 / 0x25)
+
+    func sendUWBHandshake(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .uwbHandshake, data: payload).encode(), to: peerID)
+    }
+
+    func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .wifiBulkOffer, data: payload).encode(), to: peerID)
+    }
+
+    func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID) {
+        sendNoisePayload(NoisePayload(type: .wifiBulkAccept, data: payload).encode(), to: peerID)
+    }
+
+    // MARK: - Band 2: P2P Wi-Fi Verified Private Media Delivery
+
+    func deliverExternalPrivateFile(
+        _ filePacket: BitchatFilePacket,
+        from peerID: PeerID,
+        transferID: String
+    ) {
+        guard !isPanicSuspended,
+              let encoded = filePacket.encode() else {
+            return
+        }
+        let timestamp = Date()
+        messageQueue.async { [weak self] in
+            guard let self, !self.isPanicSuspended else { return }
+            self.fileTransferHandler.handlePrivatePayload(
+                encoded,
+                from: peerID.toShort(),
+                timestamp: timestamp
+            )
+            SecureLogger.debug(
+                "📶 WiFiBulk delivered verified private media \(transferID.prefix(8))… from \(peerID.id.prefix(8))…",
+                category: .ble
+            )
+        }
+    }
+
+    // MARK: - Band 3: LoRa Inbound Packet Injection
+
+    func injectExternalMeshPacket(_ packet: BitchatPacket) {
+        guard !isPanicSuspended else { return }
+        let senderPeer = PeerID(hexData: packet.senderID)
+        handleReceivedPacket(packet, from: senderPeer)
+    }
+
+    /// Forwards eligible outbound mesh packets to an attached LoRa bridge
+    /// without blocking the BLE engine queue.
+    func forwardPacketToLoRaBridgeIfEligible(_ packet: BitchatPacket) {
+        guard let sink = onOutboundMeshPacketForBridge else { return }
+        guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else { return }
+        notifyUI {
+            sink(packet)
+        }
+    }
+}

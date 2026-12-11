@@ -151,26 +151,20 @@ extension ChatViewModel {
     }
 
     @MainActor
-    private func liveVoiceTarget() -> LiveVoiceTarget? {
+    private func liveVoiceTarget(for explicitTarget: VoiceNoteTarget? = nil) -> LiveVoiceTarget? {
         guard liveVoiceCoordinator.liveVoiceEnabled() else { return nil }
 
-        if let selectedPeer = selectedPrivateChatPeer {
-            if selectedPeer.isGroup {
-                guard let (groupID, peers) = reachableGroupVoiceMembers(for: selectedPeer), !peers.isEmpty else {
-                    return nil
-                }
-                return .group(groupID: groupID, peers: peers)
+        if let explicitTarget {
+            switch explicitTarget {
+            case .publicMesh:
+                return .publicMesh
+            case .privateChat(let targetPeer):
+                return directOrGroupLiveVoiceTarget(for: targetPeer)
             }
-            guard !selectedPeer.isGeoDM, !selectedPeer.isGeoChat else { return nil }
-            // A conversation can be selected under the stable 64-hex Noise key
-            // (e.g. after migration on disconnect), but Noise sessions are keyed
-            // by the 16-hex routing ID — normalize once and send to that same
-            // short ID, like the private-message/file paths do.
-            let peerID = selectedPeer.toShort()
-            guard meshService.isPeerReachable(peerID),
-                  case .established = meshService.getNoiseSessionState(for: peerID)
-            else { return nil }
-            return .peer(peerID)
+        }
+
+        if let selectedPeer = selectedPrivateChatPeer {
+            return directOrGroupLiveVoiceTarget(for: selectedPeer)
         }
 
         // Public mesh timeline: signed live broadcast. Geohash channels never
@@ -178,21 +172,50 @@ extension ChatViewModel {
         return activeChannel == .mesh ? .publicMesh : nil
     }
 
-    /// Picks the capture backend for the composer's hold-to-record gesture:
-    /// live push-to-talk when the audience can hear it now — a DM peer that
-    /// is mesh-reachable with an established Noise session, mesh-reachable
-    /// members of a small group, or the public mesh channel — otherwise the
-    /// classic record-then-send voice note.
     @MainActor
-    func makeVoiceCaptureSession() -> VoiceCaptureSession {
+    private func directOrGroupLiveVoiceTarget(for peer: PeerID) -> LiveVoiceTarget? {
+        if peer.isGroup {
+            guard let (groupID, peers) = reachableGroupVoiceMembers(for: peer), !peers.isEmpty else {
+                return nil
+            }
+            return .group(groupID: groupID, peers: peers)
+        }
+        guard !peer.isGeoDM, !peer.isGeoChat else { return nil }
+        guard (peer.prefix == .empty && (peer.isShort || peer.isNoiseKeyHex))
+            || (peer.prefix == .noise && peer.isNoiseKeyHex)
+        else { return nil }
+        // A conversation can be selected or pinned under the stable 64-hex Noise key
+        // (e.g. after migration on disconnect), but Noise sessions are keyed
+        // by the 16-hex routing ID — normalize once and send to that same
+        // short ID, like the private-message/file paths do.
+        let peerID = peer.toShort()
+        guard meshService.isPeerReachable(peerID),
+              case .established = meshService.getNoiseSessionState(for: peerID)
+        else { return nil }
+        return .peer(peerID)
+    }
+
+    /// Picks the capture backend for a hold-to-record or Lock-Screen PTT gesture:
+    /// live push-to-talk when `target` (or the active conversation when `target`
+    /// is nil) can hear it now — a DM peer that is mesh-reachable with an
+    /// established Noise session, mesh-reachable members of a small group, or
+    /// the public mesh channel — otherwise the classic record-then-send voice note.
+    @MainActor
+    func makeVoiceCaptureSession(
+        for target: VoiceNoteTarget? = nil,
+        capture: (any PTTCapturing)? = nil
+    ) -> VoiceCaptureSession {
         // Live voice rides the mesh only; frames are useful now or never,
         // so a transport without the capability just drops them.
         let voiceTransport = meshService as? MeshVoiceStreaming
-        switch liveVoiceTarget() {
+        switch liveVoiceTarget(for: target) {
         case .peer(let peerID):
-            return PTTLiveVoiceSession(sendPacket: { packet in
-                voiceTransport?.sendVoiceFrame(packet, to: peerID)
-            })
+            return PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    voiceTransport?.sendVoiceFrame(packet, to: peerID)
+                },
+                capture: capture
+            )
         case .group(let groupID, let peers):
             return PTTLiveVoiceSession(
                 sendPacket: { packet in
@@ -200,14 +223,23 @@ extension ChatViewModel {
                         voiceTransport?.sendVoiceFrame(packet, to: peerID)
                     }
                 },
+                capture: capture,
                 groupID: groupID
             )
         case .publicMesh:
-            return PTTLiveVoiceSession(sendPacket: { packet in
-                voiceTransport?.sendVoiceFrameBroadcast(packet)
-            })
+            return PTTLiveVoiceSession(
+                sendPacket: { packet in
+                    voiceTransport?.sendVoiceFrameBroadcast(packet)
+                },
+                capture: capture
+            )
         case nil:
-            SecureLogger.info("PTT: hold uses classic voice note (liveVoiceEnabled=\(liveVoiceCoordinator.liveVoiceEnabled()), dmSelected=\(selectedPrivateChatPeer != nil))", category: .session)
+            let isPrivateTarget: Bool = if let target {
+                if case .privateChat = target { true } else { false }
+            } else {
+                selectedPrivateChatPeer != nil
+            }
+            SecureLogger.info("PTT: hold uses classic voice note (liveVoiceEnabled=\(liveVoiceCoordinator.liveVoiceEnabled()), dmSelected=\(isPrivateTarget))", category: .session)
             return VoiceNoteCaptureSession()
         }
     }

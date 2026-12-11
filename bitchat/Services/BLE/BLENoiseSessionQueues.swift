@@ -73,6 +73,15 @@ struct BLENoiseSessionQueues {
         return evicted
     }
 
+    mutating func discardNostrRouteExchanges() {
+        for peerID in Array(typedPayloadsByPeerID.keys) {
+            let remaining = typedPayloadsByPeerID[peerID]?.filter {
+                $0.payload.first != NoisePayloadType.nostrRouteExchange.rawValue
+            } ?? []
+            typedPayloadsByPeerID[peerID] = remaining.isEmpty ? nil : remaining
+        }
+    }
+
     mutating func takeTypedPayloads(for peerID: PeerID) -> [BLEPendingTypedPayload] {
         let payloads = typedPayloadsByPeerID[peerID] ?? []
         typedPayloadsByPeerID.removeValue(forKey: peerID)

@@ -56,6 +56,7 @@ extension ChatViewModel {
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
+        lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
@@ -89,6 +90,7 @@ extension ChatViewModel {
         // Clear UserDefaults identity data
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
+        userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
         PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
@@ -171,6 +173,7 @@ extension ChatViewModel {
         CashuWalletStore.shared.wipe()
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
+        TriBandRadioCoordinator.shared.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
         // Wipe all local push state & OS APNs registration synchronously now;

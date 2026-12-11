@@ -106,6 +106,11 @@ extension BLEService {
         _test_onOutboundPacket?(packetToSend)
         #endif
 
+        // Band 3: forward compact eligible mesh packets (Group SOS/Crew,
+        // Courier envelopes, compact messages/notices) to an attached LoRa
+        // bridge without blocking BLE transmission.
+        forwardPacketToLoRaBridgeIfEligible(packetToSend)
+
         if packetToSend.type == MessageType.fileTransfer.rawValue {
             sendFragmentedPacket(
                 packetToSend,

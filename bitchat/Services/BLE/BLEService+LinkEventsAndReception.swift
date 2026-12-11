@@ -898,7 +898,8 @@ extension BLEService {
             packet,
             from: context.receivedFromPeerID,
             precomputedMessageID: messageID,
-            boundPeerID: linkBoundPeerID
+            boundPeerID: linkBoundPeerID,
+            ingressLink: link
         )
     }
 
@@ -906,10 +907,13 @@ extension BLEService {
         _ packet: BitchatPacket,
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
-        boundPeerID: PeerID? = nil
+        boundPeerID: PeerID? = nil,
+        ingressLink: BLEIngressLinkID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
+        let inheritedIngressLink = ingressLink
+            ?? (DispatchQueue.getSpecific(key: messageQueueKey) != nil ? activePacketIngressLink : nil)
 
         // Capture the panic lifecycle at the first off-messageQueue handoff.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
@@ -934,7 +938,8 @@ extension BLEService {
                     packet,
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
-                    boundPeerID: boundPeerID
+                    boundPeerID: boundPeerID,
+                    ingressLink: inheritedIngressLink
                 )
             }
             return
@@ -956,7 +961,8 @@ extension BLEService {
                     packet,
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
-                    boundPeerID: boundPeerID
+                    boundPeerID: boundPeerID,
+                    ingressLink: inheritedIngressLink
                 )
             }
         } else {
@@ -964,7 +970,8 @@ extension BLEService {
                 packet,
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
-                boundPeerID: boundPeerID
+                boundPeerID: boundPeerID,
+                ingressLink: inheritedIngressLink
             )
         }
     }
@@ -973,7 +980,8 @@ extension BLEService {
         _ packet: BitchatPacket,
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
-        boundPeerID: PeerID? = nil
+        boundPeerID: PeerID? = nil,
+        ingressLink: BLEIngressLinkID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -982,6 +990,12 @@ extension BLEService {
         )
         let senderID = context.senderID
         let messageID = context.messageID
+        let resolvedIngressLink = ingressLink
+            ?? activePacketIngressLink
+            ?? ingressLinks.record(forMessageID: messageID)?.link
+        let previousIngressLink = activePacketIngressLink
+        activePacketIngressLink = resolvedIngressLink
+        defer { activePacketIngressLink = previousIngressLink }
         
         // Only log non-announce packets to reduce noise
         if context.logsHandlingDetails {
@@ -1081,10 +1095,11 @@ extension BLEService {
             guard handleVoiceFrame(packet, from: senderID) else { return }
 
         case .ping:
-            // Rate limiting must key on the ingress link (`peerID`), not the
-            // packet-claimed sender: pings are unsigned, so `senderID` is
-            // attacker-controlled and rotating it would reset the budget.
-            handleMeshPing(packet, fromLink: peerID)
+            // Rate limiting must key on the physical ingress link (`BLEIngressLinkID`),
+            // not a claimed or link-derived `PeerID`: on an unbound link, `peerID`
+            // falls back to `outer.senderID`, which an unannounced neighbor could
+            // otherwise rotate freely across single-frame or fragmented pings.
+            handleMeshPing(packet, ingressLink: resolvedIngressLink)
 
         case .pong:
             handleMeshPong(packet, from: senderID)
@@ -1214,7 +1229,21 @@ extension BLEService {
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
         let payloads = onEngine { () -> [BLEPendingTypedPayload] in
-            pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            let pending = pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            // Handle route payloads before leaving the engine. A Stealth purge
+            // cannot then miss a binding held in an in-flight drain's local list.
+            return pending.filter { item in
+                guard item.payload.first == NoisePayloadType.nostrRouteExchange.rawValue else { return true }
+                guard canSendTypedNoisePayload(item.payload) else { return false }
+                do {
+                    let packet = try makeEncryptedNoisePacket(item.payload, to: peerID)
+                    guard canSendTypedNoisePayload(item.payload) else { return false }
+                    broadcastPacket(packet)
+                } catch {
+                    SecureLogger.error("Failed to send queued Nostr route exchange: \(error)")
+                }
+                return false
+            }
         }
         guard !payloads.isEmpty else { return }
         SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)
