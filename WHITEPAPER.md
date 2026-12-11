@@ -25,7 +25,7 @@ bitchat is a decentralized, peer-to-peer messaging application for secure, priva
 Two transports implement a common `Transport` interface and are coordinated by a `MessageRouter`:
 
 * **BLE mesh** — every device is simultaneously a GATT central and peripheral, relaying packets in a controlled flood. No infrastructure, pairing, or accounts.
-* **Nostr** — private messages to mutual favorites travel in standard **NIP-17 / NIP-44 v2 / NIP-59** gift-wrapped encrypted envelopes alongside BitChat's legacy `v2:` format for backward compatibility (§5.3), over Tor by default where enabled, bridging separate meshes through the internet.
+* **Nostr** — private messages travel in gift-wrapped envelopes: BitChat's `v2:` format by default, and standard **NIP-17 / NIP-44 v2 / NIP-59** for peers that have sent that format and for linked-device self-copies (§5.3), over Tor by default where enabled, bridging separate meshes through the internet.
 
 The router prefers a live mesh link, falls back to Nostr, and engages the courier system when neither can deliver promptly.
 
@@ -82,7 +82,7 @@ Courier envelopes are sealed with the one-way Noise `X` pattern; the sender's id
 
 ### 5.3 Nostr Path
 
-Private messages over Nostr support **both** standard **NIP-17 / NIP-44 v2 / NIP-59** encrypted envelopes (for interoperability with standard Nostr clients and linked-device self-copies) and BitChat's legacy `v2:` XChaCha20-Poly1305 format for backward compatibility with older BitChat clients. In both formats, an unsigned inner rumor (kind 14) is encrypted inside a sender-signed seal (kind 13), which is encrypted again inside an outer gift wrap (kind 1059) signed by a one-time key so relays learn neither the stable sender identity nor the content.
+Private messages over Nostr use one of two encrypted envelope formats: BitChat's `v2:` XChaCha20-Poly1305 format and standard **NIP-17 / NIP-44 v2 / NIP-59**. A client accepts both. To each peer it sends in the format it most recently received from that peer, and `v2:` is the default for a peer it has not yet received from, so older BitChat clients keep working. Standard NIP-17 is therefore used for standard Nostr clients, for BitChat peers that sent NIP-17, and for linked-device self-copies. In both formats, an unsigned inner rumor (kind 14) is encrypted inside a sender-signed seal (kind 13), which is encrypted again inside an outer gift wrap (kind 1059) signed by a one-time key so relays learn neither the stable sender identity nor the content.
 
 The outer `p` tag exposes the recipient's Nostr public key to relays; the plaintext and stable sender identity remain inside authenticated ciphertext. When Tor routing is enabled, `TorURLSession` assigns distinct RFC 1929 SOCKS5 circuit-isolation contexts across Nostr relays, relay directories, Blossom media, Cashu mints, and push gateway traffic. Neither Nostr envelope format provides forward secrecy against later compromise of the recipient's static Nostr private key.
 
