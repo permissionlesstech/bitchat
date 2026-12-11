@@ -58,24 +58,25 @@ enum PeopleSheetPresentationPolicy {
         selectedPrivatePeerID: PeerID?
     ) -> Bool {
         guard !isSplitLayout else { return false }
-        if shouldEndConversationOnSheetDismiss(
+        return shouldEndConversationOnSheetDismiss(
             scenePhase: scenePhase,
             isBluetoothAlertPresented: isBluetoothAlertPresented,
             isVoiceAlertPresented: isVoiceAlertPresented,
             isShareImportAlertPresented: isShareImportAlertPresented,
             isSplitLayout: isSplitLayout
-        ) {
-            return true
-        }
-        return selectedPrivatePeerID == nil
+        ) || selectedPrivatePeerID == nil
     }
 
     static func shouldPresentRootContactDetailSheet(
         showingContactFor: PeerID?,
         isPeopleSheetPresented: Bool,
-        showWalkieTalkieSheet: Bool
+        showWalkieTalkieSheet: Bool,
+        showPlacePeopleSheet: Bool = false
     ) -> Bool {
-        showingContactFor != nil && !isPeopleSheetPresented && !showWalkieTalkieSheet
+        showingContactFor != nil
+            && !isPeopleSheetPresented
+            && !showWalkieTalkieSheet
+            && !showPlacePeopleSheet
     }
 }
 
