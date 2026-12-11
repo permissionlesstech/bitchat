@@ -30,6 +30,10 @@ enum NostrRelaySettings {
 
     enum AddFailure: Error, Equatable {
         case malformed
+        /// A well-formed relay address that the relay URL filter refuses: a
+        /// local or private host, plain `ws://` outside `.onion`, a query, or
+        /// a user name. Saved relays like this drop out of the list on read.
+        case notAllowed
         case alreadyPresent
         case limitReached
     }
@@ -54,8 +58,9 @@ enum NostrRelaySettings {
         // Bare hostnames are the common way people quote a relay: default to
         // `ws` for Tor `.onion` hidden services (end-to-end encrypted by v3
         // onion circuits without WebPKI CA certs) and `wss` for clearnet hosts.
-        guard let normalized = NostrRelayURL.normalized(rawValue, defaultScheme: defaultScheme(for: rawValue)) else {
-            return .failure(.malformed)
+        let scheme = defaultScheme(for: rawValue)
+        guard let normalized = NostrRelayURL.normalized(rawValue, defaultScheme: scheme) else {
+            return .failure(hasRelayShape(rawValue, defaultScheme: scheme) ? .notAllowed : .malformed)
         }
 
         var current = customRelays(in: defaults)
@@ -77,6 +82,24 @@ enum NostrRelaySettings {
         guard let normalized = NostrRelayURL.normalized(url, defaultScheme: defaultScheme(for: url)) else { return }
         let remaining = customRelays(in: defaults).filter { $0 != normalized }
         write(remaining, in: defaults)
+    }
+
+    /// True when the input parses as a ws/wss/http/https address with a host.
+    /// If the relay URL filter still refused it, the address is not allowed,
+    /// not malformed, and the person should hear that.
+    private static func hasRelayShape(_ rawValue: String, defaultScheme: String) -> Bool {
+        var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.contains("://") {
+            value = "\(defaultScheme)://\(value)"
+        }
+        guard let components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(),
+              ["ws", "wss", "http", "https"].contains(scheme),
+              let host = components.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
     }
 
     private static func defaultScheme(for rawValue: String) -> String {

@@ -40021,6 +40021,378 @@
         }
       }
     },
+    "app_info.settings.relays.error.not_allowed": {
+      "comment": "Error shown when a typed relay address is well-formed but refused: a local or private network host, plain ws:// outside .onion, or an address with a query",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ያ የሪሌይ አድራሻ አይፈቀድም። ይፋዊ wss:// አድራሻ ወይም .onion አድራሻ ይጠቀሙ።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "عنوان المرحّل هذا غير مسموح به. استخدم عنوان wss:// عامًا أو عنوان .onion."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu reley ünvanına icazə verilmir. İctimai wss:// ünvanı və ya .onion ünvanı istifadə edin."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Гэты адрас рэтранслятара не дазволены. Выкарыстоўвайце публічны адрас wss:// або адрас .onion."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Този адрес на реле не е разрешен. Използвайте публичен wss:// адрес или .onion адрес."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এই রিলে ঠিকানাটি অনুমোদিত নয়। একটি পাবলিক wss:// ঠিকানা বা একটি .onion ঠিকানা ব্যবহার করুন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەم ناونیشانی گوازەرەوەیە ڕێگەپێدراو نییە. ناونیشانێکی گشتیی wss:// یان ناونیشانێکی .onion بەکاربهێنە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tato adresa relaye není povolená. Použijte veřejnou adresu wss:// nebo adresu .onion."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Den relay-adresse er ikke tilladt. Brug en offentlig wss://-adresse eller en .onion-adresse."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "diese relay-adresse ist nicht erlaubt. nimm eine öffentliche wss://-adresse oder eine .onion-adresse."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αυτή η διεύθυνση αναμεταδότη δεν επιτρέπεται. Χρησιμοποιήστε μια δημόσια διεύθυνση wss:// ή μια διεύθυνση .onion."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That relay address isn’t allowed. Use a public wss:// address or a .onion address."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "esa dirección de relay no está permitida. usa una dirección wss:// pública o una dirección .onion."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esa dirección de relay no está permitida. Usa una dirección wss:// pública o una dirección .onion."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "این نشانی رله مجاز نیست. از یک نشانی wss:// عمومی یا یک نشانی .onion استفاده کنید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tämä välityspalvelimen osoite ei ole sallittu. Käytä julkista wss://-osoitetta tai .onion-osoitetta."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hindi pinapayagan ang address ng relay na iyan. gumamit ng pampublikong wss:// address o isang .onion address."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "cette adresse de relais n'est pas autorisée. utilise une adresse wss:// publique ou une adresse .onion."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આ રિલે સરનામાને મંજૂરી નથી. સાર્વજનિક wss:// સરનામું અથવા .onion સરનામું વાપરો."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba a yarda da wannan adireshin relay ba. Yi amfani da adireshin wss:// na jama'a ko adireshin .onion."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "כתובת הממסר הזו אינה מותרת. השתמש בכתובת wss:// ציבורית או בכתובת .onion."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यह रिले पता अनुमत नहीं है। कोई सार्वजनिक wss:// पता या .onion पता इस्तेमाल करें।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ta adresa releja nije dopuštena. Upotrijebite javnu wss:// adresu ili .onion adresu."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ez a relécím nem engedélyezett. Használj nyilvános wss:// címet vagy .onion címet."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alamat relay itu tidak diizinkan. pakai alamat wss:// publik atau alamat .onion."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "questo indirizzo di relay non è consentito. usa un indirizzo wss:// pubblico o un indirizzo .onion."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリレーのアドレスは使用できません。公開されている wss:// アドレスか .onion アドレスを使ってください。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ეს რელეს მისამართი დაუშვებელია. გამოიყენეთ საჯარო wss:// მისამართი ან .onion მისამართი."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Бұл реле мекенжайына рұқсат етілмейді. Жария wss:// мекенжайын немесе .onion мекенжайын қолданыңыз."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "អាសយដ្ឋានម៉ាស៊ីនបញ្ជូនបន្តនេះមិនត្រូវបានអនុញ្ញាតទេ។ ប្រើអាសយដ្ឋាន wss:// សាធារណៈ ឬអាសយដ្ឋាន .onion។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಆ ರಿಲೇ ವಿಳಾಸಕ್ಕೆ ಅನುಮತಿ ಇಲ್ಲ. ಸಾರ್ವಜನಿಕ wss:// ವಿಳಾಸ ಅಥವಾ .onion ವಿಳಾಸವನ್ನು ಬಳಸಿ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 릴레이 주소는 사용할 수 없습니다. 공개 wss:// 주소나 .onion 주소를 사용하세요."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ആ റിലേ വിലാസം അനുവദനീയമല്ല. ഒരു പൊതു wss:// വിലാസമോ .onion വിലാസമോ ഉപയോഗിക്കുക."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "हा रिले पत्ता वापरण्यास परवानगी नाही. सार्वजनिक wss:// पत्ता किंवा .onion पत्ता वापरा."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alamat relay itu tidak dibenarkan. guna alamat wss:// awam atau alamat .onion."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ထိုရီလေးလိပ်စာကို ခွင့်မပြုပါ။ အများသုံး wss:// လိပ်စာ သို့မဟုတ် .onion လိပ်စာကို အသုံးပြုပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Den reléadressen er ikke tillatt. Bruk en offentlig wss://-adresse eller en .onion-adresse."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यो रिले ठेगानालाई अनुमति छैन। सार्वजनिक wss:// ठेगाना वा .onion ठेगाना प्रयोग गर।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "dat relay-adres is niet toegestaan. gebruik een openbaar wss://-adres of een .onion-adres."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਸ ਰੀਲੇਅ ਪਤੇ ਦੀ ਇਜਾਜ਼ਤ ਨਹੀਂ ਹੈ। ਕੋਈ ਜਨਤਕ wss:// ਪਤਾ ਜਾਂ .onion ਪਤਾ ਵਰਤੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ten adres relay jest niedozwolony. użyj publicznego adresu wss:// albo adresu .onion."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دې ریلې پتې ته اجازه نشته. یوه عامه wss:// پته یا یوه .onion پته وکاروئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "esse endereço de relay não é permitido. use um endereço wss:// público ou um endereço .onion."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "esse endereço de relé não é permitido. usa um endereço wss:// público ou um endereço .onion."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Această adresă de releu nu este permisă. Folosește o adresă wss:// publică sau o adresă .onion."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "этот адрес реле не разрешён. используй публичный адрес wss:// или адрес .onion."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "එම රිලේ ලිපිනයට අවසර නැත. පොදු wss:// ලිපිනයක් හෝ .onion ලිපිනයක් භාවිත කරන්න."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ова адреса релеја није дозвољена. Користите јавну wss:// адресу или .onion адресу."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "den reläadressen är inte tillåten. använd en offentlig wss://-adress eller en .onion-adress."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anwani hiyo ya relay hairuhusiwi. Tumia anwani ya wss:// ya umma au anwani ya .onion."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இந்த ரிலே முகவரிக்கு அனுமதி இல்லை. பொது wss:// முகவரியையோ .onion முகவரியையோ பயன்படுத்தவும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఆ రిలే చిరునామాకు అనుమతి లేదు. పబ్లిక్ wss:// చిరునామా లేదా .onion చిరునామాను ఉపయోగించండి."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่อนุญาตให้ใช้ที่อยู่รีเลย์นี้ ใช้ที่อยู่ wss:// สาธารณะหรือที่อยู่ .onion"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bu röle adresine izin verilmiyor. herkese açık bir wss:// adresi ya da bir .onion adresi kullanın."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ця адреса релея не дозволена. використай публічну адресу wss:// або адресу .onion."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اس ریلے پتے کی اجازت نہیں ہے۔ کوئی عوامی wss:// پتہ یا .onion پتہ استعمال کریں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu reley manziliga ruxsat berilmagan. Ommaviy wss:// manzil yoki .onion manzildan foydalaning."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "địa chỉ relay đó không được phép. hãy dùng một địa chỉ wss:// công khai hoặc một địa chỉ .onion."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此中繼站位址不獲允許。請使用公開的 wss:// 位址或 .onion 位址。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不允许使用这个中继地址。请使用公开的 wss:// 地址或 .onion 地址。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不允許使用這個中繼位址。請使用公開的 wss:// 位址或 .onion 位址。"
+          }
+        }
+      }
+    },
     "app_info.settings.relays.placeholder": {
       "comment": "Placeholder text in the field for adding a relay address",
       "extractionState": "manual",
