@@ -406,7 +406,7 @@ struct NotificationServiceProcessorTests {
 
     @Test func bleFragmentAssemblyBufferEnforcesGlobalByteCapAndOffsetSlices() {
         var buffer = BLEFragmentAssemblyBuffer()
-        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let base = ContinuousClock.now
 
         // Offset Data slice parsing must not crash or mis-index
         var raw = Data([0xAA, 0xBB, 0xCC])
@@ -449,7 +449,7 @@ struct NotificationServiceProcessorTests {
         )
         _ = buffer.append(h1, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1500, now: base)
         #expect(buffer.totalBufferedBytes == 1000)
-        _ = buffer.append(h2, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1500, now: base.addingTimeInterval(1))
+        _ = buffer.append(h2, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1500, now: base.advanced(by: .seconds(1)))
         #expect(buffer.totalBufferedBytes == 1000)
     }
 
@@ -731,7 +731,7 @@ struct NotificationServiceProcessorTests {
             fragmentData: Data(repeating: 0x77, count: 2000),
             isBroadcastFragment: false
         )
-        let result = buffer.append(bigHeader, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1000, now: Date())
+        let result = buffer.append(bigHeader, maxInFlightAssemblies: 10, maxTotalBufferedBytes: 1000, now: ContinuousClock.now)
         if case .oversized = result {
             // Expected
         } else {
