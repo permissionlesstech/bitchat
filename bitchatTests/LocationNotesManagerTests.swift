@@ -51,7 +51,10 @@ struct LocationNotesManagerTests {
             relayDirectoryUpdates: directorySubject.eraseToAnyPublisher()
         )
 
-        let manager = LocationNotesManager(geohash: "!!!", dependencies: deps)
+        // The rejected Unicode input lowercases to valid ASCII. Retry must
+        // honor construction-time validation, not validate the stored label.
+        let manager = LocationNotesManager(geohash: "9q8yyK", dependencies: deps)
+        manager.refresh()
         directorySubject.send(())
         try await Task.sleep(nanoseconds: 20_000_000)
 

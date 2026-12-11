@@ -346,7 +346,7 @@ final class LocationNotesManager: ObservableObject {
             dependencies.unsubscribe(sub)
             subscriptionID = nil
         }
-        guard Geohash.isValidGeohash(geohash), geohash == geohash.lowercased() else {
+        guard !allGeohashes.isEmpty else {
             initialLoadComplete = true
             state = .noRelays
             errorMessage = Strings.noRelays
