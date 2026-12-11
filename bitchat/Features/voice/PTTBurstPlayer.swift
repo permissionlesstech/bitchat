@@ -594,4 +594,8 @@ extension PTTBurstPlayer: ExclusivePlayback {
             self?.stop()
         }
     }
+
+    func stopForPanic() {
+        stop()
+    }
 }

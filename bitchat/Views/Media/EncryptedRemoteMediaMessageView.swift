@@ -478,18 +478,24 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     private let sessionCoordinatorOverride: AudioSessionCoordinator?
     private let exclusivity: VoiceNotePlaybackCoordinator
     private var sessionAcquireInFlight = false
-    private let data: Data
+    private var data: Data
+    private(set) var wipedByPanic = false
 
     init(
         data: Data,
         sessionCoordinator: AudioSessionCoordinator? = nil,
         exclusivity: VoiceNotePlaybackCoordinator? = nil
     ) {
-        self.data = data
+        var owned = Data(count: data.count)
+        owned.withUnsafeMutableBytes { raw in
+            _ = data.copyBytes(to: raw)
+        }
+        self.data = owned
         self.sessionCoordinatorOverride = sessionCoordinator
         self.exclusivity = exclusivity ?? .shared
         super.init()
-        if let p = try? AVAudioPlayer(data: data) {
+        self.exclusivity.registerPrepared(self)
+        if let p = try? AVAudioPlayer(data: self.data) {
             p.delegate = self
             self.player = p
             self.duration = p.duration.isFinite ? max(0, p.duration) : 0
@@ -517,6 +523,10 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     func play() {
+        guard !wipedByPanic, !data.isEmpty else {
+            stop()
+            return
+        }
         if player == nil {
             do {
                 let decoded = try AVAudioPlayer(data: data)
@@ -552,6 +562,25 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
 
     func pauseForExclusivity() {
         stop()
+    }
+
+    func stopForPanic() {
+        wipedByPanic = true
+        timer?.invalidate()
+        timer = nil
+        player?.stop()
+        player = nil
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+        duration = 0
+        progress = 0
+        isPlaying = false
+        releaseSession()
+        exclusivity.deactivate(self)
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully _: Bool) {
