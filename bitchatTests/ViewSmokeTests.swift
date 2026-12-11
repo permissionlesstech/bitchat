@@ -1787,5 +1787,135 @@ struct ViewSmokeTests {
         )
         window.isHidden = true
     }
+
+    @Test("PrivateMessageListView scrolls to bottom when typing a reply or sending a reply from mid-timeline")
+    func privateMessageListView_typingAndSendingReplyScrollsToBottom() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let draftModel = ComposerDraftModel()
+        let peerID = PeerID(str: "1122334455667788")
+        let convID = ConversationID.directPeer(peerID)
+
+        // 40 read messages + 45 unread messages -> initial landing sits mid-timeline at unread divider.
+        let batch: [BitchatMessage] = (0..<85).map { idx in
+            BitchatMessage(
+                id: "r-\(idx)",
+                sender: "Dana",
+                content: "Message \(idx) in reply-typing scroll-to-bottom regression test.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            )
+        }
+        viewModel.conversations.appendBatch(batch, to: convID)
+        viewModel.conversations.markUnread(convID, firstUnreadMessageID: "r-40")
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        viewModel.conversations.markRead(convID)
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            let draftModel: ComposerDraftModel
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+                .environment(\.composerDraftModel, draftModel)
+            }
+        }
+
+        let host = UIHostingController(
+            rootView: Host(peerID: peerID, models: models, draftModel: draftModel).environment(\.appTheme, .liquidGlass)
+        )
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        let minYBefore = -sv.adjustedContentInset.top
+        let maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(sv.contentOffset.y < maxYBefore - 100, "Expected initial unread landing to sit above bottom")
+
+        // 1. Typing a reply in the composer scrolls the list to the bottom.
+        draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
+        draftModel.replaceText("On my way!")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let minYAfterType = -sv.adjustedContentInset.top
+        let maxYAfterType = max(minYAfterType, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(
+            maxYAfterType - sv.contentOffset.y <= 32,
+            "Expected typing a reply to scroll to bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterType))"
+        )
+
+        // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
+        sv.setContentOffset(CGPoint(x: 0, y: minYAfterType), animated: false)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        let replyText = draftModel.takeMessageToSend() ?? "On my way!"
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "own-reply-1",
+                sender: viewModel.nickname,
+                content: replyText,
+                timestamp: Date(timeIntervalSince1970: 1_700_000_200),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Dana",
+                senderPeerID: viewModel.meshService.myPeerID,
+                deliveryStatus: .sending
+            ),
+            to: convID
+        )
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let minYAfterSend = -sv.adjustedContentInset.top
+        let maxYAfterSend = max(minYAfterSend, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(
+            maxYAfterSend - sv.contentOffset.y <= 32,
+            "Expected sending own reply from scrolled-up position to land at bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterSend))"
+        )
+        window.isHidden = true
+    }
     #endif
 }

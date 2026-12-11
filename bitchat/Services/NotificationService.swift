@@ -290,6 +290,11 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeDeliveredForThreads(threadIdentifiers)
     }
 
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        guard !isRunningTests, !identifiers.isEmpty else { return }
+        dependencies.removeNotificationsByIDs(identifiers)
+    }
+
     func requestAuthorization() {
         guard !isRunningTests else { return }
         registerCategories()

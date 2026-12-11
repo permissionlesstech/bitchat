@@ -114,6 +114,9 @@ final class EncryptedHistoryStore: ObservableObject {
         var scopedReadReceipts: [ScopedReadReceipt]
         /// The subset of `scopedReadReceipts` whose READ was withheld.
         var scopedWithheldReadReceipts: [ScopedReadReceipt]
+        /// BitChat message IDs pre-inserted via NSE push handoff that still owe
+        /// their initial Nostr `DELIVERED` ACK once live relay replay arrives.
+        var pendingPushHandoffAckIDs: [String]
         /// Deleted message IDs of mesh and Noise-key threads.
         var deletedMessageIDs: [String]
         /// Deleted messages of `nostr_` threads, per thread.
@@ -133,6 +136,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: [String] = [],
             scopedReadReceipts: [ScopedReadReceipt] = [],
             scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
+            pendingPushHandoffAckIDs: [String] = [],
             deletedMessageIDs: [String] = [],
             deletedThreadMessages: [ThreadTombstone] = [],
             deletedBeforeByKey: [String: Date] = [:]
@@ -149,6 +153,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.withheldReadReceipts = withheldReadReceipts
             self.scopedReadReceipts = scopedReadReceipts
             self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
+            self.pendingPushHandoffAckIDs = pendingPushHandoffAckIDs
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedThreadMessages = deletedThreadMessages
             self.deletedBeforeByKey = deletedBeforeByKey
@@ -167,6 +172,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case withheldReadReceipts
             case scopedReadReceipts
             case scopedWithheldReadReceipts
+            case pendingPushHandoffAckIDs
             case deletedMessageIDs
             case deletedThreadMessages
             case deletedBeforeByKey
@@ -189,6 +195,9 @@ final class EncryptedHistoryStore: ObservableObject {
             ) ?? []
             self.scopedWithheldReadReceipts = try container.decodeIfPresent(
                 [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
+            ) ?? []
+            self.pendingPushHandoffAckIDs = try container.decodeIfPresent(
+                [String].self, forKey: .pendingPushHandoffAckIDs
             ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedThreadMessages = try container.decodeIfPresent(
@@ -246,6 +255,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     nonisolated static let maxMessagesPerConversation = 500
     nonisolated static let maxDeletedMessageIDs = 512
+    nonisolated static let maxPendingPushHandoffAckIDs = 256
     nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
     private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
     #if os(iOS)
@@ -769,6 +779,7 @@ final class EncryptedHistoryStore: ObservableObject {
         withheldReadReceipts: Set<String> = [],
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
+        pendingPushHandoffAckIDs: Set<String> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -788,6 +799,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     withheldReadReceipts: withheldReadReceipts,
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+                    pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
                     now: now
                 )
             }
@@ -810,6 +822,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -824,6 +837,7 @@ final class EncryptedHistoryStore: ObservableObject {
         withheldReadReceipts: Set<String>,
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
+        pendingPushHandoffAckIDs: Set<String>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -907,6 +921,10 @@ final class EncryptedHistoryStore: ObservableObject {
         let retainedScopedWithheld = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
             Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
         ))
+        let retainedPendingPushHandoffAcks = Array(
+            pendingPushHandoffAckIDs.intersection(persistedMessageIDs).sorted()
+                .suffix(Self.maxPendingPushHandoffAckIDs)
+        )
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
         let activeDeletedBefore = deletedBeforeByKey.filter { $0.value >= cutoff }
@@ -925,6 +943,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: retainedWithheldReceipts,
             scopedReadReceipts: retainedScopedReceipts,
             scopedWithheldReadReceipts: retainedScopedWithheld,
+            pendingPushHandoffAckIDs: retainedPendingPushHandoffAcks,
             deletedMessageIDs: deletedMessageIDs,
             deletedThreadMessages: deletedThreadMessages,
             deletedBeforeByKey: activeDeletedBefore
@@ -1110,6 +1129,12 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptScopedWithheld = ScopedReadReceipt.retained(
             snapshot.scopedWithheldReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
         )
+        let retainedAllMessageIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
+        let keptPendingPushHandoffAcks = Array(
+            snapshot.pendingPushHandoffAckIDs
+                .filter { retainedAllMessageIDs.contains($0) }
+                .suffix(maxPendingPushHandoffAckIDs)
+        )
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
         let keptDeletedIDs = snapshot.deletedMessageIDs.count > maxDeletedMessageIDs
@@ -1130,6 +1155,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: keptWithheldReceipts,
             scopedReadReceipts: keptScopedReceipts,
             scopedWithheldReadReceipts: keptScopedWithheld,
+            pendingPushHandoffAckIDs: keptPendingPushHandoffAcks,
             deletedMessageIDs: keptDeletedIDs,
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
@@ -1206,6 +1232,9 @@ final class EncryptedHistoryStore: ObservableObject {
         let mergedScopedWithheld = ScopedReadReceipt.sorted(
             Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
         )
+        let mergedPendingPushHandoffAcks = Array(
+            Set(disk.pendingPushHandoffAckIDs).union(live.pendingPushHandoffAckIDs)
+        ).sorted()
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
         var seenThreadTombstones = Set<ThreadTombstone>()
         let mergedDeletedThreadMessages = (disk.deletedThreadMessages + live.deletedThreadMessages)
@@ -1228,6 +1257,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 withheldReadReceipts: mergedWithheld,
                 scopedReadReceipts: mergedScoped,
                 scopedWithheldReadReceipts: mergedScopedWithheld,
+                pendingPushHandoffAckIDs: mergedPendingPushHandoffAcks,
                 deletedMessageIDs: mergedDeletedIDs,
                 deletedThreadMessages: mergedDeletedThreadMessages,
                 deletedBeforeByKey: mergedDeletedBefore

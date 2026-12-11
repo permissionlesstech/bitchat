@@ -712,11 +712,6 @@ final class ChatPrivateConversationCoordinator {
 
         SecureLogger.info("GeoDM: recv PM <- sender=\(senderPubkey.prefix(8))… mid=\(messageId.prefix(8))…", category: .session)
 
-        // Ack only once the block and dedup checks pass. Outbox retries of a
-        // message we've already acked are dropped by the dedup guard, and
-        // markGeoDeliveryAckSent dedups the actual sends per identity.
-        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
-
         // Prefer the favorite's stored nickname when the sender resolved to a
         // known noise key; the Nostr display name is a geohash-scoped
         // fallback (e.g. "anon#678e") that would mislabel favorite-transport
@@ -724,7 +719,8 @@ final class ChatPrivateConversationCoordinator {
         let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
 
         // Favorite notifications ride the PM channel over account Nostr DMs;
-        // never let geohash DMs mutate favorite or identity state.
+        // never let geohash DMs mutate favorite or identity state, and never
+        // emit a redundant kind-1059 DELIVERED ACK for favorite control frames.
         if !isGeohashDM,
            pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
             handleFavoriteNotification(
@@ -739,7 +735,23 @@ final class ChatPrivateConversationCoordinator {
 
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
+        if context.isDeletedPrivateMessage(
+            messageID: messageId,
+            peerID: conversationPeerID,
+            senderPubkey: senderPubkey,
+            timestamp: messageTimestamp
+        ) {
+            return
+        }
+
         if peerThreadsContainMessage(messageId, in: conversationPeerID, aliasesOf: convKey, accountPubkey: senderPubkey) {
+            // Only emit a DELIVERED ACK when this message was pre-inserted via
+            // NSE push handoff (which could not send wire ACKs before relays
+            // reconnected); skip redundant ACKs for already-persisted history or
+            // BLE-delivered duplicates so reconnects never cause ACK push storms.
+            if context.consumePendingPushHandoffAck(messageId) {
+                sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+            }
             // If this message was already inserted ahead of relay replay (e.g.
             // via the Notification Service Extension handoff on tap) while the
             // user is actively viewing the chat, still emit or withhold READ
@@ -757,14 +769,11 @@ final class ChatPrivateConversationCoordinator {
             }
             return
         }
-        if context.isDeletedPrivateMessage(
-            messageID: messageId,
-            peerID: conversationPeerID,
-            senderPubkey: senderPubkey,
-            timestamp: messageTimestamp
-        ) {
-            return
-        }
+
+        // Ack only once block, control, deletion, and duplicate checks pass.
+        // Outbox retries of a message we've already acked are dropped by the
+        // dedup guard, and markGeoDeliveryAckSent dedups sends per identity.
+        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
 
         let message = processActionMessage(
             BitchatMessage(
@@ -885,7 +894,10 @@ final class ChatPrivateConversationCoordinator {
             return (conversationPeerID, false)
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
+        guard context.appendPrivateMessage(message, to: conversationPeerID) else {
+            return (conversationPeerID, false)
+        }
+        context.recordPendingPushHandoffAck(messageID)
         PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
         return (conversationPeerID, true)
     }

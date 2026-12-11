@@ -339,10 +339,16 @@ final class PushWakeupService: ObservableObject {
         guard !dependencies.isStealthMode() else { return }
         let hex = tokenData.hexEncodedString()
         guard !hex.isEmpty else { return }
+        let previousHex = loadStoredDeviceTokenHex()
         if keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) {
             hasDeviceToken = true
             if PushWakeupSettings.isEnabled(in: defaults) {
-                Task { await syncRegistrationWithGateway() }
+                Task {
+                    if let previousHex, previousHex.caseInsensitiveCompare(hex) != .orderedSame {
+                        await unregisterFromGateway(tokenHexOverride: previousHex)
+                    }
+                    await syncRegistrationWithGateway()
+                }
             }
         }
     }
@@ -831,10 +837,11 @@ final class PushWakeupService: ObservableObject {
 
     func unregisterFromGateway(
         gatewayURL explicitGatewayURL: String? = nil,
-        identity explicitIdentity: NostrIdentity? = nil
+        identity explicitIdentity: NostrIdentity? = nil,
+        tokenHexOverride: String? = nil
     ) async {
         let gen = wipeGeneration
-        guard let tokenHex = loadStoredDeviceTokenHex(),
+        guard let tokenHex = tokenHexOverride ?? loadStoredDeviceTokenHex(),
               let identity = explicitIdentity ?? dependencies.currentNostrIdentity() else {
             return
         }

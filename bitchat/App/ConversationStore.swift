@@ -1215,6 +1215,16 @@ extension ConversationStore {
         return messageIDs
     }
 
+    /// All message IDs across every direct conversation (mesh, Noise-key, and `nostr_` threads).
+    func allDirectMessageIDs() -> Set<String> {
+        var messageIDs = Set<String>()
+        for (id, conversation) in conversationsByID {
+            guard case .direct = id else { continue }
+            messageIDs.formUnion(conversation.messageIDs)
+        }
+        return messageIDs
+    }
+
 }
 
 // MARK: - Diagnostics support

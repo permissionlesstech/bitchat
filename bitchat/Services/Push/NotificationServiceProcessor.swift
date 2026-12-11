@@ -24,7 +24,11 @@ enum NotificationServiceProcessor {
     static var fallbackBody: String {
         localized("push.fallback.new_private_message", fallback: "New private message")
     }
+    static var suppressedFallbackBody: String {
+        localized("push.fallback.sync_activity", fallback: "Activity updated")
+    }
     static let genericPrivateThreadID = "bitchat-private"
+    static let suppressedThreadID = "bitchat-sync"
 
     static func localized(_ key: String, fallback: String, bundle: Bundle = .main) -> String {
         NSLocalizedString(key, tableName: nil, bundle: bundle, value: fallback, comment: "")
@@ -38,9 +42,11 @@ enum NotificationServiceProcessor {
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     static let seenEventIDsKey = "pushExt.seenEventIDs"
+    static let suppressedRequestIDsKey = "pushExt.suppressedRequestIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = "pushExt.sealedMetadata"
     static let panicGenerationKey = "pushExt.panicGeneration"
+    static let maxSuppressedRequestIDs = 64
 
     struct SealedExtensionMetadata: Codable, Equatable, Sendable {
         var peerNames: [String: String]
@@ -173,6 +179,49 @@ enum NotificationServiceProcessor {
             return raw
         }
         return "group.\(fallbackBundleID)"
+    }
+
+    /// Resolves the shared push Keychain access group (`<TeamID>.<PushKeychainGroup>`).
+    /// `$(AppIdentifierPrefix)` is not expanded in `Info.plist` by Xcode, so builds pass
+    /// `DevelopmentTeamID` (`$(DEVELOPMENT_TEAM)`) and `PushKeychainGroup` (`$(PUSH_KEYCHAIN_GROUP)`).
+    static func resolvePushKeychainAccessGroup(
+        mainBundleID: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?,
+        pushKeychainGroup: String?
+    ) -> String? {
+        let prefix: String? = {
+            if let raw = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               !raw.contains("$(") {
+                return raw.hasSuffix(".") ? raw : "\(raw)."
+            }
+            if let team = developmentTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty,
+               !team.contains("$("),
+               team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return "\(team)."
+            }
+            return nil
+        }()
+        guard let prefix else { return nil }
+        let suffix: String
+        if let rawGroup = pushKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            suffix = rawGroup
+        } else {
+            suffix = "\(mainBundleID).push"
+        }
+        return "\(prefix)\(suffix)"
+    }
+
+    /// Returns whether the Notification Service Extension is entitled to
+    /// `com.apple.developer.usernotifications.filtering`.
+    /// Without that restricted entitlement, passing an empty `UNNotificationContent()`
+    /// causes iOS to reject the modification and display the original loud APNs alert.
+    static func supportsNotificationFiltering(infoValue: Any?) -> Bool {
+        (infoValue as? Bool) == true
     }
 
     /// Resolves the main app bundle ID from an extension's bundle identifier
@@ -393,13 +442,97 @@ enum NotificationServiceProcessor {
     }
 
     /// Returns a genuinely empty `UNNotificationContent()` when `shouldSuppressNotification`
-    /// is true so iOS's `com.apple.developer.usernotifications.filtering` entitlement
-    /// drops background remote alerts for blocked/muted/already-seen/control envelopes.
-    static func deliveryContent(for processedContent: UNMutableNotificationContent) -> UNNotificationContent {
+    /// is true and the extension holds `com.apple.developer.usernotifications.filtering`.
+    /// When the restricted filtering entitlement is unavailable, returns a non-empty
+    /// passive/silent replacement so iOS does not reject the empty content and fall back
+    /// to displaying the original loud `time-sensitive` APNs alert.
+    static func deliveryContent(
+        for processedContent: UNMutableNotificationContent,
+        supportsNotificationFiltering: Bool = true
+    ) -> UNNotificationContent {
         if shouldSuppressNotification(processedContent) {
-            return UNNotificationContent()
+            if supportsNotificationFiltering {
+                return UNNotificationContent()
+            }
+            let quiet = UNMutableNotificationContent()
+            quiet.title = fallbackTitle
+            quiet.subtitle = ""
+            quiet.body = suppressedFallbackBody
+            quiet.sound = nil
+            quiet.badge = nil
+            quiet.interruptionLevel = .passive
+            quiet.relevanceScore = 0
+            quiet.threadIdentifier = suppressedThreadID
+            quiet.userInfo = ["bitchat_silent_control": true]
+            return quiet
         }
         return processedContent
+    }
+
+    /// Atomically pops previously delivered suppressed notification identifiers (so the
+    /// extension can remove stale quiet cards from Notification Center) and records
+    /// `currentRequestID` when the current push is a non-filtered suppressed control.
+    static func takeAndRecordSuppressedRequestIDs(
+        currentRequestID: String,
+        isCurrentSuppressed: Bool,
+        in sharedDefaults: UserDefaults?,
+        lockFileURL: URL? = nil
+    ) -> [String] {
+        guard let sharedDefaults else { return [] }
+        let trimmedID = currentRequestID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = withSharedStateLock(
+            defaults: sharedDefaults,
+            lockFileURL: lockFileURL
+        ) { _ -> [String] in
+            _ = sharedDefaults.synchronize()
+            let existing = sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? []
+            let stale = existing.filter { !$0.isEmpty && $0 != trimmedID }
+            if isCurrentSuppressed && !trimmedID.isEmpty {
+                var next = [trimmedID]
+                if next.count > maxSuppressedRequestIDs {
+                    next = Array(next.suffix(maxSuppressedRequestIDs))
+                }
+                sharedDefaults.set(next, forKey: suppressedRequestIDsKey)
+            } else if !existing.isEmpty {
+                sharedDefaults.removeObject(forKey: suppressedRequestIDsKey)
+            }
+            _ = sharedDefaults.synchronize()
+            return stale
+        }
+        switch result {
+        case .acquired(let stale):
+            return stale
+        case .lockFailed:
+            return []
+        }
+    }
+
+    /// Drains all tracked suppressed notification request identifiers so the main app
+    /// can clear any lingering passive sync cards from Notification Center.
+    static func drainSuppressedRequestIDs(
+        in sharedDefaults: UserDefaults?,
+        lockFileURL: URL? = nil
+    ) -> [String] {
+        guard let sharedDefaults else { return [] }
+        let result = withSharedStateLock(
+            defaults: sharedDefaults,
+            lockFileURL: lockFileURL
+        ) { _ -> [String] in
+            _ = sharedDefaults.synchronize()
+            let existing = (sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? [])
+                .filter { !$0.isEmpty }
+            if !existing.isEmpty {
+                sharedDefaults.removeObject(forKey: suppressedRequestIDsKey)
+                _ = sharedDefaults.synchronize()
+            }
+            return existing
+        }
+        switch result {
+        case .acquired(let ids):
+            return ids
+        case .lockFailed:
+            return []
+        }
     }
 
     private enum Phase1ReadOutcome {
