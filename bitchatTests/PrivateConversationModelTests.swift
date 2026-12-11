@@ -174,6 +174,26 @@ struct PrivateConversationModelTests {
         #expect(model.selectedPeerID == nil)
     }
 
+    @Test("An offline mesh contact's private alias is never a fallback for public actions")
+    func aliasOnlyContactHasNoPublicActionName() {
+        let (model, vm, _, _, _) = makeModel()
+        let key = Data(repeating: 0xed, count: 32)
+        let peer = PeerID(hexData: key)
+        vm.identityManager.updateSocialIdentity(SocialIdentity(
+            fingerprint: key.sha256Fingerprint(), localPetname: "PrivateAlias", claimedNickname: "",
+            trustLevel: .unknown, isFavorite: false, isBlocked: false, notes: nil
+        ))
+
+        let aliasOnly = model.contactProfileSummary(for: peer)
+        #expect(aliasOnly.displayName == "PrivateAlias")
+        #expect(aliasOnly.mentionName == nil)
+        #expect(aliasOnly.canDirectMessage)
+
+        let fromMessage = model.contactProfileSummary(for: peer, fallbackDisplayName: "Alice")
+        #expect(fromMessage.displayName == "PrivateAlias")
+        #expect(fromMessage.mentionName == "Alice")
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

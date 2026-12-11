@@ -225,10 +225,9 @@ struct ContactDetailSheet: View {
     // MARK: - Sections
 
     private func hasQuickActions(summary: ContactProfileSummary) -> Bool {
-        (actions.onDirectMessage != nil && summary.canDirectMessage)
-            || actions.onMention != nil
-            || actions.onHug != nil
-            || actions.onSlap != nil
+        if actions.onDirectMessage != nil && summary.canDirectMessage { return true }
+        guard summary.mentionName != nil else { return false }
+        return actions.onMention != nil || actions.onHug != nil || actions.onSlap != nil
     }
 
     private func quickActionsBar(
@@ -249,7 +248,7 @@ struct ContactDetailSheet: View {
                 }
             }
 
-            if let onMention = actions.onMention {
+            if let mentionTarget, let onMention = actions.onMention {
                 quickActionTile(
                     title: String(localized: "content.actions.mention", defaultValue: "Mention", comment: "Quick action to mention a peer"),
                     systemImage: "at",
@@ -261,7 +260,7 @@ struct ContactDetailSheet: View {
                 }
             }
 
-            if let onHug = actions.onHug {
+            if let mentionTarget, let onHug = actions.onHug {
                 quickActionTile(
                     title: String(localized: "content.actions.hug", defaultValue: "Hug", comment: "Quick action to hug a peer"),
                     systemImage: "heart.fill",
@@ -273,7 +272,7 @@ struct ContactDetailSheet: View {
                 }
             }
 
-            if let onSlap = actions.onSlap {
+            if let mentionTarget, let onSlap = actions.onSlap {
                 quickActionTile(
                     title: String(localized: "content.actions.slap", defaultValue: "Slap", comment: "Quick action to slap a peer"),
                     systemImage: "fish.fill",
