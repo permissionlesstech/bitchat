@@ -129,6 +129,15 @@ struct MessageFormattingEngineTests {
         #expect(suffix == "#a1b2")
     }
 
+    @Test func splitSuffix_edgeCases() {
+        #expect("".splitSuffix() == ("", ""))
+        #expect("#123".splitSuffix() == ("#123", ""))
+        #expect("#a1b2".splitSuffix() == ("", "#a1b2"))
+        #expect("alice#123g".splitSuffix() == ("alice#123g", ""))
+        #expect("alice#1234\u{0301}".splitSuffix() == ("alice#1234\u{0301}", ""))
+        #expect("cafe\u{0301}#AB12".splitSuffix() == ("cafe\u{0301}", "#AB12"))
+    }
+
     @Test func hasVeryLongToken_noLongToken() {
         let content = "Short words only here"
         #expect(!content.hasVeryLongToken(threshold: 50))

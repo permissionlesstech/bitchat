@@ -176,6 +176,107 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    @Test func formatMessageAsTextAndBodyHandleRichTokensConsistently() throws {
+        let viewModel = makeViewModel()
+        viewModel.nickname = "jack"
+        let mySuffix = String(viewModel.meshService.myPeerID.id.prefix(4))
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+
+        let peerID = PeerID(str: "0123456789abcdef")
+        let cashuToken = "cashuA" + String(repeating: "a", count: 44)
+        let bolt11 = "lnbc100n1" + String(repeating: "q", count: 55)
+        let rich = BitchatMessage(
+            id: "fmt-tokens-1",
+            sender: "alice#1234",
+            content: "hi @jack#\(mySuffix) @jack#ffff foo#u4pru #u4pru #mesh \(cashuToken) lightning:\(bolt11) https://bitchat.free",
+            timestamp: Date(timeIntervalSince1970: 1_700_000_500),
+            isRelay: false,
+            senderPeerID: peerID,
+            mentions: ["jack"]
+        )
+
+        let text = formatter.formatMessageAsText(rich, colorScheme: .dark, theme: .matrix)
+        let body = formatter.formatMessageBody(rich, colorScheme: .dark, theme: .liquidGlass)
+
+        let expectedGeoURL = try #require(URL(string: "bitchat://geohash/u4pru"))
+        let expectedWebURL = try #require(URL(string: "https://bitchat.free"))
+        let expectedTextBody = "hi @jack#\(mySuffix) @jack#ffff foo#u4pru #u4pru #mesh     https://bitchat.free"
+        #expect(String(body.characters) == expectedTextBody)
+        #expect(String(text.characters) == "<@alice#1234> \(expectedTextBody) [\(rich.formattedTimestamp)]")
+
+        let textGeoLinks = text.runs.compactMap { run -> URL? in
+            String(text[run.range].characters) == "#u4pru"
+                ? run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self]
+                : nil
+        }
+        let bodyGeoLinks = body.runs.compactMap { run -> URL? in
+            String(body[run.range].characters) == "#u4pru"
+                ? run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self]
+                : nil
+        }
+        #expect(textGeoLinks == [expectedGeoURL])
+        #expect(bodyGeoLinks == [expectedGeoURL])
+
+        let bodyWebLinks = body.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+        #expect(bodyWebLinks.contains(expectedWebURL))
+
+        let selfColor = PeerColorContrast.selfColor(isDark: true)
+        let selfMentionRuns = body.runs.filter { String(body[$0.range].characters) == "@jack" }
+        #expect(selfMentionRuns.count == 2)
+        #expect(selfMentionRuns[0].attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == selfColor)
+        #expect(selfMentionRuns[1].attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] != selfColor)
+
+        // False-positive content hints with no regex matches preserve exact plain text.
+        let falseHint = BitchatMessage(
+            id: "fmt-false-hint",
+            sender: "bob",
+            content: "foo://bar #! lnbc",
+            timestamp: Date(timeIntervalSince1970: 1_700_000_600),
+            isRelay: false,
+            senderPeerID: peerID
+        )
+        #expect(String(formatter.formatMessageBody(falseHint, colorScheme: .light).characters) == "foo://bar #! lnbc")
+        #expect(String(formatter.formatMessageAsText(falseHint, colorScheme: .light).characters) == "<@bob> foo://bar #! lnbc [\(falseHint.formattedTimestamp)]")
+    }
+
+    @Test func verifiedSealAppearsInPublicHeadersAndOmitsInPrivateChats() throws {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let peerID = PeerID(str: "0123456789abcdef")
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let transport = try #require(viewModel.meshService as? MockTransport)
+        transport.peerFingerprints[peerID] = fingerprint
+        viewModel.peerIdentityStore.setVerified(fingerprint, verified: true)
+
+        let publicMsg = BitchatMessage(
+            id: "fmt-vf-pub",
+            sender: "alice#1234",
+            content: "hello",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: false,
+            senderPeerID: peerID
+        )
+        #expect(String(formatter.formatMessageAsText(publicMsg, colorScheme: .dark).characters).hasPrefix("<@alice#1234 ✓> "))
+        #expect(String(formatter.formatMessageHeader(publicMsg, colorScheme: .dark).characters) == "<@alice#1234 ✓> ")
+        #expect(String(formatter.formatModernSenderName(publicMsg, colorScheme: .dark).characters) == "alice#1234 ✓")
+
+        let privateMsg = BitchatMessage(
+            id: "fmt-vf-dm",
+            sender: "alice#1234",
+            content: "secret",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "me",
+            senderPeerID: peerID
+        )
+        #expect(String(formatter.formatMessageAsText(privateMsg, colorScheme: .dark).characters).hasPrefix("<@alice#1234> "))
+        #expect(String(formatter.formatMessageHeader(privateMsg, colorScheme: .dark).characters) == "<@alice#1234> ")
+        #expect(String(formatter.formatModernSenderName(privateMsg, colorScheme: .dark).characters) == "alice#1234")
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel() -> ChatViewModel {
