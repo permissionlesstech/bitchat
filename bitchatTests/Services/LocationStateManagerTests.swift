@@ -27,6 +27,54 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(teleportedLoaded)
     }
 
+    func test_bookmarksAndSelection_rejectInvalidCharactersAndOverlongGeohashes() async throws {
+        let storage = makeStorage()
+        let corruptSelected = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pr!!"))
+        storage.set(try JSONEncoder().encode(corruptSelected), forKey: "locationChannel.selected")
+        storage.set(
+            try JSONEncoder().encode(["general", "u4pr!!", "9q8yy\u{212A}", "9q8yyk8y12345", "#9Q8YY"]),
+            forKey: "locationChannel.bookmarks"
+        )
+        storage.set(
+            try JSONEncoder().encode(["#9Q8YY": "San Francisco", "general": "Noise"]),
+            forKey: "locationChannel.bookmarkNames"
+        )
+        storage.set(
+            try JSONEncoder().encode(["#9Q8YY", "general"]),
+            forKey: "locationChannel.teleportedSet"
+        )
+
+        let geocoder = MockLocationGeocoder()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .denied),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+
+        let deniedLoaded = await waitUntil { manager.permissionState == .denied }
+        XCTAssertTrue(deniedLoaded)
+        XCTAssertEqual(manager.selectedChannel, .mesh)
+        XCTAssertEqual(manager.bookmarks, ["9q8yy"])
+        XCTAssertEqual(manager.bookmarkNames, ["9q8yy": "San Francisco"])
+
+        manager.addBookmark("hello!")
+        manager.addBookmark("9q8yy\u{212A}")
+        manager.addBookmark("u4pruydqqvj12")
+        XCTAssertEqual(manager.bookmarks, ["9q8yy"])
+
+        manager.select(.location(GeohashChannel(level: .city, geohash: "#9Q8YY")))
+        let teleportedRestored = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .city, geohash: "9q8yy"))
+                && manager.teleported
+        }
+        XCTAssertTrue(teleportedRestored)
+
+        manager.select(.location(GeohashChannel(level: .city, geohash: "!!!")))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(manager.selectedChannel, .location(GeohashChannel(level: .city, geohash: "9q8yy")))
+    }
+
     func test_enableLocationChannels_requestsAuthorizationWhenStatusIsUndetermined() {
         let locationManager = MockLocationManager(authorizationStatus: .notDetermined)
         let manager = LocationStateManager(
