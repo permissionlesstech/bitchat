@@ -117,6 +117,38 @@ struct PrivateConversationModelTests {
         #expect(meshSummary.mentionName == "MeshCarol")
     }
 
+    @Test("A geochat sender's contact summary points at the location thread of the selected channel")
+    func geochatSenderSummaryUsesTheLocationThreadKey() async throws {
+        let (model, vm, conversations, _, _) = makeModel()
+        let sender = try NostrIdentity.generate()
+        let publicPeer = PeerID(nostr: sender.publicKeyHex)
+        let accountThread = PeerID(nostr_: sender.publicKeyHex)
+        let locationThread = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
+        vm.registerNostrKeyMapping(sender.publicKeyHex, for: publicPeer)
+        _ = conversations.append(
+            BitchatMessage(id: "account-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: accountThread),
+            to: .directPeer(accountThread)
+        )
+
+        // Without a location channel there is no location thread to point at.
+        let meshSummary = model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x")
+        #expect(meshSummary.conversationPeerID == nil)
+        #expect(!meshSummary.hasDirectConversation)
+
+        vm.locationManager.select(.location(GeohashChannel(level: .city, geohash: "u4pruy")))
+        #expect(await TestHelpers.waitUntil(
+            { model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").conversationPeerID == locationThread },
+            timeout: TestConstants.longTimeout
+        ))
+        // The account thread with the same key is not this person's location thread.
+        #expect(!model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
+        _ = conversations.append(
+            BitchatMessage(id: "geo-1", sender: "x", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: locationThread),
+            to: .directPeer(locationThread)
+        )
+        #expect(model.contactProfileSummary(for: publicPeer, fallbackDisplayName: "x").hasDirectConversation)
+    }
+
     @Test("selectedHeaderState updates for mesh DM, GeoDM, and group conversations, and toggleBlock toggles geo block state")
     func headerStateAndBlockToggle() async throws {
         let (model, vm, _, _, _) = makeModel()

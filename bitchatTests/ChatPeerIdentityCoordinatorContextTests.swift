@@ -156,6 +156,7 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     var geoDMGeohashes: [PeerID: String] = [:]
     var geohashPeople: [GeoPerson] = []
     private(set) var registeredNostrKeyMappings: [(pubkey: String, peerID: PeerID)] = []
+    private(set) var registeredGeoDMGeohashes: [PeerID: String] = [:]
 
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geoDMGeohashes[peerID] }
 
@@ -164,6 +165,10 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) {
         nostrKeyMapping[peerID] = pubkey
         registeredNostrKeyMappings.append((pubkey, peerID))
+    }
+
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
+        registeredGeoDMGeohashes[peerID] = geohash
     }
 
     // Favorites
@@ -447,14 +452,19 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.geohashPeople = [GeoPerson(id: pubkey, displayName: "alice#6789", lastSeen: Date())]
         context.geoNicknames[pubkey] = "alice"
 
+        // The location thread is keyed and bound to this channel's geohash,
+        // never the bare `nostr_` key that an account DM thread uses.
+        let locationThread = PeerID(nostr_: pubkey, geohash: "u4pruy")
+        #expect(locationThread != PeerID(nostr_: pubkey))
         // Suffixed display-name match.
         let bySuffix = coordinator.getPeerIDForNickname("alice#6789")
-        #expect(bySuffix == PeerID(nostr_: pubkey))
+        #expect(bySuffix == locationThread)
         // Base-nickname match via geoNicknames.
         let byBase = coordinator.getPeerIDForNickname("ALICE")
-        #expect(byBase == PeerID(nostr_: pubkey))
+        #expect(byBase == locationThread)
         #expect(context.registeredNostrKeyMappings.count == 2)
-        #expect(context.registeredNostrKeyMappings.allSatisfy { $0.pubkey == pubkey })
+        #expect(context.registeredNostrKeyMappings.allSatisfy { $0.pubkey == pubkey && $0.peerID == locationThread })
+        #expect(context.registeredGeoDMGeohashes == [locationThread: "u4pruy"])
 
         // Mesh channel falls through to the unified peer service.
         context.activeChannel = .mesh
@@ -479,8 +489,8 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.peerIDsByNickname["alice"] = PeerID(str: "1122334455667788")
 
         #expect(coordinator.getPeerIDForNickname("alice") == nil)
-        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA))
-        #expect(coordinator.getPeerIDForNickname("alice#bbbb") == PeerID(nostr_: aliceB))
+        #expect(coordinator.getPeerIDForNickname("alice#aaaa") == PeerID(nostr_: aliceA, geohash: "u4pruy"))
+        #expect(coordinator.getPeerIDForNickname("alice#bbbb") == PeerID(nostr_: aliceB, geohash: "u4pruy"))
     }
 
     @Test @MainActor

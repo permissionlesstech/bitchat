@@ -94,6 +94,12 @@ protocol ChatPeerIdentityContext: AnyObject {
     func accountDMNoiseKey(for peerID: PeerID) -> Data?
     /// Verified 64-hex Nostr pubkey bound to `noiseKey` via a group member's `SignedNostrBinding`.
     func verifiedGroupMemberNostrPubkeyHex(forNoiseKey noiseKey: Data) -> String?
+    /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID)
+}
+
+extension ChatPeerIdentityContext {
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {}
 }
 
 extension ChatViewModel: ChatPeerIdentityContext {
@@ -547,15 +553,21 @@ final class ChatPeerIdentityCoordinator {
         // them to the same canonical (NFC) form nicknames are stored in.
         let nickname = nickname.normalizedNickname
         switch context.activeChannel {
-        case .location:
+        case .location(let channel):
+            // A location DM thread is keyed and bound to this channel's
+            // geohash, so it is never the person's account DM thread.
+            func locationConversationKey(for pubkey: String) -> PeerID {
+                let conversationKey = PeerID(nostr_: pubkey, geohash: channel.geohash)
+                context.registerNostrKeyMapping(pubkey, for: conversationKey)
+                context.registerGeoDMGeohash(channel.geohash, for: conversationKey)
+                return conversationKey
+            }
             if nickname.contains("#") {
                 let people = context.visibleGeohashPeople().filter {
                     $0.displayName.normalizedNickname == nickname
                 }
                 if people.count == 1, let person = people.first {
-                    let conversationKey = PeerID(nostr_: person.id)
-                    context.registerNostrKeyMapping(person.id, for: conversationKey)
-                    return conversationKey
+                    return locationConversationKey(for: person.id)
                 }
             }
 
@@ -566,9 +578,7 @@ final class ChatPeerIdentityCoordinator {
                 .lowercased() ?? nickname.lowercased()
             let geoMatches = context.geoNicknames.filter { $0.value.lowercased() == base }
             if geoMatches.count == 1, let pubkey = geoMatches.keys.first {
-                let conversationKey = PeerID(nostr_: pubkey)
-                context.registerNostrKeyMapping(pubkey, for: conversationKey)
-                return conversationKey
+                return locationConversationKey(for: pubkey)
             }
             if geoMatches.count > 1 {
                 return nil

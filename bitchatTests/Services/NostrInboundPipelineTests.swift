@@ -324,9 +324,65 @@ struct NostrInboundPipelineTests {
             timeout: TestConstants.longTimeout
         )
         #expect(done)
-        let expectedConvKey = PeerID(nostr_: sender.publicKeyHex)
-        #expect(ctx.geoDMGeohashes[expectedConvKey] == "9q8yy")
+        let expectedConvKey = PeerID(nostr_: sender.publicKeyHex, geohash: "9q8yy")
+        #expect(ctx.geoDMGeohashes == [expectedConvKey: "9q8yy"])
+        #expect(ctx.keyMappings[expectedConvKey] == sender.publicKeyHex)
         #expect(ctx.privateMessages.first?.isGeohashDM == true)
+        #expect(ctx.privateMessages.allSatisfy { $0.convKey == expectedConvKey })
+        #expect(ctx.deliveredAcks.first?.2 == expectedConvKey)
+        #expect(ctx.readReceipts.first?.2 == expectedConvKey)
+    }
+
+    @Test("Account DM and location DMs from one key land in three threads")
+    func accountAndLocationDMsFromOneKeyUseSeparateThreads() async throws {
+        let sender = try NostrIdentity.generate()
+        let account = try NostrIdentity.generate()
+        let location = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: account)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        func pmWrap(_ messageID: String, to recipient: NostrIdentity) throws -> NostrEvent {
+            let encoded = try #require(
+                NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: messageID, messageID: messageID)
+            )
+            return try NostrProtocol.createPrivateMessage(
+                content: encoded, recipientPubkey: recipient.publicKeyHex, senderIdentity: sender
+            )
+        }
+
+        await pipeline.processNostrMessage(try pmWrap("account-1", to: account))
+        pipeline.handleGiftWrap(try pmWrap("geo-1", to: location), id: location, geohash: "u4pruy")
+        pipeline.handleGiftWrap(try pmWrap("geo-2", to: location), id: location, geohash: "9q8yy")
+        #expect(await TestHelpers.waitUntil({ ctx.privateMessages.count == 3 }, timeout: TestConstants.longTimeout))
+
+        let threadByMessageID = Dictionary(uniqueKeysWithValues: ctx.privateMessages.map {
+            (PrivateMessagePacket.decode(from: $0.payload.data)?.messageID ?? "", $0.convKey)
+        })
+        let accountThread = PeerID(nostr_: sender.publicKeyHex)
+        let firstLocation = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
+        let secondLocation = PeerID(nostr_: sender.publicKeyHex, geohash: "9q8yy")
+        #expect(threadByMessageID == ["account-1": accountThread, "geo-1": firstLocation, "geo-2": secondLocation])
+        #expect(ctx.geoDMGeohashes == [firstLocation: "u4pruy", secondLocation: "9q8yy"])
+        #expect(ctx.geoDMGeohashes[accountThread] == nil)
+    }
+
+    @Test("A location DM without a known geohash is dropped, not put on the account thread")
+    func locationDMWithoutGeohashIsDropped() async throws {
+        let sender = try NostrIdentity.generate()
+        let location = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: try NostrIdentity.generate())
+        ctx.currentGeohash = nil
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+        let encoded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: "hi", messageID: "geo-1"))
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: encoded, recipientPubkey: location.publicKeyHex, senderIdentity: sender
+        )
+
+        pipeline.handleGiftWrap(wrap, id: location)
+        #expect(await TestHelpers.waitUntil({ ctx.processedEventIDs.contains(wrap.id) }, timeout: TestConstants.longTimeout))
+        #expect(ctx.privateMessages.isEmpty)
+        #expect(ctx.geoDMGeohashes.isEmpty)
+        #expect(ctx.keyMappings.isEmpty)
     }
 
     @Test("Geo public event pipeline handles blocking, self-echo, nicknames, teleport history, and mentions")

@@ -1014,10 +1014,12 @@ final class PeerListModel {
             }
         }
         // Someone visible in the geohash section must not also get a chat
-        // row: their GeoDM conversation is keyed by the nostr_ form of the
-        // same pubkey the roster lists.
-        for person in geohashPeople {
-            visibleIdentities.insert(PeerID(nostr_: person.id).id)
+        // row: their GeoDM conversation is keyed by this channel's geohash
+        // and the pubkey the roster lists.
+        if case .location(let channel) = locationChannelsModel.selectedChannel {
+            for person in geohashPeople {
+                visibleIdentities.insert(PeerID(nostr_: person.id, geohash: channel.geohash).id)
+            }
         }
 
         struct Candidate {

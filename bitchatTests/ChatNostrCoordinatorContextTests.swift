@@ -79,6 +79,8 @@ private final class MockChatNostrContext: ChatNostrContext {
     // Inbound private (geohash DM) payloads
     var nostrKeyMapping: [PeerID: String] = [:]
     func registerNostrKeyMapping(_ pubkey: String, for peerID: PeerID) { nostrKeyMapping[peerID] = pubkey }
+    private(set) var geoDMGeohashes: [PeerID: String] = [:]
+    func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) { geoDMGeohashes[peerID] = geohash }
     private(set) var handledPrivateMessages: [(payload: NoisePayload, senderPubkey: String, convKey: PeerID, timestamp: Date)] = []
     private(set) var handledDelivered: [(senderPubkey: String, convKey: PeerID)] = []
     private(set) var handledReadReceipts: [(senderPubkey: String, convKey: PeerID)] = []
@@ -490,10 +492,10 @@ struct ChatNostrCoordinatorContextTests {
             senderIdentity: sender
         )
 
-        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
 
         // The NIP-17 unwrap runs off the main actor; wait for the hop back.
-        let convKey = PeerID(nostr_: sender.publicKeyHex)
+        let convKey = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pruy")
         let routed = await TestHelpers.waitUntil({ context.handledPrivateMessages.count == 1 }, timeout: TestConstants.settleTimeout)
         #expect(routed)
         #expect(context.recordedNostrEventIDs == [giftWrap.id])
@@ -509,7 +511,7 @@ struct ChatNostrCoordinatorContextTests {
         #expect(pm.content == "psst")
 
         // The same gift wrap is dropped on replay.
-        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
         await drainMainQueue()
         #expect(context.recordedNostrEventIDs == [giftWrap.id])
         #expect(context.handledPrivateMessages.count == 1)
@@ -615,7 +617,7 @@ struct ChatNostrCoordinatorContextTests {
         // Spawn the detached decrypt (it strongly captures the pre-wipe
         // identity), then panic-wipe in the SAME main-actor turn — guaranteed
         // to land before the task's first main-actor hop.
-        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
         coordinator.inbound.invalidateInFlightDecrypts()
 
         // Give the detached task ample time to have delivered if the wipe
@@ -628,7 +630,7 @@ struct ChatNostrCoordinatorContextTests {
 
         // The pipeline itself stays usable: a gift wrap spawned AFTER the
         // wipe (new generation) still decrypts and delivers.
-        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient)
+        coordinator.inbound.handleGiftWrap(giftWrap, id: recipient, geohash: "u4pruy")
         let delivered = await TestHelpers.waitUntil({ context.handledPrivateMessages.count == 1 }, timeout: TestConstants.settleTimeout)
         #expect(delivered)
     }
@@ -815,12 +817,28 @@ struct ChatNostrCoordinatorContextTests {
         let context = MockChatNostrContext()
         let coordinator = ChatNostrCoordinator(context: context)
         let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-        let convKey = PeerID(nostr_: hex)
+        let convKey = PeerID(nostr_: hex, geohash: "u4pruy")
         context.displayNamesByPubkey[hex] = "bob#eeff"
 
+        // Without a location channel there is no identity to sign with.
         coordinator.startGeohashDM(withPubkeyHex: hex)
+        #expect(context.startedPrivateChats.isEmpty)
+        #expect(context.nostrKeyMapping.isEmpty)
+
+        // The thread is keyed and bound to the channel's geohash, never the
+        // bare `nostr_` key that an account DM thread uses.
+        context.currentGeohash = "u4pruy"
+        coordinator.startGeohashDM(withPubkeyHex: hex)
+        #expect(convKey != PeerID(nostr_: hex))
         #expect(context.nostrKeyMapping[convKey] == hex)
+        #expect(context.geoDMGeohashes == [convKey: "u4pruy"])
         #expect(context.startedPrivateChats == [convKey])
+
+        // An explicit geohash wins over the current one.
+        let otherKey = PeerID(nostr_: hex, geohash: "9q8yy")
+        coordinator.startGeohashDM(withPubkeyHex: hex, inGeohash: "9q8yy")
+        #expect(context.geoDMGeohashes[otherKey] == "9q8yy")
+        #expect(context.startedPrivateChats == [convKey, otherKey])
 
         #expect(coordinator.fullNostrHex(forSenderPeerID: convKey) == hex)
         #expect(coordinator.geohashDisplayName(for: convKey) == "bob#eeff")
