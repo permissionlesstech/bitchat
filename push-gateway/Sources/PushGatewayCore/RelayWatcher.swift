@@ -152,7 +152,7 @@ public final class RelayWatcher: @unchecked Sendable {
             sweepTimer = nil
             let all = Array(socketsByURL.values)
             socketsByURL.removeAll()
-            subStateByRelay.removeAll()
+            resetSubscriptionsLocked()
             let pendingTasks = Array(deliveryTasks.values)
             deliveryTasks.removeAll()
             return (all, t, pendingTasks)
@@ -172,7 +172,7 @@ public final class RelayWatcher: @unchecked Sendable {
             sweepTimer = nil
             let all = Array(tasksByURL.values)
             tasksByURL.removeAll()
-            subStateByRelay.removeAll()
+            resetSubscriptionsLocked()
             let pendingTasks = Array(deliveryTasks.values)
             deliveryTasks.removeAll()
             return (all, t, pendingTasks)
@@ -185,6 +185,15 @@ public final class RelayWatcher: @unchecked Sendable {
             task.cancel(with: .goingAway, reason: nil)
         }
         #endif
+    }
+
+    private func resetSubscriptionsLocked() {
+        // The next start must seed its filters from the current registrations.
+        // Keep subscriptionSequence monotonic so late frames cannot match a new subscription.
+        lastSubscribedPubkeys = nil
+        logicalActiveSubIDs.removeAll()
+        subStateByRelay.removeAll()
+        simulatedSendersByRelay.removeAll()
     }
 
     /// Attaches a simulated relay connection (used by unit tests) and opens its
@@ -206,6 +215,7 @@ public final class RelayWatcher: @unchecked Sendable {
         let pubkeys = currentOwnedPubkeys()
         let now = clock()
         let chunksToSend: [(subID: String, frame: String)] = lock.withLock {
+            guard !isStopped else { return [] }
             simulatedSendersByRelay[key] = send
             return registerRelayConnectionLocked(relayKey: key, fallbackPubkeys: pubkeys, now: now)
         }
@@ -310,6 +320,7 @@ public final class RelayWatcher: @unchecked Sendable {
         #if os(Linux)
         var outgoingSockets: [(WebSocket, [String])] = []
         lock.withLock {
+            guard !isStopped else { return }
             lastSubscribedPubkeys = pubkeys
             if pubkeys.isEmpty {
                 for (url, ws) in socketsByURL {
@@ -347,6 +358,7 @@ public final class RelayWatcher: @unchecked Sendable {
         #else
         var outgoingTasks: [(URLSessionWebSocketTask, [String])] = []
         lock.withLock {
+            guard !isStopped else { return }
             lastSubscribedPubkeys = pubkeys
             if pubkeys.isEmpty {
                 for (url, task) in tasksByURL {
