@@ -10,19 +10,20 @@ struct BLENoiseSessionQueuesTests {
         let secondPeer = PeerID(str: "bbbbbbbbbbbbbbbb")
         var queues = BLENoiseSessionQueues()
 
-        queues.appendPrivateMessage(content: "first", messageID: "m1", for: firstPeer)
-        queues.appendPrivateMessage(content: "second", messageID: "m2", for: firstPeer)
-        queues.appendPrivateMessage(content: "other", messageID: "m3", for: secondPeer)
+        let expiry = Date().addingTimeInterval(60)
+        queues.appendPrivateMessage(content: "first", messageID: "m1", for: firstPeer, expiresAt: expiry)
+        queues.appendPrivateMessage(content: "second", messageID: "m2", for: firstPeer, expiresAt: expiry)
+        queues.appendPrivateMessage(content: "other", messageID: "m3", for: secondPeer, expiresAt: expiry)
 
         let drained = queues.takePrivateMessages(for: firstPeer)
 
         #expect(drained == [
-            BLEPendingPrivateMessage(content: "first", messageID: "m1"),
-            BLEPendingPrivateMessage(content: "second", messageID: "m2")
+            BLEPendingPrivateMessage(content: "first", messageID: "m1", expiresAt: expiry),
+            BLEPendingPrivateMessage(content: "second", messageID: "m2", expiresAt: expiry)
         ])
         #expect(queues.takePrivateMessages(for: firstPeer).isEmpty)
         #expect(queues.takePrivateMessages(for: secondPeer) == [
-            BLEPendingPrivateMessage(content: "other", messageID: "m3")
+            BLEPendingPrivateMessage(content: "other", messageID: "m3", expiresAt: expiry)
         ])
     }
 
@@ -33,10 +34,54 @@ struct BLENoiseSessionQueuesTests {
 
         queues.appendPrivateMessage(content: "new", messageID: "m2", for: peerID)
         queues.prependPrivateMessages([
-            BLEPendingPrivateMessage(content: "retry", messageID: "m1")
+            BLEPendingPrivateMessage(content: "retry", messageID: "m1", expiresAt: .distantFuture)
         ], for: peerID)
 
         #expect(queues.takePrivateMessages(for: peerID).map(\.messageID) == ["m1", "m2"])
+    }
+
+    @Test
+    func privateMessageRetriesKeepTheOriginalDeadlineAndPeerScope() {
+        let stable = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let short = stable.toShort()
+        let other = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let now = Date(timeIntervalSince1970: 1234)
+        let expiry = now.addingTimeInterval(10)
+        var queues = BLENoiseSessionQueues()
+        queues.appendPrivateMessage(content: "retry", messageID: "same", for: short, expiresAt: expiry, now: now)
+        queues.appendPrivateMessage(content: "retry", messageID: "same", for: stable, expiresAt: .distantFuture, now: now)
+        queues.appendPrivateMessage(content: "other", messageID: "same", for: other, expiresAt: .distantFuture, now: now)
+
+        let failed = queues.takePrivateMessages(for: stable, now: now)
+        #expect(failed.map(\.expiresAt) == [expiry])
+        queues.prependPrivateMessages(failed + failed, for: short, now: now)
+        #expect(queues.takePrivateMessages(for: short, now: now) == failed)
+        queues.prependPrivateMessages(failed, for: short, now: now)
+        let later = expiry.addingTimeInterval(1)
+        #expect(queues.takePrivateMessages(for: stable, now: later).isEmpty)
+        queues.prependPrivateMessages(failed, for: short, now: later)
+        #expect(queues.takePrivateMessages(for: stable, now: now).isEmpty)
+        queues.appendPrivateMessage(content: "new", messageID: "same", for: short)
+        queues.removePrivateMessage("same", for: stable)
+        #expect(queues.takePrivateMessages(for: short).isEmpty)
+        #expect(queues.takePrivateMessages(for: other).map(\.content) == ["other"])
+    }
+
+    @Test
+    func preHandshakePrivateMessagesRespectCapacityAndIdleExpiry() {
+        let peer = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let now = Date(timeIntervalSince1970: 1234)
+        let expiry = now.addingTimeInterval(10)
+        let capacity = PrivateMessageRetention.maxMessagesPerPeer
+        var queues = BLENoiseSessionQueues()
+        for index in 0...capacity {
+            queues.appendPrivateMessage(content: "payload", messageID: String(index), for: peer, expiresAt: expiry, now: now)
+        }
+        let pending = queues.takePrivateMessages(for: peer, now: now)
+        #expect(pending.map(\.messageID) == (1...capacity).map { String($0) })
+        queues.prependPrivateMessages(pending, for: peer, now: now)
+        queues.pruneExpiredPrivateMessages(now: expiry.addingTimeInterval(1))
+        #expect(queues.isEmpty)
     }
 
     @Test
@@ -117,5 +162,100 @@ struct BLENoiseSessionQueuesTests {
         #expect(evictedPayloads.map(\.payload) == (0..<6).map {
             BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-\($0)")
         })
+    }
+}
+
+/// A delivery ACK may arrive from another transport before BLE is ready.
+@MainActor
+struct BLEPendingDeliveryTests {
+    private final class SendRecorder: TransportEventDelegate {
+        var sentIDs: [String] = []
+
+        func didReceiveTransportEvent(_ event: TransportEvent) {
+            if case .messageDeliveryStatusUpdated(let id, .sent) = event {
+                sentIDs.append(id)
+            }
+        }
+    }
+
+    @Test
+    func delayedHandoffKeepsOriginalDeadlineAndRouterOwnsRetirement() {
+        let mesh = SimulatedMesh()
+        let sender = mesh.addNode(nickname: "Sender").service
+        let stable = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let short = stable.toShort()
+        let composed = Date().addingTimeInterval(-3600)
+        var clock = composed
+        let router = MessageRouter(
+            transports: [sender],
+            now: { clock },
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+        func pending() -> [BLEPendingPrivateMessage] {
+            sender.onEngine {
+                var snapshot = sender.pendingNoiseSessionQueues
+                return snapshot.takePrivateMessages(for: short)
+            }
+        }
+
+        router.sendPrivate("original", to: stable, recipientNickname: "Peer", messageID: "m1")
+        #expect(pending().isEmpty)
+        clock = Date()
+        sender._test_seedConnectedPeer(short, nickname: "Peer")
+        router.flushOutbox(for: short)
+        #expect(pending().map(\.expiresAt) == [composed.addingTimeInterval(PrivateMessageRetention.lifetime)])
+
+        router.sendPrivate("replacement", to: stable, recipientNickname: "Peer", messageID: "m1")
+        #expect(pending().map(\.content) == ["replacement"])
+        clock = clock.addingTimeInterval(PrivateMessageRetention.lifetime + 1)
+        router.cleanupExpiredMessages()
+        #expect(pending().isEmpty)
+
+        router.sendPrivate("another", to: stable, recipientNickname: "Peer", messageID: "m2")
+        #expect(pending().map(\.messageID) == ["m2"])
+        router.wipeOutbox()
+        #expect(pending().isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func repeatedFlushBeforeHandshake(acknowledged: Bool) async throws {
+        let mesh = SimulatedMesh()
+        let sender = mesh.addNode(nickname: "Sender").service
+        let receiver = mesh.addNode(nickname: "Receiver").service
+        let peer = receiver.myPeerID
+        let recorder = SendRecorder()
+        sender.eventDelegate = recorder
+        sender._test_seedConnectedPeer(peer, nickname: "Receiver")
+        let router = MessageRouter(
+            transports: [sender],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+        let id = "first-message"
+        router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
+        for _ in 0..<10 { router.flushOutbox(for: peer) }
+        await sender._test_drainAllPipelines()
+        try #require(!sender.canDeliverSecurely(to: peer))
+        if acknowledged {
+            let removed = router.markDelivered(id, for: [peer])
+            try #require(removed)
+        }
+        let queued = sender.onEngine { () -> Int in
+            var snapshot = sender.pendingNoiseSessionQueues
+            return snapshot.takePrivateMessages(for: peer).filter { $0.messageID == id }.count
+        }
+
+        await Task.detached {
+            mesh.connect(0, 1)
+            mesh.announceAll()
+            mesh.settleUntil {
+                sender.canDeliverSecurely(to: peer) && receiver.canDeliverSecurely(to: sender.myPeerID)
+            }
+        }.value
+        try #require(sender.canDeliverSecurely(to: peer))
+        await sender._test_drainAllPipelines()
+        let sends = recorder.sentIDs.filter { $0 == id }.count
+        let expected = acknowledged ? 0 : 1
+        #expect(queued == expected)
+        #expect(sends == expected)
     }
 }

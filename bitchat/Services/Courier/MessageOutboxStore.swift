@@ -32,9 +32,20 @@ final class MessageOutboxStore: @unchecked Sendable {
         /// A relay already holds this DM. Keep the copy for mesh handoff and
         /// recipient receipts without republishing it on each relay reconnect.
         var acceptedNostrRecipientNpub: String?
+        /// A bridge relay accepted a courier drop. This is separate from
+        /// direct Nostr delivery so a newly learned route can still be used.
+        var bridgeAccepted = false
         /// Noise keys of couriers already carrying this message, so deposit
         /// retries add couriers instead of re-burning the same ones.
         var depositedCourierKeys: Set<Data>
+
+        /// Both a manual retry and a merge after unlock can see the same
+        /// message twice. Only carry receipts forward for the same payload.
+        mutating func inheritDeliveryState(from previous: Self) {
+            acceptedNostrRecipientNpub = acceptedNostrRecipientNpub ?? previous.acceptedNostrRecipientNpub
+            bridgeAccepted = bridgeAccepted || previous.bridgeAccepted
+            depositedCourierKeys.formUnion(previous.depositedCourierKeys)
+        }
 
         init(
             content: String,
@@ -60,6 +71,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             timestamp = try container.decode(Date.self, forKey: .timestamp)
             sendAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts) ?? 0
             acceptedNostrRecipientNpub = try container.decodeIfPresent(String.self, forKey: .acceptedNostrRecipientNpub)
+            bridgeAccepted = try container.decodeIfPresent(Bool.self, forKey: .bridgeAccepted) ?? false
             depositedCourierKeys = try container.decodeIfPresent(Set<Data>.self, forKey: .depositedCourierKeys) ?? []
         }
     }
@@ -96,6 +108,7 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     private let fileStore: AppSupportFileStore
+    private var pages: MessageOutboxPages
     private var fileURL: URL? { fileStore.fileURL }
     private let keychain: KeychainManagerProtocol
     private let readData: (URL) throws -> Data
@@ -163,6 +176,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             fileName: "outbox.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.pages = MessageOutboxPages(fileURL: self.fileStore.fileURL)
         self.readData = readData
         self.writeData = writeData
         self.beforeRecoveryNotification = beforeRecoveryNotification
@@ -487,6 +501,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         lifecycleGeneration &+= 1
         cachedEncryptionKey = nil
         fileStore.removeIgnoringErrors()
+        pages.removeAll()
         keychain.delete(key: Self.keychainKey, service: Self.keychainService)
         lock.unlock()
     }
@@ -557,13 +572,15 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     /// Must be called with `lock` held.
     private func readSnapshotLocked() -> DiskReadResult {
-        guard let fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
-            return .missing
-        }
+        guard let fileURL else { return .missing }
         let sealed: Data
         do {
             sealed = try readData(fileURL)
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            // A crash before the first index commit or just after removing
+            // the last item can leave only unreferenced pages on disk.
+            pages.removeAll()
+            return .missing
         } catch {
             return .deferred(error)
         }
@@ -586,10 +603,15 @@ final class MessageOutboxStore: @unchecked Sendable {
         do {
             let box = try ChaChaPoly.SealedBox(combined: sealed)
             let plaintext = try ChaChaPoly.open(box, using: key)
-            let decoded = try JSONDecoder().decode([String: [QueuedMessage]].self, from: plaintext)
-            var outbox: Snapshot = [:]
-            for (peerID, queue) in decoded where !queue.isEmpty {
-                outbox[PeerID(str: peerID)] = queue
+            let outbox: Snapshot
+            do {
+                outbox = try pages.read(plaintext, key: key, readData: readData)
+            } catch let error as DecodingError {
+                return .corrupt(error)
+            } catch {
+                // A temporarily unreadable page must not be overwritten by
+                // a partial snapshot from a locked background launch.
+                return .deferred(error)
             }
             fileStore.migrateProtectionIfNeeded(logContext: "outbox")
             return .loaded(outbox)
@@ -605,6 +627,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         guard let fileURL else { return .missing }
         do {
             try FileManager.default.removeItem(at: fileURL)
+            pages.removeAll()
             SecureLogger.warning("Removed unrecoverable encrypted outbox because its \(reason)", category: .courier)
             return .missing
         } catch {
@@ -622,16 +645,14 @@ final class MessageOutboxStore: @unchecked Sendable {
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     try FileManager.default.removeItem(at: fileURL)
                 }
+                pages.removeAll()
                 return true
             }
             guard let key = encryptionKey(createIfMissing: true) else {
                 SecureLogger.error("Outbox not persisted: no encryption key available", category: .courier)
                 return false
             }
-            let keyed = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
-            let plaintext = try JSONEncoder().encode(keyed)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-            try fileStore.writeRaw(sealed, write: writeData)
+            try pages.write(snapshot, key: key, root: fileStore, writeData: writeData)
             return true
         } catch {
             SecureLogger.error("Failed to persist outbox: \(error)", category: .courier)
@@ -700,9 +721,10 @@ final class MessageOutboxStore: @unchecked Sendable {
             var queue = merged[peerID] ?? []
             for var candidate in pendingQueue {
                 if let index = queue.firstIndex(where: { $0.messageID == candidate.messageID }) {
-                    candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
-                    candidate.acceptedNostrRecipientNpub = candidate.acceptedNostrRecipientNpub ?? queue[index].acceptedNostrRecipientNpub
-                    candidate.depositedCourierKeys.formUnion(queue[index].depositedCourierKeys)
+                    if candidate.content == queue[index].content {
+                        candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
+                        candidate.inheritDeliveryState(from: queue[index])
+                    }
                     queue[index] = candidate
                 } else {
                     queue.append(candidate)

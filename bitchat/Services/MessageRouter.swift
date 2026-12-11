@@ -152,7 +152,7 @@ final class MessageRouter {
     /// arrives; once this timer fires, the router fails the same `messageID`
     /// over to any live alternate prompt transport (Nostr).
     private var connectedFailoverTasks: [PeerMessageKey: Task<Void, Never>] = [:]
-    private var bridgeDepositsInFlight = Set<PeerMessageKey>()
+    private var bridgeDepositsInFlight: [PeerMessageKey: UUID] = [:]
     /// Retained outbox messages whose latest Nostr send did not receive a
     /// NIP-01 `OK` from any relay (e.g. half-dead socket or transient relay
     /// rejection while `isDMRelayConnected` remained true). Only these entries
@@ -194,8 +194,8 @@ final class MessageRouter {
     private var secureTransmissions = Set<PeerMessageKey>()
 
     // Outbox limits to prevent unbounded memory growth
-    private static let maxMessagesPerPeer = 100
-    private static let messageTTLSeconds: TimeInterval = 24 * 60 * 60 // 24 hours
+    private static let maxMessagesPerPeer = PrivateMessageRetention.maxMessagesPerPeer
+    private static let messageTTLSeconds = PrivateMessageRetention.lifetime
     // Bound actual sends that never receive an ack, whether they used weak
     // reachability or an apparently secure session that keeps being replaced.
     // Connected pre-handshake sends are transport-owned and do not burn this
@@ -494,16 +494,21 @@ final class MessageRouter {
         recipientKey: Data
     ) {
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-        guard let bridgeCourierDeposit,
-              bridgeDepositsInFlight.insert(inFlightKey).inserted else { return }
+        guard !message.bridgeAccepted, let bridgeCourierDeposit,
+              bridgeDepositsInFlight[inFlightKey] == nil else { return }
+        let token = UUID()
+        bridgeDepositsInFlight[inFlightKey] = token
         bridgeCourierDeposit(message.content, message.messageID, recipientKey) { [weak self] succeeded in
-            guard let self else { return }
-            self.bridgeDepositsInFlight.remove(inFlightKey)
+            guard let self, self.bridgeDepositsInFlight[inFlightKey] == token else { return }
+            self.bridgeDepositsInFlight.removeValue(forKey: inFlightKey)
             // A direct delivery may have cleared the outbox while the relay
             // confirmation was in flight; do not regress its UI state.
             // A relay-accepted drop traveled over the internet, not with a
             // physical friend, so promote `.sending`/`.carried` → `.sent`.
-            guard succeeded, self.queuedMessage(message.messageID, for: peerID) != nil else { return }
+            guard succeeded,
+                  let index = self.outbox[peerID]?.firstIndex(where: { $0.messageID == message.messageID }) else { return }
+            self.outbox[peerID]?[index].bridgeAccepted = true
+            self.persistOutbox()
             self.onMessageSent?(message.messageID, peerID)
         }
     }
@@ -546,6 +551,22 @@ final class MessageRouter {
         return clearRetainedMessage(messageID, for: peerIDs)
     }
 
+    private func cancelPendingHandoff(_ messageID: String, for peerID: PeerID) {
+        for case let transport as PendingPrivateMessageTransport in transports {
+            transport.cancelPendingPrivateMessage(messageID, for: peerID)
+        }
+    }
+
+    /// Retire the timers and callbacks for exactly one peer's message.
+    private func retireAttempts(_ messageID: String, for peerID: PeerID) {
+        let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        secureTransmissions.remove(key)
+        unconfirmedNostrMessages.remove(key)
+        inFlightNostrPublishes.removeValue(forKey: key)
+        bridgeDepositsInFlight.removeValue(forKey: key)
+        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+    }
+
     private func clearRetainedMessage(_ messageID: String, for peerIDs: Set<PeerID>?) -> Bool {
         let targetPeers = peerIDs.map(Array.init) ?? Array(outbox.keys)
         var cleared = false
@@ -554,20 +575,18 @@ final class MessageRouter {
             let filtered = queue.filter { $0.messageID != messageID }
             guard filtered.count != queue.count else { continue }
             outbox[peerID] = filtered.isEmpty ? nil : filtered
+            cancelPendingHandoff(messageID, for: peerID)
             cleared = true
         }
         if let peerIDs {
             for peerID in peerIDs {
-                let key = PeerMessageKey(peerID: peerID, messageID: messageID)
-                secureTransmissions.remove(key)
-                unconfirmedNostrMessages.remove(key)
-                inFlightNostrPublishes.removeValue(forKey: key)
-                connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+                retireAttempts(messageID, for: peerID)
             }
         } else {
             secureTransmissions = secureTransmissions.filter { $0.messageID != messageID }
             unconfirmedNostrMessages = unconfirmedNostrMessages.filter { $0.messageID != messageID }
             inFlightNostrPublishes = inFlightNostrPublishes.filter { $0.key.messageID != messageID }
+            bridgeDepositsInFlight = bridgeDepositsInFlight.filter { $0.key.messageID != messageID }
             let matchingKeys = connectedFailoverTasks.keys.filter { $0.messageID == messageID }
             for key in matchingKeys {
                 connectedFailoverTasks.removeValue(forKey: key)?.cancel()
@@ -593,9 +612,13 @@ final class MessageRouter {
         // count fresh) but must not forget which couriers already carry it,
         // or the replacement re-burns the same courier slots.
         if let existing = queue.firstIndex(where: { $0.messageID == message.messageID }) {
-            message.acceptedNostrRecipientNpub = queue[existing].acceptedNostrRecipientNpub
-            message.depositedCourierKeys.formUnion(queue[existing].depositedCourierKeys)
-            queue.remove(at: existing)
+            cancelPendingHandoff(message.messageID, for: peerID)
+            let previous = queue.remove(at: existing)
+            if previous.content == message.content {
+                message.inheritDeliveryState(from: previous)
+            } else {
+                retireAttempts(message.messageID, for: peerID)
+            }
         }
         queue.append(message)
 
@@ -652,14 +675,11 @@ final class MessageRouter {
     }
 
     private func dropMessage(_ message: QueuedMessage, for peerID: PeerID) {
-        let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-        secureTransmissions.remove(key)
-        unconfirmedNostrMessages.remove(key)
-        inFlightNostrPublishes.removeValue(forKey: key)
-        connectedFailoverTasks.removeValue(forKey: key)?.cancel()
+        cancelPendingHandoff(message.messageID, for: peerID)
+        retireAttempts(message.messageID, for: peerID)
         // A relay has already accepted this message. Expiring its optional
         // mesh retry cannot establish that delivery failed.
-        if message.acceptedNostrRecipientNpub == nil {
+        if !message.bridgeAccepted && message.acceptedNostrRecipientNpub == nil {
             onMessageDropped?(message.messageID, peerID)
         }
     }
@@ -697,6 +717,11 @@ final class MessageRouter {
             task.cancel()
         }
         connectedFailoverTasks.removeAll()
+        for (peerID, queue) in outbox {
+            for message in queue {
+                cancelPendingHandoff(message.messageID, for: peerID)
+            }
+        }
         outbox.removeAll()
         secureTransmissions.removeAll()
         unconfirmedNostrMessages.removeAll()
@@ -921,6 +946,15 @@ final class MessageRouter {
     }
 
     private func transmit(_ message: QueuedMessage, for peerID: PeerID, using transport: Transport, to sendPeerID: PeerID) {
+        if let pending = transport as? PendingPrivateMessageTransport {
+            pending.sendPrivateMessage(
+                message.content,
+                to: sendPeerID,
+                messageID: message.messageID,
+                expiresAt: message.timestamp.addingTimeInterval(Self.messageTTLSeconds)
+            )
+            return
+        }
         guard let nostr = transport as? NostrTransport else {
             transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
             return
@@ -1112,7 +1146,9 @@ final class MessageRouter {
             )
             secureTransmissions.insert(key)
             transmit(message, for: peerID, using: transport, to: sendPeerID)
-            onMessageSent?(message.messageID, peerID)
+            if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
+                onMessageSent?(message.messageID, peerID)
+            }
             if queuedMessage(message.messageID, for: peerID) != nil {
                 scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             }
@@ -1226,8 +1262,10 @@ final class MessageRouter {
             }
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.insert(key)
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
-            onMessageSent?(message.messageID, peerID)
+            transmit(message, for: peerID, using: transport, to: sendPeerID)
+            if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
+                onMessageSent?(message.messageID, peerID)
+            }
             scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return incrementSendAttemptsIfQueued(message.messageID, for: peerID)
         }
@@ -1243,8 +1281,7 @@ final class MessageRouter {
             // subsequent authentication callback does not duplicate it.
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             secureTransmissions.remove(key)
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
-            onMessageSent?(message.messageID, peerID)
+            transmit(message, for: peerID, using: transport, to: sendPeerID)
             scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
             return markPreHandshakeHandoffIfUnsent(message.messageID, for: peerID)
         }
@@ -1265,7 +1302,7 @@ final class MessageRouter {
         transmit(message, for: peerID, using: transport, to: sendPeerID)
         // Nostr-only sends advance `.sending` → `.sent` when NIP-01 `OK` arrives
         // from the relay.
-        if !(transport is NostrTransport) {
+        if transport.confirmsPrivateSendImmediately(to: sendPeerID) {
             onMessageSent?(message.messageID, peerID)
         }
         scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
@@ -1306,7 +1343,7 @@ final class MessageRouter {
             let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
             secureTransmissions.remove(key)
             connectedFailoverTasks.removeValue(forKey: key)?.cancel()
-            let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
+            let confirmed = targets.contains { $0.0.confirmsPrivateSendImmediately(to: $0.1) }
             for (transport, sendPeerID) in targets {
                 SecureLogger.debug(
                     "Failover -> \(type(of: transport)) after disconnect for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…",
@@ -1314,7 +1351,7 @@ final class MessageRouter {
                 )
                 transmit(message, for: peerID, using: transport, to: sendPeerID)
             }
-            if nonNostrDelivered {
+            if confirmed {
                 onMessageSent?(message.messageID, peerID)
             }
             outboxChanged = incrementSendAttemptsIfQueued(message.messageID, for: peerID) || outboxChanged
@@ -1379,7 +1416,7 @@ final class MessageRouter {
         let key = PeerMessageKey(peerID: peerID, messageID: messageID)
         secureTransmissions.remove(key)
         connectedFailoverTasks.removeValue(forKey: key)?.cancel()
-        let nonNostrDelivered = targets.contains { !($0.0 is NostrTransport) }
+        let confirmed = targets.contains { $0.0.confirmsPrivateSendImmediately(to: $0.1) }
         for (transport, sendPeerID) in targets {
             SecureLogger.info(
                 "Unacked failover -> \(type(of: transport)) after silent \(type(of: staleTransport)) for \(peerID.id.prefix(8))… id=\(messageID.prefix(8))…",
@@ -1387,7 +1424,7 @@ final class MessageRouter {
             )
             transmit(message, for: peerID, using: transport, to: sendPeerID)
         }
-        if nonNostrDelivered {
+        if confirmed {
             onMessageSent?(messageID, peerID)
         }
         if incrementSendAttemptsIfQueued(messageID, for: peerID) {
