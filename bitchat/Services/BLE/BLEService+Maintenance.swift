@@ -184,9 +184,9 @@ extension BLEService {
             self.scheduledRelays.removeAllIfOverCapacity(512)
 
             if !self.ingressLinks.isEmpty {
-                let ingressCutoff = now.addingTimeInterval(-TransportConfig.bleIngressRecordLifetimeSeconds)
-                self.ingressLinks.prune(before: ingressCutoff)
+                self.ingressLinks.prune(lifetime: TransportConfig.bleIngressRecordLifetimeSeconds)
             }
+            self.verifiedDirectAnnounceOwners.pruneExpired()
             self.pendingDirectedRelays.pruneExpired(
                 now: now,
                 window: TransportConfig.bleDirectedSpoolWindowSeconds

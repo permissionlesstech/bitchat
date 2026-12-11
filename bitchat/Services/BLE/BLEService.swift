@@ -301,7 +301,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     // second unbound link carrying the identical verified announce (duplicate
     // links to one phone) can still bind safely after dedup without ever
     // binding on unverified announces. Engine-confined.
-    var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)
+    var verifiedDirectAnnounceOwners = BLEVerifiedDirectAnnounceCache(capacity: 256, ttl: 60)
     // Store-and-forward for directed messages when we have no links
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs
