@@ -309121,6 +309121,378 @@
         }
       }
     },
+    "system.identity.signing_key_refused": {
+      "comment": "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key; placeholder is the contact's name. The contact's key did not change: say refused, not changed",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አንድ ሰው ለ%@ የተለየ ቁልፍ አቀረበ፣ bitchat ደግሞ ውድቅ አደረገው። ይህ ውይይት ቀድሞ የነበረውን ቁልፍ ይዞ ይቆያል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قدّم أحدهم مفتاحًا مختلفًا باسم %@، فرفضه bitchat. تحتفظ هذه الدردشة بالمفتاح الذي كان لديها."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kimsə %@ üçün fərqli açar təqdim etdi və bitchat onu rədd etdi. bu söhbət əvvəlki açarı saxlayır."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "хтосьці прадставіў іншы ключ для %@, і bitchat адхіліў яго. гэты чат захоўвае ключ, які ўжо меў."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "някой представи различен ключ за %@ и bitchat го отхвърли. този чат запазва ключа, който вече имаше."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "কেউ %@-এর নামে একটি ভিন্ন কী দেখিয়েছে, আর bitchat তা প্রত্যাখ্যান করেছে। এই চ্যাট আগের কী-ই রাখছে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کەسێک کلیلێکی جیاوازی بۆ %@ پێشکەش کرد، و bitchat ڕەتی کردەوە. ئەم چاتە ئەو کلیلە دەهێڵێتەوە کە پێشتر هەیبوو."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "někdo předložil jiný klíč pro %@ a bitchat ho odmítl. tento chat si ponechává klíč, který už měl."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nogen fremviste en anden nøgle for %@, og bitchat afviste den. denne chat beholder den nøgle, den allerede havde."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "jemand hat für %@ einen anderen schlüssel vorgelegt, und bitchat hat ihn abgelehnt. dieser chat behält den schlüssel, den er schon hatte."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "κάποιος παρουσίασε διαφορετικό κλειδί για %@ και το bitchat το απέρριψε. αυτή η συνομιλία κρατά το κλειδί που είχε ήδη."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "someone presented a different key for %@, and bitchat refused it. this chat keeps the key it already had."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alguien presentó una clave distinta para %@ y bitchat la rechazó. este chat conserva la clave que ya tenía."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alguien presentó una clave diferente para %@ y bitchat la rechazó. este chat conserva la clave que ya tenía."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کسی کلید دیگری را به‌عنوان کلید %@ ارائه کرد و bitchat آن را رد کرد. این چت همان کلیدی را که داشت نگه می‌دارد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "joku esitti eri avaimen käyttäjälle %@, ja bitchat hylkäsi sen. tämä keskustelu säilyttää avaimen, joka sillä jo oli."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "may nagpakita ng ibang key para kay %@, at tinanggihan ito ng bitchat. pinananatili ng chat na ito ang dati nitong key."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "quelqu'un a présenté une autre clé pour %@, et bitchat l'a refusée. ce chat garde la clé qu'il avait déjà."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "કોઈએ %@ માટે અલગ કી રજૂ કરી, અને bitchatએ તેને નકારી. આ ચેટ પહેલેથી જે કી હતી તે જ રાખે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "wani ya gabatar da maɓalli daban don %@, kuma bitchat ya ƙi shi. wannan hira tana riƙe da maɓallin da take da shi a da."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מישהו הציג מפתח אחר עבור %@, ו-bitchat דחה אותו. הצ'אט הזה שומר על המפתח שכבר היה לו."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "किसी ने %@ के लिए एक अलग कुंजी पेश की, और bitchat ने उसे अस्वीकार कर दिया। यह चैट वही कुंजी रखती है जो उसके पास पहले से थी।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "netko je predočio drugi ključ za %@, a bitchat ga je odbio. ovaj razgovor zadržava ključ koji je već imao."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "valaki egy másik kulcsot mutatott be %@ nevében, és a bitchat elutasította. ez a csevegés megtartja a korábbi kulcsot."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "seseorang menunjukkan kunci yang berbeda untuk %@, dan bitchat menolaknya. obrolan ini tetap memakai kunci yang sudah dimilikinya."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "qualcuno ha presentato una chiave diversa per %@ e bitchat l'ha rifiutata. questa chat mantiene la chiave che aveva già."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "誰かが%@として別のキーを提示しましたが、bitchatはそれを拒否しました。このチャットは元のキーのままです。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ვიღაცამ %@-ისთვის სხვა გასაღები წარმოადგინა და bitchat-მა ის უარყო. ეს ჩატი ინარჩუნებს გასაღებს, რომელიც უკვე ჰქონდა."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "біреу %@ үшін басқа кілт ұсынды, ал bitchat оны қабылдамады. бұл чат бұрыннан бар кілтті сақтайды."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មាននរណាម្នាក់បានបង្ហាញសោផ្សេងសម្រាប់ %@ ហើយ bitchat បានបដិសេធវា។ ការជជែកនេះរក្សាសោដែលវាមានរួចហើយ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಯಾರೋ %@ ಗಾಗಿ ಬೇರೆ ಕೀಯನ್ನು ತೋರಿಸಿದರು, ಮತ್ತು bitchat ಅದನ್ನು ತಿರಸ್ಕರಿಸಿತು. ಈ ಚಾಟ್ ಈಗಾಗಲೇ ಇದ್ದ ಕೀಯನ್ನೇ ಉಳಿಸಿಕೊಳ್ಳುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "누군가 %@ 님의 키라며 다른 키를 제시했지만 bitchat이 거부했습니다. 이 채팅은 기존 키를 그대로 유지합니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ആരോ %@ എന്നതിനായി മറ്റൊരു കീ അവതരിപ്പിച്ചു, bitchat അത് നിരസിച്ചു. ഈ ചാറ്റ് മുമ്പുണ്ടായിരുന്ന കീ തന്നെ നിലനിർത്തുന്നു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कोणीतरी %@ साठी वेगळी की सादर केली, आणि bitchat ने ती नाकारली. ही चॅट आधीपासून असलेली की कायम ठेवते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "seseorang menunjukkan kunci yang berbeza untuk %@, dan bitchat menolaknya. sembang ini kekal dengan kunci yang sedia ada."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "တစ်စုံတစ်ယောက်က %@ အတွက် မတူညီသောသော့ကို တင်ပြခဲ့ပြီး bitchat က ငြင်းပယ်ခဲ့သည်။ ဤချတ်သည် ယခင်ရှိပြီးသားသော့ကိုသာ ဆက်ထားသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "noen viste frem en annen nøkkel for %@, og bitchat avviste den. denne chatten beholder nøkkelen den allerede hadde."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कसैले %@ का लागि फरक कुञ्जी देखाएको छ, र bitchat ले त्यसलाई अस्वीकार गरेको छ। यो च्याटले पहिलेकै कुञ्जी राख्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iemand heeft een andere sleutel voor %@ getoond, en bitchat heeft die geweigerd. deze chat behoudt de sleutel die hij al had."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਕਿਸੇ ਨੇ %@ ਲਈ ਵੱਖਰੀ ਕੁੰਜੀ ਪੇਸ਼ ਕੀਤੀ, ਅਤੇ bitchat ਨੇ ਇਸਨੂੰ ਰੱਦ ਕਰ ਦਿੱਤਾ। ਇਹ ਚੈਟ ਪਹਿਲਾਂ ਵਾਲੀ ਕੁੰਜੀ ਹੀ ਰੱਖਦੀ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ktoś przedstawił inny klucz dla %@, a bitchat go odrzucił. ten czat zachowuje klucz, który już miał."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "یو چا د %@ لپاره بله کیلي وړاندې کړه، او bitchat هغه رد کړه. دا چټ هغه کیلي ساتي چې مخکې یې درلوده."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alguém apresentou uma chave diferente para %@ e o bitchat a recusou. este chat mantém a chave que já tinha."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "alguém apresentou uma chave diferente para %@ e o bitchat recusou-a. esta conversa mantém a chave que já tinha."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "cineva a prezentat o cheie diferită pentru %@, iar bitchat a respins-o. această conversație păstrează cheia pe care o avea deja."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "кто-то предъявил другой ключ для %@, и bitchat его отклонил. этот чат сохраняет прежний ключ."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "කවුරුහරි %@ සඳහා වෙනත් යතුරක් ඉදිරිපත් කළ අතර bitchat එය ප්‍රතික්ෂේප කළේය. මෙම කතාබහ දැනටමත් තිබූ යතුර තබා ගනී."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "неко је приказао други кључ за %@, а bitchat га је одбио. ово ћаскање задржава кључ који је већ имало."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "någon visade upp en annan nyckel för %@, och bitchat avvisade den. den här chatten behåller nyckeln den redan hade."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mtu aliwasilisha ufunguo tofauti kwa %@, na bitchat iliukataa. gumzo hili linabaki na ufunguo uliokuwa nao tayari."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "யாரோ %@ என்ற பெயரில் வேறொரு விசையைக் காட்டினார்கள். bitchat அதை நிராகரித்தது. இந்த உரையாடல் ஏற்கனவே இருந்த விசையையே வைத்திருக்கிறது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఎవరో %@ కోసం వేరే కీని చూపించారు, bitchat దానిని తిరస్కరించింది. ఈ చాట్ ఇప్పటికే ఉన్న కీనే ఉంచుకుంటుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "มีคนแสดงคีย์อื่นสำหรับ %@ และ bitchat ปฏิเสธไปแล้ว แชทนี้ยังคงใช้คีย์เดิม"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "biri %@ için farklı bir anahtar sundu ve bitchat bunu reddetti. bu sohbet zaten sahip olduğu anahtarı koruyor."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "хтось пред'явив інший ключ для %@, і bitchat його відхилив. цей чат зберігає ключ, який уже мав."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "کسی نے %@ کے لیے ایک مختلف کلید پیش کی، اور bitchat نے اسے مسترد کر دیا۔ یہ چیٹ وہی کلید رکھتی ہے جو اس کے پاس پہلے سے تھی۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kimdir %@ uchun boshqa kalit taqdim etdi va bitchat uni rad etdi. bu suhbat avvaldan bor kalitni saqlaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ai đó đã đưa ra một khóa khác cho %@ và bitchat đã từ chối. cuộc trò chuyện này vẫn giữ nguyên khóa đã có."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有人以 %@ 的名义出示了另一把密钥，bitchat 已拒绝。此聊天保留原有的密钥。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有人以 %@ 的名義出示了另一把金鑰，bitchat 已拒絕。此聊天保留原有的金鑰。"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有人為 %@ 出示了另一條密鑰，bitchat 已拒絕。此聊天會保留原有的密鑰。"
+          }
+        }
+      }
+    },
     "system.location.not_in_channel": {
       "extractionState": "manual",
       "localizations": {
