@@ -71,6 +71,39 @@ final class ChatMessageFormatter {
         nostrPalette.reset()
     }
 
+    private enum RichTokenKind {
+        case hashtag
+        case mention
+        case url
+        case paymentSpacer
+    }
+
+    private struct RichToken {
+        let location: Int
+        let range: Range<String.Index>
+        let kind: RichTokenKind
+    }
+
+    private struct BodyAppearance {
+        let isSelf: Bool
+        let design: Font.Design
+        let fontSize: CGFloat
+        let plainColor: Color
+        let plainWeight: Font.Weight
+        let mentionBodyUsesBoldMethod: Bool
+        let actionFont: Font
+        let oversizedFont: Font
+        let hashtagGeohashColor: Color
+        let hashtagGeohashWeight: Font.Weight
+        let hashtagPlainWeight: Font.Weight
+        let mentionSelfColor: Color
+        let mentionPeerColor: Color
+        let mentionWeight: Font.Weight
+        let mentionSuffixOpacity: Double
+        let urlColor: Color
+        let urlWeight: Font.Weight
+    }
+
     func formatMessageAsText(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme = .matrix) -> AttributedString {
         let design = theme.bodyFontDesign
         let isSelf = isSelfMessage(message)
@@ -92,281 +125,39 @@ final class ChatMessageFormatter {
         var result = AttributedString()
 
         if message.sender != "system" {
-            let (baseName, suffix) = message.sender.splitSuffix()
-            let fontWeight: Font.Weight = isSelf ? .bold : .medium
-            let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
-            let senderStyle = AttributeContainer.chatStyle(
-                foregroundColor: baseColor,
-                font: .bitchatSystem(size: 14, weight: fontWeight, design: design),
-                link: senderLink
+            appendSenderLabel(
+                to: &result,
+                for: message,
+                baseColor: baseColor,
+                fontSize: 14,
+                weight: isSelf ? .bold : .medium,
+                includeBrackets: true,
+                isVerifiedSender: isVerifiedSender,
+                design: design
             )
 
-            result.append(AttributedString("<@").mergingAttributes(senderStyle))
-            result.append(AttributedString(baseName).mergingAttributes(senderStyle))
-            if !suffix.isEmpty {
-                var suffixStyle = senderStyle
-                suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
-                result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
-            }
-            // Private rows never get the inline ✓: a 1:1 DM shows verification
-            // in its header, and a group row shows a seal before the name
-            // (`MessageLeadingBadges`).
-            if isVerifiedSender, !message.isPrivate {
-                appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
-            }
-            result.append(AttributedString("> ").mergingAttributes(senderStyle))
-
-            let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
-
-            if let action = message.publicActionBody {
-                let actionStyle = AttributeContainer.chatStyle(
-                    foregroundColor: baseColor,
-                    font: .bitchatSystem(size: 14, design: design).italic()
-                )
-                result.append(AttributedString(action).mergingAttributes(actionStyle))
-            } else if content.isOversizedForRichFormatting() {
-                let plainStyle = AttributeContainer.chatStyle(
-                    foregroundColor: baseColor,
-                    font: isSelf
-                        ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                        : .bitchatSystem(size: 14, design: design)
-                )
-                result.append(AttributedString(content).mergingAttributes(plainStyle))
-            } else {
-                // Single-pass UTF-8 scanner avoids allocating lowercased copies
-                // and skips NSString bridging + all regex passes for plain chat
-                // messages (the common case in crowded rooms).
-                let hints = MessageFormattingEngine.scanContentHints(in: content)
-                let isMentioned: Bool
-                if let mentions = message.mentions, !mentions.isEmpty {
-                    let myNickname = viewModel.nickname.normalizedNickname
-                    isMentioned = mentions.contains { $0.normalizedNickname == myNickname }
-                } else {
-                    isMentioned = false
-                }
-
-                if !hints.any {
-                    var plainFont: Font = isSelf
-                        ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                        : .bitchatSystem(size: 14, design: design)
-                    if isMentioned {
-                        plainFont = plainFont.bold()
-                    }
-                    let plainStyle = AttributeContainer.chatStyle(
-                        foregroundColor: baseColor,
-                        font: plainFont
-                    )
-                    result.append(AttributedString(content).mergingAttributes(plainStyle))
-                } else {
-                    let nsContent = content as NSString
-                    let fullRange = NSRange(location: 0, length: nsContent.length)
-
-                    let hashtagMatches = hints.hasHashtags
-                        ? Patterns.hashtag.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let mentionMatches = hints.hasMentions
-                        ? Patterns.mention.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let urlMatches = hints.hasURLs
-                        ? (Patterns.linkDetector?.matches(in: content, options: [], range: fullRange) ?? [])
-                        : []
-                    let cashuMatches = hints.hasCashu
-                        ? Patterns.cashu.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let lightningMatches = hints.hasLightning
-                        ? Patterns.lightningScheme.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let bolt11Matches = hints.hasLightning
-                        ? Patterns.bolt11.matches(in: content, options: [], range: fullRange)
-                        : []
-                    let lnurlMatches = hints.hasLightning
-                        ? Patterns.lnurl.matches(in: content, options: [], range: fullRange)
-                        : []
-
-                    let mentionRanges = mentionMatches.map { $0.range(at: 0) }
-                    func overlapsMention(_ range: NSRange) -> Bool {
-                        for mentionRange in mentionRanges where NSIntersectionRange(range, mentionRange).length > 0 {
-                            return true
-                        }
-                        return false
-                    }
-
-                    func attachedToMention(_ range: NSRange) -> Bool {
-                        if let swiftRange = Range(range, in: content), swiftRange.lowerBound > content.startIndex {
-                            var index = content.index(before: swiftRange.lowerBound)
-                            while true {
-                                let character = content[index]
-                                if character.isWhitespace || character.isNewline { break }
-                                if character == "@" { return true }
-                                if index == content.startIndex { break }
-                                index = content.index(before: index)
-                            }
-                        }
-                        return false
-                    }
-
-                    func isStandaloneHashtag(_ range: NSRange) -> Bool {
-                        guard let swiftRange = Range(range, in: content) else { return false }
-                        if swiftRange.lowerBound == content.startIndex { return true }
-                        let previous = content.index(before: swiftRange.lowerBound)
-                        return content[previous].isWhitespace || content[previous].isNewline
-                    }
-
-                    var allMatches: [(range: NSRange, type: String)] = []
-                    for match in hashtagMatches
-                    where !overlapsMention(match.range(at: 0))
-                        && !attachedToMention(match.range(at: 0))
-                        && isStandaloneHashtag(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "hashtag"))
-                    }
-                    for match in mentionMatches {
-                        allMatches.append((match.range(at: 0), "mention"))
-                    }
-                    for match in urlMatches where !overlapsMention(match.range) {
-                        allMatches.append((match.range, "url"))
-                    }
-                    for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "cashu"))
-                    }
-                    for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lightning"))
-                    }
-
-                    let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
-                    func overlapsOccupied(_ range: NSRange) -> Bool {
-                        for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
-                            return true
-                        }
-                        return false
-                    }
-
-                    for match in bolt11Matches
-                    where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "bolt11"))
-                    }
-                    for match in lnurlMatches
-                    where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "lnurl"))
-                    }
-                    allMatches.sort { $0.range.location < $1.range.location }
-
-                    var lastEnd = content.startIndex
-
-                    for (range, type) in allMatches {
-                        guard let swiftRange = Range(range, in: content) else { continue }
-
-                        if lastEnd < swiftRange.lowerBound {
-                            let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
-                            if !beforeText.isEmpty {
-                                var beforeFont: Font = isSelf
-                                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                                    : .bitchatSystem(size: 14, design: design)
-                                if isMentioned {
-                                    beforeFont = beforeFont.bold()
-                                }
-                                let beforeStyle = AttributeContainer.chatStyle(
-                                    foregroundColor: baseColor,
-                                    font: beforeFont
-                                )
-                                result.append(AttributedString(beforeText).mergingAttributes(beforeStyle))
-                            }
-                        }
-
-                        let matchText = String(content[swiftRange])
-                        if type == "mention" {
-                            let (mentionBase, mentionSuffix) = matchText.splitSuffix()
-                            let mySuffix: String? = {
-                                if case .location(let channel) = viewModel.activeChannel,
-                                   let identity = viewModel.geohashIdentity(for: channel.geohash) {
-                                    return String(identity.publicKeyHex.suffix(4))
-                                }
-                                return String(viewModel.meshService.myPeerID.id.prefix(4))
-                            }()
-                            let isMentionToMe: Bool = {
-                                if mentionBase == viewModel.nickname {
-                                    if let mySuffix, !mentionSuffix.isEmpty {
-                                        return mentionSuffix == "#\(mySuffix)"
-                                    }
-                                    return mentionSuffix.isEmpty
-                                }
-                                return false
-                            }()
-
-                            let mentionColor: Color = isMentionToMe ? selfColor : baseColor
-                            let mentionStyle = AttributeContainer.chatStyle(
-                                foregroundColor: mentionColor,
-                                font: .bitchatSystem(
-                                    size: 14,
-                                    weight: isSelf ? .bold : .semibold,
-                                    design: design
-                                )
-                            )
-                            let at = "@"
-                            result.append(AttributedString("\(at)").mergingAttributes(mentionStyle))
-                            result.append(AttributedString(mentionBase).mergingAttributes(mentionStyle))
-                            if !mentionSuffix.isEmpty {
-                                var lightStyle = mentionStyle
-                                lightStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = mentionColor.opacity(0.6)
-                                result.append(AttributedString(mentionSuffix).mergingAttributes(lightStyle))
-                            }
-                        } else if type == "hashtag" {
-                            let token = String(matchText.dropFirst()).lowercased()
-                            let isGeohash = (2...12).contains(token.count) && token.allSatisfy { Self.allowedGeohashChars.contains($0) }
-                            let geohashURL = isGeohash ? URL(string: "bitchat://geohash/\(token)") : nil
-
-                            let tagStyle = AttributeContainer.chatStyle(
-                                foregroundColor: baseColor,
-                                font: isSelf
-                                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                                    : .bitchatSystem(size: 14, design: design),
-                                link: geohashURL,
-                                underlineStyle: geohashURL != nil ? .single : nil
-                            )
-                            result.append(AttributedString(matchText).mergingAttributes(tagStyle))
-                        } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
-                            let spacer = AttributeContainer.chatStyle(
-                                foregroundColor: baseColor,
-                                font: isSelf
-                                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                                    : .bitchatSystem(size: 14, design: design)
-                            )
-                            result.append(AttributedString(" ").mergingAttributes(spacer))
-                        } else {
-                            let isURL = type == "url"
-                            let matchStyle = AttributeContainer.chatStyle(
-                                foregroundColor: isURL ? (isSelf ? selfColor : .blue) : nil,
-                                font: .bitchatSystem(
-                                    size: 14,
-                                    weight: isSelf ? .bold : .semibold,
-                                    design: design
-                                ),
-                                link: isURL ? URL(string: matchText) : nil,
-                                underlineStyle: isURL ? .single : nil
-                            )
-                            result.append(AttributedString(matchText).mergingAttributes(matchStyle))
-                        }
-
-                        if lastEnd < swiftRange.upperBound {
-                            lastEnd = swiftRange.upperBound
-                        }
-                    }
-
-                    if lastEnd < content.endIndex {
-                        let remainingText = String(content[lastEnd...])
-                        var remainingFont: Font = isSelf
-                            ? .bitchatSystem(size: 14, weight: .bold, design: design)
-                            : .bitchatSystem(size: 14, design: design)
-                        if isMentioned {
-                            remainingFont = remainingFont.bold()
-                        }
-                        let remainingStyle = AttributeContainer.chatStyle(
-                            foregroundColor: baseColor,
-                            font: remainingFont
-                        )
-                        result.append(AttributedString(remainingText).mergingAttributes(remainingStyle))
-                    }
-                }
-            }
+            let appearance = BodyAppearance(
+                isSelf: isSelf,
+                design: design,
+                fontSize: 14,
+                plainColor: baseColor,
+                plainWeight: isSelf ? .bold : .regular,
+                mentionBodyUsesBoldMethod: true,
+                actionFont: .bitchatSystem(size: 14, design: design).italic(),
+                oversizedFont: isSelf
+                    ? .bitchatSystem(size: 14, weight: .bold, design: design)
+                    : .bitchatSystem(size: 14, design: design),
+                hashtagGeohashColor: baseColor,
+                hashtagGeohashWeight: isSelf ? .bold : .regular,
+                hashtagPlainWeight: isSelf ? .bold : .regular,
+                mentionSelfColor: selfColor,
+                mentionPeerColor: baseColor,
+                mentionWeight: isSelf ? .bold : .semibold,
+                mentionSuffixOpacity: 0.6,
+                urlColor: isSelf ? selfColor : .blue,
+                urlWeight: isSelf ? .bold : .semibold
+            )
+            appendFormattedBody(to: &result, for: message, appearance: appearance)
 
             let timestamp = AttributedString(" [\(message.formattedTimestamp)]")
             let timestampStyle = AttributeContainer.chatStyle(
@@ -417,24 +208,17 @@ final class ChatMessageFormatter {
         }
 
         var result = AttributedString()
-        let (baseName, suffix) = message.sender.splitSuffix()
-        let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
-        let senderStyle = AttributeContainer.chatStyle(
-            foregroundColor: baseColor,
-            font: .bitchatSystem(size: 12, weight: .semibold, design: design),
-            link: senderLink
+        appendSenderLabel(
+            to: &result,
+            for: message,
+            baseColor: baseColor,
+            fontSize: 12,
+            weight: .semibold,
+            suffixFont: .bitchatSystem(size: 11, weight: .medium, design: design),
+            includeBrackets: false,
+            isVerifiedSender: isVerifiedSender,
+            design: design
         )
-
-        result.append(AttributedString(baseName).mergingAttributes(senderStyle))
-        if !suffix.isEmpty {
-            var suffixStyle = senderStyle
-            suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
-            suffixStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .bitchatSystem(size: 11, weight: .medium, design: design)
-            result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
-        }
-        if isVerifiedSender, !message.isPrivate {
-            appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
-        }
         message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
@@ -456,212 +240,27 @@ final class ChatMessageFormatter {
             return cached
         }
 
-        let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
         var result = AttributedString()
-
-        if let action = message.publicActionBody {
-            let actionStyle = AttributeContainer.chatStyle(
-                foregroundColor: bodyColor,
-                font: .bitchatSystem(size: 15, design: design).italic()
-            )
-            result.append(AttributedString(action).mergingAttributes(actionStyle))
-        } else if content.isOversizedForRichFormatting() {
-            let plainStyle = AttributeContainer.chatStyle(
-                foregroundColor: bodyColor,
-                font: .bitchatSystem(size: 15, design: design)
-            )
-            result.append(AttributedString(content).mergingAttributes(plainStyle))
-        } else {
-            let hints = MessageFormattingEngine.scanContentHints(in: content)
-            let isMentioned: Bool
-            if let mentions = message.mentions, !mentions.isEmpty {
-                let myNickname = viewModel.nickname.normalizedNickname
-                isMentioned = mentions.contains { $0.normalizedNickname == myNickname }
-            } else {
-                isMentioned = false
-            }
-
-            if !hints.any {
-                let plainStyle = AttributeContainer.chatStyle(
-                    foregroundColor: bodyColor,
-                    font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
-                )
-                result.append(AttributedString(content).mergingAttributes(plainStyle))
-            } else {
-                let nsContent = content as NSString
-                let fullRange = NSRange(location: 0, length: nsContent.length)
-
-                let hashtagMatches = hints.hasHashtags
-                    ? Patterns.hashtag.matches(in: content, options: [], range: fullRange)
-                    : []
-                let mentionMatches = hints.hasMentions
-                    ? Patterns.mention.matches(in: content, options: [], range: fullRange)
-                    : []
-                let urlMatches = hints.hasURLs
-                    ? (Patterns.linkDetector?.matches(in: content, options: [], range: fullRange) ?? [])
-                    : []
-                let cashuMatches = hints.hasCashu
-                    ? Patterns.cashu.matches(in: content, options: [], range: fullRange)
-                    : []
-                let lightningMatches = hints.hasLightning
-                    ? Patterns.lightningScheme.matches(in: content, options: [], range: fullRange)
-                    : []
-                let bolt11Matches = hints.hasLightning
-                    ? Patterns.bolt11.matches(in: content, options: [], range: fullRange)
-                    : []
-                let lnurlMatches = hints.hasLightning
-                    ? Patterns.lnurl.matches(in: content, options: [], range: fullRange)
-                    : []
-
-                let mentionRanges = mentionMatches.map { $0.range(at: 0) }
-                func overlapsMention(_ range: NSRange) -> Bool {
-                    for mentionRange in mentionRanges where NSIntersectionRange(range, mentionRange).length > 0 {
-                        return true
-                    }
-                    return false
-                }
-                func attachedToMention(_ range: NSRange) -> Bool {
-                    if let swiftRange = Range(range, in: content), swiftRange.lowerBound > content.startIndex {
-                        var index = content.index(before: swiftRange.lowerBound)
-                        while true {
-                            let character = content[index]
-                            if character.isWhitespace || character.isNewline { break }
-                            if character == "@" { return true }
-                            if index == content.startIndex { break }
-                            index = content.index(before: index)
-                        }
-                    }
-                    return false
-                }
-                func isStandaloneHashtag(_ range: NSRange) -> Bool {
-                    guard let swiftRange = Range(range, in: content) else { return false }
-                    if swiftRange.lowerBound == content.startIndex { return true }
-                    let previous = content.index(before: swiftRange.lowerBound)
-                    return content[previous].isWhitespace || content[previous].isNewline
-                }
-
-                var allMatches: [(range: NSRange, type: String)] = []
-                for match in hashtagMatches
-                where !overlapsMention(match.range(at: 0))
-                    && !attachedToMention(match.range(at: 0))
-                    && isStandaloneHashtag(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "hashtag"))
-                }
-                for match in mentionMatches {
-                    allMatches.append((match.range(at: 0), "mention"))
-                }
-                for match in urlMatches where !overlapsMention(match.range) {
-                    allMatches.append((match.range, "url"))
-                }
-                for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "cashu"))
-                }
-                for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lightning"))
-                }
-                let occupied = urlMatches.map(\.range) + lightningMatches.map { $0.range(at: 0) }
-                func overlapsOccupied(_ range: NSRange) -> Bool {
-                    for occupiedRange in occupied where NSIntersectionRange(range, occupiedRange).length > 0 {
-                        return true
-                    }
-                    return false
-                }
-                for match in bolt11Matches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "bolt11"))
-                }
-                for match in lnurlMatches where !overlapsMention(match.range(at: 0)) && !overlapsOccupied(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "lnurl"))
-                }
-                allMatches.sort { $0.range.location < $1.range.location }
-
-                var lastEnd = content.startIndex
-                for (range, type) in allMatches {
-                    guard let swiftRange = Range(range, in: content) else { continue }
-                    if lastEnd < swiftRange.lowerBound {
-                        let beforeText = String(content[lastEnd..<swiftRange.lowerBound])
-                        if !beforeText.isEmpty {
-                            let beforeStyle = AttributeContainer.chatStyle(
-                                foregroundColor: bodyColor,
-                                font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
-                            )
-                            result.append(AttributedString(beforeText).mergingAttributes(beforeStyle))
-                        }
-                    }
-
-                    let matchText = String(content[swiftRange])
-                    if type == "mention" {
-                        let (mentionBase, mentionSuffix) = matchText.splitSuffix()
-                        let mySuffix: String? = {
-                            if case .location(let channel) = viewModel.activeChannel,
-                               let identity = viewModel.geohashIdentity(for: channel.geohash) {
-                                return String(identity.publicKeyHex.suffix(4))
-                            }
-                            return String(viewModel.meshService.myPeerID.id.prefix(4))
-                        }()
-                        let isMentionToMe: Bool = {
-                            if mentionBase == viewModel.nickname {
-                                if let mySuffix, !mentionSuffix.isEmpty {
-                                    return mentionSuffix == "#\(mySuffix)"
-                                }
-                                return mentionSuffix.isEmpty
-                            }
-                            return false
-                        }()
-
-                        let color: Color = isMentionToMe ? mentionHighlightColor : linkColor
-                        let mentionStyle = AttributeContainer.chatStyle(
-                            foregroundColor: color,
-                            font: .bitchatSystem(size: 15, weight: .semibold, design: design)
-                        )
-                        result.append(AttributedString("@" + mentionBase).mergingAttributes(mentionStyle))
-                        if !mentionSuffix.isEmpty {
-                            var lightStyle = mentionStyle
-                            lightStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = color.opacity(0.65)
-                            result.append(AttributedString(mentionSuffix).mergingAttributes(lightStyle))
-                        }
-                    } else if type == "hashtag" {
-                        let token = String(matchText.dropFirst()).lowercased()
-                        let isGeohash = (2...12).contains(token.count) && token.allSatisfy { Self.allowedGeohashChars.contains($0) }
-                        let geohashURL = isGeohash ? URL(string: "bitchat://geohash/\(token)") : nil
-                        let tagStyle = AttributeContainer.chatStyle(
-                            foregroundColor: isGeohash ? linkColor : bodyColor,
-                            font: .bitchatSystem(size: 15, weight: isGeohash ? .medium : .regular, design: design),
-                            link: geohashURL,
-                            underlineStyle: geohashURL != nil ? .single : nil
-                        )
-                        result.append(AttributedString(matchText).mergingAttributes(tagStyle))
-                    } else if type == "cashu" || type == "lightning" || type == "bolt11" || type == "lnurl" {
-                        let spacer = AttributeContainer.chatStyle(
-                            foregroundColor: bodyColor,
-                            font: .bitchatSystem(size: 15, design: design)
-                        )
-                        result.append(AttributedString(" ").mergingAttributes(spacer))
-                    } else {
-                        let isURL = type == "url"
-                        let matchStyle = AttributeContainer.chatStyle(
-                            foregroundColor: isURL ? linkColor : bodyColor,
-                            font: .bitchatSystem(size: 15, weight: .medium, design: design),
-                            link: isURL ? URL(string: matchText) : nil,
-                            underlineStyle: isURL ? .single : nil
-                        )
-                        result.append(AttributedString(matchText).mergingAttributes(matchStyle))
-                    }
-
-                    if lastEnd < swiftRange.upperBound {
-                        lastEnd = swiftRange.upperBound
-                    }
-                }
-
-                if lastEnd < content.endIndex {
-                    let remainingText = String(content[lastEnd...])
-                    let remainingStyle = AttributeContainer.chatStyle(
-                        foregroundColor: bodyColor,
-                        font: .bitchatSystem(size: 15, weight: isMentioned ? .semibold : .regular, design: design)
-                    )
-                    result.append(AttributedString(remainingText).mergingAttributes(remainingStyle))
-                }
-            }
-        }
+        let appearance = BodyAppearance(
+            isSelf: isSelf,
+            design: design,
+            fontSize: 15,
+            plainColor: bodyColor,
+            plainWeight: .regular,
+            mentionBodyUsesBoldMethod: false,
+            actionFont: .bitchatSystem(size: 15, design: design).italic(),
+            oversizedFont: .bitchatSystem(size: 15, design: design),
+            hashtagGeohashColor: linkColor,
+            hashtagGeohashWeight: .medium,
+            hashtagPlainWeight: .regular,
+            mentionSelfColor: mentionHighlightColor,
+            mentionPeerColor: linkColor,
+            mentionWeight: .semibold,
+            mentionSuffixOpacity: 0.65,
+            urlColor: linkColor,
+            urlWeight: .medium
+        )
+        appendFormattedBody(to: &result, for: message, appearance: appearance)
 
         message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
@@ -694,27 +293,342 @@ final class ChatMessageFormatter {
         }
 
         var result = AttributedString()
+        appendSenderLabel(
+            to: &result,
+            for: message,
+            baseColor: baseColor,
+            fontSize: 14,
+            weight: isSelf ? .bold : .medium,
+            includeBrackets: true,
+            isVerifiedSender: isVerifiedSender,
+            design: design
+        )
+        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        return result
+    }
+
+    private func appendSenderLabel(
+        to result: inout AttributedString,
+        for message: BitchatMessage,
+        baseColor: Color,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        suffixFont: Font? = nil,
+        includeBrackets: Bool,
+        isVerifiedSender: Bool,
+        design: Font.Design
+    ) {
         let (baseName, suffix) = message.sender.splitSuffix()
         let senderLink = message.senderPeerID.flatMap { URL(string: "bitchat://user/\($0.toPercentEncoded())") }
         let senderStyle = AttributeContainer.chatStyle(
             foregroundColor: baseColor,
-            font: .bitchatSystem(size: 14, weight: isSelf ? .bold : .medium, design: design),
+            font: .bitchatSystem(size: fontSize, weight: weight, design: design),
             link: senderLink
         )
 
-        result.append(AttributedString("<@").mergingAttributes(senderStyle))
+        if includeBrackets {
+            result.append(AttributedString("<@").mergingAttributes(senderStyle))
+        }
         result.append(AttributedString(baseName).mergingAttributes(senderStyle))
         if !suffix.isEmpty {
             var suffixStyle = senderStyle
             suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
+            if let suffixFont {
+                suffixStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = suffixFont
+            }
             result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
         }
         if isVerifiedSender, !message.isPrivate {
             appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
-        result.append(AttributedString("> ").mergingAttributes(senderStyle))
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
-        return result
+        if includeBrackets {
+            result.append(AttributedString("> ").mergingAttributes(senderStyle))
+        }
+    }
+
+    private func appendFormattedBody(
+        to result: inout AttributedString,
+        for message: BitchatMessage,
+        appearance: BodyAppearance
+    ) {
+        let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
+
+        if let action = message.publicActionBody {
+            let actionStyle = AttributeContainer.chatStyle(
+                foregroundColor: appearance.plainColor,
+                font: appearance.actionFont
+            )
+            result.append(AttributedString(action).mergingAttributes(actionStyle))
+            return
+        }
+
+        if content.isOversizedForRichFormatting() {
+            let plainStyle = AttributeContainer.chatStyle(
+                foregroundColor: appearance.plainColor,
+                font: appearance.oversizedFont
+            )
+            result.append(AttributedString(content).mergingAttributes(plainStyle))
+            return
+        }
+
+        // Single-pass UTF-8 scanner avoids allocating lowercased copies and skips
+        // NSString bridging + all regex passes for plain chat messages.
+        let hints = MessageFormattingEngine.scanContentHints(in: content)
+        let isMentioned: Bool
+        if let mentions = message.mentions, !mentions.isEmpty {
+            let myNickname = viewModel.nickname.normalizedNickname
+            isMentioned = mentions.contains { $0.normalizedNickname == myNickname }
+        } else {
+            isMentioned = false
+        }
+
+        let plainFont: Font
+        if appearance.mentionBodyUsesBoldMethod {
+            var font = Font.bitchatSystem(size: appearance.fontSize, weight: appearance.plainWeight, design: appearance.design)
+            if isMentioned {
+                font = font.bold()
+            }
+            plainFont = font
+        } else {
+            plainFont = Font.bitchatSystem(
+                size: appearance.fontSize,
+                weight: isMentioned ? .semibold : appearance.plainWeight,
+                design: appearance.design
+            )
+        }
+        let plainStyle = AttributeContainer.chatStyle(
+            foregroundColor: appearance.plainColor,
+            font: plainFont
+        )
+
+        guard hints.any else {
+            result.append(AttributedString(content).mergingAttributes(plainStyle))
+            return
+        }
+
+        let fullRange = NSRange(location: 0, length: (content as NSString).length)
+        let hashtagMatches = hints.hasHashtags
+            ? Patterns.hashtag.matches(in: content, options: [], range: fullRange)
+            : []
+        let mentionMatches = hints.hasMentions
+            ? Patterns.mention.matches(in: content, options: [], range: fullRange)
+            : []
+        let urlMatches = hints.hasURLs
+            ? (Patterns.linkDetector?.matches(in: content, options: [], range: fullRange) ?? [])
+            : []
+        let cashuMatches = hints.hasCashu
+            ? Patterns.cashu.matches(in: content, options: [], range: fullRange)
+            : []
+        let lightningMatches = hints.hasLightning
+            ? Patterns.lightningScheme.matches(in: content, options: [], range: fullRange)
+            : []
+        let bolt11Matches = hints.hasLightning
+            ? Patterns.bolt11.matches(in: content, options: [], range: fullRange)
+            : []
+        let lnurlMatches = hints.hasLightning
+            ? Patterns.lnurl.matches(in: content, options: [], range: fullRange)
+            : []
+
+        var tokens: [RichToken] = []
+        let estimatedCapacity = hashtagMatches.count + mentionMatches.count + urlMatches.count
+            + cashuMatches.count + lightningMatches.count + bolt11Matches.count + lnurlMatches.count
+        if estimatedCapacity > 0 {
+            tokens.reserveCapacity(estimatedCapacity)
+        }
+
+        for match in hashtagMatches {
+            let nsRange = match.range(at: 0)
+            guard !Self.overlapsAny(nsRange, inSortedMatches: mentionMatches),
+                  let swiftRange = Range(nsRange, in: content),
+                  Self.isStandaloneHashtag(at: swiftRange.lowerBound, in: content) else {
+                continue
+            }
+            tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .hashtag))
+        }
+        for match in mentionMatches {
+            let nsRange = match.range(at: 0)
+            if let swiftRange = Range(nsRange, in: content) {
+                tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .mention))
+            }
+        }
+        for match in urlMatches where !Self.overlapsAny(match.range, inSortedMatches: mentionMatches) {
+            if let swiftRange = Range(match.range, in: content) {
+                tokens.append(RichToken(location: match.range.location, range: swiftRange, kind: .url))
+            }
+        }
+        for match in cashuMatches {
+            let nsRange = match.range(at: 0)
+            if !Self.overlapsAny(nsRange, inSortedMatches: mentionMatches),
+               let swiftRange = Range(nsRange, in: content) {
+                tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .paymentSpacer))
+            }
+        }
+        for match in lightningMatches {
+            let nsRange = match.range(at: 0)
+            if !Self.overlapsAny(nsRange, inSortedMatches: mentionMatches),
+               let swiftRange = Range(nsRange, in: content) {
+                tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .paymentSpacer))
+            }
+        }
+        for match in bolt11Matches {
+            let nsRange = match.range(at: 0)
+            if !Self.overlapsAny(nsRange, inSortedMatches: mentionMatches),
+               !Self.overlapsAny(nsRange, inSortedMatches: urlMatches),
+               !Self.overlapsAny(nsRange, inSortedMatches: lightningMatches),
+               let swiftRange = Range(nsRange, in: content) {
+                tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .paymentSpacer))
+            }
+        }
+        for match in lnurlMatches {
+            let nsRange = match.range(at: 0)
+            if !Self.overlapsAny(nsRange, inSortedMatches: mentionMatches),
+               !Self.overlapsAny(nsRange, inSortedMatches: urlMatches),
+               !Self.overlapsAny(nsRange, inSortedMatches: lightningMatches),
+               let swiftRange = Range(nsRange, in: content) {
+                tokens.append(RichToken(location: nsRange.location, range: swiftRange, kind: .paymentSpacer))
+            }
+        }
+
+        guard !tokens.isEmpty else {
+            result.append(AttributedString(content).mergingAttributes(plainStyle))
+            return
+        }
+
+        if tokens.count > 1 {
+            tokens.sort { $0.location < $1.location }
+        }
+
+        var cachedMySuffix: String??
+        func ownMentionSuffix() -> String? {
+            if let cached = cachedMySuffix {
+                return cached
+            }
+            let resolved: String?
+            if case .location(let channel) = viewModel.activeChannel,
+               let identity = viewModel.geohashIdentity(for: channel.geohash) {
+                resolved = String(identity.publicKeyHex.suffix(4))
+            } else {
+                resolved = String(viewModel.meshService.myPeerID.id.prefix(4))
+            }
+            cachedMySuffix = .some(resolved)
+            return resolved
+        }
+
+        var spacerStyle: AttributeContainer?
+        var lastEnd = content.startIndex
+
+        for token in tokens {
+            if lastEnd < token.range.lowerBound {
+                result.append(AttributedString(content[lastEnd..<token.range.lowerBound]).mergingAttributes(plainStyle))
+            }
+
+            switch token.kind {
+            case .mention:
+                let matchText = String(content[token.range])
+                let (mentionBase, mentionSuffix) = matchText.splitSuffix()
+                let isMentionToMe: Bool = {
+                    guard mentionBase == viewModel.nickname else { return false }
+                    if let mySuffix = ownMentionSuffix(), !mentionSuffix.isEmpty {
+                        return mentionSuffix == "#\(mySuffix)"
+                    }
+                    return mentionSuffix.isEmpty
+                }()
+
+                let mentionColor = isMentionToMe ? appearance.mentionSelfColor : appearance.mentionPeerColor
+                let mentionStyle = AttributeContainer.chatStyle(
+                    foregroundColor: mentionColor,
+                    font: .bitchatSystem(
+                        size: appearance.fontSize,
+                        weight: appearance.mentionWeight,
+                        design: appearance.design
+                    )
+                )
+                result.append(AttributedString("@" + mentionBase).mergingAttributes(mentionStyle))
+                if !mentionSuffix.isEmpty {
+                    var lightStyle = mentionStyle
+                    lightStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] =
+                        mentionColor.opacity(appearance.mentionSuffixOpacity)
+                    result.append(AttributedString(mentionSuffix).mergingAttributes(lightStyle))
+                }
+
+            case .hashtag:
+                let matchText = String(content[token.range])
+                let tokenLower = content[token.range].dropFirst().lowercased()
+                let isGeohash = (2...12).contains(tokenLower.count)
+                    && tokenLower.allSatisfy { Self.allowedGeohashChars.contains($0) }
+                let geohashURL = isGeohash ? URL(string: "bitchat://geohash/\(tokenLower)") : nil
+                let tagStyle = AttributeContainer.chatStyle(
+                    foregroundColor: isGeohash ? appearance.hashtagGeohashColor : appearance.plainColor,
+                    font: .bitchatSystem(
+                        size: appearance.fontSize,
+                        weight: isGeohash ? appearance.hashtagGeohashWeight : appearance.hashtagPlainWeight,
+                        design: appearance.design
+                    ),
+                    link: geohashURL,
+                    underlineStyle: geohashURL != nil ? .single : nil
+                )
+                result.append(AttributedString(matchText).mergingAttributes(tagStyle))
+
+            case .paymentSpacer:
+                let style = spacerStyle ?? {
+                    let created = AttributeContainer.chatStyle(
+                        foregroundColor: appearance.plainColor,
+                        font: appearance.oversizedFont
+                    )
+                    spacerStyle = created
+                    return created
+                }()
+                result.append(AttributedString(" ").mergingAttributes(style))
+
+            case .url:
+                let matchText = String(content[token.range])
+                let urlStyle = AttributeContainer.chatStyle(
+                    foregroundColor: appearance.urlColor,
+                    font: .bitchatSystem(
+                        size: appearance.fontSize,
+                        weight: appearance.urlWeight,
+                        design: appearance.design
+                    ),
+                    link: URL(string: matchText),
+                    underlineStyle: .single
+                )
+                result.append(AttributedString(matchText).mergingAttributes(urlStyle))
+            }
+
+            if lastEnd < token.range.upperBound {
+                lastEnd = token.range.upperBound
+            }
+        }
+
+        if lastEnd < content.endIndex {
+            result.append(AttributedString(content[lastEnd...]).mergingAttributes(plainStyle))
+        }
+    }
+
+    private static func overlapsAny(_ range: NSRange, inSortedMatches matches: [NSTextCheckingResult]) -> Bool {
+        guard !matches.isEmpty else { return false }
+        var lo = 0
+        var hi = matches.count - 1
+        let rangeEnd = range.location + range.length
+        while lo <= hi {
+            let mid = (lo &+ hi) &>> 1
+            let candidate = matches[mid].range
+            let candidateEnd = candidate.location + candidate.length
+            if candidateEnd <= range.location {
+                lo = mid &+ 1
+            } else if rangeEnd <= candidate.location {
+                hi = mid &- 1
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isStandaloneHashtag(at lowerBound: String.Index, in content: String) -> Bool {
+        guard lowerBound > content.startIndex else { return true }
+        let previous = content[content.index(before: lowerBound)]
+        return previous.isWhitespace || previous.isNewline
     }
 
     func isSelfMessage(_ message: BitchatMessage) -> Bool {

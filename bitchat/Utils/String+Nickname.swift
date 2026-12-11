@@ -40,15 +40,30 @@ extension String {
 
     /// Split a nickname into base and a '#abcd' suffix if present
     func splitSuffix() -> (String, String) {
-        let name = self.replacingOccurrences(of: "@", with: "")
-        guard name.count >= 5 else { return (name, "") }
-        let suffix = String(name.suffix(5))
-        if suffix.first == "#", suffix.dropFirst().allSatisfy({ c in
-            ("0"..."9").contains(String(c)) || ("a"..."f").contains(String(c)) || ("A"..."F").contains(String(c))
-        }) {
-            let base = String(name.dropLast(5))
-            return (base, suffix)
+        let name = utf8.contains(UInt8(ascii: "@"))
+            ? replacingOccurrences(of: "@", with: "")
+            : self
+        let bytes = name.utf8
+        guard bytes.count >= 5 else { return (name, "") }
+        let suffixStart = bytes.index(bytes.endIndex, offsetBy: -5)
+        guard bytes[suffixStart] == UInt8(ascii: "#") else {
+            return (name, "")
         }
-        return (name, "")
+        var idx = bytes.index(after: suffixStart)
+        while idx < bytes.endIndex {
+            let b = bytes[idx]
+            let isHex = (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "f"))
+                || (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "F"))
+            if !isHex {
+                return (name, "")
+            }
+            bytes.formIndex(after: &idx)
+        }
+        guard let splitIdx = suffixStart.samePosition(in: name),
+              splitIdx == name.index(name.endIndex, offsetBy: -5) else {
+            return (name, "")
+        }
+        return (String(name[..<splitIdx]), String(name[splitIdx...]))
     }
 }
