@@ -1548,7 +1548,25 @@ struct ViewSmokeTests {
         host.view.frame = window.bounds
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        defer { window.isHidden = true }
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let initialLayout = await TestHelpers.waitUntil {
+            host.view.layoutIfNeeded()
+            guard let scroll = findScrollView(in: host.view) else { return false }
+            return scroll.bounds.height > 0 && scroll.contentSize.height > 0
+        }
+        guard initialLayout else {
+            Issue.record("Expected the initial read-history scroll view to lay out")
+            return
+        }
 
         // Now merge 80 older messages (simulating async encrypted history restore finishing).
         let older: [BitchatMessage] = (0..<80).map { idx in
@@ -1565,22 +1583,19 @@ struct ViewSmokeTests {
         viewModel.conversations.mergeRestoredPrivateMessages(older, into: convID)
         viewModel.conversations.requestPrivateLanding()
 
-        // Let multi-stage landing settle across layout passes.
-        try? await Task.sleep(nanoseconds: 550_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
+        // Lazy rows and the landing animation can settle on different frames.
+        // Observe the actual bottom offset instead of sampling one fixed frame.
+        let landedAtBottom = await TestHelpers.waitUntil {
+            host.view.layoutIfNeeded()
+            guard let scroll = findScrollView(in: host.view) else { return false }
+            let minY = -scroll.adjustedContentInset.top
+            let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            return maxY > minY + 100 && maxY - scroll.contentOffset.y <= 32
         }
+
 
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
-            window.isHidden = true
             return
         }
 
@@ -1588,10 +1603,9 @@ struct ViewSmokeTests {
         let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
         #expect(maxY > minY + 100, "Expected 81 messages to overflow viewport (contentSize=\(sv.contentSize), bounds=\(sv.bounds))")
         #expect(
-            maxY - sv.contentOffset.y <= 32,
+            landedAtBottom,
             "Expected DM to land at bottom after async history restore (offsetY=\(sv.contentOffset.y), maxY=\(maxY), contentSize=\(sv.contentSize))"
         )
-        window.isHidden = true
     }
 
     @Test("PrivateMessageListView lands on the unread section instead of top or bottom when a large unread backlog opens")
