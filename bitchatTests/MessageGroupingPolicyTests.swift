@@ -237,4 +237,61 @@ final class MessageGroupingPolicyTests: XCTestCase {
         XCTAssertTrue(lastDelivered.showsFooterTimestamp)
         XCTAssertTrue(lastDelivered.showsFooterDeliveryStatus)
     }
+
+    func test_hiddenMetadataAccessibilityLabelNamesWhatTheRowHides() {
+        func label(isSelf: Bool, isOneToOneDM: Bool, first: Bool, last: Bool) -> String? {
+            MessageGroupingPolicy.hiddenMetadataAccessibilityLabel(
+                sender: "alice#1a2b",
+                timestamp: "14:03:12",
+                isSelf: isSelf,
+                isOneToOneDM: isOneToOneDM,
+                groupPosition: MessageGroupPosition(isFirstInGroup: first, isLastInGroup: last)
+            )
+        }
+
+        // Incoming public/group: the header (sender + time) shows on the first row only.
+        XCTAssertNil(label(isSelf: false, isOneToOneDM: false, first: true, last: false))
+        XCTAssertEqual(label(isSelf: false, isOneToOneDM: false, first: false, last: false), "alice#1a2b, 14:03:12")
+        XCTAssertEqual(label(isSelf: false, isOneToOneDM: false, first: false, last: true), "alice#1a2b, 14:03:12")
+        // Self and incoming 1:1 DM: the footer time shows on the last row only; no sender.
+        XCTAssertEqual(label(isSelf: true, isOneToOneDM: false, first: true, last: false), "14:03:12")
+        XCTAssertNil(label(isSelf: true, isOneToOneDM: false, first: false, last: true))
+        XCTAssertEqual(label(isSelf: false, isOneToOneDM: true, first: false, last: false), "14:03:12")
+        XCTAssertNil(label(isSelf: false, isOneToOneDM: true, first: false, last: true))
+        // A standalone row shows everything.
+        XCTAssertNil(label(isSelf: false, isOneToOneDM: false, first: true, last: true))
+        XCTAssertNil(label(isSelf: true, isOneToOneDM: true, first: true, last: true))
+    }
+
+    func test_hiddenMetadataAccessibilityLabelMatchesMetadataVisibility() {
+        for isSelf in [false, true] {
+            for isOneToOneDM in [false, true] {
+                for first in [false, true] {
+                    for last in [false, true] {
+                        let position = MessageGroupPosition(isFirstInGroup: first, isLastInGroup: last)
+                        let visibility = MessageGroupingPolicy.metadataVisibility(
+                            isSelf: isSelf,
+                            isOneToOneDM: isOneToOneDM,
+                            isBridged: false,
+                            groupPosition: position,
+                            deliveryStatus: .sent,
+                            showsDeliveryStatus: false
+                        )
+                        let label = MessageGroupingPolicy.hiddenMetadataAccessibilityLabel(
+                            sender: "alice#1a2b",
+                            timestamp: "14:03:12",
+                            isSelf: isSelf,
+                            isOneToOneDM: isOneToOneDM,
+                            groupPosition: position
+                        )
+                        let context = "isSelf=\(isSelf) dm=\(isOneToOneDM) first=\(first) last=\(last)"
+                        let showsTime = visibility.showsHeader || visibility.showsFooterTimestamp
+                        XCTAssertEqual(label == nil, showsTime, context)
+                        let hidesSender = !isSelf && !isOneToOneDM && !visibility.showsHeader
+                        XCTAssertEqual(label?.hasPrefix("alice#1a2b") ?? false, hidesSender, context)
+                    }
+                }
+            }
+        }
+    }
 }

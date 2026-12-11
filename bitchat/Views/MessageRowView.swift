@@ -77,6 +77,11 @@ struct MessageRowView: View, Equatable {
 
     var body: some View {
         rowContent
+            // A grouped Liquid Glass row can hide its sender header and its
+            // time. An invisible element reads them, as the header did, so
+            // VoiceOver still says who wrote the row and when. It sits in the
+            // background: the text, links and buttons stay as they are.
+            .background { hiddenMetadataAccessibilityElement }
             // Archived echoes ("heard here earlier") render dimmed: real
             // history, visually distinct from the live conversation.
             .opacity(message.isArchivedEcho ? 0.55 : 1)
@@ -230,6 +235,30 @@ struct MessageRowView: View, Equatable {
                 onTapQuote: onTapQuote
             )
             .equatable()
+        }
+    }
+
+    /// What this row hides on screen, for VoiceOver (see
+    /// `MessageGroupingPolicy.hiddenMetadataAccessibilityLabel`). Nil for
+    /// Matrix rows, which always show the sender and the time inline.
+    private var hiddenMetadataAccessibilityLabel: String? {
+        guard theme.usesGlassChrome, message.sender != "system" else { return nil }
+        return MessageGroupingPolicy.hiddenMetadataAccessibilityLabel(
+            sender: message.sender,
+            timestamp: message.formattedTimestamp,
+            isSelf: conversationUIModel.isSentByCurrentUser(message),
+            isOneToOneDM: privatePeer.map { !$0.isGroup } ?? false,
+            groupPosition: groupPosition
+        )
+    }
+
+    @ViewBuilder
+    private var hiddenMetadataAccessibilityElement: some View {
+        if let label = hiddenMetadataAccessibilityLabel {
+            Color.clear
+                .accessibilityElement()
+                .accessibilityLabel(Text(verbatim: label))
+                .accessibilityAddTraits(.isStaticText)
         }
     }
 
