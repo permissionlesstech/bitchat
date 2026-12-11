@@ -1376,11 +1376,142 @@ struct ViewSmokeTests {
             ContentRootModalPresentationState(isImagePreviewPresented: true).hasPresentation
         )
         #expect(
+            ContentRootModalPresentationState(isSenderProfilePresented: true).hasPresentation
+        )
+        #expect(
             ContentPeopleSheetModalPresentationState(isImagePreviewPresented: true).hasPresentation
         )
+        #expect(
+            ContentPeopleSheetModalPresentationState(isSenderProfilePresented: true).hasPresentation
+        )
+
+        var reportedID: UUID?
+        var reportedPresented = false
+        let modalID = UUID()
+        let reporter = ChildModalPresentationAction { id, presented in
+            reportedID = id
+            reportedPresented = presented
+        }
+        reporter(id: modalID, isPresented: true)
+        #expect(reportedID == modalID)
+        #expect(reportedPresented)
 
         _ = mount(ImagePreviewView(url: sampleURL))
         _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
+
+    @Test("Scoped image preview host isolates nested modal boundaries, survives content disappearance, and resets on panic wipe")
+    func imagePreviewHost_scopesToNearestBoundaryAndResetsOnPanicWipe() async throws {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let sampleURL = try makeTemporaryImageURL()
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+
+        @MainActor
+        final class ProbeState {
+            var rootPresented = false
+            var childPresented = false
+            var showInnerContent = true
+            var triggerChildOpen: ((URL) -> Void)?
+            var setShowInnerContent: ((Bool) -> Void)?
+        }
+
+        struct TriggerLeaf: View {
+            @Environment(\.openImagePreview) private var openImagePreview
+            let onReady: (@escaping (URL) -> Void) -> Void
+
+            var body: some View {
+                Color.clear
+                    .frame(width: 10, height: 10)
+                    .onAppear {
+                        onReady { url in openImagePreview(url) }
+                    }
+            }
+        }
+
+        struct Harness: View {
+            let state: ProbeState
+            @State private var rootPresented = false
+            @State private var childPresented = false
+            @State private var showInnerContent = true
+
+            var body: some View {
+                VStack {
+                    Group {
+                        if showInnerContent {
+                            TriggerLeaf { trigger in
+                                state.triggerChildOpen = trigger
+                            }
+                        }
+                    }
+                    .imagePreviewHost(isPresented: $childPresented)
+                }
+                .imagePreviewHost(isPresented: $rootPresented)
+                .onAppear {
+                    state.setShowInnerContent = { showInnerContent = $0 }
+                }
+                .onChange(of: rootPresented) { _, newValue in
+                    state.rootPresented = newValue
+                }
+                .onChange(of: childPresented) { _, newValue in
+                    state.childPresented = newValue
+                }
+            }
+        }
+
+        let probe = ProbeState()
+        let rootView = installSmokeEnvironment(Harness(state: probe), featureModels: models)
+
+        #if os(iOS)
+        let host = UIHostingController(rootView: rootView)
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #else
+        let host = NSHostingView(rootView: rootView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        defer {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        #endif
+
+        let ready = await TestHelpers.waitUntil { probe.triggerChildOpen != nil }
+        #expect(ready)
+
+        probe.triggerChildOpen?(sampleURL)
+        let presentedOnChild = await TestHelpers.waitUntil { probe.childPresented }
+        #expect(presentedOnChild)
+        #expect(!probe.rootPresented)
+
+        // Covering or hiding the inner content while the host modifier remains
+        // mounted must not clobber `isPresented` or auto-dismiss the lightbox.
+        probe.setShowInnerContent?(false)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(probe.childPresented)
+
+        // Panic wipe must dismiss non-root `.imagePreviewHost` scopes as well.
+        models.appChromeModel.panicClearAllData()
+        let clearedByPanic = await TestHelpers.waitUntil { !probe.childPresented }
+        #expect(clearedByPanic)
     }
 
     @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")

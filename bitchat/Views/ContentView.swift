@@ -21,6 +21,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
     @Binding var selectedTab: AppRootTab
     let onSelectRootTab: (AppRootTab) -> Void
     @Binding var showWalkieTalkieSheet: Bool
+    @Binding var isImagePreviewPresented: Bool
     let activePlaceChannel: GeohashChannel?
     @Binding var activePlaceMode: PlaceRoomMode
     let onSyncViewingState: () -> Void
@@ -34,6 +35,9 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
                 if showWalkieTalkieSheet {
                     showWalkieTalkieSheet = false
+                }
+                if isImagePreviewPresented {
+                    isImagePreviewPresented = false
                 }
             }
             .onChange(of: appChromeModel.requestPlaceChatModeToken) { _, _ in
@@ -112,6 +116,7 @@ struct ContentView: View {
     @State private var isAtBottomPublic = true
     @State private var isAtBottomPrivate = true
     @State private var isImagePreviewPresented = false
+    @State private var activeChildModalIDs: Set<UUID> = []
     @State private var mediaPickerMode: MediaPickerMode?
     @ScaledMetric(relativeTo: .body) private var headerHeight: CGFloat = 44
     @State private var windowCountPublic: Int = TransportConfig.uiWindowInitialCountPublic
@@ -155,6 +160,7 @@ struct ContentView: View {
         PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
             isSplitLayout: isSplitLayout,
             showWalkieTalkieSheet: showWalkieTalkieSheet,
+            isRootImagePreviewPresented: isImagePreviewPresented,
             showSidebar: showSidebar,
             selectedPrivatePeerID: selectedPrivatePeerID
         )
@@ -174,6 +180,7 @@ struct ContentView: View {
         ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
+            isSenderProfilePresented: !activeChildModalIDs.isEmpty,
             isImagePreviewPresented: isImagePreviewPresented,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
             isMediaPickerPresented: mediaPickerMode != nil,
@@ -292,6 +299,13 @@ struct ContentView: View {
         @Bindable var chrome = appChromeModel
         adaptiveRootContainer
             .environment(\.composerDraftModel, draftModel)
+            .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
+                if presented {
+                    activeChildModalIDs.insert(id)
+                } else {
+                    activeChildModalIDs.remove(id)
+                }
+            })
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
                 let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
                 uiModel?.setCurrentColorScheme(colorScheme)
@@ -313,7 +327,17 @@ struct ContentView: View {
                     Self.prepareForPanic(
                         voiceRecordingVM: voiceRecordingVM,
                         draftModel: draftModel,
-                        clearImagePreview: { isImagePreviewPresented = false }
+                        clearImagePreview: { isImagePreviewPresented = false },
+                        clearRootModals: {
+                            showSidebar = false
+                            showWalkieTalkieSheet = false
+                            showPlacePeopleSheet = false
+                            showAddFriendSheet = false
+                            showCreateGroupSheet = false
+                            showCockpitVerifySheet = false
+                            mediaPickerMode = nil
+                            pendingRootOpenConversationPeerID = nil
+                        }
                     )
                 }, id: draftModel.id)
                 #if os(macOS)
@@ -347,6 +371,8 @@ struct ContentView: View {
         .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
             if newValue == nil && !showSidebar {
                 appChromeModel.clearFingerprint()
+            } else if newValue != nil && !isSplitLayout && isImagePreviewPresented {
+                isImagePreviewPresented = false
             }
             syncNearbyViewingState()
             sharedContentImportModel.updateDestination(sharedContentDestination)
@@ -434,6 +460,7 @@ struct ContentView: View {
             selectedTab: $selectedTab,
             onSelectRootTab: selectRootTab,
             showWalkieTalkieSheet: $showWalkieTalkieSheet,
+            isImagePreviewPresented: $isImagePreviewPresented,
             activePlaceChannel: activePlaceChannel,
             activePlaceMode: $activePlaceMode,
             onSyncViewingState: syncNearbyViewingState
@@ -718,6 +745,8 @@ struct ContentView: View {
             if selectedTab == .nearby {
                 nearbyCockpitMode = .walkieTalkie
             }
+        } else if !newSplit && isImagePreviewPresented && (showSidebar || selectedPrivatePeerID != nil) {
+            isImagePreviewPresented = false
         }
         syncNearbyViewingState()
     }
@@ -1632,13 +1661,15 @@ struct ContentView: View {
         voiceRecordingVM: VoiceRecordingViewModel?,
         draftModel: ComposerDraftModel?,
         leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel() },
-        clearImagePreview: () -> Void = {}
+        clearImagePreview: () -> Void = {},
+        clearRootModals: () -> Void = {}
     ) {
         // Abort active/finalizing PTT capture synchronously before
         // leaveCurrentChannel() can invoke onSystemTransmitEnded -> finish().
         voiceRecordingVM?.panicWipe()
         leaveSystemPTTChannel()
         clearImagePreview()
+        clearRootModals()
         // Drop in-memory composer text before ChatViewModel resets
         // persisted drafts — otherwise the next inactive/background
         // transition would write the pre-wipe draft back.

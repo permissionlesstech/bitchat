@@ -25,10 +25,11 @@ enum PeopleSheetPresentationPolicy {
     static func shouldPresentPeopleSheet(
         isSplitLayout: Bool,
         showWalkieTalkieSheet: Bool,
+        isRootImagePreviewPresented: Bool = false,
         showSidebar: Bool,
         selectedPrivatePeerID: PeerID?
     ) -> Bool {
-        guard !isSplitLayout, !showWalkieTalkieSheet else { return false }
+        guard !isSplitLayout, !showWalkieTalkieSheet, !isRootImagePreviewPresented else { return false }
         return showSidebar || selectedPrivatePeerID != nil
     }
 

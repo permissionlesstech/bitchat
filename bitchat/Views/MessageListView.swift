@@ -147,6 +147,7 @@ private struct MessageListContentView: View {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @Environment(\.reportChildModalPresentation) private var reportChildModalPresentation
     @Environment(\.scenePhase) private var scenePhase
 
     let privatePeer: PeerID?
@@ -178,6 +179,7 @@ private struct MessageListContentView: View {
     var isTextFieldFocused: FocusState<Bool>.Binding
 
     @State private var selectedProfileTarget: MessageSenderProfileTarget?
+    @State private var senderProfileModalID = UUID()
     @State private var pendingOpenConversationPeerID: PeerID?
     @State private var pendingMentionSender: String?
     @State private var showClearConfirmation = false
@@ -367,6 +369,9 @@ private struct MessageListContentView: View {
             .sheet(item: $selectedProfileTarget, onDismiss: handleProfileSheetDismiss) { target in
                 senderProfileSheet(for: target)
             }
+            .onChange(of: selectedProfileTarget != nil) { _, presented in
+                reportChildModalPresentation(id: senderProfileModalID, isPresented: presented)
+            }
             .onDisappear {
                 handleListDisappear()
             }
@@ -375,6 +380,14 @@ private struct MessageListContentView: View {
         // scroll offset from a populated room never carries over into a
         // shorter or empty timeline on iOS.
         .id(contextKey)
+        .onChange(of: appEnvironmentModels?.appChromeModel.panicResetToken) { _, _ in
+            if selectedProfileTarget != nil {
+                selectedProfileTarget = nil
+            }
+            pendingOpenConversationPeerID = nil
+            pendingMentionSender = nil
+            showClearConfirmation = false
+        }
         .environment(\.openURL, OpenURLAction { url in
             guard MessageListExternalURLPolicy.isAllowed(url) else {
                 return .discarded
@@ -666,6 +679,7 @@ private struct MessageListContentView: View {
     }
 
     private func handleListDisappear() {
+        reportChildModalPresentation(id: senderProfileModalID, isPresented: false)
         cancelLanding()
         cancelFollowScroll()
         quoteHighlightTask?.cancel()

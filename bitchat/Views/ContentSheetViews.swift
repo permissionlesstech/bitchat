@@ -10,6 +10,7 @@ struct ContentPeopleSheetModalPresentationState {
     var isImagePreviewPresented = false
     var isVerificationSheetPresented = false
     var isContactDetailPresented = false
+    var isSenderProfilePresented = false
     var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest? = nil
     var isVoiceAlertPresented = false
     var isShareImportAlertPresented = false
@@ -20,6 +21,7 @@ struct ContentPeopleSheetModalPresentationState {
         isImagePreviewPresented
             || isVerificationSheetPresented
             || isContactDetailPresented
+            || isSenderProfilePresented
             || legacyPrivateMediaConsentRequest != nil
             || isVoiceAlertPresented
             || isShareImportAlertPresented
@@ -46,6 +48,7 @@ struct ContentPeopleSheetView: View {
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
     @State private var isImagePreviewPresented = false
+    @State private var activeChildModalIDs: Set<UUID> = []
     @ThemedPalette private var palette
 
     let headerHeight: CGFloat
@@ -69,6 +72,7 @@ struct ContentPeopleSheetView: View {
             isImagePreviewPresented: isImagePreviewPresented,
             isVerificationSheetPresented: showVerifySheet,
             isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
+            isSenderProfilePresented: !activeChildModalIDs.isEmpty,
             legacyPrivateMediaConsentRequest:
                 conversationUIModel.legacyPrivateMediaConsentRequest,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
@@ -211,6 +215,13 @@ struct ContentPeopleSheetView: View {
             }
         }
         .environment(\.composerDraftModel, draftModel)
+        .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
+            if presented {
+                activeChildModalIDs.insert(id)
+            } else {
+                activeChildModalIDs.remove(id)
+            }
+        })
         .foregroundColor(palette.primary)
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: true))
         #if os(macOS)

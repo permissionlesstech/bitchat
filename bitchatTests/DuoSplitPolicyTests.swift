@@ -30,6 +30,18 @@ final class DuoSplitPolicyTests: XCTestCase {
                 selectedPrivatePeerID: peer
             )
         )
+        // While a root image lightbox is presented, ContentView must defer
+        // presenting ContentPeopleSheetView so UIKit never rejects the sheet
+        // and triggers endConversation() on fold or notification routing.
+        XCTAssertFalse(
+            PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
+                isSplitLayout: false,
+                showWalkieTalkieSheet: false,
+                isRootImagePreviewPresented: true,
+                showSidebar: false,
+                selectedPrivatePeerID: peer
+            )
+        )
     }
 
     func test_layoutDrivenDismissalDoesNotEndConversation() {
