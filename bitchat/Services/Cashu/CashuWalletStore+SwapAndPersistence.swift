@@ -559,13 +559,11 @@ extension CashuWalletStore {
                     }
                     continue
                 }
-                let rawStates = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys)
+                let states = try await mintClient.checkStates(mintURL: canonicalMint, ys: ys).states
                 guard wipeGeneration == gen else { return }
                 guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
                     continue
                 }
-
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
 
                 // Keep the intent for retry on next sync if any input is still `.pending` (or missing).
                 let hasPendingOrMissing = intent.inputProofs.contains { input in
@@ -975,11 +973,10 @@ extension CashuWalletStore {
             }
         }
         guard !yToEntryIDs.isEmpty,
-              let rawStates = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)),
+              let states = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)).states,
               wipeGeneration == gen else {
             return []
         }
-        let states = CashuMintClient.normalizeCheckStates(rawStates)
         var spentIDs = Set<String>()
         for (yHex, state) in states where state == .spent {
             for entryID in yToEntryIDs[yHex] ?? [] {
@@ -1003,16 +1000,15 @@ extension CashuWalletStore {
             }
             ys.append(y.hexEncodedString().lowercased())
         }
-        let rawStates: [String: CashuProofState]
+        let states: [String: CashuProofState]
         do {
-            rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: ys)
+            states = try await mintClient.checkStates(mintURL: mintURL, ys: ys).states
         } catch {
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
             return false
         }
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-        let normalized = CashuMintClient.normalizeCheckStates(rawStates)
-        return Set(ys).allSatisfy { normalized[$0] == .unspent }
+        return Set(ys).allSatisfy { states[$0] == .unspent }
     }
 
     func isDefinitiveRejection(_ error: CashuMintError) -> Bool {

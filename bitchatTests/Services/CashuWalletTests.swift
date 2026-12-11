@@ -193,7 +193,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         return sigs
     }
 
-    func checkStates(mintURL _: String, ys: [String]) async throws -> [String: CashuProofState] {
+    func checkStates(mintURL _: String, ys: [String]) async throws -> CashuCheckStates {
         let hook = lock.withLock { onCheckStates }
         if let hook {
             await hook()
@@ -223,23 +223,23 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
                 mixedConflictingByY[y.hexEncodedString().lowercased()] = pair
             }
         }
-        var result: [String: CashuProofState] = [:]
+        var rows: [(String, CashuProofState)] = []
         for y in ys {
             let key = y.lowercased()
             if let pair = mixedConflictingByY[key] {
-                result[key] = pair.0
-                result[key.uppercased()] = pair.1
+                rows.append((key, pair.0))
+                rows.append((key.uppercased(), pair.1))
                 continue
             }
             if !forceUnspent && spentYs.contains(key) {
-                result[key] = .spent
+                rows.append((key, .spent))
             } else if !forceUnspent && pendingYs.contains(key) {
-                result[key] = .pending
+                rows.append((key, .pending))
             } else {
-                result[key] = .unspent
+                rows.append((key, .unspent))
             }
         }
-        return result
+        return CashuCheckStates(rows: rows)
     }
 
     func restore(
