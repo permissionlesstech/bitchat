@@ -165,9 +165,9 @@ struct MeshTopologyTrackerTests {
         let b = try hex("0202020202020202")
         let c = try hex("0303030303030303")
 
-        let staleDate = Date().addingTimeInterval(-120) // past 60s freshness
+        let staleInstant = ContinuousClock.now.advanced(by: .seconds(-120)) // past 60s freshness
         tracker.updateNeighbors(for: a, neighbors: [b])
-        tracker.updateNeighbors(for: b, neighbors: [a, c], at: staleDate)
+        tracker.updateNeighbors(for: b, neighbors: [a, c], at: staleInstant)
         tracker.updateNeighbors(for: c, neighbors: [b])
 
         #expect(tracker.computeRoute(from: a, to: c) == nil)
@@ -176,6 +176,21 @@ struct MeshTopologyTrackerTests {
         tracker.updateNeighbors(for: b, neighbors: [a, c])
         let route = try #require(tracker.computeRoute(from: a, to: c))
         #expect(route == [b])
+    }
+
+    @Test func routeFreshnessIsMeasuredFromTheGivenInstant() throws {
+        let tracker = MeshTopologyTracker()
+        let a = try hex("0101010101010101")
+        let b = try hex("0202020202020202")
+        let c = try hex("0303030303030303")
+
+        let t0 = ContinuousClock.now
+        tracker.updateNeighbors(for: a, neighbors: [b], at: t0)
+        tracker.updateNeighbors(for: b, neighbors: [a, c], at: t0)
+        tracker.updateNeighbors(for: c, neighbors: [b], at: t0)
+
+        #expect(tracker.computeRoute(from: a, to: c, now: t0.advanced(by: .seconds(59))) == [b])
+        #expect(tracker.computeRoute(from: a, to: c, now: t0.advanced(by: .seconds(61))) == nil)
     }
 
     @Test func versionGateBlocksV1AndUnknownHops() throws {
@@ -231,7 +246,7 @@ struct MeshTopologyTrackerTests {
         tracker.updateNeighbors(for: a, neighbors: [b])
         tracker.updateNeighbors(for: b, neighbors: [a, c])
         tracker.updateNeighbors(for: c, neighbors: [b])
-        let old = Date().addingTimeInterval(-120)
+        let old = ContinuousClock.now.advanced(by: .seconds(-120))
         tracker.recordObservedVersion(2, for: b, at: old)
         tracker.recordObservedVersion(2, for: c, at: old)
 
