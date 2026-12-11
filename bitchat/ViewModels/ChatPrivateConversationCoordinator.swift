@@ -46,12 +46,6 @@ final class ChatPrivateConversationCoordinator {
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
-    /// BitChat message IDs pre-inserted via NSE push handoff that have not yet
-    /// sent their live `DELIVERED` ACK on relay replay. Prevents re-acking
-    /// already-persisted history on cold start while preserving live ACKs for
-    /// push-delivered messages.
-    private var pushHandoffPendingAckMessageIDs: Set<String> = []
-    private static let maxPushHandoffPendingAckIDs = 256
 
     init(context: any ChatPrivateConversationContext) {
         self.context = context
@@ -68,7 +62,6 @@ final class ChatPrivateConversationCoordinator {
         pendingGeohashDMs.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
-        pushHandoffPendingAckMessageIDs.removeAll()
         seenInboundGeoDMs.removeAll()
     }
 
@@ -756,7 +749,7 @@ final class ChatPrivateConversationCoordinator {
             // NSE push handoff (which could not send wire ACKs before relays
             // reconnected); skip redundant ACKs for already-persisted history or
             // BLE-delivered duplicates so reconnects never cause ACK push storms.
-            if pushHandoffPendingAckMessageIDs.remove(messageId) != nil {
+            if context.consumePendingPushHandoffAck(messageId) {
                 sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
             }
             // If this message was already inserted ahead of relay replay (e.g.
@@ -901,11 +894,10 @@ final class ChatPrivateConversationCoordinator {
             return (conversationPeerID, false)
         }
 
-        context.appendPrivateMessage(message, to: conversationPeerID)
-        if pushHandoffPendingAckMessageIDs.count >= Self.maxPushHandoffPendingAckIDs {
-            pushHandoffPendingAckMessageIDs.removeAll(keepingCapacity: true)
+        guard context.appendPrivateMessage(message, to: conversationPeerID) else {
+            return (conversationPeerID, false)
         }
-        pushHandoffPendingAckMessageIDs.insert(messageID)
+        context.recordPendingPushHandoffAck(messageID)
         PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
         return (conversationPeerID, true)
     }
