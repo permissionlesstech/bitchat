@@ -178,7 +178,7 @@ extension BLEService: CBCentralManagerDelegate {
 
         // If disconnect carried an error (often timeout), apply short backoff to avoid thrash
         if error != nil {
-            radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
+            radio.recordDisconnectError(peripheralID: peripheralID)
         }
 
         // Retain the handle: a dropped link is the best wake-on-proximity

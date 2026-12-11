@@ -7,7 +7,7 @@ struct BLEPeripheralLinkState {
     var characteristic: CBCharacteristic?
     var isConnecting: Bool
     var isConnected: Bool
-    var lastConnectionAttempt: Date?
+    var lastConnectionAttempt: ContinuousClock.Instant?
     /// When didConnect last fired for this link. Nil for links restored
     /// already-connected (their connect predates this process), which is
     /// exactly the signal redundant-link consolidation needs: a restored
@@ -129,14 +129,14 @@ final class BLELinkStateStore {
         return body(&peripherals[peripheralID]!)
     }
 
-    func beginConnecting(to peripheral: CBPeripheral, at date: Date) {
+    func beginConnecting(to peripheral: CBPeripheral, at instant: ContinuousClock.Instant) {
         setPeripheralState(
             BLEPeripheralLinkState(
                 peripheral: peripheral,
                 characteristic: nil,
                 isConnecting: true,
                 isConnected: false,
-                lastConnectionAttempt: date,
+                lastConnectionAttempt: instant,
                 assembler: NotificationStreamAssembler()
             ),
             for: peripheral.identifier.uuidString
