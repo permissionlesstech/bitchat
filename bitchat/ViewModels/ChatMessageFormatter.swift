@@ -31,6 +31,15 @@ final class ChatMessageFormatter {
     private var nostrHexByExactName: [String: String] = [:]
     private var nostrHexByNormalizedName: [String: String] = [:]
 
+    private struct MeshMentionKey: Equatable {
+        let revision: UInt64
+        let nickname: String
+        let peerID: PeerID
+    }
+
+    private var meshMentionKey: MeshMentionKey?
+    private var meshMentionContext: (tokens: Set<String>, cacheTag: String) = ([], "")
+
     private struct NostrPaletteKey: Equatable {
         // periphery:ignore - read only via the synthesized Equatable
         // conformance (the rebuild check), which the indexer cannot
@@ -61,6 +70,8 @@ final class ChatMessageFormatter {
         cachedOwnGeoChatPeerID = nil
         nostrPaletteKey = nil
         meshPaletteKey = nil
+        meshMentionKey = nil
+        meshMentionContext = ([], "")
         meshNameIndexRevision = .max
         meshPeerByExactName.removeAll(keepingCapacity: false)
         meshPeerByNormalizedName.removeAll(keepingCapacity: false)
@@ -933,16 +944,25 @@ private extension ChatMessageFormatter {
             return (tokens, "|g:\(suffix ?? "")")
         }
 
-        let collisionPrefix = myNickname + "#"
+        let key = MeshMentionKey(
+            revision: viewModel.meshPeerDisplayNameRevision,
+            nickname: myNickname,
+            peerID: viewModel.meshService.myPeerID
+        )
+        guard meshMentionKey != key else { return meshMentionContext }
         let hasCollision = viewModel.meshService.getPeerNicknames().values.contains {
-            $0.normalizedNickname.lowercased().hasPrefix(collisionPrefix)
+            let normalized = $0.normalizedNickname.lowercased()
+            let (base, suffix) = normalized.splitSuffix()
+            return normalized == myNickname || (!suffix.isEmpty && base == myNickname)
         }
-        let prefix = String(viewModel.meshService.myPeerID.id.prefix(4)).lowercased()
+        let prefix = String(key.peerID.id.prefix(4)).lowercased()
         var tokens: Set<String> = hasCollision ? [] : [myNickname]
         if !prefix.isEmpty {
             tokens.insert(myNickname + "#" + prefix)
         }
-        return (tokens, "|m:\(prefix):\(hasCollision ? 1 : 0)")
+        meshMentionKey = key
+        meshMentionContext = (tokens, "|m:\(prefix):\(hasCollision ? 1 : 0)")
+        return meshMentionContext
     }
 
     func matchesSelfMentionToken(_ matchText: String, selfTokens: Set<String>) -> Bool {

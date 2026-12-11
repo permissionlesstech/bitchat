@@ -300,11 +300,19 @@ struct ChatMessageFormatterTests {
         let bareNoCollision = formatter.formatMessageBody(bareMeshMsg, colorScheme: .dark, theme: .liquidGlass)
         #expect(runColor(forSubstring: "@caf\u{00E9}", in: bareNoCollision) == selfColorDark)
 
-        transport.peerNicknames[PeerID(str: "9999000011112222")] = "caf\u{00E9}#9999"
+        let collisionID = PeerID(str: "9999000011112222")
+        transport.peerNicknames = PeerDisplayNameResolver.resolve([(collisionID, "CAFÉ", true)], selfNickname: "café")
+        #expect(transport.peerNicknames[collisionID] == "CAFÉ#9999")
+        viewModel.allPeers = [BitchatPeer(peerID: collisionID, noisePublicKey: Data(), nickname: "CAFÉ#9999", isConnected: true, isReachable: true)]
         let bareWithCollision = formatter.formatMessageBody(bareMeshMsg, colorScheme: .dark, theme: .liquidGlass)
         #expect(runColor(forSubstring: "@caf\u{00E9}", in: bareWithCollision) != selfColorDark)
         #expect(runFont(forExactText: " now", in: bareWithCollision) == runFont(forExactText: " now", in: bodyPlain))
+        let meshNameReads = transport.peerNicknameReadCount
+        _ = formatter.formatMessageBody(bareMeshMsg, colorScheme: .dark, theme: .liquidGlass)
+        _ = formatter.formatMessageAsText(bareMeshMsg, colorScheme: .dark, theme: .matrix)
+        #expect(transport.peerNicknameReadCount == meshNameReads)
         transport.peerNicknames.removeAll()
+        viewModel.allPeers = []
 
         // 6. Own nickname containing `#` + 4 hex characters (`dev#dead`) matches `@DEV#DEAD` as self.
         viewModel.nickname = "dev#dead"
@@ -320,6 +328,18 @@ struct ChatMessageFormatterTests {
         let bodyHashNick = formatter.formatMessageBody(hashNickMsg, colorScheme: .dark, theme: .liquidGlass)
         #expect(runColor(forSubstring: "@DEV", in: bodyHashNick) == selfColorDark)
         #expect(runFont(forExactText: " now", in: bodyHashNick) != runFont(forExactText: " now", in: bodyPlain))
+
+        transport.peerNicknames[collisionID] = "dev#dead#9999"
+        viewModel.allPeers = [BitchatPeer(peerID: collisionID, noisePublicKey: Data(), nickname: "dev#dead#9999", isConnected: true, isReachable: true)]
+        let localToken = "dev#dead#\(myMeshSuffix)"
+        let doubled = BitchatMessage(
+            id: "fmt-hash-collision", sender: "bob", content: "ping @\(localToken) now",
+            timestamp: Date(), isRelay: false, senderPeerID: senderPeerID, mentions: [localToken]
+        )
+        #expect(ChatComposerCoordinator(context: viewModel).parseMentions(from: doubled.content) == [localToken])
+        #expect(AutocompleteService.mentionPrefix(in: "@dev#dead#12", cursorPosition: 12) == "dev#dead#12")
+        let doubledBody = formatter.formatMessageBody(doubled, colorScheme: .dark, theme: .liquidGlass)
+        #expect(runColor(forSubstring: "@dev", in: doubledBody) == selfColorDark)
     }
 
     // MARK: - Helpers

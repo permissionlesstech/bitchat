@@ -125,8 +125,11 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
         peerNicknames[peerID]
     }
 
+    private(set) var peerNicknameReadCount = 0
+
     func getPeerNicknames() -> [PeerID: String] {
-        peerNicknames
+        peerNicknameReadCount += 1
+        return peerNicknames
     }
 
     func getFingerprint(for peerID: PeerID) -> String? {
