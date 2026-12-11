@@ -3385,6 +3385,81 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     @MainActor
+    func test_connectAfterTorRestartRecovery_keepsParkedEOSEAndDialsEachRelayOnce() async throws {
+        try await assertConnectAfterTorRestartIsNotDestructive(appReconnectsBeforeReadyHandler: false)
+    }
+
+    @MainActor
+    func test_connectBeforeTorReadyHandlerAfterRestart_keepsParkedEOSEAndDialsEachRelayOnce() async throws {
+        try await assertConnectAfterTorRestartIsNotDestructive(appReconnectsBeforeReadyHandler: true)
+    }
+
+    /// `AppRuntime` reconnects with `recoverFailedRelays()` + `connect()` once
+    /// its own wait for Tor returns. That may run before or after the
+    /// `.TorDidBecomeReady` handler; in both orders an EOSE callback parked
+    /// during the bootstrap must stay pending and no relay may be dialed twice.
+    @MainActor
+    private func assertConnectAfterTorRestartIsNotDestructive(
+        appReconnectsBeforeReadyHandler: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let center = NotificationCenter()
+        let context = makeContext(
+            permission: .authorized,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: false,
+            notificationCenter: center
+        )
+        var eoseCount = 0
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "parked-foreground-sub",
+            relayUrls: nil,
+            handler: { _ in },
+            onEOSE: { eoseCount += 1 }
+        )
+
+        center.post(name: .TorWillRestart, object: nil)
+        await drainMainQueue()
+        XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty, file: file, line: line)
+
+        context.torWaiter.isReady = true
+        if appReconnectsBeforeReadyHandler {
+            context.manager.recoverFailedRelays()
+            context.manager.connect()
+        }
+        context.torWaiter.resolve(true)
+        center.post(name: .TorDidBecomeReady, object: nil)
+
+        let defaultURL = try XCTUnwrap(NostrRelayManager.builtInRelayURLs.first)
+        let reconnected = await waitUntil {
+            context.manager.isDMRelayConnected &&
+            context.manager.relays.allSatisfy(\.isConnected) &&
+            context.sessionFactory.latestConnection(for: defaultURL)?.sentStrings.contains {
+                $0.contains("\"REQ\",\"parked-foreground-sub\"")
+            } == true
+        }
+        XCTAssertTrue(reconnected, file: file, line: line)
+
+        if !appReconnectsBeforeReadyHandler {
+            context.manager.recoverFailedRelays()
+            context.manager.connect()
+        }
+        await drainMainQueue()
+
+        XCTAssertEqual(eoseCount, 0, "parked EOSE fired without relay data", file: file, line: line)
+        let requested = context.sessionFactory.requestedURLs
+        XCTAssertEqual(requested.count, Set(requested).count, "a relay was dialed twice", file: file, line: line)
+        XCTAssertTrue(
+            context.sessionFactory.allConnections.allSatisfy { $0.cancelCallCount == 0 },
+            file: file,
+            line: line
+        )
+    }
+
+    @MainActor
     func test_torWillRestart_withQueuedSubscriptionWhileRestarting_reconnectsBothDefaultAndQueuedRelays() async {
         let center = NotificationCenter()
         let geoURL = "wss://geo-during-restart.example"
