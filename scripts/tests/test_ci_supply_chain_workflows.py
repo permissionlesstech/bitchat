@@ -137,6 +137,121 @@ class ArtiProvenanceWorkflowTests(unittest.TestCase):
         # history of a newer base tip, and "base...HEAD" has no merge base.
         self.assertNotIn("--depth", self.directives)
 
+    def test_cross_repository_pull_requests_cannot_modify_prebuilt_xcframework(self) -> None:
+        self.assertIn("HEAD_REPO:", self.directives)
+        self.assertIn("BASE_REPO:", self.directives)
+        blocks = extract_run_blocks(self.directives)
+        check_changed_block = next(
+            block for block in blocks if "MERGE_GROUP_BASE_SHA" in block
+        )
+
+        # Extract the policy body after `changed=` so we can execute the exact
+        # shell gate across fork-PR, same-repo maintainer PR, and merge_group cases.
+        lines = check_changed_block.splitlines()
+        changed_idx = next(
+            idx for idx, line in enumerate(lines) if "changed=$(" in line
+        )
+        policy_script = "set -euo pipefail\n" + "\n".join(lines[changed_idx + 1 :])
+
+        import os
+        import subprocess
+
+        def run_policy(changed_files: list[str], **env_overrides: str) -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "changed": "\n".join(changed_files),
+                "EVENT_NAME": "pull_request",
+                "HEAD_REPO": "permissionlesstech/bitchat",
+                "BASE_REPO": "permissionlesstech/bitchat",
+                **env_overrides,
+            }
+            return subprocess.run(
+                ["/bin/bash", "-c", policy_script],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        # 1. Fork PR bundling contributor-built libarti_bitchat.a alongside Rust edits MUST fail.
+        fork_with_binary = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+                "docs/ARTI-BINARY-PROVENANCE.md",
+            ],
+            HEAD_REPO="contributor/bitchat",
+        )
+        self.assertNotEqual(0, fork_with_binary.returncode)
+        self.assertIn("Fork pull requests must not modify", fork_with_binary.stdout + fork_with_binary.stderr)
+
+        # 2. Deleted-fork PR (empty HEAD_REPO) bundling binary MUST also fail closed.
+        deleted_fork = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+            ],
+            HEAD_REPO="",
+        )
+        self.assertNotEqual(0, deleted_fork.returncode)
+
+        # 3. Fork source-only Rust PR passes.
+        fork_source_only = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/arti-bitchat/src/socks.rs",
+            ],
+            HEAD_REPO="contributor/bitchat",
+        )
+        self.assertEqual(0, fork_source_only.returncode, fork_source_only.stderr)
+
+        # 4. In-repo maintainer rebuild PR with Rust/lockfile input passes.
+        maintainer_rebuild = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+                "docs/ARTI-BINARY-PROVENANCE.md",
+            ],
+            HEAD_REPO="permissionlesstech/bitchat",
+        )
+        self.assertEqual(0, maintainer_rebuild.returncode, maintainer_rebuild.stderr)
+
+        # 5. The same maintainer workflow also works inside an existing fork.
+        fork_local_rebuild = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+                "docs/ARTI-BINARY-PROVENANCE.md",
+            ],
+            HEAD_REPO="contributor/bitchat",
+            BASE_REPO="contributor/bitchat",
+        )
+        self.assertEqual(0, fork_local_rebuild.returncode, fork_local_rebuild.stderr)
+
+        fork_without_inputs = run_policy(
+            ["localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a"],
+            HEAD_REPO="contributor/bitchat",
+            BASE_REPO="contributor/bitchat",
+        )
+        self.assertNotEqual(0, fork_without_inputs.returncode)
+
+        # 6. merge_group (where pull_request context is empty) still validates provenance inputs.
+        merge_group_ok = run_policy(
+            [
+                "localPackages/Arti/arti-bitchat/src/lib.rs",
+                "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+            ],
+            EVENT_NAME="merge_group",
+            HEAD_REPO="",
+        )
+        self.assertEqual(0, merge_group_ok.returncode, merge_group_ok.stderr)
+
+    def test_verify_hashes_checks_exported_include_header_matches_xcframework(self) -> None:
+        self.assertIn(
+            "localPackages/Arti/Frameworks/include/arti.h",
+            self.directives,
+        )
+
 
 class AllWorkflowFilesTests(unittest.TestCase):
     @classmethod

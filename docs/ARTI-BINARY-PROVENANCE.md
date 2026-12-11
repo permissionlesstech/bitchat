@@ -88,6 +88,7 @@ b38c977beea8ffc31b3d6ee918306fb63bf987804f13e3940d7242584c241ff8  localPackages/
 
 ## Review Checklist
 
+- Fork pull requests must submit Rust changes as source-only and leave `localPackages/Arti/Frameworks/arti.xcframework` and `localPackages/Arti/Frameworks/include/arti.h` untouched; CI rejects `arti.xcframework` modifications from forks so a maintainer rebuilds the binary on an audited host.
 - Record `rustc --version`, `cargo --version`, `cbindgen --version`, and `xcodebuild -version` in the PR when refreshing the binary.
 - Include the hash output above after any binary change.
 - CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/` (a change to this doc alone does not count). Record the new hashes and app validation evidence in the PR.
