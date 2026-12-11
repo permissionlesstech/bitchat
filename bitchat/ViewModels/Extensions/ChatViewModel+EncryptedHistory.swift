@@ -665,6 +665,7 @@ extension ChatViewModel {
             return false
         }
         var didConsolidateSelectedPeer = false
+        var didChangeReadReceipts = false
         let now = Date()
         isRestoringPersistedHistory = true
         defer {
@@ -672,7 +673,7 @@ extension ChatViewModel {
             scheduleNextExpirationSweep(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
-            } else if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
+            } else if hadPreexistingDirectMessages || didConsolidateSelectedPeer || didChangeReadReceipts {
                 schedulePersistPrivateHistory()
             }
         }
@@ -742,18 +743,36 @@ extension ChatViewModel {
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
         if let selectedPeer = selectedPrivateChatPeer {
-            if let restoredAnchorID = restoredFirstUnreadByPeer[selectedPeer] {
-                conversations.recordSessionUnreadAnchor(restoredAnchorID, for: .directPeer(selectedPeer))
-            }
+            var restoredAnchorID = restoredFirstUnreadByPeer[selectedPeer]
             if !selectedPeer.isGroup, !selectedPeer.isGeoDM {
+                if restoredAnchorID == nil {
+                    let aliases = peerIdentityCoordinator.peerUnreadAliases(for: selectedPeer)
+                    let candidatePeers = [
+                        aliases.noiseKeyPeerID,
+                        aliases.noiseKeyPeerID?.toShort(),
+                        aliases.nostrPeerID
+                    ].compactMap { $0 }
+                    restoredAnchorID = candidatePeers.compactMap { restoredFirstUnreadByPeer[$0] }.first
+                }
                 let countBefore = conversations.conversationsByID.count
                 _ = consolidatePrivateMessages(for: selectedPeer)
                 didConsolidateSelectedPeer = conversations.conversationsByID.count != countBefore
             }
+            if let restoredAnchorID {
+                conversations.recordSessionUnreadAnchor(restoredAnchorID, for: .directPeer(selectedPeer))
+            }
             if isAppActive {
-                // Keep the actively open conversation read even if the folded alias
-                // contained a recent (< 60s) incoming message without a persisted receipt.
-                conversations.markRead(.directPeer(selectedPeer))
+                // Route through `markPrivateMessagesAsRead` for open 1:1 chats so
+                // newly folded disk rows send READ receipts when enabled and record
+                // `withheldReadReceipts` when disabled.
+                if !selectedPeer.isGroup, !selectedPeer.isGeoDM {
+                    let previousSent = sentReadReceipts
+                    let previousWithheld = withheldReadReceipts
+                    markPrivateMessagesAsRead(from: selectedPeer)
+                    didChangeReadReceipts = sentReadReceipts != previousSent || withheldReadReceipts != previousWithheld
+                } else {
+                    conversations.markRead(.directPeer(selectedPeer))
+                }
             }
             // Re-land the open private timeline now that disk history (and any
             // restored unread boundary) has merged behind it.

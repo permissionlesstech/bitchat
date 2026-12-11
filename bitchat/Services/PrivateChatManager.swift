@@ -86,10 +86,7 @@ final class PrivateChatManager {
         guard meshService != nil,
               let store = conversationStore,
               !peerID.isEmpty,
-              isAllowedPrefix,
-              !peerID.isGroup,
-              !peerID.isGeoDM,
-              !peerID.isGeoChat else {
+              isAllowedPrefix else {
             return false
         }
 
@@ -101,19 +98,15 @@ final class PrivateChatManager {
                 sourcePeerIDs.append(unprefixedPeerID)
             }
             let shortPeerID = unprefixedPeerID.toShort()
-            if shortPeerID != peerID, !sourcePeerIDs.contains(shortPeerID) {
+            if !sourcePeerIDs.contains(shortPeerID) {
                 sourcePeerIDs.append(shortPeerID)
             }
         } else if peerID.isShort {
             if let peer = unifiedPeerService?.getPeer(by: peerID),
                peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                let noiseKeyHex = PeerID(hexData: peer.noisePublicKey)
-                if noiseKeyHex != peerID {
-                    sourcePeerIDs.append(noiseKeyHex)
-                }
+                sourcePeerIDs.append(PeerID(hexData: peer.noisePublicKey))
             } else if let stablePeerID = resolveStablePeerID?(peerID),
-                      stablePeerID.isNoiseKeyHex,
-                      stablePeerID != peerID {
+                      stablePeerID.isNoiseKeyHex {
                 sourcePeerIDs.append(stablePeerID)
             }
         }

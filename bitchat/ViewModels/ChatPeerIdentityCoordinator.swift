@@ -221,6 +221,14 @@ extension ChatViewModel: ChatPeerIdentityContext {
            noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             return noiseKey
         }
+        if let fav = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID),
+           fav.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return fav.peerNoisePublicKey
+        }
+        if let route = nostrPeerRouteStore.route(forPeerID: peerID),
+           route.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return route.peerNoisePublicKey
+        }
         return resolveKnownNoiseKey(forShortPeerID: peerID)
     }
 
@@ -695,9 +703,9 @@ private extension ChatPeerIdentityCoordinator {
             return directNoiseKey
         }
         if unifiedPeer == nil, peerID.prefix == .empty, peerID.isShort {
-            return validNoiseKey(context.favoriteRelationship(forPeerID: peerID)?.peerNoisePublicKey)
+            return validNoiseKey(context.knownOfflineNoiseKey(forShortPeerID: peerID))
+                ?? validNoiseKey(context.favoriteRelationship(forPeerID: peerID)?.peerNoisePublicKey)
                 ?? validNoiseKey(context.nostrRoute(forPeerID: peerID)?.peerNoisePublicKey)
-                ?? validNoiseKey(context.knownOfflineNoiseKey(forShortPeerID: peerID))
         }
         if peerID.isGeoDM {
             return validNoiseKey(context.accountDMNoiseKey(for: peerID))
