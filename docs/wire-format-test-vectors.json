@@ -56,21 +56,22 @@
       {
         "isRSR" : false,
         "name" : "v1_directed_signed",
-        "paddedHex" : "0111050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+        "paddedHex" : "0102050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef010203043c8c43c073da34122ae3d58f22846467e122f04ddfd3ab2ddc9a506bdde8a62233fe53e54c0229eca7045739cad6f23bfbbb63a21c7fc232d721f5ed69d72a0e9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
         "payloadHex" : "deadbeef01020304",
         "recipientID" : "99aabbccddeeff00",
         "senderID" : "1122334455667788",
-        "signatureHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "signatureHex" : "3c8c43c073da34122ae3d58f22846467e122f04ddfd3ab2ddc9a506bdde8a62233fe53e54c0229eca7045739cad6f23bfbbb63a21c7fc232d721f5ed69d72a0e",
+        "signingPreimageHex" : "0102000000019ad20f2800010008112233445566778899aabbccddeeff00deadbeef01020304dadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadada",
         "timestampMillis" : 1764460800000,
         "ttl" : 5,
-        "type" : 17,
-        "unpaddedHex" : "0111050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "type" : 2,
+        "unpaddedHex" : "0102050000019ad20f2800030008112233445566778899aabbccddeeff00deadbeef010203043c8c43c073da34122ae3d58f22846467e122f04ddfd3ab2ddc9a506bdde8a62233fe53e54c0229eca7045739cad6f23bfbbb63a21c7fc232d721f5ed69d72a0e",
         "version" : 1
       },
       {
         "isRSR" : true,
         "name" : "v2_routed_rsr_signed",
-        "paddedHex" : "0211030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787",
+        "paddedHex" : "0202030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304e219c9b9181b28476747d4c164867608776cd972b27e9576de6bbceb479a7e720234319da37560bc5d841655896f0301c8472ca945fd4b6b0a71f76ebe45670f878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787",
         "payloadHex" : "deadbeef01020304",
         "recipientID" : "99aabbccddeeff00",
         "route" : [
@@ -78,14 +79,32 @@
           "bb01020304050607"
         ],
         "senderID" : "1122334455667788",
-        "signatureHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "signatureHex" : "e219c9b9181b28476747d4c164867608776cd972b27e9576de6bbceb479a7e720234319da37560bc5d841655896f0301c8472ca945fd4b6b0a71f76ebe45670f",
+        "signingPreimageHex" : "0202000000019ad20f28000900000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
         "timestampMillis" : 1764460800000,
         "ttl" : 3,
-        "type" : 17,
-        "unpaddedHex" : "0211030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        "type" : 2,
+        "unpaddedHex" : "0202030000019ad20f28001b00000008112233445566778899aabbccddeeff0002aa01020304050607bb01020304050607deadbeef01020304e219c9b9181b28476747d4c164867608776cd972b27e9576de6bbceb479a7e720234319da37560bc5d841655896f0301c8472ca945fd4b6b0a71f76ebe45670f",
         "version" : 2
+      },
+      {
+        "isRSR" : false,
+        "name" : "v1_signing_divergence_241b",
+        "paddedHex" : "0102070000019ad20f28000200db1122334455667788000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dac476c953753e1076c7d303d1a90df6f6b45d6e778f30603cdd8028df14d2e841e6215c10f459673acc11ded882278b7d5ddf10236201d3e41caa1268ed403008cfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcf",
+        "payloadHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9da",
+        "senderID" : "1122334455667788",
+        "signatureHex" : "c476c953753e1076c7d303d1a90df6f6b45d6e778f30603cdd8028df14d2e841e6215c10f459673acc11ded882278b7d5ddf10236201d3e41caa1268ed403008",
+        "signingPreimageHex" : "0102000000019ad20f28000000db1122334455667788000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9da",
+        "strideSignatureHex" : "fbb2dc5f2b16bb8618091b5eb34aedf02baec695f4db075e3558d2bdff006cda869625d847f96bef4a773fd7f31874b0f9baa99655eabdbc636624753186790d",
+        "strideSigningPreimageHex" : "0102000000019ad20f28000000db1122334455667788000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9da0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "timestampMillis" : 1764460800000,
+        "ttl" : 7,
+        "type" : 2,
+        "unpaddedHex" : "0102070000019ad20f28000200db1122334455667788000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dac476c953753e1076c7d303d1a90df6f6b45d6e778f30603cdd8028df14d2e841e6215c10f459673acc11ded882278b7d5ddf10236201d3e41caa1268ed403008",
+        "version" : 1
       }
-    ]
+    ],
+    "signingDeterministic" : false
   },
   "filePacket" : {
     "contentHex" : "ffd8ffe000104a464946000101000001",
@@ -167,67 +186,88 @@
         "inputHex" : "aabbccdd",
         "paddedHex" : "aabbccdd",
         "targetLength" : 4
+      },
+      {
+        "inputHex" : "aabbccdd",
+        "paddedHex" : "aabbccdd",
+        "targetLength" : 260
       }
     ],
+    "pkcs7MaxPaddingBytes" : 255,
     "signingBlockSizes" : [
       {
         "inputLength" : 200,
+        "preimageLength" : 256,
         "targetLength" : 256
       },
       {
         "inputLength" : 240,
+        "preimageLength" : 256,
         "targetLength" : 256
       },
       {
         "inputLength" : 241,
+        "preimageLength" : 241,
         "targetLength" : 512
       },
       {
         "inputLength" : 256,
+        "preimageLength" : 256,
         "targetLength" : 512
       },
       {
         "inputLength" : 300,
+        "preimageLength" : 512,
         "targetLength" : 512
       },
       {
         "inputLength" : 497,
+        "preimageLength" : 497,
         "targetLength" : 1024
       },
       {
         "inputLength" : 600,
+        "preimageLength" : 600,
         "targetLength" : 1024
       },
       {
         "inputLength" : 768,
+        "preimageLength" : 768,
         "targetLength" : 1024
       },
       {
         "inputLength" : 900,
+        "preimageLength" : 1024,
         "targetLength" : 1024
       },
       {
         "inputLength" : 1009,
+        "preimageLength" : 1009,
         "targetLength" : 2048
       },
       {
         "inputLength" : 1100,
+        "preimageLength" : 1100,
         "targetLength" : 2048
       },
       {
         "inputLength" : 1500,
+        "preimageLength" : 1500,
         "targetLength" : 2048
       },
       {
         "inputLength" : 1800,
+        "preimageLength" : 2048,
         "targetLength" : 2048
       },
       {
         "inputLength" : 2040,
+        "preimageLength" : 2040,
         "targetLength" : 2040
       },
       {
         "inputLength" : 2100,
+        "preimageLength" : 2100,
         "targetLength" : 2100
       }
     ],
