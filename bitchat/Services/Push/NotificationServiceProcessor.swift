@@ -26,7 +26,23 @@ enum NotificationServiceProcessor {
     }
     static let genericPrivateThreadID = "bitchat-private"
 
-    static func localized(_ key: String, fallback: String, bundle: Bundle = .main) -> String {
+    /// Where the notification extension loads its strings from. Inside the
+    /// extension this follows the language chosen in the app (see
+    /// `ExtensionLanguage`); in the app and in tests it is the main bundle.
+    /// Resolved once per process, like the app's own language.
+    static let localizationBundle: Bundle = {
+        guard Bundle.main.bundleURL.pathExtension == "appex" else { return .main }
+        let groupID = resolveAppGroupID(
+            infoValue: Bundle.main.object(forInfoDictionaryKey: "AppGroupID") as? String,
+            fallbackBundleID: resolveMainBundleID(extensionBundleID: Bundle.main.bundleIdentifier)
+        )
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil else {
+            return .main
+        }
+        return ExtensionLanguage.bundle(defaults: UserDefaults(suiteName: groupID))
+    }()
+
+    static func localized(_ key: String, fallback: String, bundle: Bundle = localizationBundle) -> String {
         NSLocalizedString(key, tableName: nil, bundle: bundle, value: fallback, comment: "")
     }
 

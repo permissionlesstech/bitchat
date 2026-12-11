@@ -24,11 +24,19 @@ final class ShareViewController: UIViewController {
     }()
 
     private enum Strings {
-        static let nothingToShare = String(localized: "share.status.nothing_to_share", comment: "Shown when the share extension receives no content")
-        static let noShareableContent = String(localized: "share.status.no_shareable_content", comment: "Shown when provided content cannot be shared")
-        static let sharedLinkTitleFallback = String(localized: "share.fallback.shared_link_title", comment: "Fallback title when saving a shared link")
-        static let savedForReview = String(localized: "share.status.saved_for_review", comment: "Shown after content is staged for review in the main app")
-        static let failedToSave = String(localized: "share.status.failed_to_save", comment: "Shown when content cannot be staged for the main app")
+        /// Follows the language chosen in the app, not the device language.
+        private static let bundle: Bundle = {
+            guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil else {
+                return .main
+            }
+            return ExtensionLanguage.bundle(defaults: UserDefaults(suiteName: groupID))
+        }()
+
+        static let nothingToShare = String(localized: "share.status.nothing_to_share", bundle: bundle, comment: "Shown when the share extension receives no content")
+        static let noShareableContent = String(localized: "share.status.no_shareable_content", bundle: bundle, comment: "Shown when provided content cannot be shared")
+        static let sharedLinkTitleFallback = String(localized: "share.fallback.shared_link_title", bundle: bundle, comment: "Fallback title when saving a shared link")
+        static let savedForReview = String(localized: "share.status.saved_for_review", bundle: bundle, comment: "Shown after content is staged for review in the main app")
+        static let failedToSave = String(localized: "share.status.failed_to_save", bundle: bundle, comment: "Shown when content cannot be staged for the main app")
     }
 
     private let statusLabel: UILabel = {

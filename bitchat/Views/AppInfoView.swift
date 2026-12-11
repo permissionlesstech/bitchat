@@ -1305,6 +1305,9 @@ struct AppInfoView: View {
         let previous = AppLanguageSettings.canonicalCode(languageOverride)
         let next = code.map(AppLanguageSettings.canonicalCode) ?? ""
         AppLanguageSettings.setOverride(next.isEmpty ? nil : next)
+        #if os(iOS)
+        AppLanguageSettings.mirrorToExtensions(BitchatApp.sharedUserDefaults())
+        #endif
         languageOverride = next
         if next != previous {
             showLanguageRestartNote = true
