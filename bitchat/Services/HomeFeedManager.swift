@@ -738,27 +738,10 @@ final class HomeFeedManager: ObservableObject {
         guard !followingNoteIDs.contains(normalizedID),
               !deletedFollowingIDs.contains(normalizedID) else { return }
 
-        var geohash = ""
-        var nick: String?
-        var expiresAt: Date?
-        var teleported = false
-        for tag in event.tags where tag.count >= 2 {
-            switch tag[0].lowercased() {
-            case "g":
-                if geohash.isEmpty { geohash = tag[1].lowercased() }
-            case "n":
-                if nick == nil { nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty }
-            case "expiration":
-                if expiresAt == nil {
-                    expiresAt = NostrProtocol.parseExpirationDate(from: tag[1])
-                }
-            case "t":
-                let val = tag[1].lowercased()
-                if val == "teleport" { teleported = true }
-            default:
-                break
-            }
-        }
+        // A followed note may come from any place: keep its first `g` tag.
+        let tags = NostrProtocol.parseTextNoteTags(from: event.tags, acceptsGeohash: { !$0.isEmpty })
+        let geohash = tags.geohash ?? ""
+        let expiresAt = tags.expiresAt
         let now = dependencies.now()
         if let expiresAt, expiresAt <= now { return }
         followingNoteIDs.insert(normalizedID)
@@ -774,14 +757,14 @@ final class HomeFeedManager: ObservableObject {
             pubkey: event.pubkey.lowercased(),
             content: event.content,
             createdAt: ts,
-            nickname: nick,
+            nickname: tags.nickname,
             geohash: geohash,
             expiresAt: expiresAt,
             isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
             powDifficulty: powDifficulty,
-            isTeleported: teleported,
+            isTeleported: tags.isTeleported,
             attachments: attachments
         )
 

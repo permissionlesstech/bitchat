@@ -412,42 +412,11 @@ final class LocationNotesManager: ObservableObject {
             return nil
         }
 
-        // Single pass over tags: match any of our 9 cells + extract nick/expiration/teleport.
-        // Note: `["t", "urgent"]` is ignored on untrusted public Nostr events so
-        // arbitrary remote authors cannot pin spam to the top of Place/Home feeds.
         guard event.content.count <= 16_000 else { return nil }
-        var matchedGeohash: String?
-        var nick: String?
-        var expiresAt: Date?
-        var teleported = false
-        for tag in event.tags where tag.count >= 2 {
-            let key = tag[0].lowercased()
-            switch key {
-            case "g":
-                if matchedGeohash == nil {
-                    let candidate = tag[1].lowercased()
-                    if validGeohashes.contains(candidate) {
-                        matchedGeohash = candidate
-                    }
-                }
-            case "n":
-                if nick == nil {
-                    nick = tag[1].normalizedNickname.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes).trimmedOrNilIfEmpty
-                }
-            case "expiration":
-                if expiresAt == nil {
-                    expiresAt = NostrProtocol.parseExpirationDate(from: tag[1])
-                }
-            case "t":
-                let value = tag[1].lowercased()
-                if value == "teleport" {
-                    teleported = true
-                }
-            default:
-                break
-            }
-        }
-        guard let matchedGeohash else { return nil }
+        // The first `g` tag that names one of our 9 cells decides the match.
+        let tags = NostrProtocol.parseTextNoteTags(from: event.tags, acceptsGeohash: validGeohashes.contains)
+        guard let matchedGeohash = tags.geohash else { return nil }
+        let expiresAt = tags.expiresAt
         // NIP-40: relays are not required to enforce expiration — drop
         // expired notes client-side so 24h dead drops actually vanish.
         let now = dependencies.now()
@@ -472,14 +441,14 @@ final class LocationNotesManager: ObservableObject {
             pubkey: event.pubkey.lowercased(),
             content: event.content,
             createdAt: ts,
-            nickname: nick,
+            nickname: tags.nickname,
             geohash: matchedGeohash,
             expiresAt: expiresAt,
             isUrgent: false,
             rootEventID: threadRef?.rootEventID,
             replyToEventID: threadRef?.replyEventID,
             powDifficulty: powDifficulty,
-            isTeleported: teleported,
+            isTeleported: tags.isTeleported,
             attachments: attachments
         )
 
