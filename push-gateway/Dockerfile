@@ -18,17 +18,21 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
+    && command -v setpriv >/dev/null \
     && useradd --system --user-group --create-home --shell /usr/sbin/nologin bitchat \
     && mkdir -p /data \
     && chown -R bitchat:bitchat /app /data \
     && chmod 0700 /data
 
 COPY --from=build --chown=bitchat:bitchat /src/push-gateway/.build/release/bitchat-push-gateway /app/bitchat-push-gateway
+COPY --chmod=0755 push-gateway/entrypoint.sh /app/entrypoint.sh
 
 ENV PORT=8787
 ENV PUSH_DATA_PATH=/data/registrations.json
 EXPOSE 8787
 
-USER bitchat
-
+# Fly mounts persistent /data volumes with the volume's existing ownership (root:root
+# on volumes created before non-root hardening). entrypoint.sh fixes /data ownership
+# and immediately drops privileges via `exec setpriv` to run as `bitchat` (PID 1).
+ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/bitchat-push-gateway"]

@@ -78,24 +78,31 @@ extension BLEService {
     /// Answers a ping addressed to us with a pong echoing its nonce; pings
     /// addressed elsewhere are left to the generic directed-relay path.
     ///
-    /// `linkPeerID` is the directly connected peer that delivered the packet
-    /// (the ingress link), NOT the packet's claimed sender: pings are
-    /// unsigned, so `packet.senderID` is attacker-controlled, and keying the
-    /// response budget on it would let one connected peer rotate forged
-    /// sender IDs to emit unbounded pongs. The budget is per physical link;
-    /// the pong still goes to the claimed sender (that's the protocol).
-    func handleMeshPing(_ packet: BitchatPacket, fromLink linkPeerID: PeerID) {
+    /// `ingressLink` is the physical BLE link (`BLEIngressLinkID`) that
+    /// delivered the frame (or completed its single-layer fragment train),
+    /// NOT a claimed or link-derived `PeerID`: pings are unsigned, and on an
+    /// unbound link `receivedFromPeerID` is `outer.senderID`, so keying the
+    /// budget on `PeerID` would let an unannounced neighbor rotate forged
+    /// outer sender IDs to emit unbounded pongs (or spoof an honest neighbor's
+    /// `PeerID` to drain their budget). The budget is per physical link; the
+    /// pong still goes to the claimed sender (that's the protocol).
+    func handleMeshPing(_ packet: BitchatPacket, ingressLink: BLEIngressLinkID?) {
         guard packet.recipientID == myPeerIDData else { return }
+        guard let ingressLink else {
+            SecureLogger.warning("🚫 Dropping ping without physical ingress link attribution", category: .security)
+            return
+        }
+        let linkKey = Self.ingressLinkLogKey(ingressLink)
         guard let ping = MeshPingPayload.decode(packet.payload) else {
-            SecureLogger.debug("⚠️ Malformed ping via \(linkPeerID.id.prefix(8))…", category: .ble)
+            SecureLogger.debug("⚠️ Malformed ping via \(linkKey)", category: .ble)
             return
         }
         let allowed = onEngine {
-            meshPings.shouldRespond(toLink: linkPeerID, now: ContinuousClock.now)
+            meshPings.shouldRespond(toLink: ingressLink, now: ContinuousClock.now)
         }
         guard allowed else {
-            if logRateLimiter.shouldLog(key: "ping-limit:\(linkPeerID.id)") {
-                SecureLogger.warning("🚫 Rate-limiting pings via link \(linkPeerID.id.prefix(8))…", category: .security)
+            if logRateLimiter.shouldLog(key: "ping-limit:\(linkKey)") {
+                SecureLogger.warning("🚫 Rate-limiting pings via link \(linkKey)", category: .security)
             }
             return
         }
@@ -110,6 +117,15 @@ extension BLEService {
             ttl: messageTTL
         )
         broadcastPacket(reply)
+    }
+
+    private static func ingressLinkLogKey(_ link: BLEIngressLinkID) -> String {
+        switch link {
+        case .central(let uuid):
+            return "c:\(uuid.prefix(8))…"
+        case .peripheral(let uuid):
+            return "p:\(uuid.prefix(8))…"
+        }
     }
 
     /// Resolves a pong against its outstanding probe. The unguessable echoed

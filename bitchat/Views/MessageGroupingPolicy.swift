@@ -108,6 +108,11 @@ enum MessageGroupingPolicy {
             let revision: UInt64
             let meshPeerID: PeerID
             let geoPeerID: PeerID?
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.context == rhs.context && lhs.revision == rhs.revision
+                    && lhs.meshPeerID == rhs.meshPeerID && lhs.geoPeerID == rhs.geoPeerID
+            }
         }
 
         private var key: Key?

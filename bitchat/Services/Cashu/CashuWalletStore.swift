@@ -36,6 +36,9 @@ final class CashuWalletStore: ObservableObject {
     static let storeSubdir = "cashu"
     static let storeFilename = "wallet.sealed"
     static let maxTransactions = 250
+    /// The newest history entries. The wallet sheet always lists them, and the
+    /// history cap never drops them.
+    static let recentHistoryCount = 20
     static let maxClaimedInputProofIDs = 2000
     #if os(iOS)
     static let protectedDataAvailableNotificationName = UIApplication.protectedDataDidBecomeAvailableNotification
@@ -441,7 +444,7 @@ final class CashuWalletStore: ObservableObject {
         // ambiguous in-flight/pending swap intents, and earlier proofs within the same
         // incoming token). Unlocked outbound `.pendingSend` proofs are intentionally NOT
         // pre-inserted into `knownIDs` so pasting back an unsent outbound token self-reclaims it.
-        let lockedIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
+        let lockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
         let claimedInputSet = Set(claimedInputProofIDs)
         var knownIDs = Set<String>()
         var seenSecrets = Set<String>()
@@ -613,7 +616,7 @@ final class CashuWalletStore: ObservableObject {
                             unit: token.unit,
                             proof: $0,
                             status: .unspent,
-                            dleqVerifiedOffline: true,
+                            dleqVerifiedOffline: $0.dleq != nil,
                             addedAt: now(),
                             sentTokenID: nil
                         )
@@ -950,7 +953,7 @@ final class CashuWalletStore: ObservableObject {
                         unit: unit,
                         proof: p,
                         status: .unspent,
-                        dleqVerifiedOffline: true,
+                        dleqVerifiedOffline: p.dleq != nil,
                         addedAt: now(),
                         sentTokenID: nil
                     ))
@@ -965,7 +968,7 @@ final class CashuWalletStore: ObservableObject {
                     unit: unit,
                     proof: p,
                     status: .pendingSend,
-                    dleqVerifiedOffline: true,
+                    dleqVerifiedOffline: p.dleq != nil,
                     addedAt: now(),
                     sentTokenID: txID
                 ))
@@ -976,7 +979,7 @@ final class CashuWalletStore: ObservableObject {
                     unit: unit,
                     proof: p,
                     status: .unspent,
-                    dleqVerifiedOffline: true,
+                    dleqVerifiedOffline: p.dleq != nil,
                     addedAt: now(),
                     sentTokenID: nil
                 ))
@@ -1063,7 +1066,7 @@ final class CashuWalletStore: ObservableObject {
         // 1. Swap pending offline claims per (mintURL, unit), isolating spent or
         //    rejected proofs first so one double-spent bearer token never blocks
         //    legitimate offline claims from settling.
-        let lockedIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
+        let lockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
         let pendingClaims = proofs.filter { $0.status == .pendingClaim && !lockedIDs.contains($0.id) }
         let groupedClaims = Dictionary(grouping: pendingClaims) { "\($0.mintURL)|\($0.unit)" }
         for (_, entries) in groupedClaims {
@@ -1082,7 +1085,7 @@ final class CashuWalletStore: ObservableObject {
                let rawStates = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
                 guard wipeGeneration == gen else { return }
                 let states = CashuMintClient.normalizeCheckStates(rawStates)
-                let activeLockedClaimIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
+                let activeLockedClaimIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
                 for (yHex, state) in states {
@@ -1146,7 +1149,7 @@ final class CashuWalletStore: ObservableObject {
         }
 
         // 2. Refresh pendingSend states via NUT-07 (skip proofs locked by an active or unresolved reclaim swap)
-        let sendLockedIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
+        let sendLockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
         let pendingSends = proofs.filter { $0.status == .pendingSend && !sendLockedIDs.contains($0.id) }
         let groupedSends = Dictionary(grouping: pendingSends, by: \.mintURL)
         for (mintURL, entries) in groupedSends {
@@ -1162,7 +1165,7 @@ final class CashuWalletStore: ObservableObject {
                 let rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
                 let states = CashuMintClient.normalizeCheckStates(rawStates)
-                let activeLockedSendIDs = pendingSwapInputIDs.union(reservedProofIDs).union(inFlightClaimProofIDs)
+                let activeLockedSendIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var changed = false
                 var touchedTxIDs = Set<String>()
                 for (yHex, state) in states where state == .spent {
@@ -1237,7 +1240,7 @@ final class CashuWalletStore: ObservableObject {
                 unit: first.unit,
                 proof: $0,
                 status: .unspent,
-                dleqVerifiedOffline: true,
+                dleqVerifiedOffline: $0.dleq != nil,
                 addedAt: now(),
                 sentTokenID: nil
             )

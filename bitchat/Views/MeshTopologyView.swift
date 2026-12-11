@@ -35,6 +35,9 @@ struct MeshTopologyView: View {
     /// Fetches a fresh model; called on appear and on manual refresh.
     let provider: @MainActor () -> MeshTopologyDisplayModel
     var isEmbedded: Bool = false
+    /// When embedded inside a container that hosts its own refresh button in
+    /// the top bar (e.g. `NearbyCockpitPane`), suppress the floating overlay.
+    var showsEmbeddedRefreshButton: Bool = true
     var refreshToken: Int = 0
     @State private var model: MeshTopologyDisplayModel = .empty
 
@@ -42,13 +45,15 @@ struct MeshTopologyView: View {
         if isEmbedded {
             content
                 .overlay(alignment: .topTrailing) {
-                    TopBarIconButton(
-                        systemImage: "arrow.clockwise",
-                        accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
-                        color: palette.secondary,
-                        action: { model = provider() }
-                    )
-                    .padding(10)
+                    if showsEmbeddedRefreshButton {
+                        TopBarIconButton(
+                            systemImage: "arrow.clockwise",
+                            accessibilityLabel: String(localized: "topology.refresh", defaultValue: "Refresh", comment: "Refresh mesh topology"),
+                            color: palette.secondary,
+                            action: { model = provider() }
+                        )
+                        .padding(10)
+                    }
                 }
                 .onChange(of: refreshToken) {
                     model = provider()

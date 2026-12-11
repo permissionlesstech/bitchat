@@ -59,6 +59,7 @@ struct CashuWalletSheetView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -311,7 +312,7 @@ struct CashuWalletSheetView: View {
                 Text(String(localized: "cashu.wallet.history_title", defaultValue: "Recent Activity", comment: "Section header for recent Cashu transactions"))
                     .bitchatFont(size: 14, weight: .semibold)
 
-                ForEach(wallet.transactions.prefix(20)) { tx in
+                ForEach(Self.historyRows(wallet.transactions)) { tx in
                     HStack(spacing: 10) {
                         Image(systemName: tx.direction == .sent ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                             .foregroundColor(tx.direction == .sent ? palette.accentBlue : palette.accent)
@@ -325,7 +326,7 @@ struct CashuWalletSheetView: View {
                             }
                         }
                         Spacer()
-                        if tx.direction == .sent && tx.state == .pendingRecipient {
+                        if tx.isReclaimablePendingSend {
                             Button {
                                 reclaimTransaction(tx.id)
                             } label: {
@@ -339,6 +340,16 @@ struct CashuWalletSheetView: View {
                 }
             }
         }
+    }
+
+    /// The newest entries, plus every older send that can still be reclaimed.
+    static func historyRows(
+        _ transactions: [CashuWalletTransaction],
+        recentLimit: Int = CashuWalletStore.recentHistoryCount
+    ) -> [CashuWalletTransaction] {
+        transactions.enumerated()
+            .filter { index, tx in index < recentLimit || tx.isReclaimablePendingSend }
+            .map(\.element)
     }
 
     private func bannerRow(text: String, tint: Color) -> some View {
