@@ -49,6 +49,7 @@ private final class MockChatPeerListContext: ChatPeerListContext {
 
     // Peers & sessions
     var unifiedPeers: [BitchatPeer] = []
+    var unifiedFavorites: [BitchatPeer] = []
     var connectedMeshPeers: Set<PeerID> = []
     var reachableMeshPeers: Set<PeerID> = []
     var activeMeshPeerCountValue = 0
@@ -180,6 +181,61 @@ struct ChatPeerListCoordinatorContextTests {
         // Noise-key IDs with stored messages survive, as does the live peer.
         #expect(context.unreadPrivateMessages == [currentPeer, geoDMWithMessages, noiseKeyWithMessages])
         #expect(context.cleanupOldReadReceiptsCount == 1)
+    }
+
+    @Test @MainActor
+    func didUpdatePeerList_preservesEmptyStableAliasesForConnectedPeersAndFavorites() async {
+        let context = MockChatPeerListContext()
+        let coordinator = ChatPeerListCoordinator(context: context)
+
+        let connectedKey = Data(repeating: 0x22, count: 32)
+        let connectedShortPeer = PeerID(publicKey: connectedKey)
+        let connectedStablePeer = PeerID(hexData: connectedKey)
+        let disconnectedShortPeer = PeerID(publicKey: Data(repeating: 0x33, count: 32))
+
+        let oneSidedFavKey = Data(repeating: 0x44, count: 32)
+        let oneSidedFavStablePeer = PeerID(hexData: oneSidedFavKey)
+        let oneSidedFavStaleShortPeer = PeerID(publicKey: oneSidedFavKey)
+
+        let unauthenticatedPeer = PeerID(str: "1234567890abcdef")
+
+        context.unifiedPeers = [
+            BitchatPeer(
+                peerID: connectedShortPeer,
+                noisePublicKey: connectedKey,
+                nickname: "alice",
+                isConnected: true
+            ),
+            BitchatPeer(
+                peerID: unauthenticatedPeer,
+                noisePublicKey: Data([0xAA, 0xBB]),
+                nickname: "passerby",
+                isConnected: true
+            )
+        ]
+        context.unifiedFavorites = [
+            BitchatPeer(
+                peerID: oneSidedFavStablePeer,
+                noisePublicKey: oneSidedFavKey,
+                nickname: "cara"
+            )
+        ]
+        context.unreadPrivateMessages = [
+            connectedShortPeer,
+            connectedStablePeer,
+            disconnectedShortPeer,
+            oneSidedFavStablePeer,
+            oneSidedFavStaleShortPeer
+        ]
+
+        coordinator.didUpdatePeerList([connectedShortPeer, unauthenticatedPeer])
+        await drainMainActorTasks()
+
+        #expect(context.unreadPrivateMessages == [
+            connectedShortPeer,
+            connectedStablePeer,
+            oneSidedFavStablePeer
+        ])
     }
 
     @Test @MainActor
