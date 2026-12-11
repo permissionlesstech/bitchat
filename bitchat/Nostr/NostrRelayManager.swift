@@ -76,6 +76,9 @@ final class NostrRelayManager: ObservableObject {
     var defaultRelays: [String] = []
     var defaultRelaySet: Set<String> = []
 
+    /// False while network activation is blocked; `sendEvent` then drops events.
+    var isNetworkActivationAllowed: Bool { dependencies.activationAllowed() }
+
     func reloadDefaultRelays() {
         var seen = Set<String>()
         defaultRelays = (Self.builtInRelays + dependencies.customRelays())
@@ -232,10 +235,27 @@ final class NostrRelayManager: ObservableObject {
     var connectionGeneration: Int = 0
     /// Per-pool cancellation tokens for scheduled idle teardowns of non-standing relays.
     var idleTeardownTokens: [RelayPoolKey: UUID] = [:]
-    /// Per-pool keepalive ping tasks.
-    var keepaliveTasks: [RelayPoolKey: Task<Void, Never>] = [:]
-    /// Per-pool tokens invalidating in-flight keepalive ping callbacks when cancelled.
-    var keepaliveTokens: [RelayPoolKey: UUID] = [:]
+    enum KeepalivePhase {
+        case sleeping
+        case awaitingPong
+    }
+
+    struct KeepaliveState {
+        let token: UUID
+        let connection: NostrRelayConnectionProtocol
+        let generation: Int
+        var phase: KeepalivePhase
+        var task: Task<Void, Never>?
+    }
+
+    /// Per-pool keepalive sleep/pong-timeout state and cancellation tokens.
+    var keepalives: [RelayPoolKey: KeepaliveState] = [:]
+    /// Controls background and send-timeout keepalive probing; disabled by default
+    /// under XCTest so `dependencies.scheduleAfter` assertions stay isolated unless
+    /// a test opts in.
+    var isKeepaliveEnabled: Bool = !TestEnvironment.isRunningTests
+    var keepaliveIntervalSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePingIntervalSeconds
+    var keepalivePongTimeoutSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePongTimeoutSeconds
     /// Per-pool initial connect timeout tasks.
     var connectTimeoutTasks: [RelayPoolKey: Task<Void, Never>] = [:]
     /// Initial handshake + ping deadline before treating a connect attempt as timed out.
@@ -621,7 +641,7 @@ final class NostrRelayManager: ObservableObject {
     /// cleared yet when `.TorWillRestart` posts synchronously.
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
-        disconnect()
+        disconnect(preservingPendingEOSE: true)
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
@@ -644,6 +664,13 @@ final class NostrRelayManager: ObservableObject {
 
     /// Disconnect from all relays across all isolation pools.
     func disconnect() {
+        disconnect(preservingPendingEOSE: false)
+    }
+
+    /// Disconnect from all relays across all isolation pools, optionally
+    /// keeping Tor-parked EOSE callbacks intact when the caller will re-arm
+    /// or unblock them explicitly (such as a Tor restart).
+    func disconnect(preservingPendingEOSE: Bool) {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
         cancelAllConnectTimeoutTasks()
@@ -675,6 +702,9 @@ final class NostrRelayManager: ObservableObject {
             dependencies.evictSessionForContext?(context)
         }
         updateConnectionStatus()
+        if !preservingPendingEOSE {
+            unblockPendingEOSECallbacks(reason: "disconnect")
+        }
     }
 
     /// Disconnects and evicts all sockets, subscriptions, and queued sends
@@ -1082,22 +1112,8 @@ final class NostrRelayManager: ObservableObject {
     func timeoutConfirmedSend(eventID: String, token: UUID) {
         guard let state = confirmedSends[eventID], state.token == token else { return }
         confirmedSends.removeValue(forKey: eventID)
-        if !TestEnvironment.isRunningTests {
-            let gen = connectionGeneration
-            for poolKey in state.awaitingPools {
-                guard let connection = connectedConnection(for: poolKey) else { continue }
-                let probeToken = UUID()
-                cancelKeepaliveTask(for: poolKey)
-                keepaliveTokens[poolKey] = probeToken
-                sendKeepalivePing(
-                    for: poolKey,
-                    connection: connection,
-                    generation: gen,
-                    token: probeToken,
-                    intervalSeconds: Self.keepalivePingIntervalSeconds,
-                    ignoreTestGuard: false
-                )
-            }
+        for poolKey in state.awaitingPools {
+            probeKeepaliveNowIfIdle(for: poolKey)
         }
         state.completion(false)
     }
@@ -1357,12 +1373,9 @@ final class NostrRelayManager: ObservableObject {
         if !matchingPools.isEmpty {
             dropRelayPools(matchingPools, pruneSubscriptionIntent: pruneSubscriptionIntent)
         } else if pruneSubscriptionIntent {
-            for (id, var state) in subscriptionRequestState {
-                let before = state.relayURLs.count
-                state.relayURLs.subtract(urls)
-                if state.relayURLs.count != before {
-                    subscriptionRequestState[id] = state
-                }
+            let unblocked = pruneSubscriptionIntentRelays { _ in urls }
+            for callback in unblocked {
+                callback()
             }
         }
     }
@@ -1389,16 +1402,13 @@ final class NostrRelayManager: ObservableObject {
             }
             settleEOSETrackers(droppingPoolKey: poolKey)
         }
+        let unblockedParkedEOSE: [() -> Void]
         if pruneSubscriptionIntent {
-            for (id, var state) in subscriptionRequestState {
-                let matchingURLs = Set(poolKeys.filter { $0.context == state.isolationContext }.map(\.url))
-                guard !matchingURLs.isEmpty else { continue }
-                let before = state.relayURLs.count
-                state.relayURLs.subtract(matchingURLs)
-                if state.relayURLs.count != before {
-                    subscriptionRequestState[id] = state
-                }
-            }
+            let urlsByContext = Dictionary(grouping: poolKeys, by: \.context)
+                .mapValues { Set($0.map(\.url)) }
+            unblockedParkedEOSE = pruneSubscriptionIntentRelays { urlsByContext[$0] ?? [] }
+        } else {
+            unblockedParkedEOSE = []
         }
         for index in (0..<messageQueue.count).reversed() {
             var item = messageQueue[index]
@@ -1413,6 +1423,29 @@ final class NostrRelayManager: ObservableObject {
         removeRelayPools(in: poolKeys)
         syncActiveGeohashContexts()
         updateConnectionStatus()
+        for callback in unblockedParkedEOSE {
+            callback()
+        }
+    }
+
+    private func pruneSubscriptionIntentRelays(
+        matchingURLsForContext: (TorURLSession.IsolationContext) -> Set<String>
+    ) -> [() -> Void] {
+        var unblockedCallbacks: [() -> Void] = []
+        for id in subscriptionRequestState.keys.sorted() {
+            guard var state = subscriptionRequestState[id] else { continue }
+            let matchingURLs = matchingURLsForContext(state.isolationContext)
+            guard !matchingURLs.isEmpty else { continue }
+            let before = state.relayURLs.count
+            state.relayURLs.subtract(matchingURLs)
+            guard state.relayURLs.count != before else { continue }
+            subscriptionRequestState[id] = state
+            if state.relayURLs.isEmpty,
+               let parked = pendingEOSECallbacks.removeValue(forKey: id) {
+                unblockedCallbacks.append(parked.callback)
+            }
+        }
+        return unblockedCallbacks
     }
 
     /// Attaches newly added custom relays to existing default-relay durable

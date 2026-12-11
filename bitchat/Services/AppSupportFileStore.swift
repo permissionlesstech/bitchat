@@ -179,23 +179,23 @@ struct AppSupportFileStore {
         return try JSONDecoder().decode(type, from: data)
     }
 
-    /// Reads raw bytes on the background I/O queue, returning `nil` when the
-    /// file does not exist.
+    /// Reads raw bytes on the background I/O queue, returning `nil` only when
+    /// the file is confirmed absent (`ENOENT` / `NSFileReadNoSuchFileError`).
     func readRawAsync(completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
         guard let fileURL else {
             completion(.success(nil))
             return
         }
         Self.ioQueue.async {
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                completion(.success(nil))
-                return
-            }
             do {
                 let data = try Data(contentsOf: fileURL)
                 completion(.success(data))
             } catch {
-                completion(.failure(error))
+                if Self.isMissingFileError(error) {
+                    completion(.success(nil))
+                } else {
+                    completion(.failure(error))
+                }
             }
         }
     }

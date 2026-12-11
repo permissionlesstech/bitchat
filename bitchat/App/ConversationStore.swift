@@ -438,24 +438,24 @@ final class Conversation: ObservableObject, Identifiable {
         if current == new { return true }
 
         // Never downgrade to a weaker delivery state. Ordering of certainty:
-        // sending < sent < carried < delivered < read. A late `.sent` write
-        // (e.g. the optimistic stamp after routing) must not clobber the
-        // `.carried` the router already set when it handed a copy to a
-        // courier/bridge, nor a `.delivered`/`.read` ack. A late asynchronous
-        // failure is weaker than a confirmed recipient receipt too, so it may
-        // not replace `.delivered`/`.read`. Same for the
-        // `.sending` stamp a pre-handshake resend emits asynchronously: it
-        // can land after the message already reached `.sent`, and "Sent" was
-        // already truthful. (`.failed` → `.sending` stays allowed so a real
-        // failure retry is visible.)
+        // sending < carried < sent < delivered < read. A physical courier
+        // handoff (`.carried`) is an offline best-effort fallback, so once a
+        // live transport or Nostr relay accepts the message (`.sent`), `.sent`
+        // supersedes `.carried` and a late courier callback must not downgrade
+        // `.sent` back to `.carried`. A late asynchronous failure is weaker
+        // than a confirmed recipient receipt too, so it may not replace
+        // `.delivered`/`.read`. Same for the `.sending` stamp a pre-handshake
+        // resend emits asynchronously: it can land after the message already
+        // reached `.carried`/`.sent`, and those were already truthful.
+        // (`.failed` → `.sending` stays allowed so a real failure retry is visible.)
         switch (current, new) {
-        case (.read, .delivered), (.read, .carried), (.read, .sent), (.read, .sending), (.read, .failed):
+        case (.read, .delivered), (.read, .sent), (.read, .carried), (.read, .sending), (.read, .failed):
             return true
-        case (.delivered, .carried), (.delivered, .sent), (.delivered, .sending), (.delivered, .failed):
+        case (.delivered, .sent), (.delivered, .carried), (.delivered, .sending), (.delivered, .failed):
             return true
-        case (.carried, .sent), (.carried, .sending):
+        case (.sent, .carried), (.sent, .sending):
             return true
-        case (.sent, .sending):
+        case (.carried, .sending):
             return true
         case (_, .notSentYet):
             // .notSentYet is the pre-transport initial state; once a message
@@ -1202,21 +1202,14 @@ extension ConversationStore {
         return peerIDs
     }
 
-    /// `true` when any direct conversation contains a message with `messageID`
-    /// (O(1) via the store-level message-ID → conversation map).
-    func directConversationsContainMessage(withID messageID: String) -> Bool {
-        conversationIDs(forMessageID: messageID).contains { id in
-            if case .direct = id { return true }
-            return false
-        }
-    }
-
-    /// Message IDs across all direct conversations (read-receipt pruning
-    /// keeps only receipts whose messages still exist).
+    /// Message IDs across the direct mesh and Noise-key conversations: the
+    /// threads that use the plain read-receipt records. Pruning keeps a plain
+    /// record only while one of these threads holds its message; `nostr_`
+    /// threads keep their own records (`ScopedReadReceipt`).
     func directMessageIDs() -> Set<String> {
         var messageIDs = Set<String>()
         for (id, conversation) in conversationsByID {
-            guard case .direct = id else { continue }
+            guard case .direct(let handle) = id, !handle.routingPeerID.isGeoDM else { continue }
             messageIDs.formUnion(conversation.messageIDs)
         }
         return messageIDs

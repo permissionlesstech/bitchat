@@ -498,7 +498,7 @@
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "מזומן אלקטרוני Cashu"
           }
         },
         "hi": {
@@ -522,19 +522,19 @@
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu 電子現金"
           }
         },
         "ka": {
@@ -564,7 +564,7 @@
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu 전자화폐"
           }
         },
         "ml": {
@@ -582,7 +582,7 @@
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "my": {
@@ -606,7 +606,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu-ecash"
           }
         },
         "pa": {
@@ -618,7 +618,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "ps": {
@@ -630,13 +630,13 @@
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Ecash Cashu"
           }
         },
         "ro": {
@@ -648,7 +648,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu е-кэш"
           }
         },
         "si": {
@@ -678,7 +678,7 @@
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu மின்னணு பணம்"
           }
         },
         "te": {
@@ -690,25 +690,25 @@
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "เงินดิจิทัล Cashu"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu e-nakit"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu е-кеш"
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Cashu ای کیش"
           }
         },
         "uz": {
@@ -720,7 +720,7 @@
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cashu ecash"
+            "value": "Tiền điện tử Cashu"
           }
         },
         "zh-HK": {

@@ -756,7 +756,9 @@ struct MessageRouterCourierTests {
             completion(true)
         }
         var carried: [String] = []
+        var sent: [String] = []
         router.onMessageCarried = { messageID, _ in carried.append(messageID) }
+        router.onMessageSent = { messageID, _ in sent.append(messageID) }
 
         router.sendPrivate("hi bob", to: bobID, recipientNickname: "bob", messageID: "m9")
         #expect(drops.isEmpty) // send trusted the (stale) mesh reachability
@@ -765,15 +767,16 @@ struct MessageRouterCourierTests {
         router.retryBridgeCourierDeposits()
         #expect(drops.isEmpty)
 
-        // Window lapses; the sweep publishes the retained copy as a drop and
-        // the sender's message shows "carried" (its ack has no radio route).
+        // Window lapses; the sweep publishes the retained copy as a relay drop
+        // and reports `.sent` (never physical-friend `.carried`).
         transport.reachablePeers = []
         router.retryBridgeCourierDeposits()
         #expect(drops.count == 1)
         #expect(drops.first?.messageID == "m9")
         #expect(drops.first?.content == "hi bob")
         #expect(drops.first?.key == bobKey)
-        #expect(carried == ["m9"])
+        #expect(sent == ["m9"])
+        #expect(carried.isEmpty)
     }
 
     @Test @MainActor

@@ -37,8 +37,6 @@ final class GeoChannelCoordinator {
     private weak var context: (any GeoChannelContext)?
 
     private var cancellables = Set<AnyCancellable>()
-    private var regionalChannels: [GeohashChannel] = []
-    private var bookmarkedGeohashes: [String] = []
     private var permissionState: LocationChannelManager.PermissionState
     private var locationNotesEnabled: Bool
     /// Mirrors `NearbyNotesCounter.revealed` (injectable for tests): the
@@ -77,9 +75,6 @@ final class GeoChannelCoordinator {
     }
 
     func start() {
-        regionalChannels = locationManager.availableChannels
-        bookmarkedGeohashes = bookmarksStore.bookmarks
-
         locationManager.$selectedChannel
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -92,13 +87,15 @@ final class GeoChannelCoordinator {
             }
             .store(in: &cancellables)
 
+        // These sinks run one main-queue turn after the change, and a panic
+        // wipe clears both lists in one go. `updateSampling` reads both lists
+        // live, so whichever sink runs first already sees the wipe and never
+        // opens the old cells again.
         locationManager.$availableChannels
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] channels in
-                guard let self else { return }
-                self.regionalChannels = channels
-                self.updateSampling()
+            .sink { [weak self] _ in
+                self?.updateSampling()
             }
             .store(in: &cancellables)
 
@@ -128,10 +125,8 @@ final class GeoChannelCoordinator {
         bookmarksStore.$bookmarks
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] bookmarks in
-                guard let self else { return }
-                self.bookmarkedGeohashes = bookmarks
-                self.updateSampling()
+            .sink { [weak self] _ in
+                self?.updateSampling()
             }
             .store(in: &cancellables)
 
@@ -167,7 +162,7 @@ final class GeoChannelCoordinator {
     /// explicit user choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
         guard permissionState == .authorized else { return [] }
-        return regionalChannels
+        return locationManager.availableChannels
             .filter { channel in
                 if channel.level.precision <= GeohashChannelLevel.city.precision {
                     return true
@@ -178,7 +173,7 @@ final class GeoChannelCoordinator {
     }
 
     private func updateSampling() {
-        let union = Array(Set(sampledRegionalGeohashes).union(bookmarkedGeohashes))
+        let union = Array(Set(sampledRegionalGeohashes).union(bookmarksStore.bookmarks))
         guard !union.isEmpty else {
             context?.endGeohashSampling()
             return
