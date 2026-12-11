@@ -466,4 +466,54 @@ extension ChatViewModel {
         return false
     }
 
+    /// Verifies that an inbound Crew Radar UWB handshake from `peerID` belongs
+    /// to an active local group `groupID` where both this device and the live
+    /// Noise-authenticated peer are current members. Rejects unsolicited
+    /// zero-click group invites from untrusted strangers unless the group was
+    /// locally created/participated, has Crew Radar ranging/sharing active, or
+    /// the group creator or sender is favorited or verified.
+    @MainActor
+    func isAuthorizedCrewRangingPeer(
+        _ peerID: PeerID,
+        inGroupID groupID: Data,
+        locallyInitiated: Bool = false
+    ) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard !isPeerBlocked(shortPeer),
+              let group = groupStore.group(withID: groupID) else {
+            return false
+        }
+        let senderFingerprint: String? = {
+            if let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer) {
+                return sessionKey.sha256Fingerprint()
+            }
+            return meshService.getFingerprint(for: shortPeer)
+        }()
+        guard let senderFingerprint,
+              !senderFingerprint.isEmpty,
+              !identityManager.isBlocked(fingerprint: senderFingerprint) else {
+            return false
+        }
+        let myFingerprint = myNoiseFingerprint()
+        guard !myFingerprint.isEmpty,
+              senderFingerprint != myFingerprint,
+              group.isMember(fingerprint: myFingerprint),
+              group.isMember(fingerprint: senderFingerprint) else {
+            return false
+        }
+        if locallyInitiated
+            || group.creatorFingerprint == myFingerprint
+            || groupStore.isLocallyParticipated(groupID: group.groupID)
+            || CrewRadarStore.shared.isSharingLocation(for: group.groupID) {
+            return true
+        }
+        if !identityManager.isBlocked(fingerprint: group.creatorFingerprint),
+           isVerifiedFingerprint(group.creatorFingerprint)
+            || FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
+            return true
+        }
+        return isVerifiedFingerprint(senderFingerprint)
+            || FavoritesPersistenceService.shared.favorite(forFingerprint: senderFingerprint)?.relationship.isFavorite == true
+    }
+
 }

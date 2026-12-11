@@ -38,6 +38,9 @@ final class TriBandRadioCoordinator: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID) -> Void)?
     private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
+    /// Groups for which this device explicitly opened Crew Radar UWB ranging
+    /// during the current session (RAM-only, cleared on panic wipe).
+    private var initiatedCrewGroupIDs: Set<Data> = []
 
     init(
         uwbService: UWBRangingService = .shared,
@@ -85,7 +88,8 @@ final class TriBandRadioCoordinator: ObservableObject {
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
-        onPeerVerifiedByUWB: @escaping @MainActor (PeerID) -> Void
+        onPeerVerifiedByUWB: @escaping @MainActor (PeerID) -> Void,
+        isCrewGroupMember: (@MainActor (_ peerID: PeerID, _ groupID: Data, _ locallyInitiated: Bool) -> Bool)? = nil
     ) {
         self.transport = transport
         self.resolveFingerprintForPeer = peerFingerprint
@@ -98,6 +102,13 @@ final class TriBandRadioCoordinator: ObservableObject {
         uwbService.localFingerprintProvider = localFingerprint
         uwbService.peerFingerprintProvider = peerFingerprint
         uwbService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
+        uwbService.peerSupportsUWB = { [weak transport] peerID in
+            transport?.peerAdvertisesCapability(.uwbRanging, peerID: peerID) ?? false
+        }
+        uwbService.isAuthorizedCrewRangingPeer = { [weak self] peerID, groupID in
+            guard let self else { return false }
+            return isCrewGroupMember?(peerID, groupID, self.initiatedCrewGroupIDs.contains(groupID)) ?? false
+        }
         uwbService.isPeerBlocked = isPeerBlocked
         uwbService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
@@ -211,6 +222,7 @@ final class TriBandRadioCoordinator: ObservableObject {
               let resolveFP = resolveFingerprintForPeer else {
             return 0
         }
+        initiatedCrewGroupIDs.insert(group.groupID)
         let memberFingerprints = Set(group.members.map(\.fingerprint))
         var startedCount = 0
         for peerID in reachableCapabilityPeers().uwbPeers {
@@ -240,6 +252,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     // MARK: - Panic Wipe
 
     func resetForPanic() {
+        initiatedCrewGroupIDs.removeAll()
         uwbService.resetForPanic()
         wifiBulkService.resetForPanic()
         loraBridgeService.resetForPanic()

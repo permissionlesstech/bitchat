@@ -842,6 +842,13 @@ private extension ChatViewModelBootstrapper {
             },
             onPeerVerifiedByUWB: { [weak viewModel] peerID in
                 viewModel?.verifyFingerprint(for: peerID)
+            },
+            isCrewGroupMember: { [weak viewModel] peerID, groupID, locallyInitiated in
+                viewModel?.isAuthorizedCrewRangingPeer(
+                    peerID,
+                    inGroupID: groupID,
+                    locallyInitiated: locallyInitiated
+                ) ?? false
             }
         )
     }

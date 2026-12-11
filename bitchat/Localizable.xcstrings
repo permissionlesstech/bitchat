@@ -344762,6 +344762,377 @@
         }
       }
     },
+    "verification.uwb.error.peer_unsupported": {
+      "comment": "Error message when attempting UWB verification with a peer that does not advertise UWB support",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ለዚህ አቻ UWB ጠፍቷል ወይም አይደገፍም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تقنية UWB معطّلة أو غير مدعومة لدى هذا القرين."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu qovşaq üçün UWB söndürülüb və ya dəstəklənmir."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB адключаны або не падтрымліваецца для гэтага ўдзельніка."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB е изключен или не се поддържа за този участник."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "এই পিয়ারের জন্য UWB বন্ধ বা অসমর্থিত।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB بۆ ئەم هاوتایە ناچالاکە یان پشتگیری ناکرێت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB je pro tento uzel vypnuté nebo nepodporované."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB er slået fra eller understøttes ikke for denne peer."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB ist für diesen Peer deaktiviert oder nicht unterstützt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το UWB είναι απενεργοποιημένο ή δεν υποστηρίζεται για αυτόν τον ομότιμο."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB is disabled or unsupported for this peer."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB está desactivado o no es compatible con este par."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB está desactivado o no es compatible con este peer."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB برای این همتا غیرفعال یا پشتیبانی‌نشده است."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB on pois päältä tai ei tuettu tälle vertaiselle."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naka-disable o hindi suportado ang UWB para sa peer na ito."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’UWB est désactivé ou non pris en charge pour ce pair."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "આ પીઅર માટે UWB બંધ અથવા અસમર્થિત છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An kashe UWB ko ba a tallafa masa ga wannan abokin sadarwa ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB מושבת או אינו נתמך עבור עמית זה."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "इस पीयर के लिए UWB अक्षम या असमर्थित है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB je isključen ili nije podržan za ovog sudionika."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Az UWB ki van kapcsolva vagy nem támogatott ennél a peernél."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB dinonaktifkan atau tidak didukung untuk peer ini."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB è disattivato o non supportato per questo peer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このピアでは UWB が無効または非対応です。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB გამორთულია ან მხარდაჭერილი არ არის ამ მონაწილისთვის."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Осы қатысушы үшін UWB өшірулі немесе қолдау көрсетпейді."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB ត្រូវបានបិទ ឬមិនគាំទ្រសម្រាប់សមាជិកនេះទេ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಈ ಪೀರ್‌ಗೆ UWB ನಿಷ್ಕ್ರಿಯವಾಗಿದೆ ಅಥವಾ ಬೆಂಬಲಿತವಾಗಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 피어에서는 UWB가 비활성화되었거나 지원되지 않습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഈ പിയറിനായി UWB ഓഫാണ് അല്ലെങ്കിൽ പിന്തുണയ്ക്കുന്നില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "या पीअरसाठी UWB बंद किंवा असमर्थित आहे."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB dilumpuhkan atau tidak disokong untuk rakan ini."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ဤချိတ်ဆက်သူအတွက် UWB ကို ပိတ်ထားသည် သို့မဟုတ် မပံ့ပိုးပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB er deaktivert eller støttes ikke for denne noden."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यस पियरका लागि UWB बन्द वा असमर्थित छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB is uitgeschakeld of wordt niet ondersteund voor deze peer."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਇਸ ਪੀਅਰ ਲਈ UWB ਬੰਦ ਜਾਂ ਅਸਮਰਥਿਤ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB jest wyłączone lub nieobsługiwane dla tego peera."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د دې ملګري لپاره UWB غیرفعال دی یا یې ملاتړ نه کېږي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O UWB está desativado ou não é suportado para este par."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O UWB está desativado ou não é suportado para este par."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB este dezactivat sau neacceptat pentru acest utilizator."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB выключен или не поддерживается для этого собеседника."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "මෙම සගයා සඳහා UWB අක්‍රිය හෝ සහාය නොදක්වයි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB је искључен или није подржан за овог учесника."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB är inaktiverat eller stöds inte för denna peer."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB imezimwa au haitumiki kwa mshiriki huyu."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இந்தச் சகாவிற்கு UWB முடக்கப்பட்டுள்ளது அல்லது ஆதரிக்கப்படவில்லை."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ఈ పీర్‌కు UWB నిలిపివేయబడింది లేదా మద్దతు లేదు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB ถูกปิดใช้งานหรือไม่รองรับสำหรับเพียร์นี้"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB bu eş için kapalı veya desteklenmiyor."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB вимкнено або не підтримується для цього учасника."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اس ساتھی کے لیے UWB غیر فعال یا غیر معاونت یافتہ ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ushbu ishtirokchi uchun UWB o‘chirilgan yoki qo‘llab-quvvatlanmaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "UWB đang tắt hoặc không được hỗ trợ cho thiết bị này."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此節點已停用或不支援 UWB。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此节点已禁用或不支持 UWB。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此節點已停用或不支援 UWB。"
+          }
+        }
+      }
+    },
     "verification.uwb.error.session_suspended": {
       "comment": "Error message when iOS suspends an active NearbyInteraction UWB session",
       "localizations": {

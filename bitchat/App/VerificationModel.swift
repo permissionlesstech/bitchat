@@ -132,6 +132,12 @@ final class VerificationModel {
         return peerIdentityStore.isVerified(fingerprint)
     }
 
+    func peerSupportsUWB(for peerID: PeerID) -> Bool {
+        _ = trustRevision
+        let statusPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
+        return chatViewModel.meshService.peerCapabilities(statusPeerID).contains(.uwbRanging)
+    }
+
     func fingerprintPresentation(for peerID: PeerID) -> FingerprintPresentationState {
         _ = trustRevision
         let statusPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
