@@ -252,6 +252,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             identifier: response.notification.request.identifier,
             actionIdentifier: response.actionIdentifier,
             userInfo: response.notification.request.content.userInfo,
+            isRemote: response.notification.request.trigger is UNPushNotificationTrigger,
             completionHandler: completionHandler
         )
     }
@@ -272,6 +273,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         identifier: String,
         actionIdentifier: String,
         userInfo: [AnyHashable: Any],
+        isRemote: Bool = false,
         completionHandler: @escaping () -> Void
     ) {
         nonisolated(unsafe) let userInfo = userInfo
@@ -286,7 +288,8 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
-                userInfo: userInfo
+                userInfo: userInfo,
+                isRemote: isRemote
             )
             if actionIdentifier == NotificationService.waveActionID {
                 // Give CoreBluetooth a brief window to flush the queued GATT

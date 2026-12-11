@@ -898,7 +898,8 @@ extension BLEService {
             packet,
             from: context.receivedFromPeerID,
             precomputedMessageID: messageID,
-            boundPeerID: linkBoundPeerID
+            boundPeerID: linkBoundPeerID,
+            ingressLink: link
         )
     }
 
@@ -906,10 +907,13 @@ extension BLEService {
         _ packet: BitchatPacket,
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
-        boundPeerID: PeerID? = nil
+        boundPeerID: PeerID? = nil,
+        ingressLink: BLEIngressLinkID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
+        let inheritedIngressLink = ingressLink
+            ?? (DispatchQueue.getSpecific(key: messageQueueKey) != nil ? activePacketIngressLink : nil)
 
         // Capture the panic lifecycle at the first off-messageQueue handoff.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
@@ -934,7 +938,8 @@ extension BLEService {
                     packet,
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
-                    boundPeerID: boundPeerID
+                    boundPeerID: boundPeerID,
+                    ingressLink: inheritedIngressLink
                 )
             }
             return
@@ -956,7 +961,8 @@ extension BLEService {
                     packet,
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
-                    boundPeerID: boundPeerID
+                    boundPeerID: boundPeerID,
+                    ingressLink: inheritedIngressLink
                 )
             }
         } else {
@@ -964,7 +970,8 @@ extension BLEService {
                 packet,
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
-                boundPeerID: boundPeerID
+                boundPeerID: boundPeerID,
+                ingressLink: inheritedIngressLink
             )
         }
     }
@@ -973,7 +980,8 @@ extension BLEService {
         _ packet: BitchatPacket,
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
-        boundPeerID: PeerID? = nil
+        boundPeerID: PeerID? = nil,
+        ingressLink: BLEIngressLinkID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -982,12 +990,18 @@ extension BLEService {
         )
         let senderID = context.senderID
         let messageID = context.messageID
+        let resolvedIngressLink = ingressLink
+            ?? activePacketIngressLink
+            ?? ingressLinks.record(forMessageID: messageID)?.link
+        let previousIngressLink = activePacketIngressLink
+        activePacketIngressLink = resolvedIngressLink
+        defer { activePacketIngressLink = previousIngressLink }
         
         // Only log non-announce packets to reduce noise
         if context.logsHandlingDetails {
             // Log packet details for debugging
             SecureLogger.debug(
-                "📦 Rx pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) via=\(peerID.id.prefix(8))…",
+                "📦 Rx pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) via=\(peerID.id.prefix(8))…",
                 category: .ble
             )
         }
@@ -1081,10 +1095,11 @@ extension BLEService {
             guard handleVoiceFrame(packet, from: senderID) else { return }
 
         case .ping:
-            // Rate limiting must key on the ingress link (`peerID`), not the
-            // packet-claimed sender: pings are unsigned, so `senderID` is
-            // attacker-controlled and rotating it would reset the budget.
-            handleMeshPing(packet, fromLink: peerID)
+            // Rate limiting must key on the physical ingress link (`BLEIngressLinkID`),
+            // not a claimed or link-derived `PeerID`: on an unbound link, `peerID`
+            // falls back to `outer.senderID`, which an unannounced neighbor could
+            // otherwise rotate freely across single-frame or fragmented pings.
+            handleMeshPing(packet, ingressLink: resolvedIngressLink)
 
         case .pong:
             handleMeshPong(packet, from: senderID)
@@ -1118,7 +1133,7 @@ extension BLEService {
         }
 
         if context.logsHandlingDetails {
-            SecureLogger.debug("⚠️ Duplicate packet ignored: \(messageID.prefix(24))…", category: .ble)
+            SecureLogger.debug("⚠️ Duplicate packet ignored pkt=\(Self.packetLogKey(messageID))", category: .ble)
         }
 
         let connectedCount = peerRegistry.connectedCount
@@ -1126,7 +1141,7 @@ extension BLEService {
            BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: connectedCount) {
             if scheduledRelays.cancel(messageID: messageID), context.logsHandlingDetails {
                 SecureLogger.debug(
-                    "🔁 Relay cancelled (dup suppress) pkt=\(messageID.prefix(16))… deg=\(connectedCount)",
+                    "🔁 Relay cancelled (dup suppress) pkt=\(Self.packetLogKey(messageID)) deg=\(connectedCount)",
                     category: .ble
                 )
             }
@@ -1151,7 +1166,7 @@ extension BLEService {
                !( !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
                     && PeerID(hexData: packet.recipientID) == myPeerID ) {
                 SecureLogger.debug(
-                    "🔁 Relay drop pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) deg=\(degree)",
+                    "🔁 Relay drop pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl) deg=\(degree)",
                     category: .ble
                 )
             }
@@ -1160,7 +1175,7 @@ extension BLEService {
 
         if !isAnnounce {
             SecureLogger.debug(
-                "🔁 Relay scheduled pkt=\(messageID.prefix(16))… type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
                 category: .ble
             )
         }
@@ -1177,6 +1192,13 @@ extension BLEService {
 
         scheduledRelays.schedule(work, messageID: messageID)
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
+    }
+
+    /// The message ID without its leading sender ID ("<timestamp>-<type>-<digest>"),
+    /// so `pkt=` tells packets apart while `src=` names the sender.
+    static func packetLogKey(_ messageID: String) -> Substring {
+        guard let dash = messageID.firstIndex(of: "-") else { return Substring(messageID) }
+        return messageID[messageID.index(after: dash)...]
     }
 
     static func packetTypeLabel(_ rawType: UInt8) -> String {

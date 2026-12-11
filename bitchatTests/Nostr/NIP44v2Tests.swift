@@ -153,6 +153,83 @@ struct NIP44v2Tests {
         #expect(parsed == ["wss://relay.damus.io", "wss://nos.lol"])
     }
 
+    @Test func dmRelayListIsPublishedOnlyOnChangeAndNeverInStealth() throws {
+        let alice = try NostrIdentity.generate()
+        let relays = ["wss://relay.damus.io", "wss://nos.lol"]
+
+        let first = try #require(DMRelayListPublisher.update(
+            identity: alice, relays: relays, mode: .everyday, lastDigest: nil
+        ))
+        #expect(first.event.pubkey == alice.publicKeyHex)
+        #expect(NostrProtocol.parseDMRelayList(from: first.event) == relays)
+
+        // Same identity and relays: nothing to publish, so relays see no per-launch event.
+        #expect(DMRelayListPublisher.update(
+            identity: alice, relays: relays, mode: .everyday, lastDigest: first.digest
+        ) == nil)
+        // A changed relay set publishes again.
+        #expect(DMRelayListPublisher.update(
+            identity: alice, relays: relays + ["wss://offchain.pub"], mode: .everyday, lastDigest: first.digest
+        ) != nil)
+        // Stealth Mode and an empty relay list never publish.
+        #expect(DMRelayListPublisher.update(
+            identity: alice, relays: relays, mode: .stealth, lastDigest: nil
+        ) == nil)
+        #expect(DMRelayListPublisher.update(
+            identity: alice, relays: [], mode: .everyday, lastDigest: nil
+        ) == nil)
+    }
+
+    @Test @MainActor func dmRelayListDigestIsStoredOnlyAfterARelayAccepts() throws {
+        let suiteName = "dm-relay-list-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let publisher = DMRelayListPublisher(defaults: defaults)
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let relays = ["wss://relay.damus.io", "wss://nos.lol"]
+        var sent: [NostrEvent] = []
+        var answers: [(Bool) -> Void] = []
+        var stillCurrent = true
+        func publish(as identity: NostrIdentity) {
+            publisher.publishIfChanged(
+                identity: identity,
+                relays: relays,
+                mode: .everyday,
+                send: { event, answer in
+                    sent.append(event)
+                    answers.append(answer)
+                },
+                isStillCurrent: { stillCurrent }
+            )
+        }
+
+        // No relay has answered yet: nothing is stored, and a second call does not send again.
+        publish(as: alice)
+        publish(as: alice)
+        #expect(sent.count == 1)
+        #expect(defaults.string(forKey: DMRelayListPublisher.digestKey) == nil)
+
+        // No relay accepted it, so the next call sends it again.
+        answers[0](false)
+        #expect(defaults.string(forKey: DMRelayListPublisher.digestKey) == nil)
+        publish(as: alice)
+        #expect(sent.count == 2)
+
+        // A relay accepted it: the digest is stored, and the next call sends nothing.
+        answers[1](true)
+        let aliceDigest = try #require(defaults.string(forKey: DMRelayListPublisher.digestKey))
+        publish(as: alice)
+        #expect(sent.count == 2)
+
+        // The identity changed before the relay answered (for example a panic wipe): nothing is stored.
+        publish(as: bob)
+        #expect(sent.count == 3)
+        stillCurrent = false
+        answers[2](true)
+        #expect(defaults.string(forKey: DMRelayListPublisher.digestKey) == aliceDigest)
+    }
+
     @Test func peerInteropStoreRecordsAndResetsOnPanic() {
         let store = NostrPeerInteropStore()
         let pubkey = String(repeating: "a", count: 64)

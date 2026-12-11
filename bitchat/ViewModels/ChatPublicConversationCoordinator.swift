@@ -40,8 +40,6 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     /// Erases the on-disk archive of carried public mesh messages, so clearing
     /// the mesh timeline deletes that history instead of only hiding it.
     func purgeArchivedPublicMessages()
-    /// Queues a system message for the next geohash channel visit.
-    func queueGeohashSystemMessage(_ content: String)
 
     // MARK: Private chats (block cleanup & message removal)
     /// Removes the peer's chat entirely, including unread state
@@ -76,7 +74,7 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
 
     // MARK: Inbound public message processing
     func isMessageBlocked(_ message: BitchatMessage) -> Bool
-    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool
+    func allowPublicMessage(senderKey: String, contentKey: String?) -> Bool
     /// Hides public spam (floods, repeats, link bursts); see `SpamFilter`.
     var spamFilter: SpamFilter { get }
     /// Buffers a visible-channel message for the batched (~80 ms) pipeline
@@ -122,8 +120,8 @@ extension ChatViewModel: ChatPublicConversationContext {
     // intents (`appendPublicMessage(_:to:)`,
     // `publicConversationContainsMessage(withID:in:)`,
     // `removePublicMessage(withID:)`,
-    // `removePublicMessages(fromGeohash:where:)`,
-    // `clearPublicConversation(_:)`, and `queueGeohashSystemMessage(_:)`)
+    // `removePublicMessages(fromGeohash:where:)`, and
+    // `clearPublicConversation(_:)`)
     // are shared requirements with `ChatDeliveryContext` /
     // `ChatPrivateConversationContext` / `ChatNostrContext` or satisfied by
     // existing `ChatViewModel` members. The members below flatten nested
@@ -149,7 +147,7 @@ extension ChatViewModel: ChatPublicConversationContext {
         meshService.sendMessage(content, mentions: mentions, messageID: messageID, timestamp: timestamp)
     }
 
-    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool {
+    func allowPublicMessage(senderKey: String, contentKey: String?) -> Bool {
         publicRateLimiter.allow(senderKey: senderKey, contentKey: contentKey)
     }
 
@@ -227,9 +225,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             if let registered = context.geohashForGeoDM(PeerID(nostr_: pubkeyHexLowercased)), !registered.isEmpty {
                 return (registered, .geohash(registered))
             }
-            // Private GeoDMs with no saved origin (e.g. legacy snapshots) must
-            // queue notices rather than attributing them to an unrelated Place
-            // currently in `currentGeohash`.
+            // Unknown private origins must not emit a timeline notice. A
+            // later/current Place cannot be trusted to be this DM's origin.
             return (nil, nil)
 
         case .publicChannel(let channel):
@@ -291,8 +288,6 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         )
         if let conversation = destination.conversation {
             addSystemMessage(confirmation, to: conversation)
-        } else {
-            context.queueGeohashSystemMessage(confirmation)
         }
     }
 
@@ -314,8 +309,6 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         )
         if let conversation = destination.conversation {
             addSystemMessage(confirmation, to: conversation)
-        } else {
-            context.queueGeohashSystemMessage(confirmation)
         }
     }
 
@@ -443,14 +436,6 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         context.recordContentKey(contentKey, timestamp: systemMessage.timestamp)
     }
 
-    func addGeohashOnlySystemMessage(_ content: String) {
-        if case .location = context.activeChannel {
-            addPublicSystemMessage(content)
-        } else {
-            context.queueGeohashSystemMessage(content)
-        }
-    }
-
     func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) {
         let resolvedChannel = targetChannel ?? context.activeChannel
         if case .location(let channel) = resolvedChannel {
@@ -530,7 +515,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         let shouldRateLimit = !isSystem || message.senderPeerID != nil
         if shouldRateLimit {
             let senderKey = normalizedSenderKey(for: message)
-            let contentKey = context.normalizedContentKey(message.content)
+            // Bounded reaction controls toggle per-message chips and legitimately repeat
+            // across many peers; enforce sender buckets here while skipping the global
+            // content bucket so identical emoji reactions are not dropped before SpamFilter.
+            let contentKey: String? = SpamFilter.isReactionControl(message)
+                ? nil
+                : context.normalizedContentKey(message.content)
             if !context.allowPublicMessage(senderKey: senderKey, contentKey: contentKey) {
                 return false
             }
@@ -601,9 +591,21 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         }
     }
 
+    enum ActionHapticKind: Equatable {
+        case hug
+        case slap
+    }
+
+    private static func isHiddenReactionControl(_ message: BitchatMessage) -> Bool {
+        message.sender != "system" && MessageInteractionCodec.parseReaction(from: message.content) != nil
+    }
+
     func checkForMentions(_ message: BitchatMessage) {
         guard !message.isPrivate else { return }
         guard let mentions = message.mentions, !mentions.isEmpty else { return }
+        // Reaction controls collapse into chips or hide as orphans in the UI,
+        // so forged targets/emojis (`[react:@me:👍]`) must never trigger mentions.
+        guard !Self.isHiddenReactionControl(message) else { return }
         let myNickname = context.nickname.normalizedNickname.lowercased()
         let isGeoMessage = message.senderPeerID?.isGeoChat == true
         var myTokens: Set<String> = [myNickname]
@@ -642,8 +644,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                         return .location(channel)
                     }
                     if let geohash = context.currentGeohash {
-                        let level = GeohashChannelLevel.allCases.first { $0.precision == geohash.count } ?? .city
-                        return .location(GeohashChannel(level: level, geohash: geohash))
+                        return .location(GeohashChannel(level: GeohashCoverage.level(forLength: geohash.count), geohash: geohash))
                     }
                 }
                 return .mesh
@@ -653,15 +654,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         }
     }
 
-    func sendHapticFeedback(for message: BitchatMessage) {
-        #if os(iOS)
-        guard UIApplication.shared.applicationState == .active else { return }
+    func actionHapticKind(for message: BitchatMessage) -> ActionHapticKind? {
         // Fast reject: almost no message is a hug or slap action; avoid
         // geohash identity lookup and token allocations on ordinary chat traffic.
         let hasHugEmoji = message.content.contains("🫂")
         let hasSlapEmoji = message.content.contains("🐟")
-        guard hasHugEmoji || hasSlapEmoji else { return }
-        guard !context.spamFilter.wasHidden(messageID: message.id) else { return }
+        guard hasHugEmoji || hasSlapEmoji else { return nil }
+        guard !Self.isHiddenReactionControl(message) else { return nil }
+        guard !context.spamFilter.wasHidden(messageID: message.id) else { return nil }
+        guard !isOwnMessage(message) else { return nil }
 
         var tokens: [String] = [context.nickname]
         switch context.activeChannel {
@@ -673,10 +674,20 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             break
         }
 
-        let isHugForMe = hasHugEmoji && (tokens.contains { message.content.contains("hugs \($0)") } || message.content.contains("hugs you"))
-        let isSlapForMe = hasSlapEmoji && (tokens.contains { message.content.contains("slaps \($0) around") } || message.content.contains("slaps you around"))
+        if hasHugEmoji && (tokens.contains { message.content.contains("hugs \($0)") } || message.content.contains("hugs you")) {
+            return .hug
+        }
+        if hasSlapEmoji && (tokens.contains { message.content.contains("slaps \($0) around") } || message.content.contains("slaps you around")) {
+            return .slap
+        }
+        return nil
+    }
 
-        if isHugForMe && !isOwnMessage(message) {
+    func sendHapticFeedback(for message: BitchatMessage) {
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else { return }
+        switch actionHapticKind(for: message) {
+        case .hug:
             let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
             impactFeedback.prepare()
 
@@ -687,10 +698,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                     impactFeedback.impactOccurred()
                 }
             }
-        } else if isSlapForMe && !isOwnMessage(message) {
+        case .slap:
             let impactFeedback = UIImpactFeedbackGenerator(style: .heavy)
             impactFeedback.prepare()
             impactFeedback.impactOccurred()
+        case nil:
+            break
         }
         #endif
     }

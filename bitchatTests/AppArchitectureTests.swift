@@ -344,7 +344,7 @@ struct AppArchitectureTests {
     @MainActor
     func privateInboxModelRepublishesReadReceiptsForSelectedConversation() {
         // A DM's messages can live under BOTH .directPeer(ephemeral) and
-        // .directPeer(stableKey) (mirroring shares one BitchatMessage
+        // .directPeer(stableKey) (a copy shares one BitchatMessage
         // instance); the view's read-receipt update must fire no matter
         // which of the two keys the selection holds.
         let ephemeralPeerID = PeerID(str: "abcdef1234567890")
@@ -355,8 +355,7 @@ struct AppArchitectureTests {
             let inboxModel = PrivateInboxModel(conversations: store)
             store.setSelectedPrivatePeer(selectedPeerID)
 
-            // One shared instance mirrored into both direct conversations,
-            // exactly like `mirrorToEphemeralIfNeeded`.
+            // One shared instance in both direct conversations.
             let message = makeArchitectureMessage(
                 id: "dm-read-1",
                 isPrivate: true,
@@ -910,6 +909,48 @@ struct AppArchitectureTests {
 
         #expect(model.isBookmarked("u4pruy"))
         #expect(invalidations.value == 1)
+    }
+
+    @Test("LocationChannelsModel teleports to and opens 1-character geohashes without staying on prior channel")
+    @MainActor
+    func locationChannelsModelSupportsSingleCharacterGeohashes() async {
+        let manager = makeArchitectureLocationManager()
+        let model = LocationChannelsModel(manager: manager)
+
+        let priorChannel = model.teleport(to: "dr")
+        #expect(priorChannel == GeohashChannel(level: .region, geohash: "dr"))
+        let selectedPrior = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(GeohashChannel(level: .region, geohash: "dr")) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedPrior)
+
+        // Picking a precision-1 cell on the globe (e.g. #u) must switch selectedChannel away from #dr.
+        let singleCharChannel = model.teleport(to: " U ")
+        let expectedSingle = GeohashChannel(level: .region, geohash: "u")
+        #expect(singleCharChannel == expectedSingle)
+        let selectedSingle = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(expectedSingle) && model.teleported },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedSingle)
+
+        // Opening another 1-character geohash via link/channel helper also updates selectedChannel.
+        let openedChannel = model.openLocationChannel(for: "s")
+        let expectedOpened = GeohashChannel(level: .region, geohash: "s")
+        #expect(openedChannel == expectedOpened)
+        let selectedOpened = await TestHelpers.waitUntil(
+            { model.selectedChannel == .location(expectedOpened) },
+            timeout: TestConstants.longTimeout
+        )
+        #expect(selectedOpened)
+
+        // Invalid inputs (empty, excluded base32 char 'a', >12 chars) return nil and leave selection intact.
+        #expect(model.teleport(to: "") == nil)
+        #expect(model.teleport(to: "a") == nil)
+        #expect(model.teleport(to: "u4pruydqqvj99") == nil)
+        #expect(model.openLocationChannel(for: "a") == nil)
+        #expect(model.selectedChannel == .location(expectedOpened))
     }
 
     @Test("PrivateConversationModel skips redundant publishes when selection and header are unchanged")
@@ -1837,6 +1878,20 @@ struct AppArchitectureTests {
         #expect(rebuildCount == 1)
         #expect(ensureForegroundCount == 1)
 
+        // If Tor times out (`false`), `foregroundTorReconnectTask` must clear so a later
+        // `.active` transition can retry dormant Tor recovery instead of staying wedged.
+        pendingContinuations.removeFirst().resume(returning: false)
+        await waitUntil {
+            if pendingContinuations.isEmpty {
+                runtime.handleScenePhaseChange(.inactive)
+                runtime.handleScenePhaseChange(.active)
+            }
+            return pendingContinuations.count == 1
+        }
+        #expect(resetCount == 0)
+        #expect(rebuildCount == 2)
+        #expect(ensureForegroundCount == 2)
+
         pendingContinuations.removeFirst().resume(returning: true)
         await waitUntil { resetCount == 1 }
         #expect(resetCount == 1)
@@ -1891,6 +1946,219 @@ struct AppArchitectureTests {
 
         #expect(recoverCount == 1)
         #expect(connectCount == 1)
+    }
+
+    @Test("AppRuntime scenePhase background -> silent push wake -> active reconnects Tor and Nostr cleanly")
+    @MainActor
+    func appRuntimeScenePhaseBackgroundSilentWakeAndActiveReconnect() async {
+        let locationManager = makeArchitectureLocationManager()
+        var foregroundEvents: [Bool] = []
+        var dormantCount = 0
+        var ensureForegroundCount = 0
+        var rebuildCount = 0
+        var connectCount = 0
+        var disconnectCount = 0
+        var resetCount = 0
+        var torReady = false
+        var isForeground = true
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: { disconnectCount += 1 },
+            connectNostrRelays: { connectCount += 1 },
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            performPushBackgroundWakeFetch: { _, work in
+                let count = await work()
+                guard let count else { return .failed }
+                return count > 0 ? .newData : .noData
+            },
+            torIsReady: { torReady },
+            setTorAppForeground: {
+                isForeground = $0
+                foregroundEvents.append($0)
+            },
+            torGoDormantOnBackground: {
+                dormantCount += 1
+                torReady = false
+            },
+            torEnsureRunningOnForeground: { ensureForegroundCount += 1 },
+            torAwaitReady: { _ in
+                guard isForeground else { return false }
+                torReady = true
+                return true
+            },
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false },
+            isPushWakeupEnabled: { true },
+            pushWakeupSyncDurationSeconds: 0,
+            sleepForPushWakeup: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+
+        // 1. User backgrounds app -> Tor goes dormant and relays disconnect.
+        runtime.handleScenePhaseChange(.background)
+        #expect(foregroundEvents == [false])
+        #expect(dormantCount == 1)
+        #expect(disconnectCount == 1)
+
+        // 2. Silent push arrives while backgrounded -> Tor wakes on demand, rebuilds session,
+        //    connects relays, then restores dormancy on exit.
+        let outcome = await runtime.handleSilentPushWakeup(userInfo: [:])
+        #expect(outcome == .noData)
+        #expect(foregroundEvents == [false, true, false])
+        #expect(ensureForegroundCount == 1)
+        #expect(rebuildCount == 1)
+        #expect(connectCount == 0)
+        #expect(resetCount == 1)
+        #expect(disconnectCount == 2)
+        #expect(dormantCount == 2)
+
+        // 3. User returns to foreground -> Tor wakes again, rebuilds session, and resets Nostr.
+        runtime.handleScenePhaseChange(.active)
+        await waitUntil { resetCount == 2 }
+        #expect(resetCount == 2)
+        #expect(foregroundEvents == [false, true, false, true])
+        #expect(ensureForegroundCount == 2)
+        #expect(rebuildCount == 2)
+    }
+
+    @Test("AppRuntime inactive wakes keep live sessions and background-to-active transition avoids double session rebuild and flushes deferred geo prefetch")
+    @MainActor
+    func appRuntimeInactiveAndBackgroundToActiveWakeInvariants() async {
+        let locationManager = makeArchitectureLocationManager()
+        let activationSubject = PassthroughSubject<Bool, Never>()
+        var activationAllowed = false
+        var isAppBackgrounded = true
+        var torReady = false
+        var prefetchCount = 0
+        var rebuildCount = 0
+        var connectCount = 0
+        var resetCount = 0
+        var disconnectCount = 0
+        var dormantCount = 0
+        var acceptContinuations = true
+        var pendingContinuations: [CheckedContinuation<Bool, Never>] = []
+
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: { prefetchCount += 1 },
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {
+                activationAllowed = true
+                activationSubject.send(true)
+            },
+            startGeohashPresence: {},
+            activationAllowedPublisher: { activationSubject.eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { true },
+            performMediaMaintenance: {},
+            activationAllowed: { activationAllowed },
+            userTorEnabled: { true },
+            disconnectNostrRelays: { disconnectCount += 1 },
+            connectNostrRelays: { connectCount += 1 },
+            resetAllNostrConnections: { resetCount += 1 },
+            rebuildTorURLSession: { rebuildCount += 1 },
+            performPushBackgroundWakeFetch: { _, work in
+                let count = await work()
+                guard let count else { return .failed }
+                return count > 0 ? .newData : .noData
+            },
+            torIsReady: { torReady },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: { dormantCount += 1 },
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in
+                guard acceptContinuations else { return torReady }
+                return await withCheckedContinuation { continuation in
+                    pendingContinuations.append(continuation)
+                }
+            },
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { isAppBackgrounded },
+            isPushWakeupEnabled: { true },
+            pushWakeupSyncDurationSeconds: 0,
+            sleepForPushWakeup: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps
+        )
+        #expect(prefetchCount == 0)
+
+        // Start a cold background wake and pause it inside `torAwaitReady`.
+        let wakeTask = Task { @MainActor in
+            await runtime.handleSilentPushWakeup(userInfo: [:])
+        }
+        await waitUntil { pendingContinuations.count == 1 }
+        #expect(pendingContinuations.count == 1)
+        // Even though `activationAllowedPublisher` fired in background, geo prefetch stayed deferred.
+        #expect(prefetchCount == 0)
+
+        // User brings app to `.active` while the background wake is still parked in `torAwaitReady`.
+        // Calling `handleDidBecomeActiveNotification()` before `handleScenePhaseChange(.active)` must
+        // keep the in-flight `foregroundTorReconnectTask` alive rather than cancelling it on `case .none`.
+        isAppBackgrounded = false
+        runtime.handleDidBecomeActiveNotification()
+        await waitUntil { pendingContinuations.count == 2 }
+        runtime.handleScenePhaseChange(.active)
+        #expect(pendingContinuations.count == 2)
+        // Geo prefetch flushes on foreground activation.
+        #expect(prefetchCount == 1)
+
+        // Resume both continuations with `true`: only `foregroundTorReconnectTask` may rebuild & reset.
+        torReady = true
+        acceptContinuations = false
+        let waiters = pendingContinuations
+        pendingContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+
+        let wakeOutcome = await wakeTask.value
+        #expect(wakeOutcome == .noData)
+        await waitUntil { resetCount == 1 }
+        #expect(rebuildCount == 1)
+        #expect(connectCount == 0)
+        #expect(resetCount == 1)
+        #expect(disconnectCount == 0)
+        #expect(dormantCount == 0)
+
+        // App becomes `.inactive` (app switcher/FaceID) -> silent push must leave live session alone.
+        runtime.handleScenePhaseChange(.inactive)
+        let inactiveOutcome = await runtime.handleSilentPushWakeup(userInfo: [:])
+        #expect(inactiveOutcome == .noData)
+        #expect(rebuildCount == 1)
+        #expect(disconnectCount == 0)
+        #expect(dormantCount == 0)
     }
     #endif
 
@@ -2091,6 +2359,15 @@ struct AppArchitectureTests {
         let remuted = runtime.chatViewModel.toggleConversationMute(for: stablePeer, in: isolatedMuteDefaults)
         #expect(remuted)
         #expect(InboxMutedChats.isMuted(fingerprint, in: isolatedMuteDefaults))
+
+        // A remote push with a deep link is ignored on tap: only local notifications
+        // set one, so the open DM stays open and nothing is teleported or accepted.
+        runtime.handleNotificationResponse(
+            identifier: "remote-geo-1",
+            userInfo: ["deeplink": "bitchat://geohash/u4pru"],
+            isRemote: true
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
 
         // Tapping a geohash notification handles the internal deeplink in-process,
         // dismisses the open DM, teleports to the geohash, and clears its delivered alerts.

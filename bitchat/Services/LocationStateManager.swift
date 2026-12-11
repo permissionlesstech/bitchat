@@ -540,7 +540,17 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private func reverseGeocodeLocation(_ location: CLLocation, authorizationEpoch: UInt64) {
         // Stealth Mode never sends device coordinates to Apple's clearnet
         // CLGeocoder service (which bypasses Tor by OS design).
-        guard PrivacyModeSettings.currentMode(in: storage) != .stealth else { return }
+        guard PrivacyModeSettings.currentMode(in: storage) != .stealth else {
+            // Names from an earlier fix may describe another place, and they
+            // show where the device was. Drop them, and stop a lookup that is
+            // still out from before Stealth so it cannot land after this fix.
+            fenceLock.withLock { $0.geocodeGeneration &+= 1 }
+            geocoder.cancelGeocode()
+            Task { @MainActor in
+                if !self.locationNames.isEmpty { self.locationNames = [:] }
+            }
+            return
+        }
         let generation = panicGeneration
         let geocodeGeneration = fenceLock.withLock { fence -> UInt64 in
             fence.geocodeGeneration &+= 1
