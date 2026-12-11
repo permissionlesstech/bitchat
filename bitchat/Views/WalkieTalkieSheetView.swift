@@ -161,6 +161,37 @@ struct WalkieTalkieSheetView: View {
     }
     /// Extra clearance below iOS's visible drag indicator on modal sheets.
     static let iOSModalTopPadding: CGFloat = 24
+
+    static func shouldShowSystemPTTControl(for systemPTT: SystemPTTChannelManager) -> Bool {
+        systemPTT.isRuntimeSupported
+    }
+
+    @MainActor
+    static func toggleSystemPTT(
+        info: SystemPTTChannelInfo,
+        systemPTT: SystemPTTChannelManager,
+        defaults: UserDefaults = .standard
+    ) {
+        guard systemPTT.status != .connecting else { return }
+        if systemPTT.isActive {
+            systemPTT.leaveCurrentChannel()
+            return
+        }
+        guard !PTTSettings.liveVoiceEnabled(in: defaults) else {
+            systemPTT.joinChannel(info)
+            return
+        }
+        let expectedRevision = PTTSettings.liveVoiceRevision(in: defaults)
+        systemPTT.joinChannel(info) {
+            guard PTTSettings.liveVoiceRevision(in: defaults) == expectedRevision,
+                  !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
+            if defaults === UserDefaults.standard {
+                PTTPreferences.shared.setLiveVoiceEnabled(true)
+            } else {
+                PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+            }
+        }
+    }
     #endif
 
     private var modalTopPadding: CGFloat {
@@ -1095,29 +1126,26 @@ struct WalkieTalkieSheetView: View {
             }
 
             #if os(iOS)
-            systemPTTControlRow
+            if Self.shouldShowSystemPTTControl(for: systemPTT) {
+                systemPTTControlRow
+            }
             #endif
         }
     }
 
     #if os(iOS)
     private var systemPTTControlRow: some View {
-        VStack(spacing: 4) {
+        let isConnecting = (systemPTT.status == .connecting)
+        return VStack(spacing: 4) {
             Button {
-                if systemPTT.isActive {
-                    systemPTT.leaveCurrentChannel()
-                } else {
-                    if !pttPreferences.liveVoiceEnabled {
-                        pttPreferences.setLiveVoiceEnabled(true)
-                    }
-                    systemPTT.joinChannel(
-                        SystemPTTChannelInfo(
-                            channelKey: currentChannelKey,
-                            displayName: currentChannelName,
-                            target: currentTarget
-                        )
-                    )
-                }
+                Self.toggleSystemPTT(
+                    info: SystemPTTChannelInfo(
+                        channelKey: currentChannelKey,
+                        displayName: currentChannelName,
+                        target: currentTarget
+                    ),
+                    systemPTT: systemPTT
+                )
                 WalkieFeedback.detent()
             } label: {
                 HStack(spacing: 6) {
@@ -1146,6 +1174,7 @@ struct WalkieTalkieSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
+            .disabled(isConnecting)
 
             if case .unavailable(let reason) = systemPTT.status {
                 Text(verbatim: reason)
