@@ -229,6 +229,9 @@ struct AppInfoView: View {
             .frame(width: layout.trailingWidth)
             .environment(\.topCornerClearance, cornerClearance.forTrailingPane)
         }
+        .onReceive(NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)) { _ in
+            postQuantumEnabled = PostQuantumSettings.storedEnabled()
+        }
         .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
             privacyMode = PrivacyModeSettings.mode
             persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
@@ -330,6 +333,9 @@ struct AppInfoView: View {
                     scrollBody
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)) { _ in
+            postQuantumEnabled = PostQuantumSettings.storedEnabled()
         }
         .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
             privacyMode = PrivacyModeSettings.mode
@@ -691,7 +697,7 @@ struct AppInfoView: View {
 
                         settingToggle(
                             title: Text(String(localized: "app_info.settings.post_quantum.title", defaultValue: "Post-Quantum Private Chats", comment: "Title of the opt-in setting that adds a hybrid post-quantum key exchange to private chat sessions")),
-                            subtitle: Text(String(localized: "app_info.settings.post_quantum.subtitle", defaultValue: "Adds a quantum-resistant key exchange to private chats with contacts who also turn this on. Experimental.", comment: "Subtitle explaining the opt-in hybrid post-quantum private chat upgrade")),
+                            subtitle: Text(String(localized: "app_info.settings.post_quantum.subtitle", defaultValue: "Adds a quantum-resistant key exchange to Bluetooth mesh private chats with people who also turn this on. Experimental.", comment: "Subtitle explaining the opt-in hybrid post-quantum private chat upgrade")),
                             isOn: Binding(
                                 get: { postQuantumEnabled },
                                 set: { newValue in

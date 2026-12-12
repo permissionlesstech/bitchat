@@ -116,10 +116,10 @@ func getSessionsNeedingRekey() -> [(peerID: PeerID, needsRekey: Bool)]
 
 Noise `XX` keys come from X25519 alone, so an attacker who records a session today could decrypt it once a large quantum computer exists ("harvest now, decrypt later"). BitChat 2.x can upgrade an established `XX` session with one hybrid key encapsulation, **X-Wing** (ML-KEM-768 combined with X25519, `draft-connolly-cfrg-xwing-kem`), and mix its secret into fresh transport keys. The upgraded keys stay secret unless *both* X25519 and ML-KEM-768 are broken.
 
-- **Opt-in and capability-gated**: *Settings → Privacy & Mode → Post-Quantum Private Chats* (`PostQuantumSettings`). It is offered only on iOS / macOS 26 or later, where CryptoKit ships `XWingMLKEM768X25519`.
-- **Authenticated negotiation only**: a device that opts in sets `PeerCapabilities.hybridPQRekey` (bit 13) inside its Noise-authenticated peer state (`0x21`). The bit is never put in the public announce, so it adds no passive fingerprint and cannot be stripped by a radio-layer attacker.
+- **Opt-in and capability-gated**: *Settings → Privacy & Mode → Post-Quantum Private Chats* (`PostQuantumSettings`). It is offered only on iOS / macOS 26 or later, where CryptoKit ships `XWingMLKEM768X25519`. It applies to Bluetooth mesh private chats; Nostr-routed DMs and courier/prekey envelopes are unchanged.
+- **Authenticated negotiation only**: a device that opts in sets `PeerCapabilities.hybridPQRekey` (bit 13) inside its Noise-authenticated peer state (`0x21`). The bit is never put in the public announce, so it adds no passive fingerprint and cannot be stripped by a radio-layer attacker. Toggling the setting re-sends `0x21` to live sessions, so peers learn promptly that the offer was made or withdrawn. A panic wipe turns the setting off.
 - **Interoperable**: the upgrade never changes the `XX` handshake. Peers that do not offer the bit (older iOS builds, Android) see ordinary sessions. The `Split()` change below leaves the two standard transport keys byte-for-byte identical.
-- **Scope**: this protects confidentiality against future quantum decryption. Peer authentication is still the classical `XX` static-key authentication. Messages sent in the first round trip after `XX` completes, before the upgrade switches keys, are protected only by the classical keys.
+- **Scope**: this protects confidentiality against future quantum decryption. Peer authentication is still the classical `XX` static-key authentication. Traffic sent before the upgrade switches keys (the messages flushed at handshake completion, then roughly two more round trips) is protected only by the classical keys. Each session upgrades at most once; the next `XX` handshake starts a fresh session that upgrades again.
 
 ### Wire Exchange
 
@@ -135,7 +135,7 @@ The Noise *initiator* of the session starts, after it receives the responder's a
 
 `keysReady` means "I hold the new keys but may still send ordinary traffic on the old ones". `switched` means "I now send only on the new keys". The responder answers `keysReady` and the initiator answers `switched`, so the exchange cannot loop.
 
-Suite `0x01` is X-Wing. Each init uses a fresh ephemeral X-Wing key pair. `attempt` increases with every init in a session, and the responder answers each value only once and in order, so a retried init that overtakes or trails the original can never replace keys the initiator is already using.
+Suite `0x01` is X-Wing. Each init uses a fresh ephemeral X-Wing key pair and a random `rekeyID`. `attempt` increases with every init in a session, and the responder answers each value only once and in order, so a retried init that overtakes or trails the original can never replace keys the initiator is already using.
 
 ### Key Schedule
 
@@ -147,25 +147,31 @@ transcript = SHA-256("bitchat-noise-hybrid-rekey-v1" || suite || attempt(u32 BE)
 okm = HKDF-SHA256(ikm  = rekeyRoot || xwingSharedSecret,
                   salt = transcript,
                   info = "bitchat-noise-hybrid-rekey-v1 keys",
-                  L    = 96)
+                  L    = 64)
 initiatorToResponder = okm[0..<32]
 responderToInitiator = okm[32..<64]
-nextRekeyRoot        = okm[64..<96]
 ```
 
-`rekeyRoot` depends on every `XX` Diffie-Hellman, and the X-Wing secret is fresh, so the new keys need both the classical session and the KEM. `nextRekeyRoot` replaces `rekeyRoot` when the round commits, so a later round chains from this one. `NoiseHybridRekeyTests.keyScheduleMatchesKnownAnswerVector` pins a known-answer vector computed independently from this description.
+`rekeyRoot` depends on every `XX` Diffie-Hellman and the X-Wing secret is fresh, so the new keys need both the classical session and the KEM. `handshakeHash` binds the transcript to the exact handshake (the chaining key alone does not cover the prologue or payloads). `rekeyRoot` is wiped as soon as the new keys are promoted.
+
+[`docs/hybrid-rekey-test-vectors.json`](docs/hybrid-rekey-test-vectors.json) pins the `rekeyRoot` of the official Noise `XX` vector, this key schedule, and a complete session exchange (handshake hash, packets, and every new-key ciphertext). An independent stdlib-only Python implementation generated it after reproducing the official vector, and `HybridRekeyVectorTests` replays it through `NoiseSession`.
 
 ### Switching Keys Without Losing Messages
 
 BLE mesh delivery is lossy and can reorder packets, so neither side switches until it has proof that the other holds the new keys:
 
 1. After step 2, the responder holds the new keys as *pending* and keeps sending on the current keys.
-2. When the initiator processes step 2, it also holds the new keys as pending. Only the step 3 confirmation uses the new send key; ordinary traffic stays on the current keys. If the key agreement ever diverged, the confirmation fails to authenticate, neither side switches, and nothing is lost.
-3. The first ciphertext that authenticates under a pending receive key *promotes* the pending pair: both directions switch and `nextRekeyRoot` commits. The responder promotes on step 3, then sends step 4 under its new key, which promotes the initiator.
+2. When the initiator processes step 2, it also holds the new keys as pending. Only confirmations use the new send key; ordinary traffic stays on the current keys. If the key agreement ever diverged, the confirmation fails to authenticate, neither side switches, and nothing is lost.
+3. The first ciphertext that authenticates under a pending receive key *promotes* the pending pair: both directions switch. The responder promotes on step 3, then sends step 4 under its new key, which promotes the initiator.
 4. The replaced receive key is *retired*, not deleted, so packets sealed earlier still open. It stays valid with no deadline until the peer proves it sends only on the new keys (ordinary traffic, or a `switched` confirmation). Then it stays valid for `NoiseSecurityConstants.hybridRekeyRetiredReceiveGrace` (10 minutes), and every successful old-key decryption extends that window. A private file is a single ciphertext that opens only after its last fragment arrives, and large or queued transfers can take minutes. Expired keys are wiped on the next decryption.
 5. A session reports `hybrid` only when both directions use the new keys *and* the peer has proven that it switched.
 
-Failed trial decryptions do not change cipher state, so trying the current, pending, and retired keys in turn is safe. The initiator retries an unanswered init up to `TransportConfig.hybridRekeyMaxInitAttempts` (3) times, every 8 s. It resends its confirmation up to 4 times, every 4 s, until step 4 arrives. If no init is ever answered, the attempt is abandoned: the session stays classical, and the upgrade restarts after a 5-minute back-off, at most twice per session. A rolled-back responder quarantine resumes any interrupted attempt. A full `XX` re-handshake (24 h rekey, reconnect) starts a new classical session, which upgrades again.
+Failed trial decryptions do not change cipher state, so trying the current, pending, and retired keys in turn is safe. Every limit below only bounds effort; none of them can lose a message.
+
+- The initiator sends an init at most `TransportConfig.hybridRekeyMaxInitAttempts` (3) times, 8 s apart. If none is answered, the attempt is abandoned and the session stays classical. It restarts after a 5-minute back-off, at most twice per session, and only while the peer still offers bit 13.
+- The initiator sends its `keysReady` confirmation up to 4 times, 4 s apart. After that, any traffic from the responder proves the link works and re-sends it, at most once every 30 s, until step 4 arrives.
+- A step that comes due while the peer is out of reach, or while the session is quarantined during a reconnect, pauses instead of spending its budget. It resumes on the next traffic from the peer or when a quarantine rolls back. A replaced session cancels it.
+- Turning the setting off stops attempts that have not exchanged keys yet. Sessions that already switched keep their keys.
 
 ## Integration with BitChat
 

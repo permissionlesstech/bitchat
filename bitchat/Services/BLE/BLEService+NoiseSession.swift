@@ -609,16 +609,25 @@ extension BLEService {
         } else {
             encrypted = try noiseService.encrypt(typedPayload, for: peerID)
         }
-        return BitchatPacket(
+        // v1 has a 16-bit payload length; finalized media can exceed it.
+        return noiseEncryptedPacket(encrypted, to: peerID, version: isPrivateFile ? 2 : 1)
+    }
+
+    /// Wraps finished Noise transport ciphertext in a directed packet.
+    func noiseEncryptedPacket(
+        _ ciphertext: Data,
+        to peerID: PeerID,
+        version: UInt8 = 1
+    ) -> BitchatPacket {
+        BitchatPacket(
             type: MessageType.noiseEncrypted.rawValue,
             senderID: myPeerIDData,
             recipientID: Data(hexString: peerID.id),
             timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-            payload: encrypted,
+            payload: ciphertext,
             signature: nil,
             ttl: messageTTL,
-            // v1 has a 16-bit payload length; finalized media can exceed it.
-            version: isPrivateFile ? 2 : 1
+            version: version
         )
     }
 }

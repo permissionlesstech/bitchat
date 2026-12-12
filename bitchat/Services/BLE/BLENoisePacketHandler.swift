@@ -62,12 +62,12 @@ struct BLENoisePacketHandlerEnvironment {
     ) -> Void
     /// Consumes hybrid post-quantum rekey control inside the transport.
     /// Like peer state, it is session-bound and never reaches UI or Nostr.
-    var handleHybridRekeyControl: (
+    let handleHybridRekeyControl: (
         _ peerID: PeerID,
         _ type: NoisePayloadType,
         _ payload: Data,
         _ sessionGeneration: UUID
-    ) -> Void = { _, _, _, _ in }
+    ) -> Void
 }
 
 /// Orchestrates the Noise session domain for inbound packets: handshake

@@ -147,6 +147,19 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         }
     }
 
+    /// Capabilities the peer proved inside this exact session generation.
+    func authenticatedCapabilities(for peerID: PeerID, generation: UUID) -> PeerCapabilities? {
+        lock.withLock {
+            guard let state = peers[peerID],
+                  state.sessionGeneration == generation,
+                  let authenticated = state.authenticatedState,
+                  authenticated.sessionGeneration == generation else {
+                return nil
+            }
+            return authenticated.capabilities
+        }
+    }
+
     func hasAuthenticatedState(for peerID: PeerID, generation: UUID) -> Bool {
         lock.withLock {
             guard let state = peers[peerID],

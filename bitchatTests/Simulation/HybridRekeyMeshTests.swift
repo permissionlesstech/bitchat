@@ -4,14 +4,38 @@ import Testing
 @testable import bitchat
 
 /// End-to-end hybrid post-quantum upgrade over two real `BLEService`
-/// engines: announce, Noise XX, authenticated peer state, the four-message
+/// engines: announce, Noise XX, authenticated peer state, the five-message
 /// upgrade, and ordinary private messaging afterwards.
 @Suite(.serialized)
 struct HybridRekeyMeshTests {
-    /// X-Wing where the OS has it; otherwise the X25519 stand-in, which
-    /// exercises the identical transport plumbing.
+    /// X-Wing where the OS has it; otherwise an X25519 stand-in padded to
+    /// X-Wing's wire sizes, so packet-size fault injection works everywhere.
     private static func testKEM() -> NoiseHybridKEM {
-        XWingNoiseHybridKEM.makeIfSupported() ?? X25519TestKEM()
+        XWingNoiseHybridKEM.makeIfSupported() ?? X25519TestKEM.xWingSized
+    }
+
+    /// Inits and responses carry a 1.2 KB X-Wing key or ciphertext; nothing
+    /// else in these exchanges is that large.
+    private static func isUpgradeKeyPacket(_ packet: BitchatPacket) -> Bool {
+        packet.type == MessageType.noiseEncrypted.rawValue && packet.payload.count > 1000
+    }
+
+    /// `hybridRekeyConfirm` ciphertext: type byte + confirm packet + nonce/tag.
+    private static let confirmCiphertextSize = 1 + NoiseHybridRekeyConfirmPacket.length
+        + NoiseSecurityConstants.transportCiphertextOverhead
+
+    private static func isConfirmPacket(_ packet: BitchatPacket) -> Bool {
+        packet.type == MessageType.noiseEncrypted.rawValue && packet.payload.count == confirmCiphertextSize
+    }
+
+    private func status(_ node: SimulatedMesh.Node, with peer: SimulatedMesh.Node) -> NoiseHybridRekeyStatus {
+        node.service.noiseService.hybridRekeyStatus(for: peer.service.myPeerID)
+    }
+
+    private func role(_ node: SimulatedMesh.Node, with peer: SimulatedMesh.Node) -> NoiseRole? {
+        let peerID = peer.service.myPeerID
+        guard let generation = node.service.noiseService.sessionGeneration(for: peerID) else { return nil }
+        return node.service.noiseService.sessionRole(for: peerID, sessionGeneration: generation)
     }
 
     private func establish(
@@ -27,6 +51,15 @@ struct HybridRekeyMeshTests {
         }
     }
 
+    private func sendPrivate(_ text: String, from sender: SimulatedMesh.Node, to recipient: SimulatedMesh.Node) {
+        sender.service.sendPrivateMessage(
+            text,
+            to: recipient.service.myPeerID,
+            recipientNickname: "peer",
+            messageID: UUID().uuidString
+        )
+    }
+
     @Test
     func optedInPeersUpgradeAndKeepMessaging() async {
         let mesh = SimulatedMesh()
@@ -40,25 +73,12 @@ struct HybridRekeyMeshTests {
         b.service.eventDelegate = bobEvents
 
         establish(mesh, a, b)
-        mesh.settleUntil {
-            a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid
-                && b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid
-        }
-        #expect(a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid)
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid)
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
 
-        a.service.sendPrivateMessage(
-            "after upgrade",
-            to: b.service.myPeerID,
-            recipientNickname: "bob",
-            messageID: UUID().uuidString
-        )
-        b.service.sendPrivateMessage(
-            "reply after upgrade",
-            to: a.service.myPeerID,
-            recipientNickname: "alice",
-            messageID: UUID().uuidString
-        )
+        sendPrivate("after upgrade", from: a, to: b)
+        sendPrivate("reply after upgrade", from: b, to: a)
         mesh.pump()
 
         #expect(await bobEvents.drainedCount(content: "after upgrade") == 1)
@@ -69,71 +89,123 @@ struct HybridRekeyMeshTests {
     }
 
     @Test
-    func peerWithoutOptInStaysClassicalAndMessagingWorks() async {
-        let mesh = SimulatedMesh()
-        let a = mesh.addNode(nickname: "alice")
-        let b = mesh.addNode(nickname: "bob")
-        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
-        b.service.hybridRekeyKEMProvider = { nil }
+    func peerWithoutOptInNeverStartsAnUpgrade() async throws {
+        // Only an opted-in Noise initiator could start, so build meshes until
+        // the opted-in node holds that role and the capability gate matters.
+        var built: (mesh: SimulatedMesh, a: SimulatedMesh.Node, b: SimulatedMesh.Node)?
+        for _ in 0..<64 {
+            let mesh = SimulatedMesh()
+            let a = mesh.addNode(nickname: "alice")
+            let b = mesh.addNode(nickname: "bob")
+            a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+            establish(mesh, a, b)
+            if role(a, with: b) == .initiator {
+                built = (mesh, a, b)
+                break
+            }
+        }
+        let (mesh, a, b) = try #require(built)
         let bobEvents = PrivatePayloadCapture()
         b.service.eventDelegate = bobEvents
+        mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
 
-        establish(mesh, a, b)
-        // Give any (unwanted) upgrade traffic and retries time to run.
-        for _ in 0..<4 {
-            mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
-        }
+        // Bob never offered the upgrade, so no attempt began and no X-Wing
+        // traffic crossed the mesh.
+        #expect(a.service.hybridRekeyAttempts.attempt(for: b.service.myPeerID) == nil)
+        #expect(b.service.hybridRekeyAttempts.attempt(for: a.service.myPeerID) == nil)
+        #expect(mesh.emittedPackets(from: 0).filter(Self.isUpgradeKeyPacket).isEmpty)
+        #expect(mesh.emittedPackets(from: 1).filter(Self.isUpgradeKeyPacket).isEmpty)
+        #expect(status(a, with: b) == .classical)
+        #expect(status(b, with: a) == .classical)
 
-        #expect(a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .classical)
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .classical)
-
-        a.service.sendPrivateMessage(
-            "classical hello",
-            to: b.service.myPeerID,
-            recipientNickname: "bob",
-            messageID: UUID().uuidString
-        )
+        sendPrivate("classical hello", from: a, to: b)
         mesh.pump()
         #expect(await bobEvents.drainedCount(content: "classical hello") == 1)
     }
 
+    @Test(arguments: [NoiseRole.initiator, NoiseRole.responder])
+    func enablingMidSessionUpgradesLiveSession(toggler: NoiseRole) throws {
+        // Noise roles follow the random peer IDs, so build meshes until the
+        // node that opts in mid-session holds the role under test.
+        var built: (mesh: SimulatedMesh, a: SimulatedMesh.Node, b: SimulatedMesh.Node, enabled: LockedFlag)?
+        for _ in 0..<64 {
+            let mesh = SimulatedMesh()
+            let a = mesh.addNode(nickname: "alice")
+            let b = mesh.addNode(nickname: "bob")
+            let enabled = LockedFlag()
+            a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+            b.service.hybridRekeyKEMProvider = { enabled.value ? Self.testKEM() : nil }
+            establish(mesh, a, b)
+            if role(b, with: a) == toggler {
+                built = (mesh, a, b, enabled)
+                break
+            }
+        }
+        let (mesh, a, b, enabled) = try #require(built)
+        mesh.pump()
+        #expect(status(a, with: b) == .classical)
+        #expect(status(b, with: a) == .classical)
+
+        // Only the device whose user flipped the toggle refreshes.
+        enabled.value = true
+        b.service.refreshHybridRekeyPreference()
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+    }
+
     @Test
-    func enablingMidSessionUpgradesLiveSession() async {
-        let mesh = SimulatedMesh()
+    func withdrawnOfferIsNeverAnsweredOrRestarted() throws {
+        // Hold every init back so the responder can withdraw first.
+        let holdUpgradeTraffic = LockedFlag()
+        holdUpgradeTraffic.value = true
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            holdUpgradeTraffic.value && Self.isUpgradeKeyPacket(packet) ? nil : packet
+        })
         let a = mesh.addNode(nickname: "alice")
         let b = mesh.addNode(nickname: "bob")
-        let enabled = LockedFlag()
-        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
-        b.service.hybridRekeyKEMProvider = { enabled.value ? Self.testKEM() : nil }
+        let aliceOffers = LockedFlag()
+        let bobOffers = LockedFlag()
+        aliceOffers.value = true
+        bobOffers.value = true
+        a.service.hybridRekeyKEMProvider = { aliceOffers.value ? Self.testKEM() : nil }
+        b.service.hybridRekeyKEMProvider = { bobOffers.value ? Self.testKEM() : nil }
 
         establish(mesh, a, b)
-        mesh.pump()
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .classical)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let initiator = aIsInitiator ? a : b
+        let responder = aIsInitiator ? b : a
+        let responderIndex = aIsInitiator ? 1 : 0
+        #expect(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID) != nil)
 
-        // Bob opts in while the session is live; either Noise role converges.
-        enabled.value = true
-        a.service.refreshHybridRekeyPreference()
-        b.service.refreshHybridRekeyPreference()
-        mesh.settleUntil {
-            a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid
-                && b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid
+        // The responder's user turns the feature off.
+        (aIsInitiator ? bobOffers : aliceOffers).value = false
+        responder.service.refreshHybridRekeyPreference()
+        mesh.pump()
+        holdUpgradeTraffic.value = false
+
+        for _ in 0...TransportConfig.hybridRekeyMaxInitAttempts {
+            mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
         }
-        #expect(a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid)
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid)
+        mesh.advanceTime(by: TransportConfig.hybridRekeyRestartBackoffSeconds)
+        mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
+
+        // The responder never answered, and the initiator learned the offer
+        // was withdrawn, so its back-off restart did not fire either.
+        #expect(mesh.emittedPackets(from: responderIndex).filter(Self.isUpgradeKeyPacket).isEmpty)
+        let attempt = try #require(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID))
+        #expect(attempt.abandoned)
+        #expect(attempt.restarts == 0)
+        #expect(status(initiator, with: responder) == .classical)
+        #expect(status(responder, with: initiator) == .classical)
     }
 
     @Test
     func lostInitsAbandonThenRestartAfterBackoff() {
-        // X-Wing inits are the only Noise packets over 1 KB in this exchange.
         let dropUpgradeTraffic = LockedFlag()
         dropUpgradeTraffic.value = true
         let mesh = SimulatedMesh(packetTransform: { packet in
-            if dropUpgradeTraffic.value,
-               packet.type == MessageType.noiseEncrypted.rawValue,
-               packet.payload.count > 1000 {
-                return nil
-            }
-            return packet
+            dropUpgradeTraffic.value && Self.isUpgradeKeyPacket(packet) ? nil : packet
         })
         let a = mesh.addNode(nickname: "alice")
         let b = mesh.addNode(nickname: "bob")
@@ -145,17 +217,89 @@ struct HybridRekeyMeshTests {
             mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
         }
         // Every init was lost: the attempt is abandoned, not stuck.
-        #expect(a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .classical)
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .classical)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let initiator = aIsInitiator ? a : b
+        let responder = aIsInitiator ? b : a
+        #expect(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID)?.abandoned == true)
+        #expect(status(a, with: b) == .classical)
+        #expect(status(b, with: a) == .classical)
 
         dropUpgradeTraffic.value = false
         mesh.advanceTime(by: TransportConfig.hybridRekeyRestartBackoffSeconds)
-        mesh.settleUntil {
-            a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid
-                && b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+    }
+
+    @Test
+    func lostFirstConfirmationIsRetransmitted() {
+        // The first confirm-sized packet on the wire is the initiator's
+        // `keysReady`; the responder's `switched` only follows it.
+        let droppedOne = LockedFlag()
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            guard Self.isConfirmPacket(packet), !droppedOne.value else { return packet }
+            droppedOne.value = true
+            return nil
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+        b.service.hybridRekeyKEMProvider = { Self.testKEM() }
+
+        establish(mesh, a, b)
+        mesh.pump()
+        #expect(droppedOne.value)
+        #expect(status(a, with: b) == .upgrading)
+        #expect(status(b, with: a) == .upgrading)
+
+        mesh.advanceTime(by: TransportConfig.hybridRekeyConfirmRetryIntervalSeconds)
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+    }
+
+    @Test
+    func allConfirmationsLostKeepsMessagingThenRecoversOnPeerTraffic() async {
+        let dropConfirms = LockedFlag()
+        dropConfirms.value = true
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            dropConfirms.value && Self.isConfirmPacket(packet) ? nil : packet
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+        b.service.hybridRekeyKEMProvider = { Self.testKEM() }
+        let aliceEvents = PrivatePayloadCapture()
+        let bobEvents = PrivatePayloadCapture()
+        a.service.eventDelegate = aliceEvents
+        b.service.eventDelegate = bobEvents
+
+        establish(mesh, a, b)
+        // Spend the whole timed retransmit budget and its nudge cooldown.
+        for _ in 0..<TransportConfig.hybridRekeyMaxConfirmTransmissions {
+            mesh.advanceTime(by: TransportConfig.hybridRekeyConfirmRetryIntervalSeconds)
         }
-        #expect(a.service.noiseService.hybridRekeyStatus(for: b.service.myPeerID) == .hybrid)
-        #expect(b.service.noiseService.hybridRekeyStatus(for: a.service.myPeerID) == .hybrid)
+        mesh.advanceTime(by: TransportConfig.hybridRekeyConfirmNudgeIntervalSeconds)
+        #expect(status(a, with: b) == .upgrading)
+        #expect(status(b, with: a) == .upgrading)
+
+        // Neither side switched, so ordinary traffic still flows both ways.
+        sendPrivate("still classical", from: a, to: b)
+        sendPrivate("still classical back", from: b, to: a)
+        mesh.pump()
+        #expect(await bobEvents.drainedCount(content: "still classical") == 1)
+        #expect(await aliceEvents.drainedCount(content: "still classical back") == 1)
+
+        // Once the link carries confirmations again, the next peer traffic
+        // nudges a re-send and the upgrade completes.
+        dropConfirms.value = false
+        mesh.advanceTime(by: TransportConfig.hybridRekeyConfirmNudgeIntervalSeconds)
+        sendPrivate("link is back", from: a, to: b)
+        sendPrivate("link is back too", from: b, to: a)
+        mesh.pump()
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
     }
 }
 

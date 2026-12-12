@@ -38,6 +38,14 @@ enum PostQuantumSettings {
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
+    /// An uncommon opt-in that peers see inside the authenticated peer state
+    /// could link a wiped device to its old identity, so a panic wipe turns
+    /// it back off, like a fresh install.
+    static func resetForPanic(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: enabledKey)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    }
+
     /// The KEM to offer peers, or nil when the upgrade is off or unsupported.
     static func offeredKEM(in defaults: UserDefaults = .standard) -> NoiseHybridKEM? {
         isEnabled(in: defaults) ? XWingNoiseHybridKEM.makeIfSupported() : nil

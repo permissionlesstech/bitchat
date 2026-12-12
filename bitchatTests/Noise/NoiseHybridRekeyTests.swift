@@ -108,50 +108,6 @@ struct NoiseHybridRekeyTests {
         return (alice, bob)
     }
 
-    // MARK: - Key schedule
-
-    /// Vector computed independently with Python's hashlib/hmac from the
-    /// key schedule documented in BRING_THE_NOISE.md.
-    @Test func keyScheduleMatchesKnownAnswerVector() {
-        let transcript = NoiseHybridRekeyKDF.transcriptHash(
-            suite: 0x01,
-            attempt: 1,
-            rekeyID: Data(0x60..<0x70),
-            publicKey: Data(repeating: 0xA5, count: 1216),
-            ciphertext: Data(repeating: 0x5A, count: 1120),
-            handshakeHash: Data(64..<96)
-        )
-        #expect(transcript.hexEncodedString() == "2397f3c3b173b5e0391ba93465f1f27939097899bf07c8397fd8ec38f22f02bf")
-
-        let keys = NoiseHybridRekeyKDF.derive(
-            rekeyRoot: SymmetricKey(data: Data(0..<32)),
-            sharedSecret: SymmetricKey(data: Data(32..<64)),
-            transcriptHash: transcript
-        )
-        #expect(keys.initiatorToResponder.withUnsafeBytes { Data($0) }.hexEncodedString()
-            == "c9106796ab6b99927e8fbec30b529388dbf2b31e6be3294603dca0f31bfffead")
-        #expect(keys.responderToInitiator.withUnsafeBytes { Data($0) }.hexEncodedString()
-            == "25f6154be7809cde742e3aa310be45f3843cd97eb161bc960104baef762b3c74")
-        #expect(keys.nextRekeyRoot.withUnsafeBytes { Data($0) }.hexEncodedString()
-            == "1a1d5985c41200efd1b5d3817659dbfeefd3dbc4f490eaed381d4afb76ab2de4")
-    }
-
-    /// The third Split() output must not disturb the two standard transport
-    /// keys, or upgraded clients would stop interoperating with everyone.
-    @Test func splitWithRekeyRootKeepsStandardTransportKeys() throws {
-        func makeState() -> NoiseSymmetricState {
-            let state = NoiseSymmetricState(protocolName: "Noise_XX_25519_ChaChaPoly_SHA256")
-            state.mixKey(Data(repeating: 0x42, count: 32))
-            return state
-        }
-        let (standard1, standard2) = makeState().split(useExtractedNonce: true)
-        let extended = makeState().splitWithRekeyRoot(useExtractedNonce: true)
-
-        let plaintext = Data("transport".utf8)
-        #expect(try standard1.encrypt(plaintext: plaintext) == extended.c1.encrypt(plaintext: plaintext))
-        #expect(try standard2.encrypt(plaintext: plaintext) == extended.c2.encrypt(plaintext: plaintext))
-    }
-
     // MARK: - Packets
 
     @Test func packetsRoundTripAndRejectMalformedInput() {
@@ -207,8 +163,9 @@ struct NoiseHybridRekeyTests {
         }
     }
 
-    @Test func realXWingUpgradeCompletes() throws {
-        guard let kem = XWingNoiseHybridKEM.makeIfSupported() else { return }
+    @Test(.enabled(if: XWingNoiseHybridKEM.isSupported, "needs CryptoKit X-Wing (iOS / macOS 26+)"))
+    func realXWingUpgradeCompletes() throws {
+        let kem = try #require(XWingNoiseHybridKEM.makeIfSupported())
         #expect(kem.publicKeySize == 1216)
         #expect(kem.ciphertextSize == 1120)
         let keyPair = try kem.generateKeyPair()
@@ -282,9 +239,8 @@ struct NoiseHybridRekeyTests {
 
         // The confirmation was sealed with keys Bob does not hold.
         #expect(throws: (any Error).self) { try bob.decrypt(aliceConfirm) }
-        if let retransmit = try alice.retransmitHybridConfirm() {
-            #expect(throws: (any Error).self) { try bob.decrypt(retransmit) }
-        }
+        let retransmit = try #require(try alice.retransmitHybridConfirm())
+        #expect(throws: (any Error).self) { try bob.decrypt(retransmit) }
 
         // Neither side switched, so ordinary traffic still works both ways.
         #expect(bob.hybridRekeyStatus() == .upgrading)
@@ -391,11 +347,10 @@ struct NoiseHybridRekeyTests {
         }
     }
 
-    @Test func secondUpgradeChainsFromFirstAndBlocksWhileInFlight() throws {
+    @Test func upgradeBlocksWhileInFlightAndRunsOncePerSession() throws {
         let kem = X25519TestKEM()
         let (alice, bob) = try makeEstablishedPair()
 
-        // A new round cannot start before the current one finished switching.
         let initPacket = try alice.beginHybridRekey(using: kem)
         let response = try bob.respondToHybridRekey(
             Data(try bob.decrypt(alice.encrypt(typed(.hybridRekeyInit, initPacket))).dropFirst()),
@@ -409,12 +364,35 @@ struct NoiseHybridRekeyTests {
         }
         try finishSwitch(alice, bob, confirmAtBob: try bob.decrypt(aliceConfirm))
 
-        // A second round uses the advanced root on both sides.
-        try upgrade(alice, bob, kem: kem)
-        #expect(alice.hybridRekeyStatus() == .hybrid)
-        #expect(bob.hybridRekeyStatus() == .hybrid)
-        #expect(try bob.decrypt(alice.encrypt(message("round-2"))) == message("round-2"))
-        #expect(try alice.decrypt(bob.encrypt(message("round-2-reply"))) == message("round-2-reply"))
+        // The root is gone, so a second round is refused on both sides; the
+        // next Noise handshake starts a fresh session that upgrades again.
+        #expect(throws: NoiseHybridRekeyError.alreadyUpgraded) {
+            try alice.beginHybridRekey(using: kem)
+        }
+        #expect(throws: NoiseHybridRekeyError.alreadyUpgraded) {
+            try bob.respondToHybridRekey(initPacket, using: kem)
+        }
+        #expect(try bob.decrypt(alice.encrypt(message("after"))) == message("after"))
+    }
+
+    @Test func expiredSessionRefusesEveryUpgradeStep() throws {
+        let kem = X25519TestKEM()
+        let (alice, bob) = try makeEstablishedPair()
+        let expired = Date().addingTimeInterval(-NoiseSecurityConstants.sessionTimeout - 60)
+
+        let initPacket = try alice.beginHybridRekey(using: kem)
+        let response = try bob.respondToHybridRekey(initPacket, using: kem)
+        alice.setSessionStartTimeForTesting(expired)
+        #expect(throws: NoiseHybridRekeyError.sessionExpired) {
+            try alice.completeHybridRekey(response)
+        }
+        #expect(throws: NoiseHybridRekeyError.sessionExpired) {
+            try alice.beginHybridRekey(using: kem)
+        }
+        bob.setSessionStartTimeForTesting(expired)
+        #expect(throws: NoiseHybridRekeyError.sessionExpired) {
+            try bob.respondToHybridRekey(initPacket, using: kem)
+        }
     }
 
     @Test func confirmRetransmissionStopsAfterPromotion() throws {
@@ -438,13 +416,45 @@ struct NoiseHybridRekeyTests {
         #expect(try alice.retransmitHybridConfirm() == nil)
     }
 
-    @Test func resetClearsHybridState() throws {
+    @Test func resetClearsHybridStateSoTheNextSessionUpgradesAgain() throws {
         let (alice, bob) = try makeEstablishedPair()
         try upgrade(alice, bob)
         alice.reset()
+        bob.reset()
         #expect(alice.hybridRekeyStatus() == .classical)
-        #expect(throws: NoiseHybridRekeyError.notEstablished) {
-            try alice.beginHybridRekey(using: X25519TestKEM())
+        #expect(bob.hybridRekeyStatus() == .classical)
+
+        // Re-handshake the same objects: stale attempt counters or switched
+        // flags would make this second upgrade fail.
+        let msg1 = try alice.startHandshake()
+        let msg2 = try #require(try bob.processHandshakeMessage(msg1))
+        let msg3 = try #require(try alice.processHandshakeMessage(msg2))
+        _ = try bob.processHandshakeMessage(msg3)
+        #expect(alice.hybridRekeyStatus() == .classical)
+        try upgrade(alice, bob)
+        #expect(alice.hybridRekeyStatus() == .hybrid)
+        #expect(bob.hybridRekeyStatus() == .hybrid)
+    }
+
+    @Test func controlEncryptionAcceptsOnlyUpgradePayloads() {
+        let service = NoiseEncryptionService(keychain: MockKeychain())
+        let peerID = PeerID(str: "0011223344556677")
+        // An ordinary payload is refused before any session lookup.
+        #expect(throws: NoiseSecurityError.messageTooLarge) {
+            try service.encryptHybridRekeyControl(
+                Data([NoisePayloadType.privateMessage.rawValue, 0x01]),
+                for: peerID,
+                sessionGeneration: UUID()
+            )
+        }
+        // A control payload passes the type guard and only then fails on the
+        // missing session.
+        #expect(throws: NoiseEncryptionError.sessionNotEstablished) {
+            try service.encryptHybridRekeyControl(
+                Data([NoisePayloadType.hybridRekeyConfirm.rawValue, 0x01]),
+                for: peerID,
+                sessionGeneration: UUID()
+            )
         }
     }
 

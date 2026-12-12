@@ -32589,367 +32589,367 @@
         "am": {
           "stringUnit": {
             "state": "translated",
-            "value": "ይህን ካበሩ እውቂያዎች ጋር በሚደረጉ የግል ውይይቶች ላይ ኳንተምን የሚቋቋም የቁልፍ ልውውጥ ያክላል። የሙከራ።"
+            "value": "ይህን ካበሩ ሰዎች ጋር በብሉቱዝ ሜሽ ላይ በሚደረጉ የግል ውይይቶች ላይ ኳንተምን የሚቋቋም የቁልፍ ልውውጥ ያክላል። የሙከራ።"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يضيف تبادل مفاتيح مقاومًا للحوسبة الكمومية إلى المحادثات الخاصة مع جهات الاتصال التي تفعّل هذا الخيار أيضًا. تجريبي."
+            "value": "يضيف تبادل مفاتيح مقاومًا للحوسبة الكمومية إلى المحادثات الخاصة عبر شبكة بلوتوث المتداخلة مع الأشخاص الذين يفعّلون هذا الخيار أيضًا. تجريبي."
           }
         },
         "az": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bunu aktivləşdirən kontaktlarla şəxsi söhbətlərə kvanta davamlı açar mübadiləsi əlavə edir. Eksperimental."
+            "value": "Bunu aktivləşdirən insanlarla Bluetooth mesh şəbəkəsi üzərindən şəxsi söhbətlərə kvanta davamlı açar mübadiləsi əlavə edir. Eksperimental."
           }
         },
         "be": {
           "stringUnit": {
             "state": "translated",
-            "value": "Дадае ўстойлівы да квантавых камп’ютараў абмен ключамі ў прыватныя чаты з кантактамі, якія таксама ўключылі гэта. Эксперыментальна."
+            "value": "Дадае ўстойлівы да квантавых камп’ютараў абмен ключамі ў прыватныя чаты праз мэш-сетку Bluetooth з людзьмі, якія таксама ўключылі гэта. Эксперыментальна."
           }
         },
         "bg": {
           "stringUnit": {
             "state": "translated",
-            "value": "Добавя устойчив на квантови компютри обмен на ключове в личните чатове с контакти, които също са го включили. Експериментално."
+            "value": "Добавя устойчив на квантови компютри обмен на ключове в личните чатове през Bluetooth меш с хора, които също са го включили. Експериментално."
           }
         },
         "bn": {
           "stringUnit": {
             "state": "translated",
-            "value": "যে পরিচিতিরাও এটি চালু করেছেন তাদের সাথে ব্যক্তিগত চ্যাটে কোয়ান্টাম-প্রতিরোধী কী বিনিময় যোগ করে। পরীক্ষামূলক।"
+            "value": "যারা এটি চালু করেছেন তাদের সাথে ব্লুটুথ মেশে ব্যক্তিগত চ্যাটে কোয়ান্টাম-প্রতিরোধী কী বিনিময় যোগ করে। পরীক্ষামূলক।"
           }
         },
         "ckb": {
           "stringUnit": {
             "state": "translated",
-            "value": "ئاڵوگۆڕی کلیلی بەرگەگر لە کوانتەم زیاد دەکات بۆ چاتە تایبەتەکان لەگەڵ ئەو پەیوەندییانەی کە ئەمەیان هەڵکردووە. تاقیکاری."
+            "value": "ئاڵوگۆڕی کلیلی بەرگەگر لە کوانتەم زیاد دەکات بۆ چاتە تایبەتەکانی مێشی بلوتووس لەگەڵ ئەو کەسانەی کە ئەمەیان هەڵکردووە. تاقیکاری."
           }
         },
         "cs": {
           "stringUnit": {
             "state": "translated",
-            "value": "Přidá výměnu klíčů odolnou vůči kvantovým počítačům do soukromých chatů s kontakty, které tuto funkci také zapnou. Experimentální."
+            "value": "Přidá výměnu klíčů odolnou vůči kvantovým počítačům do soukromých chatů přes Bluetooth mesh s lidmi, kteří tuto funkci také zapnou. Experimentální."
           }
         },
         "da": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tilføjer en kvanteresistent nøgleudveksling til private chats med kontakter, der også slår dette til. Eksperimentel."
+            "value": "Tilføjer en kvanteresistent nøgleudveksling til private chats over Bluetooth-mesh med personer, der også slår dette til. Eksperimentel."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ergänzt private Chats mit Kontakten, die dies ebenfalls aktivieren, um einen quantenresistenten Schlüsselaustausch. Experimentell."
+            "value": "Ergänzt private Chats über Bluetooth-Mesh mit Personen, die dies ebenfalls aktivieren, um einen quantenresistenten Schlüsselaustausch. Experimentell."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Προσθέτει ανταλλαγή κλειδιών ανθεκτική στους κβαντικούς υπολογιστές στις ιδιωτικές συνομιλίες με επαφές που το ενεργοποιούν επίσης. Πειραματικό."
+            "value": "Προσθέτει ανταλλαγή κλειδιών ανθεκτική στους κβαντικούς υπολογιστές στις ιδιωτικές συνομιλίες μέσω Bluetooth mesh με άτομα που το ενεργοποιούν επίσης. Πειραματικό."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adds a quantum-resistant key exchange to private chats with contacts who also turn this on. Experimental."
+            "value": "Adds a quantum-resistant key exchange to Bluetooth mesh private chats with people who also turn this on. Experimental."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Añade un intercambio de claves resistente a la computación cuántica a los chats privados con contactos que también lo activen. Experimental."
+            "value": "Añade un intercambio de claves resistente a la computación cuántica a los chats privados por la red en malla Bluetooth con personas que también lo activen. Experimental."
           }
         },
         "es-419": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agrega un intercambio de claves resistente a la computación cuántica a los chats privados con contactos que también lo activen. Experimental."
+            "value": "Agrega un intercambio de claves resistente a la computación cuántica a los chats privados por la red mesh Bluetooth con personas que también lo activen. Experimental."
           }
         },
         "fa": {
           "stringUnit": {
             "state": "translated",
-            "value": "یک تبادل کلید مقاوم در برابر رایانه‌های کوانتومی را به گفتگوهای خصوصی با مخاطبانی که این گزینه را روشن کرده‌اند اضافه می‌کند. آزمایشی."
+            "value": "یک تبادل کلید مقاوم در برابر رایانه‌های کوانتومی را به گفتگوهای خصوصی روی شبکه مش بلوتوث با افرادی که این گزینه را روشن کرده‌اند اضافه می‌کند. آزمایشی."
           }
         },
         "fi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lisää kvanttitietokoneita kestävän avaintenvaihdon yksityiskeskusteluihin niiden yhteyshenkilöiden kanssa, jotka ottavat tämän myös käyttöön. Kokeellinen."
+            "value": "Lisää kvanttitietokoneita kestävän avaintenvaihdon Bluetooth mesh -verkon yksityiskeskusteluihin niiden ihmisten kanssa, jotka ottavat tämän myös käyttöön. Kokeellinen."
           }
         },
         "fil": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nagdaragdag ng quantum-resistant na palitan ng susi sa mga pribadong chat kasama ang mga contact na nag-on din nito. Eksperimental."
+            "value": "Nagdaragdag ng quantum-resistant na palitan ng susi sa mga pribadong chat sa Bluetooth mesh kasama ang mga taong nag-on din nito. Eksperimental."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ajoute un échange de clés résistant aux ordinateurs quantiques aux discussions privées avec les contacts qui l’activent aussi. Expérimental."
+            "value": "Ajoute un échange de clés résistant aux ordinateurs quantiques aux discussions privées sur le réseau maillé Bluetooth avec les personnes qui l’activent aussi. Expérimental."
           }
         },
         "gu": {
           "stringUnit": {
             "state": "translated",
-            "value": "આ ચાલુ કરનારા સંપર્કો સાથેની ખાનગી ચેટમાં ક્વોન્ટમ-પ્રતિરોધક કી વિનિમય ઉમેરે છે. પ્રાયોગિક."
+            "value": "આ ચાલુ કરનારા લોકો સાથેની બ્લૂટૂથ મેશ પરની ખાનગી ચેટમાં ક્વોન્ટમ-પ્રતિરોધક કી વિનિમય ઉમેરે છે. પ્રાયોગિક."
           }
         },
         "ha": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yana ƙara musayar maɓalli mai jure wa kwamfutocin kwantum a taɗi na sirri tare da abokan hulɗa waɗanda su ma suka kunna wannan. Na gwaji."
+            "value": "Yana ƙara musayar maɓalli mai jure wa kwamfutocin kwantum a taɗi na sirri ta Bluetooth mesh tare da mutanen da su ma suka kunna wannan. Na gwaji."
           }
         },
         "he": {
           "stringUnit": {
             "state": "translated",
-            "value": "מוסיף החלפת מפתחות עמידה למחשבים קוונטיים לצ׳אטים פרטיים עם אנשי קשר שגם הפעילו את האפשרות. ניסיוני."
+            "value": "מוסיף החלפת מפתחות עמידה למחשבים קוונטיים לצ׳אטים פרטיים ברשת Bluetooth מש עם אנשים שגם הפעילו את האפשרות. ניסיוני."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "उन संपर्कों के साथ निजी चैट में क्वांटम-प्रतिरोधी कुंजी विनिमय जोड़ता है जिन्होंने इसे भी चालू किया है। प्रायोगिक।"
+            "value": "उन लोगों के साथ ब्लूटूथ मेश पर निजी चैट में क्वांटम-प्रतिरोधी कुंजी विनिमय जोड़ता है जिन्होंने इसे भी चालू किया है। प्रायोगिक।"
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dodaje razmjenu ključeva otpornu na kvantna računala u privatne razgovore s kontaktima koji su je također uključili. Eksperimentalno."
+            "value": "Dodaje razmjenu ključeva otpornu na kvantna računala u privatne razgovore putem Bluetooth mesha s osobama koje su je također uključile. Eksperimentalno."
           }
         },
         "hu": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kvantumbiztos kulcscserét ad a privát csevegésekhez azokkal a kapcsolatokkal, akik szintén bekapcsolják. Kísérleti."
+            "value": "Kvantumbiztos kulcscserét ad a Bluetooth mesh-hálózaton folytatott privát csevegésekhez azokkal, akik szintén bekapcsolják. Kísérleti."
           }
         },
         "id": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menambahkan pertukaran kunci tahan kuantum ke obrolan pribadi dengan kontak yang juga mengaktifkannya. Eksperimental."
+            "value": "Menambahkan pertukaran kunci tahan kuantum ke obrolan pribadi melalui mesh Bluetooth dengan orang yang juga mengaktifkannya. Eksperimental."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aggiunge uno scambio di chiavi resistente ai computer quantistici alle chat private con i contatti che lo attivano a loro volta. Sperimentale."
+            "value": "Aggiunge uno scambio di chiavi resistente ai computer quantistici alle chat private sulla rete mesh Bluetooth con le persone che lo attivano a loro volta. Sperimentale."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この設定をオンにしている連絡先とのプライベートチャットに、量子コンピュータに耐性のある鍵交換を追加します。試験的な機能です。"
+            "value": "この設定をオンにしている相手との Bluetooth メッシュ上のプライベートチャットに、量子コンピュータに耐性のある鍵交換を追加します。試験的な機能です。"
           }
         },
         "ka": {
           "stringUnit": {
             "state": "translated",
-            "value": "ამატებს კვანტური კომპიუტერებისადმი მდგრად გასაღებების გაცვლას პირად ჩატებში იმ კონტაქტებთან, რომლებმაც ესეც ჩართეს. ექსპერიმენტული."
+            "value": "ამატებს კვანტური კომპიუტერებისადმი მდგრად გასაღებების გაცვლას Bluetooth მეშ-ქსელის პირად ჩატებში იმ ადამიანებთან, რომლებმაც ესეც ჩართეს. ექსპერიმენტული."
           }
         },
         "kk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Мұны қосқан контактілермен жеке чаттарға кванттық компьютерлерге төзімді кілт алмасуын қосады. Эксперименттік."
+            "value": "Мұны қосқан адамдармен Bluetooth меш-желісі арқылы жеке чаттарға кванттық компьютерлерге төзімді кілт алмасуын қосады. Эксперименттік."
           }
         },
         "km": {
           "stringUnit": {
             "state": "translated",
-            "value": "បន្ថែមការផ្លាស់ប្តូរសោដែលធន់នឹងកុំព្យូទ័រកង់ទិច ទៅក្នុងការជជែកឯកជនជាមួយទំនាក់ទំនងដែលបានបើកមុខងារនេះផងដែរ។ ពិសោធន៍។"
+            "value": "បន្ថែមការផ្លាស់ប្តូរសោដែលធន់នឹងកុំព្យូទ័រកង់ទិច ទៅក្នុងការជជែកឯកជនតាមបណ្ដាញសំណាញ់ប៊្លូធូស ជាមួយមនុស្សដែលបានបើកមុខងារនេះផងដែរ។ ពិសោធន៍។"
           }
         },
         "kn": {
           "stringUnit": {
             "state": "translated",
-            "value": "ಇದನ್ನು ಆನ್ ಮಾಡಿರುವ ಸಂಪರ್ಕಗಳೊಂದಿಗಿನ ಖಾಸಗಿ ಚಾಟ್‌ಗಳಿಗೆ ಕ್ವಾಂಟಮ್-ನಿರೋಧಕ ಕೀ ವಿನಿಮಯವನ್ನು ಸೇರಿಸುತ್ತದೆ. ಪ್ರಾಯೋಗಿಕ."
+            "value": "ಇದನ್ನು ಆನ್ ಮಾಡಿರುವ ಜನರೊಂದಿಗಿನ ಬ್ಲೂಟೂತ್ ಮೆಶ್ ಖಾಸಗಿ ಚಾಟ್‌ಗಳಿಗೆ ಕ್ವಾಂಟಮ್-ನಿರೋಧಕ ಕೀ ವಿನಿಮಯವನ್ನು ಸೇರಿಸುತ್ತದೆ. ಪ್ರಾಯೋಗಿಕ."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 설정을 켠 연락처와의 비공개 채팅에 양자 내성 키 교환을 추가합니다. 실험적 기능입니다."
+            "value": "이 설정을 켠 사람과의 블루투스 메시 비공개 채팅에 양자 내성 키 교환을 추가합니다. 실험적 기능입니다."
           }
         },
         "ml": {
           "stringUnit": {
             "state": "translated",
-            "value": "ഇത് ഓണാക്കിയ കോൺടാക്റ്റുകളുമായുള്ള സ്വകാര്യ ചാറ്റുകളിൽ ക്വാണ്ടം-പ്രതിരോധ കീ കൈമാറ്റം ചേർക്കുന്നു. പരീക്ഷണാത്മകം."
+            "value": "ഇത് ഓണാക്കിയ ആളുകളുമായുള്ള ബ്ലൂടൂത്ത് മെഷ് സ്വകാര്യ ചാറ്റുകളിൽ ക്വാണ്ടം-പ്രതിരോധ കീ കൈമാറ്റം ചേർക്കുന്നു. പരീക്ഷണാത്മകം."
           }
         },
         "mr": {
           "stringUnit": {
             "state": "translated",
-            "value": "हे चालू केलेल्या संपर्कांसोबतच्या खाजगी चॅटमध्ये क्वांटम-प्रतिरोधक की देवाणघेवाण जोडते. प्रायोगिक."
+            "value": "हे चालू केलेल्या लोकांसोबतच्या ब्लूटूथ मेशवरील खाजगी चॅटमध्ये क्वांटम-प्रतिरोधक की देवाणघेवाण जोडते. प्रायोगिक."
           }
         },
         "ms": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menambah pertukaran kunci tahan kuantum pada sembang peribadi dengan kenalan yang turut menghidupkannya. Percubaan."
+            "value": "Menambah pertukaran kunci tahan kuantum pada sembang peribadi melalui mesh Bluetooth dengan orang yang turut menghidupkannya. Percubaan."
           }
         },
         "my": {
           "stringUnit": {
             "state": "translated",
-            "value": "ဤဆက်တင်ကို ဖွင့်ထားသော အဆက်အသွယ်များနှင့် သီးသန့်ချက်တင်များတွင် ကွမ်တမ်ခံနိုင်သော ကီးဖလှယ်မှုကို ထည့်ပေးသည်။ စမ်းသပ်ဆဲ။"
+            "value": "ဤဆက်တင်ကို ဖွင့်ထားသူများနှင့် Bluetooth မက်ရှ်ပေါ်ရှိ သီးသန့်ချက်တင်များတွင် ကွမ်တမ်ခံနိုင်သော ကီးဖလှယ်မှုကို ထည့်ပေးသည်။ စမ်းသပ်ဆဲ။"
           }
         },
         "nb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Legger til en kvanteresistent nøkkelutveksling i private chatter med kontakter som også slår dette på. Eksperimentell."
+            "value": "Legger til en kvanteresistent nøkkelutveksling i private chatter over Bluetooth-mesh med personer som også slår dette på. Eksperimentell."
           }
         },
         "ne": {
           "stringUnit": {
             "state": "translated",
-            "value": "यो सक्रिय गरेका सम्पर्कहरूसँगको निजी च्याटमा क्वान्टम-प्रतिरोधी कुञ्जी आदानप्रदान थप्छ। प्रयोगात्मक।"
+            "value": "यो सक्रिय गरेका मानिसहरूसँग ब्लुटुथ मेशमा हुने निजी च्याटमा क्वान्टम-प्रतिरोधी कुञ्जी आदानप्रदान थप्छ। प्रयोगात्मक।"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voegt een kwantumbestendige sleuteluitwisseling toe aan privéchats met contacten die dit ook inschakelen. Experimenteel."
+            "value": "Voegt een kwantumbestendige sleuteluitwisseling toe aan privéchats via Bluetooth-mesh met mensen die dit ook inschakelen. Experimenteel."
           }
         },
         "pa": {
           "stringUnit": {
             "state": "translated",
-            "value": "ਇਸਨੂੰ ਚਾਲੂ ਕਰਨ ਵਾਲੇ ਸੰਪਰਕਾਂ ਨਾਲ ਨਿੱਜੀ ਚੈਟਾਂ ਵਿੱਚ ਕੁਆਂਟਮ-ਰੋਧਕ ਕੁੰਜੀ ਵਟਾਂਦਰਾ ਜੋੜਦਾ ਹੈ। ਪ੍ਰਯੋਗਾਤਮਕ।"
+            "value": "ਇਸਨੂੰ ਚਾਲੂ ਕਰਨ ਵਾਲੇ ਲੋਕਾਂ ਨਾਲ ਬਲੂਟੁੱਥ ਮੈਸ਼ 'ਤੇ ਨਿੱਜੀ ਚੈਟਾਂ ਵਿੱਚ ਕੁਆਂਟਮ-ਰੋਧਕ ਕੁੰਜੀ ਵਟਾਂਦਰਾ ਜੋੜਦਾ ਹੈ। ਪ੍ਰਯੋਗਾਤਮਕ।"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dodaje odporną na komputery kwantowe wymianę kluczy do czatów prywatnych z kontaktami, które również to włączą. Eksperymentalne."
+            "value": "Dodaje odporną na komputery kwantowe wymianę kluczy do czatów prywatnych w sieci Bluetooth mesh z osobami, które również to włączą. Eksperymentalne."
           }
         },
         "ps": {
           "stringUnit": {
             "state": "translated",
-            "value": "د هغو اړیکو سره شخصي چټونو ته د کوانټم پر وړاندې مقاومه کیلي تبادله اضافه کوي چې دا یې هم فعاله کړې وي. ازمایښتي."
+            "value": "د هغو کسانو سره د بلوتوت مېش پر شخصي چټونو د کوانټم پر وړاندې مقاومه کیلي تبادله اضافه کوي چې دا یې هم فعاله کړې وي. ازمایښتي."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adiciona uma troca de chaves resistente à computação quântica aos chats privados com contatos que também ativarem isto. Experimental."
+            "value": "Adiciona uma troca de chaves resistente à computação quântica aos chats privados pela rede mesh Bluetooth com pessoas que também ativarem isto. Experimental."
           }
         },
         "pt-PT": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adiciona uma troca de chaves resistente à computação quântica às conversas privadas com contactos que também ativem esta opção. Experimental."
+            "value": "Adiciona uma troca de chaves resistente à computação quântica às conversas privadas pela rede mesh Bluetooth com pessoas que também ativem esta opção. Experimental."
           }
         },
         "ro": {
           "stringUnit": {
             "state": "translated",
-            "value": "Adaugă un schimb de chei rezistent la calculatoarele cuantice în chaturile private cu contactele care îl activează și ele. Experimental."
+            "value": "Adaugă un schimb de chei rezistent la calculatoarele cuantice în chaturile private prin rețeaua mesh Bluetooth cu persoanele care îl activează și ele. Experimental."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Добавляет устойчивый к квантовым компьютерам обмен ключами в личные чаты с контактами, которые тоже включили эту функцию. Экспериментально."
+            "value": "Добавляет устойчивый к квантовым компьютерам обмен ключами в личные чаты через Bluetooth mesh с людьми, которые тоже включили эту функцию. Экспериментально."
           }
         },
         "si": {
           "stringUnit": {
             "state": "translated",
-            "value": "මෙය සක්‍රිය කළ සම්බන්ධතා සමඟ පුද්ගලික කතාබස් සඳහා ක්වොන්ටම්-ප්‍රතිරෝධී යතුරු හුවමාරුවක් එක් කරයි. පර්යේෂණාත්මක."
+            "value": "මෙය සක්‍රිය කළ පුද්ගලයින් සමඟ බ්ලූටූත් මෙෂ් හරහා වන පුද්ගලික කතාබස් සඳහා ක්වොන්ටම්-ප්‍රතිරෝධී යතුරු හුවමාරුවක් එක් කරයි. පර්යේෂණාත්මක."
           }
         },
         "sr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Додаје размену кључева отпорну на квантне рачунаре у приватна ћаскања са контактима који су је такође укључили. Експериментално."
+            "value": "Додаје размену кључева отпорну на квантне рачунаре у приватна ћаскања преко Bluetooth меша са људима који су је такође укључили. Експериментално."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lägger till ett kvantresistent nyckelutbyte i privata chattar med kontakter som också slår på detta. Experimentell."
+            "value": "Lägger till ett kvantresistent nyckelutbyte i privata chattar över Bluetooth-mesh med personer som också slår på detta. Experimentell."
           }
         },
         "sw": {
           "stringUnit": {
             "state": "translated",
-            "value": "Huongeza ubadilishanaji wa funguo unaostahimili kompyuta za kwantamu kwenye gumzo za faragha na watu unaowasiliana nao ambao pia wamewasha hili. Majaribio."
+            "value": "Huongeza ubadilishanaji wa funguo unaostahimili kompyuta za kwantamu kwenye gumzo za faragha kupitia Bluetooth mesh na watu ambao pia wamewasha hili. Majaribio."
           }
         },
         "ta": {
           "stringUnit": {
             "state": "translated",
-            "value": "இதை இயக்கிய தொடர்புகளுடனான தனிப்பட்ட அரட்டைகளில் குவாண்டம்-எதிர்ப்பு விசை பரிமாற்றத்தைச் சேர்க்கிறது. சோதனை நிலை."
+            "value": "இதை இயக்கிய நபர்களுடனான Bluetooth மெஷ் தனிப்பட்ட அரட்டைகளில் குவாண்டம்-எதிர்ப்பு விசை பரிமாற்றத்தைச் சேர்க்கிறது. சோதனை நிலை."
           }
         },
         "te": {
           "stringUnit": {
             "state": "translated",
-            "value": "దీన్ని ఆన్ చేసిన కాంటాక్ట్‌లతో ప్రైవేట్ చాట్‌లకు క్వాంటమ్-నిరోధక కీ మార్పిడిని జోడిస్తుంది. ప్రయోగాత్మకం."
+            "value": "దీన్ని ఆన్ చేసిన వ్యక్తులతో బ్లూటూత్ మెష్ ప్రైవేట్ చాట్‌లకు క్వాంటమ్-నిరోధక కీ మార్పిడిని జోడిస్తుంది. ప్రయోగాత్మకం."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เพิ่มการแลกเปลี่ยนคีย์ที่ทนต่อคอมพิวเตอร์ควอนตัมให้กับแชทส่วนตัวกับผู้ติดต่อที่เปิดใช้งานสิ่งนี้ด้วย ทดลอง"
+            "value": "เพิ่มการแลกเปลี่ยนคีย์ที่ทนต่อคอมพิวเตอร์ควอนตัมให้กับแชทส่วนตัวผ่าน Bluetooth เมชกับผู้ที่เปิดใช้งานสิ่งนี้ด้วย ทดลอง"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bunu açan kişilerle yapılan özel sohbetlere kuantuma dayanıklı bir anahtar değişimi ekler. Deneysel."
+            "value": "Bunu açan kişilerle Bluetooth mesh üzerinden yapılan özel sohbetlere kuantuma dayanıklı bir anahtar değişimi ekler. Deneysel."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Додає стійкий до квантових комп’ютерів обмін ключами в приватні чати з контактами, які також увімкнули цю функцію. Експериментально."
+            "value": "Додає стійкий до квантових комп’ютерів обмін ключами в приватні чати через Bluetooth mesh з людьми, які також увімкнули цю функцію. Експериментально."
           }
         },
         "ur": {
           "stringUnit": {
             "state": "translated",
-            "value": "ان رابطوں کے ساتھ نجی چیٹس میں کوانٹم مزاحم کلیدی تبادلہ شامل کرتا ہے جنہوں نے اسے بھی آن کیا ہو۔ تجرباتی۔"
+            "value": "ان لوگوں کے ساتھ Bluetooth میش پر نجی چیٹس میں کوانٹم مزاحم کلیدی تبادلہ شامل کرتا ہے جنہوں نے اسے بھی آن کیا ہو۔ تجرباتی۔"
           }
         },
         "uz": {
           "stringUnit": {
             "state": "translated",
-            "value": "Buni yoqqan kontaktlar bilan shaxsiy chatlarga kvant kompyuterlariga chidamli kalit almashinuvini qo‘shadi. Tajribaviy."
+            "value": "Buni yoqqan odamlar bilan Bluetooth mesh tarmog‘idagi shaxsiy chatlarga kvant kompyuterlariga chidamli kalit almashinuvini qo‘shadi. Tajribaviy."
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Thêm cơ chế trao đổi khóa kháng lượng tử vào các cuộc trò chuyện riêng với những liên hệ cũng bật tính năng này. Thử nghiệm."
+            "value": "Thêm cơ chế trao đổi khóa kháng lượng tử vào các cuộc trò chuyện riêng qua lưới Bluetooth với những người cũng bật tính năng này. Thử nghiệm."
           }
         },
         "zh-HK": {
           "stringUnit": {
             "state": "translated",
-            "value": "為與同樣開啟此功能的聯絡人之間的私人聊天加入抗量子密碼匙交換。實驗性功能。"
+            "value": "為與同樣開啟此功能的人在藍牙 Mesh 網絡上的私人聊天加入抗量子密碼匙交換。實驗性功能。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "为与同样开启此功能的联系人之间的私聊添加抗量子密钥交换。实验性功能。"
+            "value": "为与同样开启此功能的人通过蓝牙网状网络进行的私聊添加抗量子密钥交换。实验性功能。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "為與同樣開啟此功能的聯絡人之間的私人聊天加入抗量子金鑰交換。實驗性功能。"
+            "value": "為與同樣開啟此功能的人透過藍牙網狀網路進行的私人聊天加入抗量子金鑰交換。實驗性功能。"
           }
         }
       }

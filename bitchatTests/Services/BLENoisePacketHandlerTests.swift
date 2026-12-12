@@ -27,6 +27,7 @@ struct BLENoisePacketHandlerTests {
         var clearedSessions: [PeerID] = []
         var authenticatedPeerStates: [(peerID: PeerID, payload: Data, generation: UUID)] = []
         var deliveries: [(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)] = []
+        var hybridRekeyControls: [(peerID: PeerID, type: NoisePayloadType, payload: Data, generation: UUID)] = []
         /// Ordered side-effect log to assert recovery sequencing.
         var events: [String] = []
     }
@@ -86,6 +87,9 @@ struct BLENoisePacketHandlerTests {
             },
             deliverNoisePayload: { peerID, type, payload, timestamp in
                 recorder.deliveries.append((peerID, type, payload, timestamp))
+            },
+            handleHybridRekeyControl: { peerID, type, payload, generation in
+                recorder.hybridRekeyControls.append((peerID, type, payload, generation))
             }
         )
         return BLENoisePacketHandler(environment: environment)
@@ -158,6 +162,11 @@ struct BLENoisePacketHandlerTests {
                 deliverNoisePayload: { peerID, type, payload, timestamp in
                     recorder.deliveries.append(
                         (peerID, type, payload, timestamp)
+                    )
+                },
+                handleHybridRekeyControl: { peerID, type, payload, generation in
+                    recorder.hybridRekeyControls.append(
+                        (peerID, type, payload, generation)
                     )
                 }
             )
@@ -408,6 +417,28 @@ struct BLENoisePacketHandlerTests {
         #expect(recorder.authenticatedPeerStates.first?.payload == Data([0x01, 0x02, 0x03]))
         #expect(recorder.authenticatedPeerStates.first?.generation == recorder.sessionGeneration)
         #expect(recorder.deliveries.isEmpty)
+    }
+
+    @Test(arguments: [
+        NoisePayloadType.hybridRekeyInit,
+        NoisePayloadType.hybridRekeyResponse,
+        NoisePayloadType.hybridRekeyConfirm
+    ])
+    func hybridRekeyControlIsConsumedByTransportNotDeliveredToUI(type: NoisePayloadType) {
+        let recorder = Recorder()
+        recorder.decryptResult = .success(Data([type.rawValue, 0xAA, 0xBB]))
+        let handler = makeHandler(recorder: recorder)
+        let packet = makeEncryptedPacket(recipientID: Data(hexString: localPeerID.id))
+
+        handler.handleEncrypted(packet, from: remotePeerID)
+
+        #expect(recorder.hybridRekeyControls.count == 1)
+        #expect(recorder.hybridRekeyControls.first?.peerID == remotePeerID)
+        #expect(recorder.hybridRekeyControls.first?.type == type)
+        #expect(recorder.hybridRekeyControls.first?.payload == Data([0xAA, 0xBB]))
+        #expect(recorder.hybridRekeyControls.first?.generation == recorder.sessionGeneration)
+        #expect(recorder.deliveries.isEmpty)
+        #expect(recorder.authenticatedPeerStates.isEmpty)
     }
 
     @Test

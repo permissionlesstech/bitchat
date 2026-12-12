@@ -283,6 +283,12 @@ extension BLEService {
                         ) == generation
                     }
                 )
+                // Peer traffic proves the link is up again: resume or nudge
+                // any paused hybrid upgrade step for this exact session.
+                self.noteHybridRekeyPeerTraffic(
+                    from: peerID,
+                    sessionGeneration: result.sessionGeneration
+                )
                 return BLENoiseDecryptionResult(
                     plaintext: result.plaintext,
                     sessionGeneration: result.sessionGeneration

@@ -60,8 +60,8 @@ class NoiseSession: @unchecked Sendable {
         let publicKey: Data
         let keyPair: NoiseHybridKEMKeyPair
     }
-    /// Root secret for the next hybrid rekey. Set by XX `Split()` and
-    /// advanced by every committed rekey.
+    /// Root secret for the hybrid rekey: the third XX `Split()` output.
+    /// Wiped when the upgraded keys are promoted (one upgrade per session).
     private var hybridRekeyRoot: SymmetricKey?
     private var handshakeHash = Data()
     private var hybridInitiatorAttempt: HybridInitiatorAttempt?
@@ -70,7 +70,6 @@ class NoiseSession: @unchecked Sendable {
     /// authenticates under `pendingReceiveCipher` promotes both.
     private var pendingSendCipher: NoiseCipherState?
     private var pendingReceiveCipher: NoiseCipherState?
-    private var pendingHybridRekeyRoot: SymmetricKey?
     /// Rekey ID of the pending round, and of the last promoted round.
     private var pendingRekeyID: Data?
     private var lastPromotedRekeyID: Data?
@@ -84,6 +83,11 @@ class NoiseSession: @unchecked Sendable {
     private var peerSwitchedToHybridKeys = false
     /// Clock for the retired-key grace window (injectable for tests).
     private let clock: () -> Date
+    #if DEBUG
+    /// Known-answer tests pin the next handshake ephemeral and rekey ID.
+    private var predeterminedEphemeralKeyForTesting: Curve25519.KeyAgreement.PrivateKey?
+    private var nextRekeyIDForTesting: Data?
+    #endif
 
     // Thread safety: OSAllocatedUnfairLock (~15ns vs ~250-500ns for DispatchQueue.sync(.barrier))
     private let sessionLock = OSAllocatedUnfairLock()
@@ -118,7 +122,8 @@ class NoiseSession: @unchecked Sendable {
                 pattern: .XX,
                 keychain: keychain,
                 localStaticKey: localStaticKey,
-                remoteStaticKey: nil
+                remoteStaticKey: nil,
+                predeterminedEphemeralKey: takePredeterminedEphemeralKeyLocked()
             )
 
             state = .handshaking
@@ -148,7 +153,8 @@ class NoiseSession: @unchecked Sendable {
                     pattern: .XX,
                     keychain: keychain,
                     localStaticKey: localStaticKey,
-                    remoteStaticKey: nil
+                    remoteStaticKey: nil,
+                    predeterminedEphemeralKey: takePredeterminedEphemeralKeyLocked()
                 )
                 state = .handshaking
                 SecureLogger.debug("NoiseSession[\(peerID)]: Initialized handshake state for responder")
@@ -286,9 +292,7 @@ class NoiseSession: @unchecked Sendable {
     /// lost init or response can be retried.
     func beginHybridRekey(using kem: NoiseHybridKEM) throws -> Data {
         try sessionLock.withLock {
-            guard case .established = state, hybridRekeyRoot != nil else {
-                throw NoiseHybridRekeyError.notEstablished
-            }
+            try checkHybridRekeyAllowedLocked()
             guard role == .initiator else { throw NoiseHybridRekeyError.wrongRole }
             guard pendingSendCipher == nil, pendingReceiveCipher == nil else {
                 throw NoiseHybridRekeyError.transitionInProgress
@@ -301,7 +305,7 @@ class NoiseSession: @unchecked Sendable {
             guard keyPair.publicKey.count == kem.publicKeySize else {
                 throw NoiseHybridRekeyError.malformedPacket
             }
-            let id = Self.randomRekeyID()
+            let id = takeRekeyIDLocked()
 
             lastHybridAttempt += 1
             hybridInitiatorAttempt = HybridInitiatorAttempt(
@@ -326,9 +330,7 @@ class NoiseSession: @unchecked Sendable {
     /// caller must encrypt the response with the ordinary (old) send keys.
     func respondToHybridRekey(_ packetData: Data, using kem: NoiseHybridKEM) throws -> Data {
         try sessionLock.withLock {
-            guard case .established = state, let root = hybridRekeyRoot else {
-                throw NoiseHybridRekeyError.notEstablished
-            }
+            let root = try checkHybridRekeyAllowedLocked()
             guard role == .responder else { throw NoiseHybridRekeyError.wrongRole }
             guard let suite = NoiseHybridRekeyInitPacket.peekSuite(packetData) else {
                 throw NoiseHybridRekeyError.malformedPacket
@@ -374,7 +376,6 @@ class NoiseSession: @unchecked Sendable {
                 key: keys.initiatorToResponder,
                 useExtractedNonce: true
             )
-            pendingHybridRekeyRoot = keys.nextRekeyRoot
             pendingRekeyID = packet.rekeyID
             lastHybridAttempt = packet.attempt
 
@@ -393,9 +394,7 @@ class NoiseSession: @unchecked Sendable {
     /// proves it holds the new ones, so a failed upgrade never loses data.
     func completeHybridRekey(_ packetData: Data) throws -> Data {
         try sessionLock.withLock {
-            guard case .established = state, let root = hybridRekeyRoot else {
-                throw NoiseHybridRekeyError.notEstablished
-            }
+            let root = try checkHybridRekeyAllowedLocked()
             guard role == .initiator else { throw NoiseHybridRekeyError.wrongRole }
             guard let attempt = hybridInitiatorAttempt else {
                 throw NoiseHybridRekeyError.unexpectedRekeyID
@@ -445,7 +444,6 @@ class NoiseSession: @unchecked Sendable {
                 key: keys.responderToInitiator,
                 useExtractedNonce: true
             )
-            pendingHybridRekeyRoot = keys.nextRekeyRoot
             pendingRekeyID = attempt.rekeyID
             return confirmation
         }
@@ -508,6 +506,7 @@ class NoiseSession: @unchecked Sendable {
         phase: NoiseHybridRekeyConfirmPacket.Phase,
         with cipher: NoiseCipherState
     ) throws -> Data {
+        guard !isPastLifetimeLocked() else { throw NoiseSecurityError.sessionExpired }
         guard messageCount < NoiseSecurityConstants.maxMessagesPerSession else {
             throw NoiseSecurityError.sessionExhausted
         }
@@ -609,10 +608,8 @@ class NoiseSession: @unchecked Sendable {
             pendingSendCipher = nil
             sendUsesHybridKeys = true
         }
-        if let nextRoot = pendingHybridRekeyRoot {
-            hybridRekeyRoot = nextRoot
-            pendingHybridRekeyRoot = nil
-        }
+        // One upgrade per session: the root has done its job.
+        hybridRekeyRoot = nil
         lastPromotedRekeyID = pendingRekeyID
         pendingRekeyID = nil
         SecureLogger.info(
@@ -626,7 +623,6 @@ class NoiseSession: @unchecked Sendable {
         pendingReceiveCipher?.clearSensitiveData()
         pendingSendCipher = nil
         pendingReceiveCipher = nil
-        pendingHybridRekeyRoot = nil
         pendingRekeyID = nil
     }
 
@@ -645,9 +641,42 @@ class NoiseSession: @unchecked Sendable {
         peerSwitchedToHybridKeys = false
     }
 
-    private static func randomRekeyID() -> Data {
-        SymmetricKey(size: SymmetricKeySize(bitCount: NoiseHybridRekeyInitPacket.rekeyIDLength * 8))
+    /// Shared preconditions for every exchange step. Returns the root.
+    @discardableResult
+    private func checkHybridRekeyAllowedLocked() throws -> SymmetricKey {
+        guard case .established = state else { throw NoiseHybridRekeyError.notEstablished }
+        guard !isPastLifetimeLocked() else { throw NoiseHybridRekeyError.sessionExpired }
+        guard !sendUsesHybridKeys, !receiveUsesHybridKeys else {
+            throw NoiseHybridRekeyError.alreadyUpgraded
+        }
+        guard let root = hybridRekeyRoot else { throw NoiseHybridRekeyError.notEstablished }
+        return root
+    }
+
+    /// Mirrors the lifetime check in `encrypt`, so an expired session never
+    /// seals upgrade traffic the peer would reject.
+    private func isPastLifetimeLocked() -> Bool {
+        Date().timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout
+    }
+
+    private func takeRekeyIDLocked() -> Data {
+        #if DEBUG
+        if let fixed = nextRekeyIDForTesting {
+            nextRekeyIDForTesting = nil
+            return fixed
+        }
+        #endif
+        return SymmetricKey(size: SymmetricKeySize(bitCount: NoiseHybridRekeyInitPacket.rekeyIDLength * 8))
             .withUnsafeBytes { Data($0) }
+    }
+
+    private func takePredeterminedEphemeralKeyLocked() -> Curve25519.KeyAgreement.PrivateKey? {
+        #if DEBUG
+        defer { predeterminedEphemeralKeyForTesting = nil }
+        return predeterminedEphemeralKeyForTesting
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - State Management
@@ -714,6 +743,28 @@ class NoiseSession: @unchecked Sendable {
         sessionLock.withLock {
             sessionStartTime = date
         }
+    }
+
+    func setPredeterminedEphemeralKeyForTesting(_ key: Curve25519.KeyAgreement.PrivateKey) {
+        sessionLock.withLock {
+            predeterminedEphemeralKeyForTesting = key
+        }
+    }
+
+    func setNextHybridRekeyIDForTesting(_ rekeyID: Data) {
+        sessionLock.withLock {
+            nextRekeyIDForTesting = rekeyID
+        }
+    }
+
+    func hybridRekeyRootForTesting() -> Data? {
+        sessionLock.withLock {
+            hybridRekeyRoot?.withUnsafeBytes { Data($0) }
+        }
+    }
+
+    func handshakeHashForTesting() -> Data {
+        sessionLock.withLock { handshakeHash }
     }
     #endif
 }

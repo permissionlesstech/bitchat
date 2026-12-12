@@ -49,6 +49,11 @@ enum NoiseHybridRekeyError: Error, Equatable {
     case unexpectedRekeyID
     /// The init repeats or predates an attempt that was already answered.
     case staleAttempt
+    /// This session already switched to hybrid keys. A session upgrades at
+    /// most once; the next Noise handshake starts a fresh one.
+    case alreadyUpgraded
+    /// The session is past its lifetime and must be renegotiated.
+    case sessionExpired
 }
 
 // MARK: - KEM Abstraction
@@ -256,15 +261,15 @@ struct NoiseHybridRekeyConfirmPacket: Equatable {
 /// okm = HKDF-SHA256(ikm  = rekeyRoot || kemSharedSecret,
 ///                   salt = transcript,
 ///                   info = "bitchat-noise-hybrid-rekey-v1 keys",
-///                   L    = 96)
+///                   L    = 64)
 /// initiatorToResponder = okm[0..<32]
 /// responderToInitiator = okm[32..<64]
-/// nextRekeyRoot        = okm[64..<96]
 /// ```
 ///
-/// `rekeyRoot` starts as the third output of the final XX `Split()` HKDF
-/// (the first two outputs are the unchanged transport keys), so the result
-/// depends on every XX Diffie-Hellman as well as on the KEM.
+/// `rekeyRoot` is the third output of the final XX `Split()` HKDF (the first
+/// two outputs are the unchanged transport keys), so the result depends on
+/// every XX Diffie-Hellman as well as on the KEM. A session upgrades once;
+/// the root is wiped as soon as the new keys are promoted.
 enum NoiseHybridRekeyKDF {
     static let transcriptLabel = Data("bitchat-noise-hybrid-rekey-v1".utf8)
     static let keyInfo = Data("bitchat-noise-hybrid-rekey-v1 keys".utf8)
@@ -272,7 +277,6 @@ enum NoiseHybridRekeyKDF {
     struct Keys {
         let initiatorToResponder: SymmetricKey
         let responderToInitiator: SymmetricKey
-        let nextRekeyRoot: SymmetricKey
     }
 
     static func transcriptHash(
@@ -317,13 +321,12 @@ enum NoiseHybridRekeyKDF {
             inputKeyMaterial: SymmetricKey(data: inputKeyMaterial),
             salt: transcriptHash,
             info: keyInfo,
-            outputByteCount: 96
+            outputByteCount: 64
         )
         return okm.withUnsafeBytes { raw in
             Keys(
                 initiatorToResponder: SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32])),
-                responderToInitiator: SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64])),
-                nextRekeyRoot: SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[64..<96]))
+                responderToInitiator: SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
             )
         }
     }

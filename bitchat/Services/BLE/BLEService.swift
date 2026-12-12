@@ -265,10 +265,16 @@ final class BLEService: NSObject, @unchecked Sendable {
     var pendingNoiseSessionQueues = BLENoiseSessionQueues()
     // Opt-in hybrid post-quantum session upgrade progress, per generation.
     let hybridRekeyAttempts = BLEHybridRekeyAttemptStore()
-    /// The KEM offered for the hybrid upgrade; nil when the user has not
-    /// opted in or the OS lacks X-Wing. Replaceable in tests.
-    var hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? = {
+    private let hybridRekeyKEMProviderLock = NSLock()
+    private var _hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? = {
         PostQuantumSettings.offeredKEM()
+    }
+    /// The KEM offered for the hybrid upgrade; nil when the user has not
+    /// opted in or the OS lacks X-Wing. Lock-backed so tests can replace it
+    /// while engines run.
+    var hybridRekeyKEMProvider: @Sendable () -> NoiseHybridKEM? {
+        get { hybridRekeyKEMProviderLock.withLock { _hybridRekeyKEMProvider } }
+        set { hybridRekeyKEMProviderLock.withLock { _hybridRekeyKEMProvider = newValue } }
     }
     // Queue for notifications that failed due to full queue (bleQueue-owned,
     // like the link state store: every producer and drain runs there).

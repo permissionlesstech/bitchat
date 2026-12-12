@@ -134,6 +134,7 @@ extension ChatViewModel {
         expirationSweepTask = nil
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
+        PostQuantumSettings.resetForPanic(in: userDefaults)
         CourierStore.shared.wipe()
         BridgeCourierService.shared.wipe()
         BridgeService.shared.resetForPanic()
