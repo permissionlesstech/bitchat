@@ -2192,6 +2192,12 @@ struct TriBandRadioCoordinatorTests {
         privateConversationModel = nil
         try? await Task.sleep(nanoseconds: 100_000_000)
 
+        var capabilitySignalCount = 0
+        let capabilityCancellable = viewModel.peerCapabilitiesDidChange.sink {
+            capabilitySignalCount += 1
+        }
+        defer { capabilityCancellable.cancel() }
+
         let enableChanges = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = verificationModel.peerSupportsUWB(for: peerID)
@@ -2202,32 +2208,35 @@ struct TriBandRadioCoordinatorTests {
         // Peer enables UWB while staying connected (no nickname, roster, or encryption change).
         transport.peerCapabilitiesByID[peerID] = [.uwbRanging]
         viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(capabilitySignalCount == 1)
         let enableDeadline = Date().addingTimeInterval(2.0)
         while enableChanges.withLock({ $0 }) == 0 && Date() < enableDeadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        #expect(enableChanges.withLock { $0 } == 1)
+        #expect(enableChanges.withLock { $0 } >= 1)
         #expect(verificationModel.peerSupportsUWB(for: peerID))
 
-        // Unchanged keepalive announce must not spuriously invalidate VerificationModel.
-        let keepaliveChanges = OSAllocatedUnfairLock(initialState: 0)
+        // Unchanged keepalive announce must not emit another capability-change signal.
+        // Assert directly on this isolated ViewModel's publisher (VerificationModel also
+        // observes process-global `peerStatusUpdated` notifications from parallel tests).
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(capabilitySignalCount == 1)
+
+        // Peer disabling UWB while still connected emits again and invalidates the model.
+        let disableChanges = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
             _ = verificationModel.peerSupportsUWB(for: peerID)
         } onChange: {
-            keepaliveChanges.withLock { $0 += 1 }
+            disableChanges.withLock { $0 += 1 }
         }
-        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        #expect(keepaliveChanges.withLock { $0 } == 0)
-
-        // Peer disabling UWB while still connected invalidates again and hides the card.
         transport.peerCapabilitiesByID[peerID] = []
         viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(capabilitySignalCount == 2)
         let disableDeadline = Date().addingTimeInterval(2.0)
-        while keepaliveChanges.withLock({ $0 }) == 0 && Date() < disableDeadline {
+        while disableChanges.withLock({ $0 }) == 0 && Date() < disableDeadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        #expect(keepaliveChanges.withLock { $0 } == 1)
+        #expect(disableChanges.withLock { $0 } >= 1)
         #expect(!verificationModel.peerSupportsUWB(for: peerID))
     }
 }
