@@ -86,6 +86,25 @@ struct PushWakeupServiceTests {
         #expect(bodyJSON["silent_only"] as? Bool == false)
         #expect(bodyJSON["sandbox"] is Bool)
 
+        // Rotating APNs token unregisters the replaced token before registering the new one.
+        service.updateDeviceToken(Data([0xCA, 0xFE, 0xBA, 0xBE]))
+        let rotated = await TestHelpers.waitUntil {
+            requestBox.all.count >= 3
+        }
+        #expect(rotated)
+        let paths = requestBox.all.compactMap { $0.url?.path }
+        #expect(paths.suffix(2) == ["/v1/unregister", "/v1/register"])
+        let unregJSON = try #require(
+            requestBox.all[requestBox.all.count - 2].httpBody
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        )
+        #expect(unregJSON["token"] as? String == "deadbeef")
+        let newRegJSON = try #require(
+            requestBox.all.last?.httpBody
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        )
+        #expect(newRegJSON["token"] as? String == "cafebabe")
+
         // Background wake fetch returns .newData when messages arrive
         let outcome = await service.performBackgroundWakeFetch(budgetSeconds: 5) { 2 }
         #expect(outcome == .newData)

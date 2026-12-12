@@ -22,6 +22,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var privateChats: [PeerID: [BitchatMessage]] = [:]
     var sentReadReceipts: Set<String> = []
     var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
+    var pendingPushHandoffAckIDs: Set<String> = []
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
@@ -68,6 +69,15 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         sentGeoDeliveryAcks.insert(
             NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
         ).inserted
+    }
+
+    func recordPendingPushHandoffAck(_ messageID: String) {
+        pendingPushHandoffAckIDs.insert(messageID)
+    }
+
+    @discardableResult
+    func consumePendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.remove(messageID) != nil
     }
 
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID) {
@@ -2501,6 +2511,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(inserted.didInsert)
         #expect(inserted.conversationPeerID == convKey)
         #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
+        #expect(context.pendingPushHandoffAckIDs == ["push-bitchat-1"])
         #expect(context.geoDeliveryAcks.isEmpty)
         #expect(context.geoReadReceipts.isEmpty)
 
@@ -2517,6 +2528,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
+        #expect(context.pendingPushHandoffAckIDs.isEmpty)
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["push-bitchat-1"])
         #expect(context.geoReadReceipts.map(\.messageID) == ["push-bitchat-1"])
 
@@ -2546,5 +2558,63 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["push-bitchat-1", "push-bitchat-2"])
         #expect(context.geoReadReceipts.map(\.messageID) == ["push-bitchat-1"])
         #expect(context.hasHandledRead("push-bitchat-2", in: convKey))
+    }
+
+    @Test @MainActor
+    func nostrPrivateMessage_skipsRedundantDeliveryAcksForHistoryReplaysDeletedAndFavoriteControls() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "c", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+        let now = Date()
+
+        // 1. Message already present from restored encrypted history (not push handoff):
+        //    relay replay must NOT re-emit a DELIVERED ACK storm.
+        context.privateChats[convKey] = [
+            makeIncomingMessage(id: "hist-1", sender: "alice", content: "old msg", timestamp: now.addingTimeInterval(-600), senderPeerID: convKey)
+        ]
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "hist-1", content: "old msg"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now.addingTimeInterval(-600),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+
+        // 2. Deleted message: relay replay must NOT emit a DELIVERED ACK.
+        context.deletedMessageIDs.insert("deleted-1")
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "deleted-1", content: "deleted msg"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now,
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+
+        // 3. [FAVORITED] / [UNFAVORITED] control packets must NOT emit DELIVERED ACKs.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "fav-ctrl-1", content: "[FAVORITED]"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now,
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+
+        // 4. Genuine brand-new DM still emits a single DELIVERED ACK.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "fresh-1", content: "brand new"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now,
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
     }
 }

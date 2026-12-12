@@ -254,8 +254,6 @@ enum TransportConfig {
     // Startup delay before reading the gossip archive for "heard here
     // earlier" echoes; covers the archive's async disk restore.
     static let uiArchivedEchoLoadDelaySeconds: TimeInterval = 1.5
-    // Dead drops: location notes left via /drop expire after this long.
-    static let locationDropExpirySeconds: TimeInterval = 24 * 60 * 60
     // Poll cadence while geo notes wait for a relay connection (Tor warming
     // up); re-subscribes as soon as one comes up.
     static let uiGeoNotesConnectivityRetrySeconds: TimeInterval = 3.0

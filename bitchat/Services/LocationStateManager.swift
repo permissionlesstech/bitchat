@@ -66,8 +66,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private let bookmarkGeocoder: LocationStateGeocoding
     /// Active owner tokens holding `beginLiveRefresh(owner:)` leases so
     /// repeated calls from the same owner (e.g., Crew Radar "Update Pin")
-    /// remain idempotent while independent surfaces (`NoticesView`,
-    /// `PlacesTabView`, `CrewRadarSheetView`) cannot stop each other's GPS.
+    /// remain idempotent while independent surfaces (`PlacesTabView`,
+    /// `CrewRadarSheetView`) cannot stop each other's GPS.
     private var liveRefreshOwners: Set<String> = []
 
     // MARK: - Persistence Keys

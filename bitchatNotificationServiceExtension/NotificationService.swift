@@ -86,9 +86,26 @@ final class NotificationService: UNNotificationServiceExtension {
         _ = decrypted
         #endif
 
+        let supportsFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
+            infoValue: Bundle.main.object(forInfoDictionaryKey: "NotificationFilteringEntitled")
+        )
+        let isSuppressed = NotificationServiceProcessor.shouldSuppressNotification(mutable)
+        let staleSuppressedIDs = NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+            currentRequestID: request.identifier,
+            isCurrentSuppressed: isSuppressed && !supportsFiltering,
+            in: sharedDefaults,
+            lockFileURL: lockFileURL
+        )
+        if !staleSuppressedIDs.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: staleSuppressedIDs)
+        }
+
         deliveryRegistry.deliverOnce(
             requestID: requestID,
-            content: NotificationServiceProcessor.deliveryContent(for: mutable)
+            content: NotificationServiceProcessor.deliveryContent(
+                for: mutable,
+                supportsNotificationFiltering: supportsFiltering
+            )
         )
     }
 
@@ -101,8 +118,9 @@ final class NotificationService: UNNotificationServiceExtension {
     private static func loadNostrPrivateKey(mainBundleID: String) -> Data? {
         let candidateBundleIDs = Array(NSOrderedSet(array: [mainBundleID, NotificationServiceProcessor.defaultBundleID]))
             .compactMap { $0 as? String }
-        let prefix = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 }
+        let appIdentifierPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+        let developmentTeamID = Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String
+        let pushKeychainGroup = Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String
 
         for bundleID in candidateBundleIDs {
             let service = "\(bundleID).pushExt"
@@ -114,8 +132,13 @@ final class NotificationService: UNNotificationServiceExtension {
                 kSecReturnData as String: true,
                 kSecMatchLimit as String: kSecMatchLimitOne
             ]
-            if let prefix {
-                query[kSecAttrAccessGroup as String] = "\(prefix)\(bundleID).push"
+            if let accessGroup = NotificationServiceProcessor.resolvePushKeychainAccessGroup(
+                mainBundleID: bundleID,
+                appIdentifierPrefix: appIdentifierPrefix,
+                developmentTeamID: developmentTeamID,
+                pushKeychainGroup: pushKeychainGroup
+            ) {
+                query[kSecAttrAccessGroup as String] = accessGroup
             }
 
             var result: AnyObject?

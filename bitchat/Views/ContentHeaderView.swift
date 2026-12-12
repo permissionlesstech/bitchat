@@ -39,7 +39,6 @@ struct ContentHeaderView: View {
     #endif
 
     @State private var boardPosts: [BoardPostPacket] = []
-    @Environment(NearbyNotesCounter.self) private var nearbyNotes
 
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false
@@ -245,19 +244,16 @@ struct ContentHeaderView: View {
                         }
                     }
 
-                    if !usesVerticalChromeRail && placeMode == nil {
-                        let hasNotices = scopeHasNotices || unseenNoticesCount > 0
+                    if !usesVerticalChromeRail,
+                       case .mesh = locationChannelsModel.selectedChannel {
+                        let hasNotices = meshHasNotices || unseenMeshNoticesCount > 0
                         TopBarIconButton(
                             systemImage: hasNotices ? "pin.fill" : "pin",
                             accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
                             color: hasNotices ? Color.orange : palette.secondary,
-                            badgeCount: unseenNoticesCount,
+                            badgeCount: unseenMeshNoticesCount,
                             action: {
-                                if case .location(let channel) = locationChannelsModel.selectedChannel {
-                                    boardAlertsModel.markSeen(forScopes: [channel.geohash])
-                                } else {
-                                    boardAlertsModel.markSeen(forScopes: [""])
-                                }
+                                boardAlertsModel.markSeen(forScopes: [""])
                                 appChromeModel.presentNotices()
                             }
                         )
@@ -303,17 +299,11 @@ struct ContentHeaderView: View {
         .onReceive(BoardStore.shared.$postsSnapshot) { posts in
             boardPosts = posts
         }
-        .sheet(
-            isPresented: $chrome.isNoticesSheetPresented,
-            onDismiss: { appChromeModel.noticesSheetPrefersGeoTab = false }
-        ) {
+        .sheet(isPresented: $chrome.isNoticesSheetPresented) {
             NoticesView(
                 senderNickname: appChromeModel.nickname,
-                board: appChromeModel.boardManager,
-                initialTab: initialNoticesTab,
-                lockedScope: initialNoticesTab
+                board: appChromeModel.boardManager
             )
-            .environment(locationChannelsModel)
         }
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
@@ -400,31 +390,13 @@ struct ContentHeaderView: View {
 }
 
 private extension ContentHeaderView {
-    var initialNoticesTab: NoticesView.Tab {
-        if appChromeModel.noticesSheetPrefersGeoTab {
-            return .geo
-        }
-        if case .location = locationChannelsModel.selectedChannel {
-            return .geo
-        }
-        return .mesh
-    }
-
-    var scopeHasNotices: Bool {
+    var meshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
-        if case .location(let channel) = locationChannelsModel.selectedChannel {
-            let isCurrentBuilding = channel.geohash == locationChannelsModel.currentBuildingGeohash
-            return boardPosts.contains { $0.geohash == channel.geohash && $0.expiresAt > nowMs }
-                || (isCurrentBuilding && nearbyNotes.noteCount > 0)
-        }
         return boardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
-    var unseenNoticesCount: Int {
-        if case .location(let channel) = locationChannelsModel.selectedChannel {
-            return boardAlertsModel.unseenCount(forGeohash: channel.geohash)
-        }
-        return boardAlertsModel.unseenCount(forGeohash: "")
+    var unseenMeshNoticesCount: Int {
+        boardAlertsModel.unseenCount(forGeohash: "")
     }
 
     var headerPeersReachable: Bool {

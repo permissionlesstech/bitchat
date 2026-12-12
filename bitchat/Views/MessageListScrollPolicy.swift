@@ -338,6 +338,77 @@ enum MessageListScrollPolicy {
     ) -> Bool {
         isAtBottom && scheduledContextKey == currentContextKey
     }
+
+    /// Composer interactions that can request pinning the timeline to the bottom.
+    enum ComposerScrollTrigger: Equatable {
+        /// The composer input just gained focus (`false -> true`).
+        case focusGained
+        /// The user selected a message to reply to (`replyTarget` became active).
+        case replyTargetSelected
+        /// The user typed non-empty text while the composer is focused.
+        case typing
+        /// The iOS keyboard frame appeared or changed while the composer is focused.
+        case keyboardShown
+    }
+
+    /// Whether a composer interaction should scroll the timeline to the bottom.
+    ///
+    /// - Enforces `actionsTargetThisList` so typing in a split-view DM pane
+    ///   never scrolls the adjacent public channel.
+    /// - For focus gain and reply-target selection, always returns `true` so
+    ///   the settling checkpoints cover the upcoming keyboard / reply-banner
+    ///   animation even before `UIScrollView` begins overflowing.
+    /// - For typing, skips work when already physically at the bottom or when
+    ///   a bottom landing pass is already in flight (avoiding per-keystroke work).
+    /// - For keyboard appearance, respects manual drag interruption
+    ///   (`userScrolledUpSinceComposerFocus`).
+    static func shouldScrollToBottomForComposer(
+        trigger: ComposerScrollTrigger,
+        actionsTargetThisList: Bool,
+        isAtBottom: Bool,
+        isViewportAtBottom: Bool?,
+        isLandingInFlight: Bool,
+        userScrolledUpSinceComposerFocus: Bool = false
+    ) -> Bool {
+        guard actionsTargetThisList else { return false }
+        switch trigger {
+        case .focusGained, .replyTargetSelected:
+            return true
+        case .typing:
+            guard !isLandingInFlight else { return false }
+            if let isViewportAtBottom {
+                return !isViewportAtBottom
+            }
+            return !isAtBottom
+        case .keyboardShown:
+            guard !userScrolledUpSinceComposerFocus, !isLandingInFlight else { return false }
+            if let isViewportAtBottom {
+                return !isViewportAtBottom
+            }
+            return true
+        }
+    }
+
+    /// Whether a viewport size or bottom-inset change should re-pin the list
+    /// to the bottom. Covers both already-at-bottom lists and focused composers
+    /// whose viewport just shrank (keyboard, reply banner, or multiline growth),
+    /// even if `LazyVStack`'s `.onDisappear` already flipped `isAtBottom` before
+    /// geometry callbacks ran.
+    static func shouldPinBottomOnViewportResize(
+        wasAtBottom: Bool,
+        isComposerFocusedForThisList: Bool,
+        didViewportShrink: Bool,
+        isLandingInFlight: Bool,
+        userScrolledUpSinceComposerFocus: Bool = false
+    ) -> Bool {
+        guard !isLandingInFlight else { return false }
+        if wasAtBottom {
+            return true
+        }
+        return didViewportShrink
+            && isComposerFocusedForThisList
+            && !userScrolledUpSinceComposerFocus
+    }
 }
 
 extension MessageListScrollPolicy.TimelineMark {

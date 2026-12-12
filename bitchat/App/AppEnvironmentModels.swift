@@ -20,7 +20,6 @@ struct AppEnvironmentModels: Equatable {
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
-    var nearbyNotesCounter: NearbyNotesCounter = .shared
 
     nonisolated static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
         lhs.publicChatModel === rhs.publicChatModel
@@ -34,7 +33,6 @@ struct AppEnvironmentModels: Equatable {
             && lhs.appChromeModel === rhs.appChromeModel
             && lhs.boardAlertsModel === rhs.boardAlertsModel
             && lhs.sharedContentImportModel === rhs.sharedContentImportModel
-            && lhs.nearbyNotesCounter === rhs.nearbyNotesCounter
     }
 }
 
@@ -97,6 +95,5 @@ extension View {
             .environment(models.appChromeModel)
             .environment(models.boardAlertsModel)
             .environment(models.sharedContentImportModel)
-            .environment(models.nearbyNotesCounter)
     }
 }

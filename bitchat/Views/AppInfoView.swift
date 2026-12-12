@@ -70,7 +70,6 @@ struct AppInfoView: View {
     @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
     private let pttPreferences = PTTPreferences.shared
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
@@ -1052,23 +1051,6 @@ struct AppInfoView: View {
                     #endif
 
                     settingsCard {
-                        settingToggle(
-                            title: Strings.Location.notes.title,
-                            subtitle: Strings.Location.notes.description,
-                            isOn: Binding(
-                                get: { locationNotesEnabled },
-                                set: { newValue in
-                                    locationNotesEnabled = newValue
-                                    LocationNotesSettings.enabled = newValue
-                                    if newValue {
-                                        locationChannelsModel.enableLocationChannels()
-                                    }
-                                }
-                            )
-                        )
-
-                        Divider().opacity(0.35)
-
                         switch locationChannelsModel.permissionState {
                         case .authorized:
                             Button(action: SystemSettings.location.open) {
