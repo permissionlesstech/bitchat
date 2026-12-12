@@ -466,4 +466,52 @@ extension ChatViewModel {
         return false
     }
 
+    /// Verifies that an inbound Crew Radar UWB handshake from `peerID` belongs
+    /// to an active local group `groupID` where both this device and the live
+    /// Noise-authenticated peer are current members. Rejects unsolicited
+    /// zero-click group invites from untrusted strangers (including co-admin
+    /// invites that claim a spoofed `creatorFingerprint`) unless this device
+    /// locally created/participated in the group, has Crew Radar ranging/sharing
+    /// active, or has already verified or favorited the live sender.
+    @MainActor
+    func isAuthorizedCrewRangingPeer(
+        _ peerID: PeerID,
+        inGroupID groupID: Data,
+        initiatedMembershipToken: UUID? = nil
+    ) -> Bool {
+        let shortPeer = peerID.toShort()
+        guard !isPeerBlocked(shortPeer),
+              hasEstablishedNoiseSession(with: shortPeer),
+              let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer),
+              !sessionKey.isEmpty,
+              let group = groupStore.group(withID: groupID) else {
+            return false
+        }
+        let senderFingerprint = sessionKey.sha256Fingerprint()
+        guard !identityManager.isBlocked(fingerprint: senderFingerprint) else {
+            return false
+        }
+        let myFingerprint = myNoiseFingerprint()
+        guard !myFingerprint.isEmpty,
+              senderFingerprint != myFingerprint,
+              group.isMember(fingerprint: myFingerprint),
+              group.isMember(fingerprint: senderFingerprint) else {
+            return false
+        }
+        let hasActiveLocalInitiation: Bool = {
+            guard let initiatedMembershipToken,
+                  let currentToken = groupStore.membershipToken(for: group.groupID) else {
+                return false
+            }
+            return currentToken == initiatedMembershipToken
+        }()
+        if hasActiveLocalInitiation
+            || groupStore.isLocallyParticipated(groupID: group.groupID)
+            || CrewRadarStore.shared.isSharingLocation(for: group.groupID) {
+            return true
+        }
+        return isVerifiedFingerprint(senderFingerprint)
+            || FavoritesPersistenceService.shared.favorite(forFingerprint: senderFingerprint)?.relationship.isFavorite == true
+    }
+
 }

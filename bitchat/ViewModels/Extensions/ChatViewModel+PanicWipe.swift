@@ -173,6 +173,7 @@ extension ChatViewModel {
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
         TriBandRadioCoordinator.shared.resetForPanic()
+        clearObservedPeerCapabilities()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
         // Wipe all local push state & OS APNs registration synchronously now;

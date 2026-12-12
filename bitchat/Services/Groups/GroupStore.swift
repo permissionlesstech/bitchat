@@ -120,6 +120,12 @@ final class GroupStore: ObservableObject {
     private var keyCache: [Data: Data] = [:]
     private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
     private var locallyParticipatedGroupIDs: Set<Data> = []
+    /// Per-membership RAM-only token minted when a group enters `groups`,
+    /// preserved across in-place epoch updates, and deleted on removal/wipe.
+    /// Lets session-scoped consent (such as Crew Radar UWB initiation) bind
+    /// to one membership instance so a later re-invite reusing `groupID` never
+    /// inherits pre-leave consent.
+    private var membershipTokensByGroupID: [Data: UUID] = [:]
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     private var removedMemberships: [RemovedMembership] = []
     private var lifecycleGeneration: UInt64 = 0
@@ -294,6 +300,13 @@ final class GroupStore: ObservableObject {
         persist()
     }
 
+    /// Returns the RAM-only membership token for an active group, or `nil` if
+    /// not currently a member. Changes whenever a group is removed and later
+    /// re-added via a new invite.
+    func membershipToken(for groupID: Data) -> UUID? {
+        membershipTokensByGroupID[groupID]
+    }
+
     // MARK: - Durable Pending Key Deliveries
 
     func pendingKeyDeliveries(forGroupID groupID: Data) -> [String: PendingKeyDelivery] {
@@ -459,6 +472,7 @@ final class GroupStore: ObservableObject {
         if let existingIndex {
             groups[existingIndex] = sanitized
         } else {
+            membershipTokensByGroupID[sanitized.groupID] = UUID()
             groups.append(sanitized)
         }
         persist()
@@ -613,6 +627,7 @@ final class GroupStore: ObservableObject {
         if let epoch = removalEpoch ?? group(withID: groupID)?.epoch {
             rememberRemoval(RemovedMembership(groupID: groupID, epoch: epoch))
         }
+        membershipTokensByGroupID.removeValue(forKey: groupID)
         groups.removeAll { $0.groupID == groupID }
         keyCache.removeValue(forKey: groupID)
         verifiedMemberBindingsByGroupID.removeValue(forKey: groupID)
@@ -637,6 +652,7 @@ final class GroupStore: ObservableObject {
         }
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         cachedEncryptionKey = nil
+        membershipTokensByGroupID.removeAll()
         groups.removeAll()
         keyCache.removeAll()
         removedMemberships.removeAll()
@@ -1135,6 +1151,9 @@ final class GroupStore: ObservableObject {
                     self.loadUnavailable = false
                     self.removedGroupIDsWhileUnavailable.removeAll()
                     if !loaded.isEmpty {
+                        for group in loaded where self.membershipTokensByGroupID[group.groupID] == nil {
+                            self.membershipTokensByGroupID[group.groupID] = UUID()
+                        }
                         self.groups = loaded + self.groups
                     }
                     if migratedFromPlaintext {
@@ -1226,6 +1245,9 @@ final class GroupStore: ObservableObject {
         loadUnavailable = false
         removedGroupIDsWhileUnavailable.removeAll()
         if !loaded.isEmpty {
+            for group in loaded where membershipTokensByGroupID[group.groupID] == nil {
+                membershipTokensByGroupID[group.groupID] = UUID()
+            }
             groups = loaded + groups
         }
         if migratedFromPlaintext {

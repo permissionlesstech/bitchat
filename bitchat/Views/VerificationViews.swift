@@ -660,11 +660,19 @@ struct VerificationSheetView: View {
             }
 
             // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
-            // selected, unverified, and UWB hardware is active.
+            // selected, unverified, local UWB hardware is active, and the peer
+            // advertises `.uwbRanging` (or an active verification is already underway).
             if let peerID = verificationModel.selectedPeerID,
                !verificationModel.isVerified(peerID: peerID),
                uwbService.shouldAdvertiseCapability {
-                uwbProximityVerificationCard(for: peerID)
+                let uwbPeerID = verificationModel.uwbPeerID(for: peerID)
+                if Self.shouldShowUWBVerificationCard(
+                    for: uwbPeerID,
+                    peerSupportsUWB: verificationModel.peerSupportsUWB(for: peerID),
+                    verificationState: uwbService.verificationState
+                ) {
+                    uwbProximityVerificationCard(for: uwbPeerID)
+                }
             }
 
             // Optional: Remove verification for selected peer (if verified)
@@ -687,6 +695,25 @@ struct VerificationSheetView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
+    }
+
+    static func shouldShowUWBVerificationCard(
+        for peerID: PeerID,
+        peerSupportsUWB: Bool,
+        verificationState: UWBProximityVerificationState
+    ) -> Bool {
+        if peerSupportsUWB {
+            return true
+        }
+        let targetPeer = peerID.toShort()
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            return activePeer == targetPeer
+        case .idle, .failed:
+            return false
+        }
     }
 
     @ViewBuilder

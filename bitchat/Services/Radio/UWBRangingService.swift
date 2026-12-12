@@ -305,6 +305,7 @@ final class UWBRangingService: ObservableObject {
         let localTokenData: Data
         var remoteTokenData: Data?
         var remoteNonce: Data?
+        var remoteTimestampMs: UInt64
         let startedAt: Date
     }
 
@@ -340,6 +341,11 @@ final class UWBRangingService: ObservableObject {
     var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
     /// Checks whether a peer has an active Noise XX session right now.
     var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Checks whether a peer advertises `.uwbRanging` in its mesh capabilities.
+    var peerSupportsUWB: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Verifies whether `peerID` is an authorized member of `groupID` for
+    /// inbound Crew Radar UWB ranging. Fails closed (`false`) when unwired.
+    var isAuthorizedCrewRangingPeer: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
     /// Checks whether the peer is blocked.
     var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fired when `isEnabled` or capability advertisement state changes.
@@ -409,6 +415,7 @@ final class UWBRangingService: ObservableObject {
         let shortPeer = peerID.toShort()
         guard shouldAdvertiseCapability else { return false }
         guard !(isPeerBlocked?(shortPeer) ?? false) else { return false }
+        guard peerSupportsUWB?(shortPeer) ?? false else { return false }
         guard hasEstablishedNoiseSession?(shortPeer) ?? true else { return false }
 
         guard let prepared = prepareSession(for: shortPeer, purpose: .crewRadar, groupID: groupID, challengeNonce: nil) else {
@@ -443,6 +450,14 @@ final class UWBRangingService: ObservableObject {
                 localized: "verification.uwb.error.need_ble_session",
                 defaultValue: "Establish an encrypted BLE session with this peer first.",
                 comment: "Error message when UWB verification is attempted without an active Noise BLE session"
+            ))
+            return false
+        }
+        guard peerSupportsUWB?(shortPeer) ?? false else {
+            verificationState = .failed(reason: String(
+                localized: "verification.uwb.error.peer_unsupported",
+                defaultValue: "UWB is disabled or unsupported for this peer.",
+                comment: "Error message when attempting UWB verification with a peer that does not advertise UWB support"
             ))
             return false
         }
@@ -569,6 +584,14 @@ final class UWBRangingService: ObservableObject {
 
         guard shouldAdvertiseCapability else { return }
 
+        if payload.purpose == .crewRadar {
+            guard let groupID = payload.groupID,
+                  isAuthorizedCrewRangingPeer?(shortPeer, groupID) ?? false else {
+                SecureLogger.warning("UWB: dropped unauthorized crewRadar handshake from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+        }
+
         if payload.purpose == .proximityVerify {
             guard payload.challengeNonce != nil else {
                 SecureLogger.warning("UWB: dropped proximityVerify handshake missing challenge nonce from \(shortPeer.id.prefix(8))…", category: .security)
@@ -577,44 +600,66 @@ final class UWBRangingService: ObservableObject {
         }
 
         if var existing = sessions[shortPeer] {
+            // Protect in-flight Point-to-Verify sessions from background/reordered
+            // Crew Radar handshakes while still allowing a genuinely newer Crew
+            // Radar session to recover if the peer's `.stop` was dropped on BLE.
+            if existing.purpose == .proximityVerify && payload.purpose == .crewRadar {
+                let isReadyToConfirm: Bool = {
+                    if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                        return true
+                    }
+                    return false
+                }()
+                let isAwaitingReply = existing.remoteTokenData == nil
+                let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
+                    || payload.timestampMs < existing.remoteTimestampMs
+                if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
+                    return
+                }
+            }
+
             // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
             // and this is the peer's reciprocal reply -> run our session without replying
             // again so the exchange terminates in exactly two messages.
+            // For `.crewRadar`, both sides have already authorized `payload.groupID` above
+            // and UWB ranging is per-peer, so simultaneous starts for different shared
+            // groups still converge here in two messages without ping-ponging.
             if existing.remoteTokenData == nil {
-                guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
-                    SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
-                    stopSession(for: shortPeer, notifyPeer: false)
+                if existing.purpose == payload.purpose {
+                    guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
+                        SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
+                        stopSession(for: shortPeer, notifyPeer: false)
+                        return
+                    }
+                    existing.remoteTokenData = payload.discoveryTokenData
+                    existing.remoteNonce = payload.challengeNonce
+                    existing.remoteTimestampMs = payload.timestampMs
+                    sessions[shortPeer] = existing
+                    activeSessionPeers.insert(shortPeer)
+
+                    if existing.purpose == .proximityVerify,
+                       let remoteNonce = payload.challengeNonce,
+                       var progress = verificationProgress,
+                       progress.peerID == shortPeer {
+                        progress.remoteNonce = remoteNonce
+                        progress.remoteTokenData = payload.discoveryTokenData
+                        verificationProgress = progress
+                        if case .awaitingToken(shortPeer) = verificationState {
+                            verificationState = .ranging(
+                                peerID: shortPeer,
+                                distanceMeters: nil,
+                                consecutiveCloseSamples: 0,
+                                requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
+                            )
+                        }
+                    }
                     return
                 }
-                existing.remoteTokenData = payload.discoveryTokenData
-                existing.remoteNonce = payload.challengeNonce
-                sessions[shortPeer] = existing
-                activeSessionPeers.insert(shortPeer)
-
-                if existing.purpose == .proximityVerify,
-                   let remoteNonce = payload.challengeNonce,
-                   var progress = verificationProgress,
-                   progress.peerID == shortPeer {
-                    progress.remoteNonce = remoteNonce
-                    progress.remoteTokenData = payload.discoveryTokenData
-                    verificationProgress = progress
-                    if case .awaitingToken(shortPeer) = verificationState {
-                        verificationState = .ranging(
-                            peerID: shortPeer,
-                            distanceMeters: nil,
-                            consecutiveCloseSamples: 0,
-                            requiredSamples: UWBProximityVerificationPolicy.requiredConsecutiveSamples
-                        )
-                    }
-                }
-                return
             }
 
             // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
-            // and the peer replaced its NISession to start Point-to-Verify). If the
-            // incoming token, purpose, or verification nonce changed, update our state,
-            // run with their new token, and reciprocate our existing local token once
-            // so their replacement session can converge.
+            // and the peer replaced its NISession to start Point-to-Verify), or a
+            // cross-purpose upgrade arrived while awaiting a Crew Radar reply.
             let changed = existing.remoteTokenData != payload.discoveryTokenData
                 || existing.purpose != payload.purpose
                 || (payload.purpose == .proximityVerify && existing.remoteNonce != payload.challengeNonce)
@@ -654,6 +699,7 @@ final class UWBRangingService: ObservableObject {
             existing.purpose = payload.purpose
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteNonce = payload.challengeNonce
+            existing.remoteTimestampMs = payload.timestampMs
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -718,6 +764,7 @@ final class UWBRangingService: ObservableObject {
         }
         meta.remoteTokenData = payload.discoveryTokenData
         meta.remoteNonce = payload.challengeNonce
+        meta.remoteTimestampMs = payload.timestampMs
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -799,6 +846,7 @@ final class UWBRangingService: ObservableObject {
             localTokenData: localToken,
             remoteTokenData: nil,
             remoteNonce: nil,
+            remoteTimestampMs: 0,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)
