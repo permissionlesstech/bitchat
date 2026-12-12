@@ -633,6 +633,15 @@ final class NostrRelayManager: ObservableObject {
         return !state.relayURLs.isEmpty
     }
 
+    /// Whether at least one registered subscription targets `context`.
+    /// `disconnectIsolationContext` removes every subscription in a context,
+    /// so a caller that only owns some of them checks this first.
+    func hasRegisteredSubscriptions(in context: TorURLSession.IsolationContext) -> Bool {
+        subscriptionRequestState.contains { id, state in
+            state.isolationContext == context && hasRegisteredSubscription(id: id)
+        }
+    }
+
     /// Tear down active Tor-routed sockets when Arti begins restarting so
     /// relays neither hold SOCKS tasks across `arti_stop()` nor accrue false
     /// reconnect-attempt penalties when those sockets close. Unconditionally
