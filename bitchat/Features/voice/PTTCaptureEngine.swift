@@ -79,7 +79,8 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// Whether `engine.start()` succeeded for the current capture
     /// (see `stopEngineIfStarted`).
     @MainActor private var engineStarted = false
-    @MainActor private var configChangeObserver: NSObjectProtocol?
+    private let configObserverLock = NSLock()
+    private var configChangeObserver: NSObjectProtocol?
     /// Called on the capture queue with each batch of encoded AAC frames.
     var onFrames: (([Data]) -> Void)?
     /// Called on the capture queue with normalized input loudness in `0...1`
@@ -94,6 +95,17 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     init(coordinator: AudioSessionCoordinator = .shared) {
         self.coordinator = coordinator
+    }
+
+    deinit {
+        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let current = configChangeObserver
+            configChangeObserver = nil
+            return current
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// Async because acquiring the session hops its blocking IPC off the main
@@ -155,7 +167,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         // stop and finalize cleanly — the .m4a captured so far still sends.
         // Registered before start() so no reconfigure lands unobserved
         // (handleInterruption also validates this capture generation).
-        configChangeObserver = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
@@ -163,6 +175,14 @@ final class PTTCaptureEngine: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 self?.handleInterruption(for: generation)
             }
+        }
+        let previousObserver = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let previous = configChangeObserver
+            configChangeObserver = observer
+            return previous
+        }
+        if let previousObserver {
+            NotificationCenter.default.removeObserver(previousObserver)
         }
         engine.prepare()
         do {
@@ -243,9 +263,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// errors — a canceled-before-start hold must not touch the engine.
     @MainActor
     private func stopEngineIfStarted() {
-        if let observer = configChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
+        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let current = configChangeObserver
             configChangeObserver = nil
+            return current
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
         guard engineStarted else { return }
         engineStarted = false
@@ -255,7 +279,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     @MainActor
     private func releaseSessionToken() {
+        guard let token = sessionToken else { return }
         sessionToken = nil
+        coordinator.release(token)
     }
 
     // MARK: - Capture queue

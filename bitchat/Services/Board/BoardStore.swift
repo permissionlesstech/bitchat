@@ -44,6 +44,11 @@ final class BoardStore: @unchecked Sendable {
         /// is entirely sender-controlled; cap them like posts.
         static let maxOrphanTombstones = 100
         static let maxOrphanTombstonesPerAuthor = 5
+        /// Hard bounds across all tombstones (including tombstones that deleted
+        /// a known post) so repeated post+delete cycles cannot grow memory, disk,
+        /// or gossip sync payloads unboundedly across the 7-day retention window.
+        static let maxTombstones = 400
+        static let maxTombstonesPerAuthor = 20
         /// Allowance for clock skew between peers when judging received
         /// timestamps against local time.
         static let clockSkewMs: UInt64 = 60 * 60 * 1000
@@ -326,6 +331,7 @@ final class BoardStore: @unchecked Sendable {
         if isOrphan {
             enforceOrphanTombstoneCapsLocked(author: tombstone.authorSigningKey)
         }
+        enforceTotalTombstoneCapsLocked(author: tombstone.authorSigningKey)
         // Like posts, a locally evicted tombstone stays valid mesh-wide.
         return .accepted
     }
@@ -336,19 +342,37 @@ final class BoardStore: @unchecked Sendable {
     private func enforceOrphanTombstoneCapsLocked(author: Data) {
         let authorOrphans = tombstones.filter { $0.isOrphan && $0.tombstone.authorSigningKey == author }
         if authorOrphans.count > Limits.maxOrphanTombstonesPerAuthor {
-            removeTombstonesLocked(authorOrphans.prefix(authorOrphans.count - Limits.maxOrphanTombstonesPerAuthor))
+            removeTombstonesLocked(authorOrphans.prefix(authorOrphans.count - Limits.maxOrphanTombstonesPerAuthor), orphansOnly: true)
         }
         let orphans = tombstones.filter(\.isOrphan)
         if orphans.count > Limits.maxOrphanTombstones {
-            removeTombstonesLocked(orphans.prefix(orphans.count - Limits.maxOrphanTombstones))
+            removeTombstonesLocked(orphans.prefix(orphans.count - Limits.maxOrphanTombstones), orphansOnly: true)
         }
     }
 
-    private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
+    /// Bounds total tombstones (orphan and non-orphan) per author and globally
+    /// so repeated post+delete cycles cannot grow storage or gossip sync without bound.
+    private func enforceTotalTombstoneCapsLocked(author: Data) {
+        let authorTombstones = tombstones.filter { $0.tombstone.authorSigningKey == author }
+        if authorTombstones.count > Limits.maxTombstonesPerAuthor {
+            removeTombstonesLocked(
+                authorTombstones.prefix(authorTombstones.count - Limits.maxTombstonesPerAuthor),
+                orphansOnly: false
+            )
+        }
+        if tombstones.count > Limits.maxTombstones {
+            removeTombstonesLocked(
+                tombstones.prefix(tombstones.count - Limits.maxTombstones),
+                orphansOnly: false
+            )
+        }
+    }
+
+    private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>, orphansOnly: Bool) {
         guard !victims.isEmpty else { return }
         let victimKeys = Set(victims.map { $0.tombstone.postID + $0.tombstone.authorSigningKey })
         tombstones.removeAll {
-            $0.isOrphan && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
+            (!orphansOnly || $0.isOrphan) && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
         }
     }
 

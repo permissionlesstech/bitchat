@@ -34,6 +34,10 @@ protocol GeohashParticipantContext: AnyObject {
 @MainActor
 final class GeohashParticipantTracker: ObservableObject {
 
+    /// Maximum tracked participants per geohash to bound memory and roster
+    /// rebuild cost under spoofed ephemeral pubkey floods.
+    static let maxParticipantsPerGeohash = TransportConfig.geoNicknameParticipantsCap
+
     /// Activity cutoff duration (defaults to 5 minutes)
     let activityCutoff: TimeInterval
 
@@ -64,6 +68,9 @@ final class GeohashParticipantTracker: ObservableObject {
     /// stay bounded and expire promptly).
     private var refreshTimer: Timer?
     private var configuredRefreshInterval: TimeInterval? = 30.0
+    private var pendingRefreshTask: Task<Void, Never>?
+    private var pendingRefreshIncludesActive = false
+    private var pendingRefreshNeedsChangeNotification = false
 
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
@@ -76,6 +83,7 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Set the currently active geohash
     func setActiveGeohash(_ geohash: String?) {
+        cancelPendingRefresh()
         activeGeohash = geohash?.lowercased()
         if activeGeohash == nil {
             publishVisiblePeople([])
@@ -117,22 +125,82 @@ final class GeohashParticipantTracker: ObservableObject {
         let previous = participants[gh]?[key]
         if let previous, previous >= stamp { return true }
         participants[gh, default: [:]][key] = stamp
+        if let count = participants[gh]?.count, count > Self.maxParticipantsPerGeohash {
+            enforceParticipantCap(for: gh, cutoff: cutoff, preserving: key)
+        }
         armRefreshTimerIfNeeded()
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
         guard !wasActive else { return true }
         // Someone newly counts as present here: participant counts for
-        // this geohash changed (sampled channels included). When this is the
-        // active geohash, `refresh()` publishes `visiblePeople` (which already
-        // emits `objectWillChange`), avoiding a double invalidation per join.
-        if activeGeohash == gh {
-            if !refresh() {
+        // this geohash changed (sampled channels included). Coalesce rapid
+        // join/backfill bursts in production so N distinct authors do one
+        // O(N log N) rebuild instead of O(N^2 log N).
+        #if DEBUG
+        let runSynchronously = TestEnvironment.isRunningTests
+        #else
+        let runSynchronously = false
+        #endif
+        if runSynchronously {
+            if activeGeohash == gh {
+                if !refresh() {
+                    objectWillChange.send()
+                }
+            } else {
                 objectWillChange.send()
             }
         } else {
-            objectWillChange.send()
+            scheduleCoalescedRefresh(includesActive: activeGeohash == gh)
         }
         return true
+    }
+
+    private func enforceParticipantCap(for geohash: String, cutoff: Date, preserving newestKey: String) {
+        guard var map = participants[geohash], map.count > Self.maxParticipantsPerGeohash else { return }
+        map = map.filter { $0.value >= cutoff || $0.key == newestKey }
+        if map.count > Self.maxParticipantsPerGeohash {
+            let excess = map.count - Self.maxParticipantsPerGeohash
+            let victims = map
+                .filter { $0.key != newestKey }
+                .sorted { $0.value < $1.value }
+                .prefix(excess)
+            for (victimKey, _) in victims {
+                map.removeValue(forKey: victimKey)
+            }
+        }
+        participants[geohash] = map
+    }
+
+    private func scheduleCoalescedRefresh(includesActive: Bool) {
+        if includesActive {
+            pendingRefreshIncludesActive = true
+        } else {
+            pendingRefreshNeedsChangeNotification = true
+        }
+        guard pendingRefreshTask == nil else { return }
+        pendingRefreshTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.pendingRefreshTask = nil
+            let shouldRefreshActive = self.pendingRefreshIncludesActive
+            let needsChangeNotice = self.pendingRefreshNeedsChangeNotification
+            self.pendingRefreshIncludesActive = false
+            self.pendingRefreshNeedsChangeNotification = false
+            if shouldRefreshActive {
+                if !self.refresh() {
+                    self.objectWillChange.send()
+                }
+            } else if needsChangeNotice {
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    private func cancelPendingRefresh() {
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = nil
+        pendingRefreshIncludesActive = false
+        pendingRefreshNeedsChangeNotification = false
     }
 
     /// A participant's display name may have changed (a nickname was learned
@@ -288,6 +356,7 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Clear all participant data
     func clear() {
+        cancelPendingRefresh()
         participants.removeAll()
         invalidateTimerOnly()
         publishVisiblePeople([])

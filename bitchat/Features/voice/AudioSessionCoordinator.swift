@@ -493,6 +493,22 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         await deliver(tickets)
     }
 
+    /// Media services were reset (`mediaserverd` restarted): all OS audio
+    /// session configuration and live AVAudioEngine/AVAudioPlayer state was
+    /// invalidated. Reset cached session state so the next acquire reconfigures
+    /// and reactivates cleanly, and interrupt all live holders.
+    func handleMediaServicesWereReset() async {
+        let tickets = await onQueue { () -> [Token.CallbackTicket] in
+            #if os(iOS)
+            self.externallyManaged = false
+            #endif
+            self.sessionActive = false
+            self.currentCategory = nil
+            return self.holders.values.compactMap { $0.token?.record(.interrupted) }
+        }
+        await deliver(tickets)
+    }
+
     /// Test hook: suspends until every session operation enqueued before this
     /// call — including fire-and-forget `release`s — has completed.
     func drain() async {
@@ -525,6 +541,15 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             else { return }
             SecureLogger.info("AudioSession: route device became unavailable", category: .voice)
             Task { await self.handleRouteDeviceUnavailable() }
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            SecureLogger.warning("AudioSession: media services were reset — resetting session state", category: .voice)
+            Task { await self.handleMediaServicesWereReset() }
         })
         #endif
     }
