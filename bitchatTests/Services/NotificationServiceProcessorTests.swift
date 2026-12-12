@@ -1458,7 +1458,8 @@ struct NotificationServiceProcessorTests {
         defaults.set(sealedHandoffs, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
         defaults.set(["existing-delivered"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
 
-        // 1. NSE process() Phase 1 must fail closed when the lock file cannot be opened.
+        // 1. NSE process() Phase 1 must write nothing when the lock file cannot be
+        // opened, and keep the sanitized generic alert: a lock failure is not a wipe.
         let wrap = try NostrProtocol.createNIP17PrivateMessage(
             content: "Should fail closed when lock unavailable",
             recipientPubkey: recipient.publicKeyHex,
@@ -1478,13 +1479,41 @@ struct NotificationServiceProcessorTests {
         )
 
         #expect(result == nil)
-        #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
-        #expect(content.title.isEmpty)
-        #expect(content.body.isEmpty)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        #expect(content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(content.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
         #expect(content.userInfo["bitchat_handoff_id"] == nil)
-        #expect(NotificationServiceProcessor.deliveryContent(for: content).userInfo.isEmpty)
+        #expect(
+            NotificationServiceProcessor.deliveryContent(for: content).body
+                == NotificationServiceProcessor.fallbackBody
+        )
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        // An oversized push has no gift wrap to check the sender against block
+        // and mute lists, so it stays quiet when the lock is unavailable too.
+        let oversized = UNMutableNotificationContent()
+        oversized.sound = .default
+        oversized.interruptionLevel = .timeSensitive
+        oversized.relevanceScore = 1.0
+        oversized.userInfo = [
+            "event_id": String(repeating: "f", count: 64),
+            "gw_oversized": true
+        ]
+        let oversizedResult = NotificationServiceProcessor.process(
+            content: oversized,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(oversizedResult == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(oversized))
+        #expect(oversized.body == NotificationServiceProcessor.fallbackBody)
+        #expect(oversized.sound == nil)
+        #expect(oversized.interruptionLevel == .passive)
+        #expect(oversized.relevanceScore == 0)
 
         // 2. Non-wipe bridge operations must fail closed when lock acquisition fails.
         PushNotificationExtensionBridge.sync(
@@ -1540,7 +1569,8 @@ struct NotificationServiceProcessorTests {
         )
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
 
-        // 3. Phase 3 must also fail closed if the lock file becomes unopenable mid-flight.
+        // 3. Phase 3 must also write nothing if the lock file becomes unopenable
+        // mid-flight, and must not show the text it already decrypted.
         let phase3LockURL = tempDir.appendingPathComponent("phase3.lock", isDirectory: false)
         let wrapPhase3 = try NostrProtocol.createNIP17PrivateMessage(
             content: "Should fail closed at Phase 3",
@@ -1564,7 +1594,10 @@ struct NotificationServiceProcessorTests {
             }
         )
         #expect(phase3Result == nil)
-        #expect(NotificationServiceProcessor.shouldSuppressNotification(contentPhase3))
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(contentPhase3))
+        #expect(contentPhase3.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(contentPhase3.body == NotificationServiceProcessor.fallbackBody)
+        #expect(contentPhase3.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
         #expect(contentPhase3.userInfo["bitchat_handoff_id"] == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
