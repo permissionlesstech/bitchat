@@ -7,6 +7,16 @@ import Testing
 struct BLEReceiptRoutingTests {
     @Test @MainActor
     func twoHopPrivateMessageIsVisibleOnceAndReceiptRetiresDurableOutbox() async throws {
+        try await exerciseTwoHopDelivery(withOutage: false)
+    }
+
+    @Test @MainActor
+    func twoHopBurstSurvivesRelayOutageAndDrainsDurableOutbox() async throws {
+        try await exerciseTwoHopDelivery(withOutage: true)
+    }
+
+    @MainActor
+    private func exerciseTwoHopDelivery(withOutage: Bool) async throws {
         let mesh = makeSerializedReceiptMesh()
         let sender = mesh.addNode(nickname: "sender").service
         let relay = mesh.addNode(nickname: "relay").service
@@ -81,6 +91,46 @@ struct BLEReceiptRoutingTests {
         #expect(diskOutbox().load().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
 
+        var expected = [id: body]
+        if withOutage {
+            // Keep the established session but cut only the final hop. Frames
+            // still reach B. The simulator exercises outbox pressure, not radio buffers.
+            await onReceiptMeshQueue { mesh.silence(1, 2) }
+            let baseline = mesh.deliveredFrameCount(ofType: .noiseEncrypted)
+            let burst = (1...8).map { "relay outage \($0)" }
+            for text in burst {
+                alice.sendPrivateMessage(text, to: destination)
+                let message = try #require(alice.privateMessages(for: destination).first { $0.content == text })
+                expected[message.id] = text
+            }
+            let queued = Set(expected.keys).subtracting([id])
+            try #require(queued.count == burst.count)
+            for _ in 0..<4 { await advance() }
+            #expect(mesh.deliveredFrameCount(ofType: .noiseEncrypted) - baseline >= burst.count)
+            let retained = diskOutbox().load().values.flatMap { $0.map(\.messageID) }
+            #expect(retained.sorted() == queued.sorted())
+            #expect(!queued.contains { receipts.contains($0, read: false, from: recipient.myPeerID) })
+            #expect(!carol.conversations.conversationsByID.values.flatMap(\.messages).contains { queued.contains($0.id) })
+
+            // Silence emits no CoreBluetooth reconnect callback. Trigger the
+            // router's normal retry explicitly while C is still two hops away.
+            await onReceiptMeshQueue { mesh.connect(1, 2) }
+            alice.messageRouter.flushOutbox(for: destination)
+            for _ in 0..<30 {
+                if queued.allSatisfy({ receipts.contains($0, read: false, from: recipient.myPeerID) }) { break }
+                await advance()
+            }
+            try #require(!sender.isPeerConnected(destination))
+            try #require(diskOutbox().load().isEmpty)
+            for messageID in queued {
+                #expect(receipts.contains(messageID, read: false, from: recipient.myPeerID))
+                guard case .delivered? = alice.conversations.deliveryStatus(forMessageID: messageID) else {
+                    Issue.record("Missing delivery status for \(messageID) after the two-hop retry")
+                    continue
+                }
+            }
+        }
+
         // A direct link appears after the relayed receipt. Neither the new
         // connection nor late retry callbacks for either alias may resend.
         await onReceiptMeshQueue {
@@ -97,10 +147,13 @@ struct BLEReceiptRoutingTests {
         for _ in 0..<5 { await advance() }
         let received = carol.conversations.conversationsByID.values
             .flatMap(\.messages)
-            .filter { $0.id == id }
-        #expect(received.map(\.content) == [body])
-        #expect(received.first?.isPrivate == true)
-        #expect(received.first?.senderPeerID?.toShort() == sender.myPeerID)
+            .filter { expected[$0.id] != nil || expected.values.contains($0.content) }
+        #expect(received.map(\.id).sorted() == expected.keys.sorted())
+        for message in received {
+            #expect(message.content == expected[message.id])
+            #expect(message.isPrivate)
+            #expect(message.senderPeerID?.toShort() == sender.myPeerID)
+        }
         #expect(receipts.count(id, read: false, from: recipient.myPeerID) == 1)
         #expect(diskOutbox().load().isEmpty)
     }

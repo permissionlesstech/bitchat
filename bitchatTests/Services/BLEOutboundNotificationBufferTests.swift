@@ -4,6 +4,37 @@ import Testing
 
 struct BLEOutboundNotificationBufferTests {
     @Test
+    func repeatedPauseAndUnsubscribeOnlyDiscardTheDepartingCentralsBacklog() {
+        var buffer = BLEOutboundNotificationBuffer<String>()
+        let frames = (0..<80).map { Data([UInt8($0)]) }
+        for (index, frame) in frames.enumerated() {
+            let targets = index.isMultiple(of: 2) ? ["Alpha", "Charlie"] : ["Charlie"]
+            _ = buffer.enqueue(data: frame, targets: targets, capCount: frames.count)
+        }
+        var delivered: [Data] = []
+        let first = buffer.drain { item in
+            guard delivered.count < 41 else { return false }
+            delivered.append(item.data)
+            return true
+        }
+        #expect(first == 41)
+        buffer.removeTarget { $0 == "Charlie" }
+        for budget in [0, 1, 0, 8, 10] {
+            let limit = delivered.count + budget
+            let sent = buffer.drain { item in
+                guard delivered.count < limit else { return false }
+                #expect(item.targets == ["Alpha"])
+                delivered.append(item.data)
+                return true
+            }
+            #expect(sent == budget)
+        }
+        let surviving = stride(from: 42, to: 80, by: 2).map { frames[$0] }
+        #expect(delivered == Array(frames.prefix(41)) + surviving)
+        #expect(buffer.isEmpty)
+    }
+
+    @Test
     func enqueueStoresNotificationsUntilTaken() {
         var buffer = BLEOutboundNotificationBuffer<String>()
 
