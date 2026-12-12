@@ -35,15 +35,41 @@ private final class RecordingAudioSession: SessionApplying, @unchecked Sendable 
                 throw error
             }
         }
+        #expect(!Thread.isMainThread)
     }
 
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {
+        #expect(!Thread.isMainThread)
         lock.withLock { _activationCalls.append(active) }
     }
 }
 
 private struct PlaybackSessionError: Error {}
 
+/// Suspends the first handoff only. A replacement can finish before the
+/// original player is returned from the preparation queue.
+@MainActor
+private final class PlaybackGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    var waiting: Bool { continuation != nil }
+    private(set) var resumed = false
+
+    func wait() async {
+        guard !isOpen, continuation == nil else { return }
+        await withCheckedContinuation { continuation = $0 }
+        resumed = true
+    }
+
+    func open() {
+        isOpen = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+// Real AVAudioPlayer instances share the same audio hardware.
+@Suite(.serialized)
 @MainActor
 struct VoiceNotePlaybackControllerTests {
     /// A short silent PCM file `AVAudioPlayer` can open on the test host.
@@ -106,6 +132,151 @@ struct VoiceNotePlaybackControllerTests {
         #expect(!controller.isPlaying)
     }
 
+    @Test func pausingDuringPreparationPreservesScrubPositionForResume() async throws {
+        let session = RecordingAudioSession()
+        let gate = PlaybackGate()
+        defer { gate.open() }
+        let coordinator = AudioSessionCoordinator(
+            session: session,
+            testingHooks: .init(beforePlayerHandoff: { await gate.wait() })
+        )
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = VoiceNotePlaybackController(
+            url: url,
+            sessionCoordinator: coordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+
+        controller.play()
+        await waitUntil { gate.waiting }
+        controller.seek(to: 0.5)
+        controller.pause()
+        #expect(!controller.isPlaybackStartPending)
+        gate.open()
+        await waitUntil { session.activationCalls == [true, false] }
+        #expect(!controller.isPlaying)
+        #expect(controller.currentTime == 15)
+
+        controller.play()
+        await waitUntil { !controller.isPlaybackStartPending }
+        #expect(controller.isPlaying)
+        #expect(controller.currentTime >= 14.9)
+        controller.seek(to: 0.25)
+        #expect(controller.isPlaying)
+        #expect(abs(controller.currentTime - 7.5) < 1)
+        controller.stop()
+        await waitUntil { session.activationCalls == [true, false, true, false] }
+        await coordinator.drain()
+    }
+
+    @Test func latePreparationCannotReplaceNewerPlayback() async throws {
+        let session = RecordingAudioSession()
+        let gate = PlaybackGate()
+        defer { gate.open() }
+        let coordinator = AudioSessionCoordinator(
+            session: session,
+            testingHooks: .init(beforePlayerHandoff: { await gate.wait() })
+        )
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let replacement = try makeTempVoiceNote(seconds: 15)
+        defer { try? FileManager.default.removeItem(at: replacement) }
+        let controller = VoiceNotePlaybackController(
+            url: url,
+            sessionCoordinator: coordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+
+        controller.play()
+        await waitUntil { gate.waiting }
+        controller.replaceURL(replacement)
+        controller.play()
+        await waitUntil { !controller.isPlaybackStartPending }
+        #expect(controller.isPlaying)
+        gate.open()
+        await waitUntil { gate.resumed }
+        #expect(controller.isPlaying)
+        #expect(controller.duration == 15)
+        #expect(session.activationCalls == [true])
+
+        controller.stop()
+        await waitUntil { session.activationCalls == [true, false] }
+        await coordinator.drain()
+    }
+
+    enum PendingPlaybackExit: CaseIterable { case stop, routeLoss, discardRow }
+
+    @Test(arguments: PendingPlaybackExit.allCases)
+    func ephemeralPlayerDiscardsCancelledPreparation(_ exit: PendingPlaybackExit) async throws {
+        let session = RecordingAudioSession()
+        let gate = PlaybackGate()
+        defer { gate.open() }
+        let coordinator = AudioSessionCoordinator(
+            session: session,
+            testingHooks: .init(beforePlayerHandoff: { await gate.wait() })
+        )
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var ephemeral: EphemeralDataAudioPlayer? = EphemeralDataAudioPlayer(
+            data: try Data(contentsOf: url),
+            sessionCoordinator: coordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+        let rowWasDiscarded = { [weak ephemeral] in ephemeral == nil }
+
+        ephemeral?.play()
+        await waitUntil { gate.waiting }
+        switch exit {
+        case .stop: ephemeral?.stop()
+        case .routeLoss: await coordinator.handleRouteDeviceUnavailable()
+        case .discardRow:
+            ephemeral = nil
+            #expect(rowWasDiscarded())
+        }
+        #expect(ephemeral?.isPlaybackStartPending != true)
+        gate.open()
+        await waitUntil { session.activationCalls == [true, false] }
+        #expect(ephemeral?.isPlaying != true)
+        await coordinator.drain()
+    }
+
+    @Test func routeLossBlocksHandoffEvenBeforeInterruptionCallbackArrives() async throws {
+        let session = RecordingAudioSession()
+        let preparation = PlaybackGate()
+        let callback = PlaybackGate()
+        defer {
+            preparation.open()
+            callback.open()
+        }
+        let coordinator = AudioSessionCoordinator(
+            session: session,
+            testingHooks: .init(
+                beforeCallbackDelivery: { await callback.wait() },
+                beforePlayerHandoff: { await preparation.wait() }
+            )
+        )
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = VoiceNotePlaybackController(
+            url: url,
+            sessionCoordinator: coordinator,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+
+        controller.play()
+        await waitUntil { preparation.waiting }
+        let routeLoss = Task { await coordinator.handleRouteDeviceUnavailable() }
+        await waitUntil { callback.waiting }
+        preparation.open()
+        await waitUntil { !controller.isPlaybackStartPending }
+        #expect(!controller.isPlaying)
+        callback.open()
+        await routeLoss.value
+        await waitUntil { session.activationCalls == [true, false] }
+        await coordinator.drain()
+    }
+
     @Test func deinitReleasesSessionAndStopsPlayback() async throws {
         let session = RecordingAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
@@ -120,10 +291,12 @@ struct VoiceNotePlaybackControllerTests {
             exclusivity: VoiceNotePlaybackCoordinator()
         )
         controller?.play()
-        // The session acquire is asynchronous now (its blocking IPC runs off
-        // the main thread), so await the activation instead of asserting
-        // right after play().
-        await waitUntil { session.activationCalls == [true] }
+        // Wait for the player to start, not just for the session to activate.
+        // Dropping the controller during handoff would exercise a different path.
+        await waitUntil {
+            session.activationCalls == [true] && controller?.isPlaybackStartPending == false
+        }
+        #expect(controller?.isPlaying == true)
 
         // Navigating away discards the row's @StateObject mid-playback:
         // deinit must release the session hold (a fire-and-forget hop onto
@@ -131,6 +304,7 @@ struct VoiceNotePlaybackControllerTests {
         controller = nil
 
         await waitUntil { session.activationCalls == [true, false] }
+        await coordinator.drain()
     }
 
     @Test func activationFailureDoesNotStartUnregisteredPlayback() async throws {
@@ -200,6 +374,7 @@ struct VoiceNotePlaybackControllerTests {
         await waitUntil { session.activationCalls == [true, false, true, false, true, true] && ephemeral?.isPlaybackStartPending == false }
         ephemeral = nil
         await waitUntil { session.activationCalls == [true, false, true, false, true, true, false] }
+        await coordinator.drain()
     }
 
     @Test func ephemeralDataAudioPlayerHandlesActivationFailureAndCorruptDataWithoutLeakingSession() async throws {

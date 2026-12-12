@@ -246,6 +246,46 @@ private func makeTemporaryImageURL() throws -> URL {
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
+    #if os(iOS)
+    @Test("Places filtering and chat navigation fit the same compact header")
+    func compactSearchHeaders() {
+        let feed = ChatSearchBar.feedFilter(query: .constant("meetup"), onClose: {})
+        let chat = ChatSearchBar(
+            query: .constant("meetup"), matchCount: 2, activeMatchIndex: 0,
+            onPrevious: {}, onNext: {}, onClose: {}
+        )
+        let compact = CGSize(width: 320, height: 200)
+        let feedSize = UIHostingController(rootView: feed).sizeThatFits(in: compact)
+        let chatSize = UIHostingController(rootView: chat).sizeThatFits(in: compact)
+        #expect(feedSize.height > 0)
+        #expect(feedSize.height == chatSize.height)
+        #expect(feedSize.width <= compact.width)
+        #expect(chatSize.width <= compact.width)
+
+        #if compiler(>=6.2)
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            feed
+            chat
+        })
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: .zero)
+        window.frame = CGRect(x: 0, y: 0, width: compact.width, height: feedSize.height + chatSize.height)
+        host.safeAreaRegions = []
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let screenshot = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in
+            let rendered = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            #expect(rendered)
+        }
+        Attachment.record(screenshot, named: "places-and-chat-search.png")
+        #endif
+    }
+    #endif
+
     @Test
     func fingerprintView_renders_verifiedAndPendingStates() async {
         let (viewModel, transport, _) = makeSmokeViewModel()
@@ -336,8 +376,6 @@ struct ViewSmokeTests {
         let myQR = MyQRView(qrString: "bitchat://verify?name=alice&npub=npub1test")
         let qrCode = QRCodeImage(data: "bitchat://verify?hello=world", size: 96)
 
-        _ = myQR.body
-        _ = qrCode.body
         _ = mount(myQR)
         _ = mount(qrCode)
         _ = mount(
@@ -541,16 +579,16 @@ struct ViewSmokeTests {
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
         let paymentLightning = PaymentChipView(paymentType: .lightning("lightning:lnbc1test"))
 
-        _ = header.body
-        _ = featureRow.body
-        _ = paymentCashu.body
-        _ = paymentLightning.body
-        _ = DeliveryStatusView(status: .sending).body
-        _ = DeliveryStatusView(status: .sent).body
-        _ = DeliveryStatusView(status: .delivered(to: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .read(by: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .failed(reason: "offline")).body
-        _ = DeliveryStatusView(status: .partiallyDelivered(reached: 2, total: 3)).body
+        // SwiftUI supplies state and environment only to mounted views.
+        let statuses: [DeliveryStatus] = [
+            .notSentYet, .sending, .carried, .sent,
+            .delivered(to: "Alice", at: Date()), .read(by: "Alice", at: Date()),
+            .failed(reason: "offline"), .partiallyDelivered(reached: 2, total: 3)
+        ]
+        for status in statuses {
+            _ = mount(DeliveryStatusView(status: status))
+            #expect(!status.bitchatDescription.isEmpty)
+        }
         _ = mount(appInfo)
         _ = mount(header)
         _ = mount(featureRow)
@@ -821,8 +859,6 @@ struct ViewSmokeTests {
         )
         let playback = VoiceNotePlaybackController(url: audioURL)
 
-        _ = waveformView.body
-        _ = imageView.body
         _ = mount(waveformView)
         _ = mount(imageView)
         _ = mount(voiceNoteView)
@@ -1854,22 +1890,35 @@ struct ViewSmokeTests {
         let maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
         #expect(sv.contentOffset.y < maxYBefore - 100, "Expected initial unread landing to sit above bottom")
 
+        // A scroll animation can still be in flight after a fixed delay.
+        // Require the same tolerance through subsequent layout passes.
+        func expectSettledAtBottom(after action: String) async {
+            var arrived: ContinuousClock.Instant?
+            var bottom = maxYBefore
+            let settled = await TestHelpers.waitUntil {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                bottom = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+                guard abs(bottom - sv.contentOffset.y) <= 32 else {
+                    arrived = nil
+                    return false
+                }
+                guard let start = arrived else {
+                    arrived = .now
+                    return false
+                }
+                return start.duration(to: .now) >= .milliseconds(100)
+            }
+            #expect(settled, "Expected bottom after \(action) (offsetY=\(sv.contentOffset.y), maxY=\(bottom))")
+        }
+
         // 1. Typing a reply in the composer scrolls the list to the bottom.
         draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
         draftModel.replaceText("On my way!")
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterType = -sv.adjustedContentInset.top
-        let maxYAfterType = max(minYAfterType, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterType - sv.contentOffset.y <= 32,
-            "Expected typing a reply to scroll to bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterType))"
-        )
+        await expectSettledAtBottom(after: "typing a reply")
 
         // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
-        sv.setContentOffset(CGPoint(x: 0, y: minYAfterType), animated: false)
+        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         try? await Task.sleep(nanoseconds: 80_000_000)
@@ -1889,16 +1938,7 @@ struct ViewSmokeTests {
             ),
             to: convID
         )
-        try? await Task.sleep(nanoseconds: 400_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterSend = -sv.adjustedContentInset.top
-        let maxYAfterSend = max(minYAfterSend, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterSend - sv.contentOffset.y <= 32,
-            "Expected sending own reply from scrolled-up position to land at bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterSend))"
-        )
+        await expectSettledAtBottom(after: "sending a reply")
         window.isHidden = true
     }
     #endif

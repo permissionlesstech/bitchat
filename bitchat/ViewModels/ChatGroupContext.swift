@@ -93,6 +93,17 @@ protocol ChatGroupContext: AnyObject {
 }
 
 extension ChatGroupContext {
+    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
+    /// local favorites first, then creator-distributed or message-learned
+    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
+    /// both always agree on whether a member is Nostr-routable.
+    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }
@@ -257,17 +268,6 @@ extension ChatViewModel: ChatGroupContext {
             return route.nostrPubkeyHex
         }
         return fallbackHex
-    }
-
-    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
-    /// local favorites first, then creator-distributed or message-learned
-    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
-    /// both always agree on whether a member is Nostr-routable.
-    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
-        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
-            return known
-        }
-        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
     }
 
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? {

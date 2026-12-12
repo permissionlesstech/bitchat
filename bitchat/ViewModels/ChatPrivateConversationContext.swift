@@ -97,6 +97,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func peerNickname(for peerID: PeerID) -> String?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool
     func isPeerBlocked(_ peerID: PeerID) -> Bool
     func noisePublicKey(for peerID: PeerID) -> Data?
     /// Resolves a short conversation ID when its live mesh identity is gone.
@@ -194,6 +195,7 @@ extension ChatPrivateConversationContext {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
     var usesConfirmedNostrPrivateSend: Bool { false }
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
@@ -241,6 +243,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         meshService.isPeerReachable(peerID)
+    }
+
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool {
+        meshService.confirmsPrivateSendImmediately(to: peerID)
     }
 
     func noisePublicKey(for peerID: PeerID) -> Data? {

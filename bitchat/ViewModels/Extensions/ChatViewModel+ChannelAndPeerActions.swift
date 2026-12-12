@@ -72,8 +72,10 @@ extension ChatViewModel {
     /// - Parameter content: The message content to send
     /// - Note: Automatically handles command processing if content starts with '/'
     ///         Routes to private chat if one is selected, otherwise broadcasts
+    /// - Returns: Whether the outgoing coordinator accepted the message for processing.
+    @discardableResult
     @MainActor
-    func sendMessage(_ content: String) {
+    func sendMessage(_ content: String) -> Bool {
         outgoingCoordinator.sendMessage(content)
     }
 

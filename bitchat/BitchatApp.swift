@@ -103,38 +103,63 @@ struct BitchatApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 680)
         .windowResizability(.contentMinSize)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
-                Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.chats.rawValue)
-                }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.nearby.rawValue)
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.places.rawValue)
-                }
-                .keyboardShortcut("3", modifiers: .command)
-
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut("4", modifiers: .command)
-            }
-        }
+        .commands { RootTabCommands() }
         #endif
     }
 }
+
+#if os(macOS)
+private struct RootTabSelectionKey: FocusedValueKey {
+    typealias Value = @MainActor (AppRootTab) -> Void
+}
+
+extension FocusedValues {
+    var selectBitchatTab: (@MainActor (AppRootTab) -> Void)? {
+        get { self[RootTabSelectionKey.self] }
+        set { self[RootTabSelectionKey.self] = newValue }
+    }
+}
+
+/// Each window publishes its own handler, including when a text field has focus.
+private struct RootTabCommands: Commands {
+    @FocusedValue(\.selectBitchatTab) private var selectTab
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+        CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
+            Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
+                selectTab?(.chats)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
+                selectTab?(.nearby)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
+                selectTab?(.places)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 import BackgroundTasks

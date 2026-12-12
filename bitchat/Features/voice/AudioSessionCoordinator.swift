@@ -119,9 +119,13 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         private let stateLock = NSLock()
         private var lifecycle = Lifecycle.acquiring
         private var lifecycleEpoch: UInt64 = 0
-        /// A terminal event that lands while the token is registered but not
-        /// yet handed off invalidates the acquire before its caller can start.
-        private var terminalEventPendingHandoff = false
+        /// A terminal event invalidates both session acquisition and any
+        /// player still preparing while the main-actor callback is in transit.
+        private var hasTerminalEvent = false
+
+        fileprivate var canStartPlayback: Bool {
+            stateLock.withLock { lifecycle == .ready && !hasTerminalEvent }
+        }
 
         fileprivate init(
             coordinator: AudioSessionCoordinator,
@@ -150,12 +154,15 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                 case .acquiring:
                     switch kind {
                     case .interrupted:
-                        terminalEventPendingHandoff = true
+                        hasTerminalEvent = true
                     case .categoryEscalated:
                         break
                     }
                     return nil
                 case .ready:
+                    if kind == .interrupted || onCategoryEscalated == nil {
+                        hasTerminalEvent = true
+                    }
                     return CallbackTicket(token: self, kind: kind, lifecycleEpoch: lifecycleEpoch)
                 case .released:
                     return nil
@@ -171,7 +178,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         fileprivate func completeHandoff() -> Bool {
             stateLock.withLock {
                 guard lifecycle == .acquiring,
-                      !terminalEventPendingHandoff
+                      !hasTerminalEvent
                 else { return false }
                 lifecycle = .ready
                 return true
@@ -185,7 +192,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
                 guard lifecycle != .released else { return false }
                 lifecycle = .released
                 lifecycleEpoch &+= 1
-                terminalEventPendingHandoff = false
+                hasTerminalEvent = false
                 return true
             }
         }
@@ -214,20 +221,23 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     struct TestingHooks: Sendable {
         let beforeAcquireHandoff: (@Sendable () async -> Void)?
         let beforeCallbackDelivery: (@Sendable () async -> Void)?
+        let beforePlayerHandoff: (@MainActor @Sendable () async -> Void)?
 
         init(
             beforeAcquireHandoff: (@Sendable () async -> Void)? = nil,
-            beforeCallbackDelivery: (@Sendable () async -> Void)? = nil
+            beforeCallbackDelivery: (@Sendable () async -> Void)? = nil,
+            beforePlayerHandoff: (@MainActor @Sendable () async -> Void)? = nil
         ) {
             self.beforeAcquireHandoff = beforeAcquireHandoff
             self.beforeCallbackDelivery = beforeCallbackDelivery
+            self.beforePlayerHandoff = beforePlayerHandoff
         }
     }
 
     static let shared = AudioSessionCoordinator(session: SystemAudioSession())
 
     private let session: SessionApplying
-    private let testingHooks: TestingHooks
+    fileprivate let testingHooks: TestingHooks
     /// Confines all mutable state, serializes whole acquire/release
     /// operations (two rapid presses can't interleave their category and
     /// activation calls), and hosts the blocking session IPC off main.
@@ -527,6 +537,98 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             Task { await self.handleRouteDeviceUnavailable() }
         })
         #endif
+    }
+}
+
+/// Owns one note's playback request through session acquisition and player
+/// preparation. The controller gives up the player until the main-actor
+/// completion. A cancelled request keeps its token until its own player stops.
+@MainActor
+final class VoiceNotePlaybackSession {
+    /// The player is only accessed on the preparation queue between dispatch
+    /// and handoff. No controller, delegate or timer retains access meanwhile.
+    private struct Candidate: @unchecked Sendable {
+        let player: AVAudioPlayer
+    }
+
+    /// Keep slow hardware setup independent of route-loss and interruption
+    /// handling on the session coordinator's queue.
+    private static let preparationQueue = DispatchQueue(
+        label: "chat.bitchat.voice-note.prepare",
+        qos: .userInitiated
+    )
+
+    private let coordinatorOverride: AudioSessionCoordinator?
+    private var currentRequest: UUID?
+    private var token: AudioSessionCoordinator.Token?
+    var isPending: Bool { currentRequest != nil && token == nil }
+
+    init(coordinator: AudioSessionCoordinator?) {
+        self.coordinatorOverride = coordinator
+    }
+
+    func start(
+        _ player: AVAudioPlayer,
+        onInterrupted: @escaping @MainActor () -> Void,
+        onPrepared: @escaping @MainActor (AVAudioPlayer?) -> Void
+    ) {
+        let request = UUID()
+        currentRequest = request
+        let coordinator = coordinatorOverride ?? .shared
+        player.delegate = nil
+        let candidate = Candidate(player: player)
+        Task { @MainActor [weak self] in
+            guard self?.currentRequest == request else { return }
+            let token: AudioSessionCoordinator.Token
+            do {
+                token = try await coordinator.acquire(.playback) { [weak self] in
+                    guard self?.currentRequest == request else { return }
+                    onInterrupted()
+                }
+            } catch {
+                guard self?.currentRequest == request else { return }
+                SecureLogger.error("Failed to activate voice note session: \(error)", category: .voice)
+                self?.currentRequest = nil
+                onPrepared(nil)
+                return
+            }
+            guard self?.currentRequest == request else {
+                coordinator.release(token)
+                return
+            }
+
+            // Even with an active session, prepareToPlay can synchronously
+            // contact the audio server. Never wait for it on the main thread.
+            let prepared = await withCheckedContinuation { continuation in
+                Self.preparationQueue.async {
+                    continuation.resume(returning: candidate.player.prepareToPlay())
+                }
+            }
+            if let beforeHandoff = coordinator.testingHooks.beforePlayerHandoff {
+                await beforeHandoff()
+            }
+            guard let self, self.currentRequest == request, prepared, token.canStartPlayback else {
+                Self.preparationQueue.async {
+                    candidate.player.stop()
+                    coordinator.release(token)
+                }
+                if self?.currentRequest == request {
+                    self?.currentRequest = nil
+                    onPrepared(nil)
+                }
+                return
+            }
+            self.token = token
+            onPrepared(candidate.player)
+        }
+    }
+
+    func release() {
+        currentRequest = nil
+        if let token {
+            (coordinatorOverride ?? .shared).release(token)
+            self.token = nil
+        }
     }
 }
 

@@ -1,48 +1,111 @@
-# Architecture V2
+# App architecture V2
 
-This branch starts a larger simplification effort focused on performance, reliability, and maintainability without rewriting the transport and protocol stack in one pass.
+The migration to feature models and a single conversation store is complete.
+Start in [AppRuntime](../bitchat/App/AppRuntime.swift) to trace startup or
+[ConversationStore](../bitchat/App/ConversationStore.swift) to trace a message.
 
-## What Landed
+## State ownership
 
-1. `AppRuntime` is now the composition root for startup, lifecycle, notification routing, and shared-content intake.
-2. `BitchatApp` is reduced to app wiring and no longer owns operational startup logic.
-3. `AppEventStream` introduced a typed async event surface for app-level events. It had no subscribers, and #1903 removed it.
-4. `PeerHandle` and `ConversationID` establish canonical identity/conversation keys above the existing transport-specific IDs.
-5. `IdentityResolver` mirrors the current peer graph into canonical handles.
-6. `ConversationStore` now owns app-layer conversation context for the active public channel and selected private conversation, while also mirroring the current public/private message timelines under canonical IDs.
-7. `AppRuntime` now owns Tor, screenshot, and Nostr reconnect observer wiring instead of leaving that app-lifecycle graph inside `ChatViewModel`.
-8. `PublicChatModel`, `PrivateInboxModel`, `PrivateConversationModel`, `ConversationUIModel`, `LocationChannelsModel`, and `PeerListModel` provide focused view-facing models for public chat, private inbox state, selected-DM state, composer/message interactions, location-channel state, and peer counts. `PrivateInboxModel` now reads its message, unread, and selection state directly from `ConversationStore` instead of merging through `PrivateChatManager`.
-9. `AppChromeModel` now owns app-chrome presentation state for nickname editing, fingerprint routing, app-info/location sheet visibility, unread-private-chat affordances, and screenshot/privacy UI.
-10. `ContentView`, `MessageListView`, `LocationChannelsSheet`, `LocationNotesView`, `CommandSuggestionsView`, `FingerprintView`, and `VerificationSheetView` no longer talk directly to `ChatViewModel` or location singletons for their primary app-layer state; they consume feature-scoped models injected from `AppRuntime`.
-11. `PeerListModel` now consumes the runtime-owned `LocationChannelsModel` instead of reading the location manager directly, and QR scan parsing is funneled through `VerificationModel` rather than the SwiftUI views.
-12. `ChatViewModel` is thinner on the app side: startup wiring now lives in `ChatViewModelBootstrapper`, send/lifecycle/transport seams live in focused coordinators, and peer-list notification/timer state now lives in `ChatPeerListCoordinator` instead of the main view model.
+| Responsibility | Owner |
+| --- | --- |
+| Startup, lifecycle, Tor and relay observers | `AppRuntime` with `AppRuntimeDependencies` |
+| Deep links, notification handoffs, shared content and selection observers | [AppRouteCoordinator](../bitchat/App/AppRouteCoordinator.swift) with `NotificationResponseRoute` for notification taps |
+| In-memory timelines, message indexes, delivery status, unread boundaries and conversation selection | `ConversationStore` on the main actor |
+| Direct-message retries, acknowledgements, expiry and cancellation | `MessageRouter` with `PrivateMessageOutbox` for in-memory queues and `MessageRoutes` for transport selection |
+| Group membership and changes | `ChatGroupCoordinator` delegates key distribution to `GroupKeyDelivery`, outgoing messages to `GroupMessageDelivery` and incoming messages to `GroupMessageInbox` |
+| Private history and saved read receipts when persistence is enabled | `EncryptedHistoryStore` |
+| Transport wiring and coordination | `ChatViewModelBootstrapper`, `ChatViewModel` and its feature coordinators |
+| Window presentation and navigation | `ContentView` composes `ContentNavigationRail`, `ContentPresentationModifier` and `PublicConversationPane`. `PublicChatSearch` tracks matches per window. |
 
-## Why This Shape
+`BitchatApp` installs the runtime's [environment models](../bitchat/App/AppEnvironmentModels.swift)
+in the SwiftUI tree. A view can observe the feature it renders, such as
+`PublicChatModel`, `PrivateInboxModel` or `PrivateConversationModel`. Views
+that only forward the models into a sheet can pass the non-observing
+`appEnvironmentModels` bundle through `installAppEnvironment(_:)`.
 
-- `ChatViewModel` remains the active domain/UI bridge so the app can keep working while we migrate feature-by-feature.
-- The new runtime/store layer gives us a safe place to move lifecycle, routing, and cross-cutting state before we split the UI into smaller feature models.
-- `ConversationStore` now owns the selected conversation context and private-inbox read state, which lets feature models read one runtime-managed source of truth for focus/navigation and DM timelines even while legacy mutation paths still flow through `ChatViewModel`.
-- The new chrome model lets us remove presentation-only state from `ChatViewModel` without forcing a big rewrite of the domain/message paths.
-- The private-conversation model pulls selected-DM header identity, availability, encryption, and favorite state out of `ContentView`, which keeps the view from re-implementing peer lookup rules.
-- The conversation UI model centralizes composer state, autocomplete, message formatting, and row-level actions so the main views no longer proxy most conversation interactions directly to `ChatViewModel`.
-- The location channels model gives the remaining location-heavy views a focused adapter over the location/bookmark/network singletons, which reduces direct global reads in the view layer and makes smoke/architecture tests more reliable.
-- Reusing that same location model inside the peer-list feature keeps geohash/mesh presence presentation on one runtime-owned source of truth instead of mixing view models with singleton reads.
-- `BitchatApp` now injects only feature-scoped models into the view tree, which removes the old pattern of keeping `ChatViewModel` as a global environment object for the entire app shell.
-- Routing QR scan parsing through the verification model keeps the verification UI as a passive renderer and gives us a clearer seam for future camera/manual-scan behavior changes.
-- The new `ChatViewModel` coordinators are intentionally transitional: they shrink the main file and isolate composition, lifecycle, transport, and peer-list responsibilities without forcing a risky rewrite of the transport/BLE core in the same pass.
+## Following a message
 
-## Next Steps
+1. A transport sends a typed `TransportEvent` to the main-actor
+   [delegate](../bitchat/ViewModels/Extensions/ChatViewModel+Delegates.swift).
+   `ChatViewModel` dispatches the event to the appropriate coordinator.
+   For an incoming public mesh message, start with `ChatTransportEventCoordinator`.
+2. The public or private conversation coordinator applies the relevant
+   [conversation operation](../bitchat/ViewModels/Extensions/ChatViewModel+ConversationIntents.swift).
+   The store updates the affected conversation and emits `ConversationChange`.
+3. `PublicChatModel` observes the active public conversation.
+   `PrivateInboxModel` tracks unread peers and republishes changes for the
+   selected conversation. `PrivateConversationModel` resolves the selected
+   peer's header and availability.
+4. For outgoing messages, a delivery update changes the row by message ID.
+   The router tracks outstanding sends separately from the visible timeline.
 
-1. Migrate view composition from one global `ChatViewModel` to focused feature models backed by `ConversationStore`.
-2. Route more inbound transport events through typed app/domain events instead of delegate plus notification fan-out.
-3. Move private/public conversation mutation behind the new store instead of still mirroring legacy message writes from `ChatViewModel`.
-4. Replace remaining singleton-heavy seams with injected runtime services where practical.
-5. Revisit actor isolation for identity and conversation state once the remaining message/peer models are safe to move off the main actor.
+## Retrying a private message
 
-## Transport Follow-Up
+[MessageRoutes](../bitchat/Services/MessageRoutes.swift) evaluates live
+transport availability. [CourierDirectory](../bitchat/Services/Courier/CourierDirectory.swift)
+looks up potential carriers. [PrivateMessageOutbox](../bitchat/Services/Courier/PrivateMessageOutbox.swift)
+updates the current queue by peer and ID so a synchronous receipt cannot
+be overwritten by a stale batch. Favorite status changes have a separate
+[queue](../bitchat/Services/FavoriteNotificationQueue.swift).
 
-The Bluetooth architecture branch begins step 2 by adding a typed `TransportEvent` boundary. Transports now emit typed events to `TransportEventDelegate`; #1910 removed the legacy `BitchatDelegate` bridge.
+[MessageRouter](../bitchat/Services/MessageRouter.swift) retains a private
+message before handing it to a transport. A connected BLE peer can still
+be waiting for a handshake. The pending copy shares the router's deadline
+and is keyed by peer and message ID. A receipt, eviction or expiry retires
+that copy. BLE reports a send when it dispatches the packet. A bridge
+confirmation also counts as sent and survives restart. Neither confirms
+that the recipient read the message.
 
-The branch also starts carving performance-sensitive BLE scheduling state out of `BLEService`: pending write backpressure now lives in `BLEOutboundWriteBuffer`, giving the outbound hot path a focused, unit-tested component before deeper fragmentation and link-scheduler work.
+[PrivateDeliveryAttempt](../bitchat/Services/PrivateDeliveryAttempt.swift)
+groups the failover timer, secure session retry flag and pending relay
+callbacks for one peer and message ID. Removing this entry cancels the
+timer and invalidates outstanding callbacks. A bridge deposit can complete
+independently while a direct relay publish is still waiting for a response.
 
-The next transport slice continues that path by extracting ingress link memory and outbound fanout selection. `BLEIngressLinkRegistry` now owns duplicate/last-hop tracking, ingress peer memory, and direct-link sender binding decisions, while `BLEFanoutSelector` owns deterministic broadcast subsetting and ingress-peer/link exclusion. `BLEService` still coordinates CoreBluetooth callbacks, but these hot-path decisions are now pure, covered units instead of inline dictionary logic.
+[MessageOutboxStore](../bitchat/Services/Courier/MessageOutboxStore.swift)
+reads existing sealed snapshots and keeps queues of up to 12 messages
+inline. Larger snapshots migrate on their next write to
+[sealed pages](../bitchat/Services/Courier/MessageOutboxPages.swift) in
+`outbox.sealed.pages/`. If only one page changes and all references stay
+the same, the store atomically replaces just that page. For a layout change
+or a multi-page update it writes new pages first, atomically replaces
+`outbox.sealed` and then removes superseded pages. A temporary file access
+failure defers loading. When a page is missing or corrupt, the store logs
+the loss and recovers the others.
+The panic wipe removes both the index and its page directory.
+
+**Downgrades.** Older versions cannot read the paged format. Allow pending
+messages to finish sending and receive their receipts before switching
+back to an older build.
+
+## Choosing a conversation key
+
+Public conversations use `.mesh` or `.geohash` with a lowercased geohash. Use
+`ConversationID.directPeer(_:)` for a direct conversation. It constructs a
+`PeerHandle` from the routing `PeerID`. When the routing ID changes, the
+coordinators explicitly consolidate the timelines using
+`migrateConversation(from:to:)`. Selection moves with the conversation.
+The old `IdentityResolver` and timeline synchronization bridges were removed.
+
+`ChatViewModel.messages`, `privateChats` and `unreadPrivateMessages` are
+derived, read-only views. Use `privateMessages(for:)` to read one peer's
+timeline. Reading `privateChats` builds a dictionary for every direct chat.
+
+## Search in Places and chat
+
+The Places feed filters visible posts as the query changes. Use
+[`ChatSearchBar.feedFilter`](../bitchat/Views/Components/ChatSearchBar.swift)
+in both compact and split layouts. A chat timeline keeps its rows and
+provides a match count and jump buttons. The
+[compact header test](../bitchatTests/ViewSmokeTests.swift) renders both
+headers at 320 points and attaches this comparison to the iOS test result.
+
+![Places filter above chat navigation with the same query](places-and-chat-search.png)
+
+## Further reading
+
+- [Conversation store design and migration history](CONVERSATION-STORE-DESIGN.md)
+- [BLE queue ownership and link events](BLE-ARCHITECTURE-V3.md)
+- [App architecture tests](../bitchatTests/AppArchitectureTests.swift) and
+  [conversation store tests](../bitchatTests/ConversationStoreTests.swift)
+- [Delivery checks on three iPhones](DEVICE-DELIVERY-CHECK.md)

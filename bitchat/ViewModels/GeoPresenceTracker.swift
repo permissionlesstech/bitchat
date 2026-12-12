@@ -82,20 +82,16 @@ final class GeoPresenceTracker {
         }
     }
 
-    /// Marks a peer teleported on a follow-up main-actor hop (keeps the
-    /// inbound hot path free of presence-store writes).
+    /// Mark in the same main-actor turn as recording presence. A deferred
+    /// write could resurrect the badge after a channel switch or removal.
     @MainActor
-    func scheduleMarkPeerTeleported(_ key: String, logged: Bool) {
-        Task { @MainActor [weak context] in
-            guard let context else { return }
-            context.markGeoTeleported(key)
-            if logged {
-                SecureLogger.info(
-                    "GeoTeleport: mark peer teleported key=\(key.prefix(8))… total=\(context.teleportedGeoCount)",
-                    category: .nostr
-                )
-            }
-        }
+    func markPeerTeleported(_ key: String) {
+        guard let context else { return }
+        context.markGeoTeleported(key)
+        SecureLogger.info(
+            "GeoTeleport: mark peer teleported key=\(key.prefix(8))… total=\(context.teleportedGeoCount)",
+            category: .nostr
+        )
     }
 
     @MainActor

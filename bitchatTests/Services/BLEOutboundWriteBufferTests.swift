@@ -4,6 +4,36 @@ import Testing
 
 struct BLEOutboundWriteBufferTests {
     @Test
+    func stalledLinkDoesNotBlockAnotherPeerOrLosePriorityOnResume() {
+        var buffer = BLEOutboundWriteBuffer()
+        let media = (0..<80).map { Data([UInt8($0)]) }
+        for frame in media {
+            _ = buffer.enqueue(data: frame, for: "Charlie", priority: .fileTransfer, capBytes: 80)
+        }
+        var delivered: [Data] = []
+        func drain(_ budget: Int) -> Int {
+            let limit = delivered.count + budget
+            return buffer.drain(for: "Charlie") { write in
+                guard delivered.count < limit else { return false }
+                delivered.append(write.data)
+                return true
+            }
+        }
+        #expect(drain(0) == 0)
+        #expect(drain(41) == 41) // Cross the queue compaction boundary.
+        let receipt = Data([0xFF])
+        _ = buffer.enqueue(data: receipt, for: "Charlie", priority: .high, capBytes: 80)
+        _ = buffer.enqueue(data: receipt, for: "Alpha", priority: .high, capBytes: 80)
+        let sentToAlpha = buffer.drain(for: "Alpha") { $0.data == receipt }
+        #expect(sentToAlpha == 1)
+        for budget in [0, 1, 0, 7, 32] { #expect(drain(budget) == budget) }
+        var expected = media
+        expected.insert(receipt, at: 41)
+        #expect(delivered == expected)
+        #expect(buffer.isEmpty)
+    }
+
+    @Test
     func enqueueOrdersWritesByPriority() {
         var buffer = BLEOutboundWriteBuffer()
         let peerID = "peer-1"

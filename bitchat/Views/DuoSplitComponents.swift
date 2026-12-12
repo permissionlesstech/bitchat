@@ -410,7 +410,7 @@ struct PlaceFeedTrailingPane: View {
             } trailing: {
                 TopBarIconButton(
                     systemImage: "magnifyingglass",
-                    accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for search toggle button"),
+                    accessibilityLabel: ChatSearchBar.feedSearchLabel,
                     color: isSearchPresented ? palette.accent : palette.secondary,
                     action: {
                         withAnimation(.easeInOut(duration: 0.18)) {
@@ -449,20 +449,12 @@ struct PlaceFeedTrailingPane: View {
             }
 
             if isSearchPresented {
-                ChatSearchBar(
-                    query: $searchQuery,
-                    matchCount: 0,
-                    activeMatchIndex: nil,
-                    showNavigationControls: false,
-                    onPrevious: {},
-                    onNext: {},
-                    onClose: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            isSearchPresented = false
-                            searchQuery = ""
-                        }
+                ChatSearchBar.feedFilter(query: $searchQuery) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isSearchPresented = false
+                        searchQuery = ""
                     }
-                )
+                }
             }
         }
 

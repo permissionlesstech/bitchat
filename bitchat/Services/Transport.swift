@@ -131,6 +131,19 @@ protocol SynchronousMessageTransportEventDelegate: TransportEventDelegate {
     func didReceiveTransportMessageSynchronously(_ message: BitchatMessage) -> Bool
 }
 
+/// The durable outbox and the pre-handshake copy share one delivery window.
+enum PrivateMessageRetention {
+    static let maxMessagesPerPeer = 100
+    static let lifetime: TimeInterval = 24 * 60 * 60
+}
+
+/// A transport that keeps a second copy while establishing a session must
+/// honor the original deadline and allow the outbox to retire that copy.
+protocol PendingPrivateMessageTransport: Transport {
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, expiresAt: Date)
+    func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID)
+}
+
 protocol Transport: AnyObject {
     // Typed event sink for transport-domain events.
     var eventDelegate: TransportEventDelegate? { get set }
@@ -236,6 +249,14 @@ extension BitchatMessage {
 }
 
 extension Transport {
+    /// Nostr reports acceptance in the publish callback. BLE emits a
+    /// delivery event after the handshake queue drains. In either case
+    /// a handoff to a local queue is still "sending".
+    func confirmsPrivateSendImmediately(to peerID: PeerID) -> Bool {
+        !(self is NostrTransport) && !(self is PendingPrivateMessageTransport)
+            && canDeliverSecurely(to: peerID)
+    }
+
     // Inert defaults for transports that only handle a subset of the mesh
     // surface (e.g. NostrTransport for offline private messaging).
     func currentPeerSnapshots() -> [TransportPeerSnapshot] { [] }
@@ -283,7 +304,7 @@ protocol TransportPeerEventsDelegate: AnyObject {
     @MainActor func didUpdatePeerSnapshots(_: [TransportPeerSnapshot])
 }
 
-extension BLEService: Transport {}
+extension BLEService: PendingPrivateMessageTransport {}
 extension BLEService: MeshFileTransferring {}
 extension BLEService: MeshVoiceStreaming {}
 extension BLEService: MeshCourierTransporting {}

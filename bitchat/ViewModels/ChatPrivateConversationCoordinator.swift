@@ -246,7 +246,7 @@ final class ChatPrivateConversationCoordinator {
             messageID: messageID
         )
         let requiresNostrTransport = !PrivateMessagePacket.contentFitsOnWire(content)
-        if (!requiresNostrTransport && (isConnected || isReachable))
+        if (!requiresNostrTransport && (isConnected || isReachable) && context.confirmsMeshSendImmediately(to: peerID))
             || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }

@@ -453,6 +453,22 @@ struct PlaceFeedManagerTests {
         #expect(!unblocked.contains(where: { $0.id == items[1].id }))
     }
 
+    @Test("The Places search field filters posts without jumping to chat messages")
+    func feedSearchUsesFilterControls() {
+        var query = ""
+        var closed = false
+        let search = ChatSearchBar.feedFilter(query: Binding(get: { query }, set: { query = $0 })) {
+            closed = true
+        }
+        search.query = "meetup"
+        #expect(query == "meetup")
+        #expect(!search.showNavigationControls)
+        #expect(search.matchCount == 0)
+        #expect(search.activeMatchIndex == nil)
+        search.onClose()
+        #expect(closed)
+    }
+
     @Test
     func placeFeedAndThreadViewsRenderWithoutCrashing() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)

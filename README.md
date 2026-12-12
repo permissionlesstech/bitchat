@@ -150,6 +150,9 @@ If `iPhone 17` is unavailable, choose an installed simulator from:
 xcodebuild -showdestinations -project bitchat.xcodeproj -scheme "bitchat (iOS)"
 ```
 
+For physical Bluetooth delivery, backgrounding and relay checks, follow the
+[three-iPhone procedure](docs/DEVICE-DELIVERY-CHECK.md).
+
 ### Option 2: Using `just`
 
 ```bash
@@ -168,7 +171,7 @@ SwiftPM suite and `just test-ios` runs the iPhone 17 simulator suite.
 
 ## Localization
 
-- App localizations live in `bitchat/Localizable.xcstrings` (61 locales). At runtime, plain strings ship compressed in `bitchat/Resources/Localizations.zlib`, CLDR plural/substitution entries ship in `bitchat/Resources/LocalizablePlurals.xcstrings`, and system permission prompts ship in `bitchat/Resources/InfoPlist.xcstrings`.
+- App localizations live in `bitchat/Localizable.xcstrings` (61 locales). Xcode generates `Localizations.zlib` in the built app's resources. SwiftPM compiles the main catalog directly. The tracked plural catalog is `bitchat/Resources/LocalizablePlurals.xcstrings` and system permission prompts live in `bitchat/Resources/InfoPlist.xcstrings`.
 - Share extension strings live in `bitchatShareExtension/Localization/Localizable.xcstrings` (61 locales), and Notification Service Extension strings live in `bitchatNotificationServiceExtension/Localization/Localizable.xcstrings` (61 locales).
-- Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the compressed and plural catalogs with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --zlib-out bitchat/Resources/Localizations.zlib --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
+- Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the plural catalog with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
 - Run `xcodebuild -project bitchat.xcodeproj -scheme "bitchat (macOS)" -configuration Debug CODE_SIGNING_ALLOWED=NO build` to compile-check any localization updates.

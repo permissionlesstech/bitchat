@@ -4,6 +4,7 @@ import Foundation
 struct BLEPendingPrivateMessage: Equatable {
     let content: String
     let messageID: String
+    let expiresAt: Date
 }
 
 struct BLEPendingTypedPayload: Equatable {
@@ -30,19 +31,58 @@ struct BLENoiseSessionQueues {
         typedPayloadsByPeerID.removeAll()
     }
 
-    mutating func appendPrivateMessage(content: String, messageID: String, for peerID: PeerID) {
-        privateMessagesByPeerID[peerID, default: []].append(BLEPendingPrivateMessage(content: content, messageID: messageID))
+    /// Reconnects can hand off the same message repeatedly before a handshake.
+    /// Keep its original FIFO position and deadline across those flushes.
+    mutating func appendPrivateMessage(
+        content: String,
+        messageID: String,
+        for peerID: PeerID,
+        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime),
+        now: Date = Date()
+    ) {
+        guard expiresAt >= now else { return }
+        let peer = peerID.toShort()
+        var messages = privateMessagesByPeerID[peer] ?? []
+        messages.removeAll { $0.expiresAt < now }
+        guard !messages.contains(where: { $0.messageID == messageID }) else { return }
+        messages.append(BLEPendingPrivateMessage(content: content, messageID: messageID, expiresAt: expiresAt))
+        if messages.count > PrivateMessageRetention.maxMessagesPerPeer {
+            messages.removeFirst()
+        }
+        privateMessagesByPeerID[peer] = messages
     }
 
-    mutating func takePrivateMessages(for peerID: PeerID) -> [BLEPendingPrivateMessage] {
-        let messages = privateMessagesByPeerID[peerID] ?? []
-        privateMessagesByPeerID.removeValue(forKey: peerID)
-        return messages
+    mutating func removePrivateMessage(_ messageID: String, for peerID: PeerID) {
+        let peer = peerID.toShort()
+        privateMessagesByPeerID[peer]?.removeAll { $0.messageID == messageID }
+        if privateMessagesByPeerID[peer]?.isEmpty == true {
+            privateMessagesByPeerID.removeValue(forKey: peer)
+        }
     }
 
-    mutating func prependPrivateMessages(_ messages: [BLEPendingPrivateMessage], for peerID: PeerID) {
+    mutating func pruneExpiredPrivateMessages(now: Date) {
+        for peer in Array(privateMessagesByPeerID.keys) {
+            privateMessagesByPeerID[peer]?.removeAll { $0.expiresAt < now }
+            if privateMessagesByPeerID[peer]?.isEmpty == true {
+                privateMessagesByPeerID.removeValue(forKey: peer)
+            }
+        }
+    }
+
+    mutating func takePrivateMessages(for peerID: PeerID, now: Date = Date()) -> [BLEPendingPrivateMessage] {
+        let messages = privateMessagesByPeerID.removeValue(forKey: peerID.toShort()) ?? []
+        return messages.filter { $0.expiresAt >= now }
+    }
+
+    mutating func prependPrivateMessages(_ messages: [BLEPendingPrivateMessage], for peerID: PeerID, now: Date = Date()) {
         guard !messages.isEmpty else { return }
-        privateMessagesByPeerID[peerID, default: []].insert(contentsOf: messages, at: 0)
+        let peer = peerID.toShort()
+        let newer = privateMessagesByPeerID.removeValue(forKey: peer) ?? []
+        var seen = Set<String>()
+        let retained = (messages + newer).filter { $0.expiresAt >= now && seen.insert($0.messageID).inserted }
+        if !retained.isEmpty {
+            privateMessagesByPeerID[peer] = Array(retained.suffix(PrivateMessageRetention.maxMessagesPerPeer))
+        }
     }
 
     @discardableResult
