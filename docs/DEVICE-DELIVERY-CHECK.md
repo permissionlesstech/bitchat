@@ -1,8 +1,33 @@
 # Bluetooth delivery check on three iPhones
 
-Use this procedure to exercise physical Bluetooth links, screen lock and
-recovery after a disconnect. The time windows below are repeatable test
-conditions. Record actual times and retain any failed attempt.
+This run measures delivery over physical Bluetooth links, recovery after
+suspension or disconnect, and battery use. The deadlines below are test
+conditions. Keep failed runs and record actual timings.
+
+## Prepare a worksheet
+
+From the repository root, create a local JSON file for each run. Keep
+device identifiers, private payloads, and real contacts out of the report.
+
+```sh
+run="$HOME/bitchat-$(date +%Y%m%d-%H%M%S).json"
+swift scripts/DeviceDeliveryCheck.swift --template > "$run"
+```
+
+Enter a unique `runID`, the configuration, build number and commit in
+`buildAndCommit`, and each phone's model and iOS version in `modelAndOS`.
+For each entry in `trials`, prefix the private texts with the run ID,
+case and direction. Restart numbering at 1 for each direction.
+
+- Enter message numbers in `received` in the order shown at the destination,
+  including any duplicates. Leave missing numbers out.
+- In `receipts`, enter the number once when its sender sees **delivered**
+  or **read**. A later change from delivered to read counts only once.
+  A local sent indicator is insufficient.
+- For `completionSeconds`, round up to whole seconds until both the last
+  message and the last receipt appear. Start at the last send for a live
+  link, or at unlock, foregrounding or Bluetooth restoration for recovery.
+  Enter 0 if complete by that time. Keep −1 for an incomplete trial.
 
 ## Set up
 
@@ -19,14 +44,25 @@ conditions. Record actual times and retain any failed attempt.
    `/ping @Charlie` and confirm a one-hop reply. Open a private chat
    between Alpha and Charlie. Exchange a short message in each direction.
 
-## Run the checks
+## Direct link
 
-| Case | Action | Pass criteria |
+Keep the same private chat open. Use Settings for Bluetooth changes.
+Leave the sending app in the foreground.
+
+| Trial | Action | Expected result |
 | --- | --- | --- |
-| Direct delivery | Send five numbered private messages from Alpha to Charlie, one per second. | Charlie shows all five once each in order within 30 seconds. Alpha shows a delivery or read receipt for each. |
-| Lock and resume | Lock Charlie for 60 seconds. At 15 and 30 seconds, send separate private messages from Alpha. Unlock Charlie and foreground bitchat. | Both messages appear exactly once within 60 seconds of resuming. Alpha receives both receipts. Record whether either arrived while locked if observable. |
-| Offline outbox | Disable Bluetooth on Charlie in **Settings** for 60 seconds. With the private chat open, send two more numbered messages from Alpha. Restore Bluetooth and return to bitchat. | No delivery receipt appears while Charlie is offline. Both messages arrive once, in order, and receive receipts within 120 seconds of restoring Bluetooth without a manual resend. |
-| Media and text | Send a 640 × 480 test photo with a legible run ID from Alpha to Charlie. Send a text while the transfer is in progress. Reply with a five-second voice note from Charlie. | Within 120 seconds, the photo opens with the correct ID, the text appears once, and the note plays through. Each attachment appears once and progress clears. |
+| `direct` | Alpha sends five messages to Charlie, one per second. | Once each in order with receipts within 30 seconds. |
+| `locked` | Lock Charlie for 60 seconds. Alpha sends at 15 and 30 seconds. Unlock and foreground bitchat. | Both once with receipts within 60 seconds of unlock. |
+| `background` | Return Charlie to the Home Screen, unlocked, for 60 seconds. Leave bitchat running. Alpha sends at 15 and 30 seconds. Reopen bitchat. | Both once with receipts within 60 seconds of reopening. |
+| `reconnect` | Disable Bluetooth on Charlie for 60 seconds. Alpha sends at 15 and 30 seconds. Restore Bluetooth. | No early receipts. Both once in order with receipts within 120 seconds of restoration. |
+
+In `notes`, distinguish any delivery observed while locked or in the
+background from catch-up after returning. Record unknown timing as unknown.
+For `mediaAndTextCompleteWithin120s`, send a 640 × 480 photo marked with
+the run ID from Alpha to Charlie, send a text during transfer, then reply
+with a five-second voice note. Within 120 seconds of the first send each
+item should appear once, the photo should open with the correct ID, the
+note should play through, and progress should clear.
 
 ## Verify a two-hop route
 
@@ -39,16 +75,52 @@ two hops. Allow up to two minutes for discovery. A one-hop reply or an
 unconfirmed route makes this case **inconclusive**. Adjust placement and
 repeat the setup. The path shown by `/trace` is an estimate.
 
-Send one public Nearby message from Alpha and one private reply from
-Charlie to Alpha. Within 60 seconds, Bravo and Charlie should each show the
-public message once, Alpha should show the private reply once, and Charlie
-should receive a receipt. Recheck the two-hop route in both directions.
+Record both hop counts before and after each trial. Keep the phones
+stationary and Bravo in the foreground. Repeat the two-hop check after
+recovery. Leave `confirmedTwoHopsBeforeAndAfter` false for any uncertain
+path.
 
-## Record the result
+| Trial | Action | Expected result |
+| --- | --- | --- |
+| `twoHop` | Alpha sends one public Nearby message. Charlie replies privately to Alpha. | Within 60 seconds Bravo and Charlie each show the public message once. Alpha shows the reply once and Charlie receives its receipt. Only the private reply goes in the numbered lists. |
+| `burstToAlpha` and `burstToCharlie` | Alpha sends another marked test photo to Charlie. Both endpoints simultaneously send eight numbered private texts to each other at two-second intervals. | Each endpoint gets eight distinct texts and the sender gets all eight receipts within 120 seconds. Confirm the photo appears once and opens correctly. |
+| `relayRecovery` | Turn off Bluetooth on Bravo for 60 seconds. Starting at 15 seconds, Alpha sends eight numbered private texts to Charlie two seconds apart. Restore Bluetooth on Bravo and return to bitchat. | No text or receipt crosses during the outage. Without resending, all eight texts and receipts arrive once within 120 seconds of restoration. |
 
-Wait another 60 seconds for late duplicates. Fail any case with missing
-or repeated messages, a stalled transfer, a crash or a private message
-visible on Bravo. Report a pass only when every case passed with confirmed
-routes. Record per-case outcomes, elapsed times, hop counts before and
-after relay testing, and the first unexpected behavior. Attach redacted
-screenshots or logs when available. Restore the phones' network settings.
+Observe for another 60 seconds for late duplicates. Check Bravo for any
+private rows. Mark each item in `confirmations` true only if observed.
+The offline receipt check covers both outages. A manual resend, crash,
+stalled transfer, private row on Bravo or duplicate fails the run. Record
+the first unexpected behavior in `notes` and retain redacted evidence.
+
+## Compare battery use
+
+Use the verified two-hop placement. Keep all phones unplugged, screens on,
+and brightness, auto-lock, Low Power Mode, temperature and network settings
+as consistent as possible. Note any changes or thermal warnings. Record
+each phone's displayed percentage at the start and end of both windows,
+as a pair such as `[85, 82]`.
+
+1. For `idlePercent`, leave the same chats open for 30 minutes with no sends.
+2. For `loadPercent`, run for 30 minutes. At minutes 0, 5, 10, 15, 20 and 25,
+   repeat the bidirectional burst with one photo, using fresh prefixes.
+   Keep these messages separate from the numbered delivery trials.
+
+Restore the original phone settings after testing. Run the checker on
+the completed worksheet.
+
+```sh
+swift scripts/DeviceDeliveryCheck.swift "$run"
+```
+
+The checker exits with 0 for complete passing observations, 1 for missing
+or failed checks and 2 for unreadable input or usage errors. It reports
+each phone's idle and loaded loss in percentage points per hour (twice the
+30-minute loss) and their difference. Battery percentages are coarse.
+Repeat three times, alternate window order, and compare the median
+difference per phone against the previous build under the same conditions.
+Review battery changes separately. There is no automatic battery threshold.
+
+CI runs `swift scripts/DeviceDeliveryCheck.swift --self-test` on synthetic
+observations. The [mesh simulation](../bitchatTests/Simulation/BLEReceiptRoutingTests.swift)
+restores a link and explicitly triggers a router flush. Only a physical
+run measures automatic radio recovery, background delivery and battery use.
