@@ -132,6 +132,10 @@ final class NostrRelayManager: ObservableObject {
     /// connected. DMs target the default (gift-wrap-capable) relay set on
     /// `.nostrDM`, so a connected geohash/courier/custom relay alone must not count.
     @Published var isDMRelayConnected = false
+    /// Whether a default relay in the `.nostrFeed` pool is connected. These
+    /// pools open on demand and close when idle, so a connected `.nostrDM`
+    /// relay says nothing about them.
+    @Published var isFeedRelayConnected = false
 
     let dependencies: NostrRelayManagerDependencies
     var allowDefaultRelays: Bool = false
@@ -481,6 +485,15 @@ final class NostrRelayManager: ObservableObject {
                let firstCell = rValues.first(where: { !$0.isEmpty }) {
                 return .nostrGeo("bridge-\(firstCell)")
             }
+        }
+        // Public reads keyed by author (Home Feed follow notes, kind-0 profile
+        // lookups) get their own context, as geo channels, courier drops and
+        // media do. They then use other sockets and Tor circuits than the
+        // account's DM inbox.
+        if let authors = filter.authors, !authors.isEmpty,
+           filter.kinds == [NostrProtocol.EventKind.textNote.rawValue]
+            || filter.kinds == [NostrProtocol.EventKind.metadata.rawValue] {
+            return .nostrFeed
         }
         return .nostrDM
     }

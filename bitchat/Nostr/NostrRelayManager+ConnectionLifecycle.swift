@@ -713,6 +713,12 @@ extension NostrRelayManager {
         if nextDMConnected != isDMRelayConnected {
             isDMRelayConnected = nextDMConnected
         }
+        let nextFeedConnected = relayStates.contains {
+            $0.isConnected && $0.isolationContext == .nostrFeed && defaultRelaySet.contains($0.url)
+        }
+        if nextFeedConnected != isFeedRelayConnected {
+            isFeedRelayConnected = nextFeedConnected
+        }
     }
 
     func settleEOSETrackers(droppingPoolKey poolKey: RelayPoolKey) {

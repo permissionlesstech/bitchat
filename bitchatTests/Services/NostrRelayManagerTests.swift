@@ -736,6 +736,49 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(policyClosed)
     }
 
+    func test_resolveIsolationContext_authorKeyedPublicReadsUseFeedContext() throws {
+        let context = makeContext(permission: .authorized)
+        let author = String(repeating: "b", count: 64)
+
+        func resolved(
+            _ filter: NostrFilter,
+            explicit: TorURLSession.IsolationContext? = nil
+        ) throws -> TorURLSession.IsolationContext {
+            let request = try JSONEncoder().encode(NostrRequest.subscribe(id: "sub", filters: [filter]))
+            return context.manager.resolveIsolationContext(
+                explicit: explicit,
+                forFilter: filter,
+                encodedRequestData: request
+            )
+        }
+
+        // Home Feed follow notes and kind-0 profile lookups: their own context.
+        XCTAssertEqual(try resolved(.authorNotes([author])), .nostrFeed)
+        XCTAssertEqual(try resolved(.authorProfiles([author])), .nostrFeed)
+
+        // An explicit context still wins (the per-place follow subscriptions).
+        XCTAssertEqual(try resolved(.authorNotes([author]), explicit: .nostrGeo("9q8yy")), .nostrGeo("9q8yy"))
+
+        // Everything else keeps its context.
+        XCTAssertEqual(try resolved(.giftWrapsFor(pubkey: author)), .nostrDM)
+        XCTAssertEqual(try resolved(.geohashFeed(["9q8yy"])), .nostrGeo("9q8yy"))
+
+        var otherKind = NostrFilter()
+        otherKind.authors = [author]
+        otherKind.kinds = [10_050]
+        XCTAssertEqual(try resolved(otherKind), .nostrDM)
+
+        var mixedKinds = NostrFilter()
+        mixedKinds.authors = [author]
+        mixedKinds.kinds = [
+            NostrProtocol.EventKind.textNote.rawValue,
+            NostrProtocol.EventKind.reaction.rawValue
+        ]
+        XCTAssertEqual(try resolved(mixedKinds), .nostrDM)
+
+        XCTAssertEqual(try resolved(.authorNotes([])), .nostrDM)
+    }
+
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
         let context = makeContext(
             permission: .authorized,

@@ -10,9 +10,12 @@ public final class TorURLSession: @unchecked Sendable {
     public enum IsolationContext: Hashable, Sendable {
         case defaultContext
         /// Legacy general Nostr context kept for backward compatibility.
-        /// Prefer `.nostrDM`, `.nostrGeo`, or `.nostrCourier` for stream separation.
+        /// Prefer `.nostrDM`, `.nostrFeed`, `.nostrGeo`, or `.nostrCourier` for stream separation.
         case nostr
         case nostrDM
+        /// Public reads keyed by author on the default relays: Home Feed
+        /// follow notes and kind-0 profile lookups.
+        case nostrFeed
         case nostrGeo(String)
         case nostrCourier
         case directory
@@ -26,6 +29,7 @@ public final class TorURLSession: @unchecked Sendable {
             .defaultContext,
             .nostr,
             .nostrDM,
+            .nostrFeed,
             .nostrCourier,
             .directory,
             .blossom,
@@ -42,6 +46,8 @@ public final class TorURLSession: @unchecked Sendable {
                 return "nostr"
             case .nostrDM:
                 return "nostr-dm"
+            case .nostrFeed:
+                return "nostr-feed"
             case .nostrGeo(let geohash):
                 let normalized = Self.normalizedGeohashToken(geohash)
                 return normalized.isEmpty ? "nostr-geo" : "nostr-geo:\(normalized)"

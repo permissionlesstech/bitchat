@@ -61,11 +61,13 @@ struct NostrProfileStoreDependencies {
             try NostrIdentityBridge.shared.getCurrentNostrIdentity()
         },
         now: Date.init,
+        // Kind-0 lookups run in the `.nostrFeed` context (the relay manager
+        // resolves it from the filter), so the retry logic follows that pool.
         isAnyDefaultRelayConnected: {
-            NostrRelayManager.shared.isDMRelayConnected
+            NostrRelayManager.shared.isFeedRelayConnected
         },
         defaultRelayConnectedUpdates: {
-            NostrRelayManager.shared.$isDMRelayConnected
+            NostrRelayManager.shared.$isFeedRelayConnected
                 .removeDuplicates()
                 .eraseToAnyPublisher()
         }
