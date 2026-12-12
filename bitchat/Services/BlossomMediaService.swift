@@ -62,22 +62,51 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
 }
 
 struct BlossomMediaDependencies: Sendable {
+    typealias PerformRequest = @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    typealias PerformIsolatedRequest = @Sendable (URLRequest, Int, TorURLSession.IsolationContext) async throws -> (Data, Int)
+
     var awaitTorReady: @Sendable () async -> Bool
     var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool
-    var performRequest: @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    var performRequest: PerformRequest {
+        didSet {
+            // Keep legacy 2-arg test overrides working even if copied from a base
+            // dependency value that previously set `performIsolatedRequest`.
+            performIsolatedRequest = nil
+        }
+    }
+    var performIsolatedRequest: PerformIsolatedRequest?
     var now: @Sendable () -> Date
 
-    static let live = BlossomMediaDependencies(
-        awaitTorReady: {
-            guard NetworkActivationService.persistedTorPreference() else { return true }
-            guard await TorManager.shared.awaitReady() else { return false }
-            return await MainActor.run { NetworkActivationService.shared.activationAllowed }
-        },
-        isNetworkActivationAllowed: {
-            NetworkActivationService.shared.activationAllowed
-        },
-        performRequest: { request, maxBytes in
-            let session = await MainActor.run { TorURLSession.shared.session(for: .blossom) }
+    init(
+        awaitTorReady: @escaping @Sendable () async -> Bool,
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
+        performRequest: @escaping PerformRequest,
+        performIsolatedRequest: PerformIsolatedRequest? = nil,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.awaitTorReady = awaitTorReady
+        self.isNetworkActivationAllowed = isNetworkActivationAllowed
+        self.performRequest = performRequest
+        self.performIsolatedRequest = performIsolatedRequest
+        self.now = now
+    }
+
+    func executeRequest(
+        _ request: URLRequest,
+        maxBytes: Int,
+        isolationContext: TorURLSession.IsolationContext
+    ) async throws -> (Data, Int) {
+        if let performIsolatedRequest {
+            return try await performIsolatedRequest(request, maxBytes, isolationContext)
+        }
+        return try await performRequest(request, maxBytes)
+    }
+
+    static let live = makeLive(torURLSession: .shared)
+
+    static func makeLive(torURLSession: TorURLSession) -> BlossomMediaDependencies {
+        let performWithContext: PerformIsolatedRequest = { request, maxBytes, isolationContext in
+            let session = torURLSession.session(for: isolationContext)
             let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                 && request.value(forHTTPHeaderField: "Authorization") == nil
             do {
@@ -93,9 +122,23 @@ struct BlossomMediaDependencies: Sendable {
             } catch let error as URLError where error.code == .badServerResponse {
                 throw BlossomMediaError.invalidResponse
             }
-        },
-        now: { Date() }
-    )
+        }
+        return BlossomMediaDependencies(
+            awaitTorReady: {
+                guard NetworkActivationService.persistedTorPreference() else { return true }
+                guard await TorManager.shared.awaitReady() else { return false }
+                return await MainActor.run { NetworkActivationService.shared.activationAllowed }
+            },
+            isNetworkActivationAllowed: {
+                NetworkActivationService.shared.activationAllowed
+            },
+            performRequest: { request, maxBytes in
+                try await performWithContext(request, maxBytes, .blossomPublicDownload)
+            },
+            performIsolatedRequest: performWithContext,
+            now: { Date() }
+        )
+    }
 }
 
 /// Task-scoped cache directory override so parallel Swift Testing suites
@@ -439,6 +482,7 @@ final class BlossomMediaService {
         sha256Hex: String,
         contentType: String,
         timeoutInterval: TimeInterval,
+        isolationContext: TorURLSession.IsolationContext,
         makeSenderIdentity: () throws -> NostrIdentity,
         candidateBaseURLs: [URL],
         isCustomServer: Bool,
@@ -485,7 +529,11 @@ final class BlossomMediaService {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
             do {
-                let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+                let (responseData, statusCode) = try await dependencies.executeRequest(
+                    request,
+                    maxBytes: 64 * 1024,
+                    isolationContext: isolationContext
+                )
                 guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
                 }
@@ -584,6 +632,7 @@ final class BlossomMediaService {
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
+            isolationContext: .blossomPublicUpload,
             makeSenderIdentity: { senderIdentity },
             candidateBaseURLs: target.urls,
             isCustomServer: target.isCustomServer,
@@ -630,7 +679,11 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 30
 
-        let (data, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        let (data, statusCode) = try await dependencies.executeRequest(
+            request,
+            maxBytes: Self.maxDownloadBytes,
+            isolationContext: .blossomPublicDownload
+        )
         guard panicGeneration == wipeGen else {
             throw CancellationError()
         }
@@ -1213,6 +1266,7 @@ final class BlossomMediaService {
             sha256Hex: sealed.cipherSha256Hex,
             contentType: "application/octet-stream",
             timeoutInterval: 45,
+            isolationContext: .blossomDMUpload,
             makeSenderIdentity: {
                 target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
             },
@@ -1302,7 +1356,11 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 45
 
-        let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        let (ciphertext, statusCode) = try await dependencies.executeRequest(
+            request,
+            maxBytes: Self.maxDownloadBytes,
+            isolationContext: .blossomDMDownload
+        )
         guard isDownloadValid(panicGen: generation, token: downloadToken) else {
             throw CancellationError()
         }
