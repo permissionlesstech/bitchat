@@ -216,6 +216,86 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.disappearingTimer(for: peer) == .off)
     }
 
+    /// How the delete learns the peer's Nostr pubkey when no
+    /// `nostrKeyMapping` entry exists for the chat.
+    enum ReplayPubkeySource: String, CaseIterable {
+        case learnedRoute
+        case favorite
+    }
+
+    @Test(
+        "deleteInboxConversation suppresses a Nostr replay for a contact with no key mapping",
+        arguments: ReplayPubkeySource.allCases
+    )
+    func deleteInboxConversationSuppressesReplayWithoutKeyMapping(source: ReplayPubkeySource) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let remoteNostr = try NostrIdentity.generate()
+            let accountPeerID = PeerID(nostr_: remoteNostr.publicKeyHex)
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            switch source {
+            case .learnedRoute:
+                vm.nostrPeerRouteStore.upsert(
+                    noisePublicKey: noiseKey,
+                    nostrPubkey: remoteNostr.publicKeyHex,
+                    nickname: "Alice"
+                )
+            case .favorite:
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: remoteNostr.npub,
+                    peerNickname: "Alice"
+                )
+            }
+            // The chat has only a mesh message, so no Nostr key mapping exists.
+            let beforeDelete = Date()
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "replay-\(source.rawValue)-1",
+                    sender: "Alice",
+                    content: "mesh message",
+                    timestamp: beforeDelete.addingTimeInterval(-30),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: stablePeerID
+                ),
+                to: .directPeer(stablePeerID)
+            )
+            #expect(vm.nostrKeyMapping[stablePeerID] == nil)
+            #expect(vm.nostrKeyMapping[accountPeerID] == nil)
+
+            let model = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            let row = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            model.deleteInboxChat(row)
+
+            // With the route and the favorite gone, a relay replay resolves to
+            // the `nostr_` account thread. The delete must leave a tombstone
+            // key for that thread or for the sender's pubkey.
+            #expect(vm.encryptedHistoryStore.isDeletedPrivateMessage(
+                messageID: "unseen-replay-id",
+                peerID: accountPeerID,
+                senderPubkey: remoteNostr.publicKeyHex,
+                timestamp: beforeDelete.addingTimeInterval(-60)
+            ))
+            // A message that the peer sends after the delete is not suppressed.
+            #expect(!vm.encryptedHistoryStore.isDeletedPrivateMessage(
+                messageID: "new-message-id",
+                peerID: accountPeerID,
+                senderPubkey: remoteNostr.publicKeyHex,
+                timestamp: Date().addingTimeInterval(60)
+            ))
+        }
+    }
+
     @Test("deleteInboxConversation removes learned Nostr route, favorite, alias conversations, and records replay tombstones")
     func deleteInboxConversationRemovesLearnedNostrRouteAndAliases() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
