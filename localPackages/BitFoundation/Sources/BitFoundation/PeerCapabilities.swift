@@ -46,6 +46,11 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// Connected external LoRa radio bridge (Meshtastic BLE GATT or RNode KISS)
     /// capable of long-range off-grid packet relay across separated BLE meshes.
     public static let loraBridge = PeerCapabilities(rawValue: 1 << 12)
+    /// Opt-in hybrid post-quantum session upgrade: an X-Wing
+    /// (ML-KEM-768 + X25519) exchange mixed into established Noise
+    /// transport keys (Noise payloads `0x26`–`0x28`). Sent only inside the
+    /// Noise-authenticated peer state, never in the public announce.
+    public static let hybridPQRekey = PeerCapabilities(rawValue: 1 << 13)
 
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.

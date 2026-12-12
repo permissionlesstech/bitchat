@@ -937,6 +937,110 @@ final class NoiseEncryptionService: @unchecked Sendable {
     }
 }
 
+// MARK: - Hybrid Post-Quantum Rekey
+
+extension NoiseEncryptionService {
+    func sessionRole(for peerID: PeerID, sessionGeneration: UUID) -> NoiseRole? {
+        sessionManager.sessionRole(for: peerID, expectedGeneration: sessionGeneration)
+    }
+
+    func hybridRekeyStatus(for peerID: PeerID) -> NoiseHybridRekeyStatus {
+        sessionManager.hybridRekeyStatus(for: peerID)
+    }
+
+    func beginHybridRekey(
+        with peerID: PeerID,
+        sessionGeneration: UUID,
+        using kem: NoiseHybridKEM
+    ) throws -> Data {
+        try sessionManager.beginHybridRekey(
+            for: peerID,
+            expectedGeneration: sessionGeneration,
+            using: kem
+        )
+    }
+
+    func respondToHybridRekey(
+        _ packet: Data,
+        from peerID: PeerID,
+        sessionGeneration: UUID,
+        using kem: NoiseHybridKEM
+    ) throws -> Data {
+        try sessionManager.respondToHybridRekey(
+            packet,
+            from: peerID,
+            expectedGeneration: sessionGeneration,
+            using: kem
+        )
+    }
+
+    /// Returns the initiator's confirmation as finished transport ciphertext
+    /// (encrypted under the new, still-pending send key).
+    func completeHybridRekey(
+        _ packet: Data,
+        from peerID: PeerID,
+        sessionGeneration: UUID
+    ) throws -> Data {
+        try sessionManager.completeHybridRekey(
+            packet,
+            from: peerID,
+            expectedGeneration: sessionGeneration
+        )
+    }
+
+    func abandonHybridRekeyAttempt(with peerID: PeerID, sessionGeneration: UUID) {
+        sessionManager.abandonHybridRekeyAttempt(
+            for: peerID,
+            expectedGeneration: sessionGeneration
+        )
+    }
+
+    func retransmitHybridConfirm(
+        to peerID: PeerID,
+        sessionGeneration: UUID
+    ) throws -> Data? {
+        try sessionManager.retransmitHybridConfirm(
+            for: peerID,
+            expectedGeneration: sessionGeneration
+        )
+    }
+
+    func hybridConfirmMatchesActiveRound(
+        _ packet: Data,
+        from peerID: PeerID,
+        sessionGeneration: UUID
+    ) -> Bool {
+        sessionManager.hybridConfirmMatchesActiveRound(
+            packet,
+            from: peerID,
+            expectedGeneration: sessionGeneration
+        )
+    }
+
+    /// Encrypts a hybrid rekey control payload only under the exact session
+    /// generation it belongs to. Unlike `encrypt`, this never asks for a new
+    /// handshake: a control message for a replaced session is just dropped.
+    func encryptHybridRekeyControl(
+        _ typedPayload: Data,
+        for peerID: PeerID,
+        sessionGeneration: UUID
+    ) throws -> Data {
+        guard let rawType = typedPayload.first,
+              NoisePayloadType(rawValue: rawType)?.isHybridRekeyControl == true,
+              NoiseSecurityValidator.validateMessageSize(typedPayload) else {
+            throw NoiseSecurityError.messageTooLarge
+        }
+        guard rateLimiter.allowMessage(from: peerID) else {
+            throw NoiseSecurityError.rateLimitExceeded
+        }
+        return try sessionManager.encrypt(
+            typedPayload,
+            for: peerID,
+            expectedSessionGeneration: sessionGeneration
+        )
+    }
+}
+
 // MARK: - Errors
 
 enum NoiseEncryptionError: Error {

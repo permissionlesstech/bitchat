@@ -440,11 +440,12 @@ private extension ChatTransportEventCoordinator {
         case .voiceFrame:
             context.handleVoiceFramePayload(from: peerID, payload: payload, timestamp: timestamp)
 
-        case .privateFile, .authenticatedPeerState:
+        case .privateFile, .authenticatedPeerState,
+             .hybridRekeyInit, .hybridRekeyResponse, .hybridRekeyConfirm:
             // BLEService validates and persists decrypted private files before
             // emitting a normal `.messageReceived` event, and consumes peer
-            // state inside the transport. Neither payload crosses this
-            // UI-facing typed-payload fallback.
+            // state and hybrid rekey control inside the transport. None of
+            // these payloads crosses this UI-facing typed-payload fallback.
             break
 
         case .nostrRouteExchange:

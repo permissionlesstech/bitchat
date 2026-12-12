@@ -1351,3 +1351,98 @@ final class NoiseSessionManager: @unchecked Sendable {
         )
     }
 }
+
+// MARK: - Hybrid Post-Quantum Rekey
+
+extension NoiseSessionManager {
+    /// Runs `body` on the exact established session named by `expected`,
+    /// holding the manager's read lease so promotion, rollback, or removal
+    /// cannot swap the session underneath an in-progress exchange step.
+    private func withEstablishedSession<Result>(
+        for peerID: PeerID,
+        expectedGeneration expected: UUID,
+        _ body: (NoiseSession) throws -> Result
+    ) throws -> Result {
+        try managerQueue.sync {
+            guard let slot = slots[peerID],
+                  let session = slot.session,
+                  session.isEstablished(),
+                  slot.generation == expected else {
+                throw NoiseEncryptionError.sessionNotEstablished
+            }
+            return try body(session)
+        }
+    }
+
+    func sessionRole(for peerID: PeerID, expectedGeneration: UUID) -> NoiseRole? {
+        try? withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            $0.role
+        }
+    }
+
+    func beginHybridRekey(
+        for peerID: PeerID,
+        expectedGeneration: UUID,
+        using kem: NoiseHybridKEM
+    ) throws -> Data {
+        try withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            try $0.beginHybridRekey(using: kem)
+        }
+    }
+
+    func respondToHybridRekey(
+        _ packet: Data,
+        from peerID: PeerID,
+        expectedGeneration: UUID,
+        using kem: NoiseHybridKEM
+    ) throws -> Data {
+        try withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            try $0.respondToHybridRekey(packet, using: kem)
+        }
+    }
+
+    /// Returns the initiator's confirmation as finished transport ciphertext.
+    func completeHybridRekey(
+        _ packet: Data,
+        from peerID: PeerID,
+        expectedGeneration: UUID
+    ) throws -> Data {
+        try withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            try $0.completeHybridRekey(packet)
+        }
+    }
+
+    func abandonHybridRekeyAttempt(for peerID: PeerID, expectedGeneration: UUID) {
+        try? withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            $0.abandonHybridRekeyAttempt()
+        }
+    }
+
+    func retransmitHybridConfirm(
+        for peerID: PeerID,
+        expectedGeneration: UUID
+    ) throws -> Data? {
+        try withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            try $0.retransmitHybridConfirm()
+        }
+    }
+
+    func hybridConfirmMatchesActiveRound(
+        _ packet: Data,
+        from peerID: PeerID,
+        expectedGeneration: UUID
+    ) -> Bool {
+        (try? withEstablishedSession(for: peerID, expectedGeneration: expectedGeneration) {
+            $0.hybridConfirmMatchesActiveRound(packet)
+        }) ?? false
+    }
+
+    func hybridRekeyStatus(for peerID: PeerID) -> NoiseHybridRekeyStatus {
+        managerQueue.sync {
+            guard let session = slots[peerID]?.session, session.isEstablished() else {
+                return .classical
+            }
+            return session.hybridRekeyStatus()
+        }
+    }
+}
