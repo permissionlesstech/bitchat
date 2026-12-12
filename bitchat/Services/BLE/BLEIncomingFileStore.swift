@@ -185,6 +185,68 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         #endif
     }
 
+    static var mediaWriteOptions: Data.WritingOptions {
+        var options: Data.WritingOptions = [.atomic]
+        #if os(iOS)
+        options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+        #endif
+        return options
+    }
+
+    static func createProtectedDirectory(
+        at directory: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: mediaProtectionAttributes
+        )
+        AppSupportFileStore.excludeFromBackup(directory)
+    }
+
+    static func createMediaDirectoryTree(
+        in baseDirectory: URL? = nil,
+        subdirectory: String? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let root = try baseDirectory ?? fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        try createProtectedDirectory(at: root, fileManager: fileManager)
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+        try createProtectedDirectory(at: filesDir, fileManager: fileManager)
+        guard let subdirectory, !subdirectory.isEmpty else {
+            return filesDir
+        }
+        var current = filesDir
+        for component in subdirectory.split(separator: "/") {
+            current = current.appendingPathComponent(String(component), isDirectory: true)
+            try createProtectedDirectory(at: current, fileManager: fileManager)
+        }
+        return current
+    }
+
+    static func applyMediaProtectionAndBackupExclusion(
+        to url: URL,
+        fileManager: FileManager = .default
+    ) {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        #if os(iOS)
+        if let attributes = mediaProtectionAttributes {
+            do {
+                try fileManager.setAttributes(attributes, ofItemAtPath: url.path)
+            } catch {
+                SecureLogger.warning("⚠️ Failed to set media protection attributes: \(error)", category: .media)
+            }
+        }
+        #endif
+        AppSupportFileStore.excludeFromBackup(url)
+    }
+
     /// Exposed so callers that write progressively into the store's
     /// directories (live voice captures) share the same file manager.
     let fileManager: FileManager
@@ -201,7 +263,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         baseDirectory: URL? = nil,
         dateProvider: @escaping () -> Date = Date.init,
         panicMarkerWriter: @escaping (Data, URL) throws -> Void = {
-            try $0.write(to: $1, options: .atomic)
+            try $0.write(to: $1, options: Self.mediaWriteOptions)
         },
         quotaBytes: Int64 = Self.defaultQuotaBytes
     ) {
@@ -247,11 +309,15 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                 if fileManager.fileExists(atPath: filesDirectory.path) {
                     try fileManager.removeItem(at: filesDirectory)
                 }
+                _ = try Self.createMediaDirectoryTree(
+                    in: baseDirectory,
+                    fileManager: fileManager
+                )
                 for subdirectory in Self.mediaSubdirectories {
-                    try fileManager.createDirectory(
-                        at: filesDirectory.appendingPathComponent(subdirectory, isDirectory: true),
-                        withIntermediateDirectories: true,
-                        attributes: Self.mediaProtectionAttributes
+                    _ = try Self.createMediaDirectoryTree(
+                        in: baseDirectory,
+                        subdirectory: subdirectory,
+                        fileManager: fileManager
                     )
                 }
             } catch {
@@ -278,12 +344,12 @@ struct BLEIncomingFileStore: @unchecked Sendable {
 
     private func markPanicRecoveryPendingUnlocked() throws {
         let markerURL = try panicRecoveryPendingMarkerURL()
-        try fileManager.createDirectory(
+        try Self.createProtectedDirectory(
             at: markerURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true,
-            attributes: nil
+            fileManager: fileManager
         )
         try panicMarkerWriter(Data([1]), markerURL)
+        AppSupportFileStore.excludeFromBackup(markerURL)
     }
 
     func isPanicRecoveryPending() throws -> Bool {
@@ -306,9 +372,11 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// Resolves (and creates) an incoming-media directory for callers that
     /// write progressively instead of via `save` (live voice captures).
     func incomingDirectory(subdirectory: String) throws -> URL {
-        let directory = try filesDirectory().appendingPathComponent(subdirectory, isDirectory: true)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
-        return directory
+        try Self.createMediaDirectoryTree(
+            in: baseDirectory,
+            subdirectory: subdirectory,
+            fileManager: fileManager
+        )
     }
 
     /// Writes an incoming payload to a globally unique `<uuid>_<sanitizedName>`
@@ -323,19 +391,19 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     ) -> URL? {
         storageLock.lock.withLock {
             do {
-                let base = try filesDirectory().appendingPathComponent(subdirectory, isDirectory: true)
-                try fileManager.createDirectory(at: base, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
+                let base = try Self.createMediaDirectoryTree(
+                    in: baseDirectory,
+                    subdirectory: subdirectory,
+                    fileManager: fileManager
+                )
                 let sanitized = sanitizedFileName(
                     preferredName,
                     defaultName: "\(defaultPrefix)_\(Self.timestampString(from: dateProvider()))",
                     fallbackExtension: fallbackExtension
                 )
                 let destination = uniqueFileURL(in: base, sanitizedName: sanitized)
-                var options: Data.WritingOptions = [.atomic]
-                #if os(iOS)
-                options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-                #endif
-                try data.write(to: destination, options: options)
+                try data.write(to: destination, options: Self.mediaWriteOptions)
+                AppSupportFileStore.excludeFromBackup(destination)
                 return destination
             } catch {
                 SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
@@ -658,12 +726,10 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     private func filesDirectory() throws -> URL {
-        let root = try rootDirectory()
-        AppSupportFileStore.excludeFromBackup(root)
-        let filesDir = root.appendingPathComponent("files", isDirectory: true)
-        try fileManager.createDirectory(at: filesDir, withIntermediateDirectories: true, attributes: Self.mediaProtectionAttributes)
-        AppSupportFileStore.excludeFromBackup(filesDir)
-        return filesDir
+        try Self.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
+        )
     }
 
     private func rootDirectory() throws -> URL {

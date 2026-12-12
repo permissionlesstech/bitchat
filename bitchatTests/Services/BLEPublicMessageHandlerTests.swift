@@ -267,8 +267,9 @@ struct BLEPublicMessageHandlerTests {
         recorder.verifyPacketSignatureResult = true
         recorder.selfBroadcastMessageID = "original-id"
         let handler = makeHandler(recorder: recorder, now: now)
-        // TTL 0 marks a sync replay of our own broadcast, not a self echo.
-        let packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
+        // RSR + TTL 0 marks a sync replay of our own broadcast, not a self echo.
+        var packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
+        packet.isRSR = true
 
         handler.handle(packet, from: localPeerID)
 
@@ -286,8 +287,9 @@ struct BLEPublicMessageHandlerTests {
         let recorder = Recorder()
         recorder.verifyPacketSignatureResult = false
         let handler = makeHandler(recorder: recorder, now: now)
-        // An attacker spoofing our own senderID with TTL 0 must not bypass signature verification.
-        let packet = makeMessagePacket(sender: localPeerID, content: "forged self", timestamp: timestamp(now), ttl: 0)
+        // An attacker spoofing our own senderID with RSR + TTL 0 must not bypass signature verification.
+        var packet = makeMessagePacket(sender: localPeerID, content: "forged self", timestamp: timestamp(now), ttl: 0)
+        packet.isRSR = true
 
         #expect(!handler.handle(packet, from: localPeerID))
 

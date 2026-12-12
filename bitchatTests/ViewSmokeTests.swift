@@ -457,87 +457,71 @@ struct ViewSmokeTests {
     }
 
     @Test
-    func noticesView_rendersNoRelayAndLoadedStates() throws {
+    func noticesView_rendersEmptyAndPopulatedMeshBoard() async throws {
         let (viewModel, transport, _) = makeSmokeViewModel()
-        let featureModels = makeSmokeFeatureModels(for: viewModel)
-        featureModels.locationChannelsModel.select(.location(GeohashChannel(level: .building, geohash: "u4pruydq")))
-        defer { featureModels.locationChannelsModel.select(.mesh) }
+        let now = Date()
+        let store = BoardStore(persistsToDisk: false, fileURL: nil, now: { now })
         let board = BoardManager(
             transport: transport,
-            store: BoardStore(persistsToDisk: false, fileURL: nil, now: { Date() }),
+            store: store,
+            now: { now },
             publishToNostr: { _, _, _, _, _ in nil },
             deleteFromNostr: { _, _ in }
         )
 
-        let noRelayManager = LocationNotesManager(
-            geohash: "u4pruydq",
-            dependencies: LocationNotesDependencies(
-                relayLookup: { _, _ in [] },
-                subscribe: { _, _, _, _, _ in },
-                unsubscribe: { _ in },
-                sendEvent: { _, _ in },
-                deriveIdentity: { _ in try NostrIdentity.generate() },
-                now: { Date() }
+        _ = mount(
+            NoticesView(
+                senderNickname: viewModel.nickname,
+                board: board
             )
         )
+        #expect(board.posts(forGeohash: "").isEmpty)
 
-        var noteHandler: ((NostrEvent) -> Void)?
-        var eose: (() -> Void)?
-        let loadedManager = LocationNotesManager(
-            geohash: "u4pruydq",
-            dependencies: LocationNotesDependencies(
-                relayLookup: { _, _ in ["wss://relay.one"] },
-                subscribe: { _, _, _, handler, onEOSE in
-                    noteHandler = handler
-                    eose = onEOSE
-                },
-                unsubscribe: { _ in },
-                sendEvent: { _, _ in },
-                deriveIdentity: { _ in try NostrIdentity.generate() },
-                now: { Date() }
-            )
+        let postID = Data(repeating: 0x42, count: BoardWireConstants.postIDLength)
+        let signingKey = transport.noiseSigningPublicKeyData()
+        let createdAt = UInt64(now.timeIntervalSince1970 * 1000)
+        let expiresAt = createdAt + 3_600_000
+        let signingBytes = BoardPostPacket.signingBytes(
+            postID: postID,
+            geohash: "",
+            content: "mesh notice",
+            authorSigningKey: signingKey,
+            authorNickname: viewModel.nickname,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            flags: BoardPostPacket.urgentFlag
         )
-
-        let identity = try NostrIdentity.generate()
-        let event = try NostrEvent(
-            pubkey: identity.publicKeyHex,
-            createdAt: Date(),
-            kind: .textNote,
-            tags: [["g", "u4pruydq"], ["n", "Builder"]],
-            content: "hello from a note"
-        ).sign(with: identity.schnorrSigningKey())
-        noteHandler?(event)
-        eose?()
+        let signature = try #require(transport.noiseSignData(signingBytes))
+        let post = BoardPostPacket(
+            postID: postID,
+            geohash: "",
+            content: "mesh notice",
+            authorSigningKey: signingKey,
+            authorNickname: viewModel.nickname,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            flags: BoardPostPacket.urgentFlag,
+            signature: signature
+        )
+        let wire = BoardWire.post(post)
+        let packet = BitchatPacket(
+            type: MessageType.boardPost.rawValue,
+            senderID: Data(repeating: 0x01, count: 8),
+            recipientID: nil,
+            timestamp: createdAt,
+            payload: wire.encode(),
+            signature: nil,
+            ttl: 3
+        )
+        _ = store.ingest(wire, packet: packet)
+        #expect(await TestHelpers.waitUntil { board.posts(forGeohash: "").count == 1 })
 
         _ = mount(
             NoticesView(
                 senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .geo,
-                notesManager: noRelayManager
+                board: board
             )
-            .environment(featureModels.locationChannelsModel)
         )
-        _ = mount(
-            NoticesView(
-                senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .geo,
-                notesManager: loadedManager
-            )
-            .environment(featureModels.locationChannelsModel)
-        )
-        _ = mount(
-            NoticesView(
-                senderNickname: viewModel.nickname,
-                board: board,
-                initialTab: .mesh
-            )
-            .environment(featureModels.locationChannelsModel)
-        )
-
-        #expect(loadedManager.notes.count == 1)
-        #expect(noRelayManager.state == .noRelays)
     }
 
     @Test
@@ -694,6 +678,62 @@ struct ViewSmokeTests {
                         .legacyPrivateMediaConsentRequest
             ).hasPresentation
         )
+    }
+
+    @Test("Share-import alert participates in root and people-sheet modal guards")
+    @MainActor
+    func shareImportAlertGuards_preventRootAndSheetModalCollisions() throws {
+        #expect(
+            ContentRootModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentRootModalPresentationState(
+                isAuxiliarySheetPresented: true
+            ).hasPresentation
+        )
+        #expect(
+            ContentPeopleSheetModalPresentationState(
+                isShareImportAlertPresented: true
+            ).hasPresentation
+        )
+
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let defaultsSuite = "ViewSmokeTests.shareImport.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+        let store = SharedContentStore(
+            defaults: defaults,
+            keyStore: InMemorySharedContentKeyStore(scope: defaultsSuite)
+        )
+        let url = try #require(URL(string: "https://music.apple.com/fr/album/believe/73273758?i=73273491"))
+        try store.stage(SharedContentPayload(kind: .url, content: url.absoluteString, title: "Believe"))
+
+        let baseModels = makeSmokeFeatureModels(for: viewModel)
+        let importModel = SharedContentImportModel(store: store)
+        let peerID = PeerID(str: "5152535455565758")
+        baseModels.privateConversationModel.openConversation(for: peerID)
+        _ = importModel.refresh(
+            destination: .privateConversation(peerID: peerID, displayName: "lulu")
+        )
+        #expect(importModel.offer != nil)
+
+        let models = AppEnvironmentModels(
+            publicChatModel: baseModels.publicChatModel,
+            privateInboxModel: baseModels.privateInboxModel,
+            privateConversationModel: baseModels.privateConversationModel,
+            verificationModel: baseModels.verificationModel,
+            conversationUIModel: baseModels.conversationUIModel,
+            composerAutocompleteModel: baseModels.composerAutocompleteModel,
+            locationChannelsModel: baseModels.locationChannelsModel,
+            peerListModel: baseModels.peerListModel,
+            appChromeModel: baseModels.appChromeModel,
+            boardAlertsModel: baseModels.boardAlertsModel,
+            sharedContentImportModel: importModel
+        )
+        _ = mount(ContentView().installAppEnvironment(models))
+        _ = mount(ContentPeopleSheetHarness().installAppEnvironment(models))
     }
 
     @Test
@@ -1188,6 +1228,54 @@ struct ViewSmokeTests {
         }
     }
 
+    @Test("Duo vertical chrome rail mounts across all 4 tabs in Glass and Matrix themes")
+    func duoVerticalChromeRailAllTabsMount() throws {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let featureModels = makeSmokeFeatureModels(for: viewModel)
+        let railLayout = try #require(DuoVerticalRailLayout.resolve(
+            preferredEdge: .trailing,
+            safeArea: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            containerWidth: 382
+        ))
+        let navItems: [SectionNavItem<AppRootTab>] = [
+            SectionNavItem(tab: .chats, title: "Chats", systemImage: "bubble.left.and.bubble.right.fill", showsAlertDot: true),
+            SectionNavItem(tab: .nearby, title: "Nearby", systemImage: "antenna.radiowaves.left.and.right"),
+            SectionNavItem(tab: .places, title: "Places", systemImage: "globe.americas.fill"),
+            SectionNavItem(tab: .settings, title: "Settings", systemImage: "gearshape.fill")
+        ]
+        let actions: [DuoRailActionItem] = [
+            DuoRailActionItem(id: "people", systemImage: "antenna.radiowaves.left.and.right", accessibilityLabel: "People", countLabel: 7, action: {}),
+            DuoRailActionItem(id: "walkie", systemImage: "radio", accessibilityLabel: "Walkie", isPulsing: true, action: {}),
+            DuoRailActionItem(id: "search", systemImage: "magnifyingglass", accessibilityLabel: "Search", isSelected: true, action: {}),
+            DuoRailActionItem(id: "notices", systemImage: "pin.fill", accessibilityLabel: "Notices", badgeCount: 2, action: {})
+        ]
+
+        for theme in [AppTheme.liquidGlass, .matrix] {
+            let rail = DuoVerticalRail(
+                layout: railLayout,
+                currentTab: .nearby,
+                navItems: navItems,
+                actions: actions,
+                onSelectTab: { _ in },
+                onTripleTapPanic: {}
+            )
+            .environment(\.appTheme, theme)
+            .frame(width: 84, height: 678)
+            _ = mount(rail)
+
+            for tab in [AppRootTab.chats, .nearby, .places, .settings] {
+                let compact = installSmokeEnvironment(
+                    ContentView(initialTab: tab)
+                        .environment(\.appTheme, theme)
+                        .environment(\.usesVerticalChromeRail, true)
+                        .frame(width: 382, height: 658),
+                    featureModels: featureModels
+                )
+                _ = mount(compact)
+            }
+        }
+    }
+
     @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")
     func duoFlexTabletopViewsMount() {
         let (viewModel, _, _) = makeSmokeViewModel()
@@ -1293,6 +1381,42 @@ struct ViewSmokeTests {
 
         _ = mount(ImagePreviewView(url: sampleURL))
         _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
+
+    @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")
+    func imagePreviewExportPolicy_guardsMissingAndInvalidURLs() async throws {
+        let sampleURL = try makeTemporaryImageURL()
+        #expect(ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        let directoryURL = sampleURL.deletingLastPathComponent()
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: directoryURL))
+
+        let remoteURL = try #require(URL(string: "https://example.com/image.jpg"))
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: remoteURL))
+
+        #if os(iOS)
+        var validTriggeredUnavailable = false
+        let validController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { validTriggeredUnavailable = true }
+        )
+        #expect(validController is UIDocumentPickerViewController)
+        #expect(!validTriggeredUnavailable)
+        #endif
+
+        try FileManager.default.removeItem(at: sampleURL)
+        #expect(!ImagePreviewExportPolicy.isExportableFile(at: sampleURL))
+
+        #if os(iOS)
+        var missingTriggeredUnavailable = false
+        let fallbackController = ImagePreviewView.makeExporterViewController(
+            for: sampleURL,
+            onUnavailable: { missingTriggeredUnavailable = true }
+        )
+        #expect(!(fallbackController is UIDocumentPickerViewController))
+        let notified = await TestHelpers.waitUntil { missingTriggeredUnavailable }
+        #expect(notified)
+        #endif
     }
 
     @Test("PrivateMessageListView advances timelineRevision across in-place delivery status transitions")
@@ -1644,6 +1768,136 @@ struct ViewSmokeTests {
         #expect(
             expanded,
             "Expected windowCount to expand past 40 after interrupting landing and scrolling to top (windowCount=\(state.windowCount[peerID] ?? 40))"
+        )
+        window.isHidden = true
+    }
+
+    @Test("PrivateMessageListView scrolls to bottom when typing a reply or sending a reply from mid-timeline")
+    func privateMessageListView_typingAndSendingReplyScrollsToBottom() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let draftModel = ComposerDraftModel()
+        let peerID = PeerID(str: "1122334455667788")
+        let convID = ConversationID.directPeer(peerID)
+
+        // 40 read messages + 45 unread messages -> initial landing sits mid-timeline at unread divider.
+        let batch: [BitchatMessage] = (0..<85).map { idx in
+            BitchatMessage(
+                id: "r-\(idx)",
+                sender: "Dana",
+                content: "Message \(idx) in reply-typing scroll-to-bottom regression test.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            )
+        }
+        viewModel.conversations.appendBatch(batch, to: convID)
+        viewModel.conversations.markUnread(convID, firstUnreadMessageID: "r-40")
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        viewModel.conversations.markRead(convID)
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            let draftModel: ComposerDraftModel
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+                .environment(\.composerDraftModel, draftModel)
+            }
+        }
+
+        let host = UIHostingController(
+            rootView: Host(peerID: peerID, models: models, draftModel: draftModel).environment(\.appTheme, .liquidGlass)
+        )
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        let minYBefore = -sv.adjustedContentInset.top
+        let maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(sv.contentOffset.y < maxYBefore - 100, "Expected initial unread landing to sit above bottom")
+
+        // 1. Typing a reply in the composer scrolls the list to the bottom.
+        draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
+        draftModel.replaceText("On my way!")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let minYAfterType = -sv.adjustedContentInset.top
+        let maxYAfterType = max(minYAfterType, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(
+            maxYAfterType - sv.contentOffset.y <= 32,
+            "Expected typing a reply to scroll to bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterType))"
+        )
+
+        // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
+        sv.setContentOffset(CGPoint(x: 0, y: minYAfterType), animated: false)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        let replyText = draftModel.takeMessageToSend() ?? "On my way!"
+        viewModel.conversations.append(
+            BitchatMessage(
+                id: "own-reply-1",
+                sender: viewModel.nickname,
+                content: replyText,
+                timestamp: Date(timeIntervalSince1970: 1_700_000_200),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "Dana",
+                senderPeerID: viewModel.meshService.myPeerID,
+                deliveryStatus: .sending
+            ),
+            to: convID
+        )
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let minYAfterSend = -sv.adjustedContentInset.top
+        let maxYAfterSend = max(minYAfterSend, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        #expect(
+            maxYAfterSend - sv.contentOffset.y <= 32,
+            "Expected sending own reply from scrolled-up position to land at bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterSend))"
         )
         window.isHidden = true
     }

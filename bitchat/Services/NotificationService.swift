@@ -290,6 +290,11 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeDeliveredForThreads(threadIdentifiers)
     }
 
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        guard !isRunningTests, !identifiers.isEmpty else { return }
+        dependencies.removeNotificationsByIDs(identifiers)
+    }
+
     func requestAuthorization() {
         guard !isRunningTests else { return }
         registerCategories()
@@ -396,9 +401,11 @@ final class NotificationService: @unchecked Sendable {
         message: String,
         peerID: PeerID,
         threadKey: String? = nil,
-        isCatchUp: Bool = false
+        isCatchUp: Bool = false,
+        forceRedact: Bool = false
     ) {
-        let title = hidePreviews
+        let shouldRedact = hidePreviews || forceRedact
+        let title = shouldRedact
             ? Redacted.directMessageTitle
             : String(
                 format: String(
@@ -409,7 +416,7 @@ final class NotificationService: @unchecked Sendable {
                 locale: .current,
                 sender
             )
-        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
+        let body = shouldRedact ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let threadIdentifier = Self.directThreadID(for: threadKey ?? peerID.id)
         // Coalesce offline catch-up bursts (e.g. Nostr reconnect replay) into
         // one updatable notification per thread instead of stacking N banners.
@@ -435,9 +442,11 @@ final class NotificationService: @unchecked Sendable {
         groupName: String,
         message: String,
         groupPeerID: PeerID,
-        isCatchUp: Bool = false
+        isCatchUp: Bool = false,
+        forceRedact: Bool = false
     ) {
-        let title = hidePreviews
+        let shouldRedact = hidePreviews || forceRedact
+        let title = shouldRedact
             ? Redacted.groupMessageTitle
             : String(
                 format: String(
@@ -449,7 +458,7 @@ final class NotificationService: @unchecked Sendable {
                 sender,
                 groupName
             )
-        let body = hidePreviews ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
+        let body = shouldRedact ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
         let threadIdentifier = Self.groupThreadID(for: groupPeerID)
         let identifier = isCatchUp
             ? "private-catchup-\(threadIdentifier)"
@@ -469,9 +478,11 @@ final class NotificationService: @unchecked Sendable {
     func sendGroupInviteNotification(
         groupName: String,
         notice: String,
-        groupPeerID: PeerID
+        groupPeerID: PeerID,
+        forceRedact: Bool = false
     ) {
-        let title = hidePreviews
+        let shouldRedact = hidePreviews || forceRedact
+        let title = shouldRedact
             ? Redacted.groupInviteTitle
             : String(
                 format: String(
@@ -482,7 +493,7 @@ final class NotificationService: @unchecked Sendable {
                 locale: .current,
                 groupName
             )
-        let body = hidePreviews ? Redacted.body : notice
+        let body = shouldRedact ? Redacted.body : notice
         let threadIdentifier = Self.groupThreadID(for: groupPeerID)
         let identifier = "private-group-invite-\(groupPeerID.id)"
         let userInfo = ["peerID": groupPeerID.id]

@@ -12,9 +12,6 @@ final class AppChromeModel {
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
     var isNoticesSheetPresented = false
-    /// When the sheet is opened for "notes left here" (empty mesh timeline),
-    /// it should land on the geo tab instead of the channel-derived default.
-    var noticesSheetPrefersGeoTab = false
     var showBluetoothAlert = false
     var bluetoothAlertMessage = ""
     var bluetoothState: CBManagerState = .unknown
@@ -91,15 +88,17 @@ final class AppChromeModel {
     }
 
     func setNickname(_ nickname: String) {
-        self.nickname = nickname
-        if chatViewModel.nickname != nickname {
+        if !chatViewModel.nickname.utf8.elementsEqual(nickname.utf8) {
             chatViewModel.nickname = nickname
+        }
+        if !self.nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
+            self.nickname = chatViewModel.nickname
         }
     }
 
     func validateAndSaveNickname() {
         chatViewModel.validateAndSaveNickname()
-        if nickname != chatViewModel.nickname {
+        if !nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
             nickname = chatViewModel.nickname
         }
     }
@@ -129,8 +128,7 @@ final class AppChromeModel {
         isAppInfoPresented = true
     }
 
-    func presentNotices(geoTab: Bool = false) {
-        noticesSheetPrefersGeoTab = geoTab
+    func presentNotices() {
         isNoticesSheetPresented = true
     }
 
@@ -242,7 +240,15 @@ final class AppChromeModel {
             }
             .store(in: &cancellables)
 
-        mirror(chatViewModel.$nickname, to: \.nickname)
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] canonical in
+                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+                self.nickname = canonical
+            }
+            .store(in: &cancellables)
         // Omit upstream `.removeDuplicates()` because alert dismissal clears
         // `showBluetoothAlert` locally; consecutive alertable radio states
         // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.

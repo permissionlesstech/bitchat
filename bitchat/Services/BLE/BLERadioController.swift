@@ -568,12 +568,13 @@ enum BLEScanDutyPolicy {
             )
         }
 
-        // Duty-cycle whenever the app is active and idle—including solo and
-        // 1–2 peer meshes—so idle phones don't run continuous foreground scans.
-        // Recent active traffic briefly holds continuous scanning for snappy
-        // convergence; background scans stay continuous because CoreBluetooth
-        // already hardware-coalesces them.
-        let shouldDutyCycle = appIsActive && !hasRecentTraffic
+        // Keep scanning continuous while solo (`connectedCount == 0`) so a
+        // foreground phone discovers slow backgrounded iOS peers (overflow-area
+        // advertisements) immediately instead of sitting scan-off 10s of every
+        // 15s. Once at least one peer is connected and traffic is quiet,
+        // duty-cycle to conserve battery; background scans always stay
+        // continuous because CoreBluetooth hardware-coalesces them.
+        let shouldDutyCycle = appIsActive && connectedCount > 0 && !hasRecentTraffic
 
         guard shouldDutyCycle else {
             return .continuous

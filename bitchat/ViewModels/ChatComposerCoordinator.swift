@@ -93,6 +93,21 @@ extension ChatViewModel: ChatComposerContext {
 
 @MainActor
 final class ChatComposerCoordinator {
+    /// Maximum `@mention` matches inspected in a single message so a crafted
+    /// 256 KiB payload of `@a @a ...` cannot trigger tens of thousands of
+    /// `NSTextCheckingResult` / `String` allocations on `@MainActor`.
+    private static let maxScannedMentionMatches = 64
+    /// Maximum UTF-8 byte length of a candidate mention's nickname, excluding any
+    /// `#abcd` suffix (the inbound Nostr `"n"` tag ceiling; also covers `3×` NFD
+    /// expansion of 255-byte BLE names).
+    private static let maxCandidateMentionNameUTF8Bytes = TransportConfig.nostrMaxEventTagValueBytes
+    /// UTF-8 length of the `#abcd` discriminator that autocomplete appends to a
+    /// nickname; it does not count against the nickname ceiling.
+    private static let mentionSuffixUTF8Bytes = 5
+    /// Cumulative non-ASCII UTF-8 bytes normalized via ICU NFC across one message,
+    /// bounding worst-case UAX #15 combining-mark reordering to ~1–2 ms on `@MainActor`.
+    private static let maxCumulativeNonASCIIMentionUTF8Bytes = 4096
+
     private unowned let context: any ChatComposerContext
 
     init(context: any ChatComposerContext) {
@@ -136,32 +151,50 @@ final class ChatComposerCoordinator {
         // Fast reject: almost no message contains an `@`, so skip NSString
         // bridging, regex matching, and mesh peer dictionary copy on hot paths.
         guard content.utf8.contains(UInt8(ascii: "@")) else { return [] }
-        // NFC before matching so a typed combining accent and a stored
-        // precomposed nickname share one codepoint sequence.
-        let content = content.precomposedStringWithCanonicalMapping
         let regex = ChatViewModel.Patterns.mention
         let nsContent = content as NSString
-        let matches = regex.matches(
-            in: content,
-            options: [],
-            range: NSRange(location: 0, length: nsContent.length)
-        )
-        guard !matches.isEmpty else { return [] }
+        let fullRange = NSRange(location: 0, length: nsContent.length)
 
         // Extract unique normalized candidate tokens from the message first
         // (usually 1-3) so we can match against peers/geoNicknames without
         // normalizing and inserting thousands of unrelated participants.
         var candidates: [(raw: String, normalized: String)] = []
-        candidates.reserveCapacity(matches.count)
         var needed = Set<String>()
         var neededBaseNames = Set<String>()
         var neededSuffixes = Set<String>()
-        for match in matches {
-            guard let range = Range(match.range(at: 1), in: content) else { continue }
-            let raw = String(content[range])
-            let normalized = raw.normalizedNickname.lowercased()
+        var seenNonASCIISlices = Set<Data>()
+        var nonASCIIBytesNormalized = 0
+        var scannedMatches = 0
+
+        regex.enumerateMatches(in: content, options: [], range: fullRange) { match, _, stop in
+            guard let match else { return }
+            scannedMatches += 1
+            if scannedMatches >= Self.maxScannedMentionMatches {
+                stop.pointee = true
+            }
+            guard let range = Range(match.range(at: 1), in: content) else { return }
+            let slice = content[range]
+            let utf8 = slice.utf8
+            // `#` can only appear in the optional suffix (see `Patterns.mention`).
+            let suffixBytes = utf8.contains(UInt8(ascii: "#")) ? Self.mentionSuffixUTF8Bytes : 0
+            guard utf8.count - suffixBytes <= Self.maxCandidateMentionNameUTF8Bytes else { return }
+
+            let canonical: String
+            if utf8.allSatisfy({ $0 < 0x80 }) {
+                canonical = String(slice)
+            } else {
+                let rawBytes = Data(utf8)
+                guard seenNonASCIISlices.insert(rawBytes).inserted else { return }
+                guard nonASCIIBytesNormalized + rawBytes.count <= Self.maxCumulativeNonASCIIMentionUTF8Bytes else {
+                    return
+                }
+                nonASCIIBytesNormalized += rawBytes.count
+                canonical = String(slice).normalizedNickname
+            }
+
+            let normalized = canonical.lowercased()
             if needed.insert(normalized).inserted {
-                candidates.append((raw, normalized))
+                candidates.append((canonical, normalized))
                 if let hashIdx = normalized.lastIndex(of: "#") {
                     let suffix = String(normalized[normalized.index(after: hashIdx)...])
                     neededSuffixes.insert(suffix)

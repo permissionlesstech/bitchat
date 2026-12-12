@@ -37,25 +37,12 @@ final class GeoChannelCoordinator {
     private weak var context: (any GeoChannelContext)?
 
     private var cancellables = Set<AnyCancellable>()
-    private var regionalChannels: [GeohashChannel] = []
-    private var bookmarkedGeohashes: [String] = []
     private var permissionState: LocationChannelManager.PermissionState
-    private var locationNotesEnabled: Bool
-    /// Mirrors `NearbyNotesCounter.revealed` (injectable for tests): the
-    /// session's one explicit notes act. Until it happens, background
-    /// sampling must not include the building-precision cell — see
-    /// `sampledRegionalGeohashes`.
-    private var notesRevealed = false
-    private let notesRevealedPublisher: AnyPublisher<Bool, Never>
-    private let locationNotesSettingsPublisher: AnyPublisher<Bool, Never>
 
     init(
         locationManager: LocationChannelManager? = nil,
         bookmarksStore: GeohashBookmarksStore? = nil,
         torManager: TorManager? = nil,
-        notesRevealed: AnyPublisher<Bool, Never>? = nil,
-        locationNotesEnabled: Bool? = nil,
-        locationNotesSettings: AnyPublisher<Bool, Never>? = nil,
         context: any GeoChannelContext
     ) {
         let resolvedLocationManager = locationManager ?? Self.defaultLocationManager()
@@ -63,23 +50,12 @@ final class GeoChannelCoordinator {
         self.bookmarksStore = bookmarksStore ?? GeohashBookmarksStore.shared
         self.torManager = torManager ?? Self.defaultTorManager()
         self.permissionState = resolvedLocationManager.permissionState
-        self.locationNotesEnabled = locationNotesEnabled ?? LocationNotesSettings.enabled
-        self.notesRevealedPublisher = notesRevealed
-            ?? NearbyNotesCounter.shared.revealedPublisher
-        self.locationNotesSettingsPublisher = locationNotesSettings
-            ?? NotificationCenter.default
-                .publisher(for: LocationNotesSettings.didChangeNotification)
-                .map { _ in LocationNotesSettings.enabled }
-                .eraseToAnyPublisher()
         self.context = context
 
         start()
     }
 
     func start() {
-        regionalChannels = locationManager.availableChannels
-        bookmarkedGeohashes = bookmarksStore.bookmarks
-
         locationManager.$selectedChannel
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -92,46 +68,23 @@ final class GeoChannelCoordinator {
             }
             .store(in: &cancellables)
 
+        // These sinks run one main-queue turn after the change, and a panic
+        // wipe clears both lists in one go. `updateSampling` reads both lists
+        // live, so whichever sink runs first already sees the wipe and never
+        // opens the old cells again.
         locationManager.$availableChannels
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] channels in
-                guard let self else { return }
-                self.regionalChannels = channels
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
-
-        // Revealing the nearby-notes counter is the session's explicit notes
-        // act; it widens sampling to include the building cell (below).
-        notesRevealedPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] revealed in
-                guard let self, self.notesRevealed != revealed else { return }
-                self.notesRevealed = revealed
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
-
-        // The location-notes preference is a live privacy kill switch. It
-        // removes the device-derived building cell even if the session was
-        // previously revealed. Explicit bookmarks remain eligible below.
-        locationNotesSettingsPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                guard let self, self.locationNotesEnabled != enabled else { return }
-                self.locationNotesEnabled = enabled
-                self.updateSampling()
+            .sink { [weak self] _ in
+                self?.updateSampling()
             }
             .store(in: &cancellables)
 
         bookmarksStore.$bookmarks
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] bookmarks in
-                guard let self else { return }
-                self.bookmarkedGeohashes = bookmarks
-                self.updateSampling()
+            .sink { [weak self] _ in
+                self?.updateSampling()
             }
             .store(in: &cancellables)
 
@@ -160,27 +113,20 @@ final class GeoChannelCoordinator {
 
     /// Regional geohashes eligible for background sampling.
     /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
-    /// so neighborhood (6) and block (7, ~153m) cells are never subscribed
-    /// passively while the user stays on Mesh. `docs/GeohashPresenceSpec.md`
-    /// sets this limit for presence broadcasts; this app uses the same limit
-    /// for passive sampling.
-    /// The building-precision cell joins only after the session's explicit notes
-    /// reveal act (and only while Location Notes are enabled). Bookmarks are
+    /// so neighborhood (6), block (7, ~153m), and building (8) cells are never
+    /// subscribed passively while the user stays on Mesh.
+    /// `docs/GeohashPresenceSpec.md` sets this limit for presence broadcasts;
+    /// this app uses the same limit for passive sampling. Bookmarks are
     /// explicit user choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
         guard permissionState == .authorized else { return [] }
-        return regionalChannels
-            .filter { channel in
-                if channel.level.precision <= GeohashChannelLevel.city.precision {
-                    return true
-                }
-                return notesRevealed && locationNotesEnabled && channel.level == .building
-            }
+        return locationManager.availableChannels
+            .filter { $0.level.precision <= GeohashChannelLevel.city.precision }
             .map { $0.geohash }
     }
 
     private func updateSampling() {
-        let union = Array(Set(sampledRegionalGeohashes).union(bookmarkedGeohashes))
+        let union = Array(Set(sampledRegionalGeohashes).union(bookmarksStore.bookmarks))
         guard !union.isEmpty else {
             context?.endGeohashSampling()
             return
