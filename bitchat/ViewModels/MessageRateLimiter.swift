@@ -7,6 +7,9 @@
 
 import Foundation
 
+/// Times come from `ContinuousClock`, not the wall clock. A backward
+/// wall-clock step (NTP, a manual change) then cannot stall a bucket's
+/// refill for the size of the step.
 struct MessageRateLimiter {
     private struct TokenBucket {
         var capacity: Double
@@ -17,8 +20,7 @@ struct MessageRateLimiter {
         mutating func allow(cost: Double = 1.0, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
             let elapsed = lastRefill.duration(to: now)
             if elapsed > .zero {
-                let parts = elapsed.components
-                let dt = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+                let dt = elapsed / .seconds(1)
                 tokens = min(capacity, tokens + dt * refillPerSec)
                 lastRefill = now
             }
