@@ -78,8 +78,11 @@ public final class RelayWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var isRunning = false
     private var isStopped = false
+    private var runEpoch: UInt64 = 0
     private var sweepTimer: DispatchSourceTimer?
     private var lastSubscribedPubkeys: [String]?
+    private var lastSubscribedPubkeySet: Set<String> = []
+    private static let oversizedCiphertextSentinel = String(repeating: "x", count: APNSClient.maxAPNSBodyBytes + 1)
     private let subscriptionIDPrefix = "gw-sub"
     private var subscriptionSequence: UInt64 = 0
     private var logicalActiveSubIDs: [String] = []
@@ -132,9 +135,11 @@ public final class RelayWatcher: @unchecked Sendable {
         lock.withLock {
             isRunning = true
             isStopped = false
+            runEpoch &+= 1
             // Relays that connect later get this set; after this, only broadcasts change it.
             if lastSubscribedPubkeys == nil {
                 lastSubscribedPubkeys = pubkeys
+                lastSubscribedPubkeySet = Set(pubkeys)
             }
             startExpirySweepTimerLocked()
         }
@@ -148,6 +153,7 @@ public final class RelayWatcher: @unchecked Sendable {
         let (sockets, timer, tasksToCancel): ([WebSocket], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
             isStopped = true
+            runEpoch &+= 1
             let t = sweepTimer
             sweepTimer = nil
             let all = Array(socketsByURL.values)
@@ -168,6 +174,7 @@ public final class RelayWatcher: @unchecked Sendable {
         let (tasks, timer, tasksToCancel): ([URLSessionWebSocketTask], DispatchSourceTimer?, [Task<Void, Never>]) = lock.withLock {
             isRunning = false
             isStopped = true
+            runEpoch &+= 1
             let t = sweepTimer
             sweepTimer = nil
             let all = Array(tasksByURL.values)
@@ -309,8 +316,10 @@ public final class RelayWatcher: @unchecked Sendable {
 
         #if os(Linux)
         var outgoingSockets: [(WebSocket, [String])] = []
+        let pubkeySet = Set(pubkeys)
         lock.withLock {
             lastSubscribedPubkeys = pubkeys
+            lastSubscribedPubkeySet = pubkeySet
             if pubkeys.isEmpty {
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
@@ -346,8 +355,10 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         #else
         var outgoingTasks: [(URLSessionWebSocketTask, [String])] = []
+        let pubkeySet = Set(pubkeys)
         lock.withLock {
             lastSubscribedPubkeys = pubkeys
+            lastSubscribedPubkeySet = pubkeySet
             if pubkeys.isEmpty {
                 for (url, task) in tasksByURL {
                     let key = url.absoluteString
@@ -446,8 +457,13 @@ public final class RelayWatcher: @unchecked Sendable {
         return text
     }
 
-    private func connect(url: URL) {
-        guard lock.withLock({ isRunning }) else { return }
+    private func connect(url: URL, expectedEpoch: UInt64? = nil) {
+        let epoch: UInt64? = lock.withLock {
+            guard isRunning else { return nil }
+            if let expectedEpoch, expectedEpoch != runEpoch { return nil }
+            return runEpoch
+        }
+        guard let epoch else { return }
         let relayKey = url.absoluteString
         #if os(Linux)
         WebSocket.connect(
@@ -461,13 +477,16 @@ public final class RelayWatcher: @unchecked Sendable {
             }
             let pubkeys = self.currentOwnedPubkeys()
             let now = self.clock()
-            let connectOutcome: (stillRunning: Bool, initialReqs: [String]) = self.lock.withLock {
-                guard self.isRunning else {
-                    return (false, [])
+            let connectOutcome: (stillRunning: Bool, displaced: WebSocket?, initialReqs: [String]) = self.lock.withLock {
+                guard self.isRunning, self.runEpoch == epoch else {
+                    return (false, nil, [])
                 }
-                self.socketsByURL[url] = ws
+                let displaced = self.socketsByURL.updateValue(ws, forKey: url)
                 let chunks = self.registerRelayConnectionLocked(relayKey: relayKey, fallbackPubkeys: pubkeys, now: now)
-                return (true, chunks.map(\.frame))
+                return (true, displaced, chunks.map(\.frame))
+            }
+            if let displaced = connectOutcome.displaced, displaced !== ws {
+                _ = displaced.close(code: .goingAway)
             }
             guard connectOutcome.stillRunning else {
                 _ = ws.close()
@@ -482,21 +501,20 @@ public final class RelayWatcher: @unchecked Sendable {
             ws.onClose.whenComplete { [weak self] _ in
                 guard let self else { return }
                 let shouldReconnect = self.lock.withLock { () -> Bool in
-                    if self.socketsByURL[url] === ws {
-                        self.socketsByURL.removeValue(forKey: url)
-                        self.subStateByRelay.removeValue(forKey: relayKey)
-                    }
-                    return self.isRunning
+                    guard self.socketsByURL[url] === ws else { return false }
+                    self.socketsByURL.removeValue(forKey: url)
+                    self.subStateByRelay.removeValue(forKey: relayKey)
+                    return self.isRunning && self.runEpoch == epoch
                 }
                 guard shouldReconnect else { return }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
-                    self?.connect(url: url)
+                    self?.connect(url: url, expectedEpoch: epoch)
                 }
             }
         }.whenFailure { [weak self] _ in
-            guard let self, self.lock.withLock({ self.isRunning }) else { return }
+            guard let self, self.lock.withLock({ self.isRunning && self.runEpoch == epoch && self.socketsByURL[url] == nil }) else { return }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
-                self?.connect(url: url)
+                self?.connect(url: url, expectedEpoch: epoch)
             }
         }
         #else
@@ -504,20 +522,31 @@ public final class RelayWatcher: @unchecked Sendable {
         task.maximumMessageSize = maxInboundFrameBytes
         let pubkeys = currentOwnedPubkeys()
         let now = clock()
-        let initialReqs: [String] = lock.withLock {
-            tasksByURL[url] = task
-            return registerRelayConnectionLocked(relayKey: relayKey, fallbackPubkeys: pubkeys, now: now).map(\.frame)
+        let connectOutcome: (stillRunning: Bool, displaced: URLSessionWebSocketTask?, initialReqs: [String]) = lock.withLock {
+            guard isRunning, runEpoch == epoch else {
+                return (false, nil, [])
+            }
+            let displaced = tasksByURL.updateValue(task, forKey: url)
+            let reqs = registerRelayConnectionLocked(relayKey: relayKey, fallbackPubkeys: pubkeys, now: now).map(\.frame)
+            return (true, displaced, reqs)
+        }
+        if let displaced = connectOutcome.displaced, displaced !== task {
+            displaced.cancel(with: .goingAway, reason: nil)
+        }
+        guard connectOutcome.stillRunning else {
+            task.cancel(with: .goingAway, reason: nil)
+            return
         }
         task.resume()
-        for msg in initialReqs {
+        for msg in connectOutcome.initialReqs {
             task.send(.string(msg)) { _ in }
         }
-        receiveLoop(task: task, url: url)
+        receiveLoop(task: task, url: url, epoch: epoch)
         #endif
     }
 
     #if !os(Linux)
-    private func receiveLoop(task: URLSessionWebSocketTask, url: URL) {
+    private func receiveLoop(task: URLSessionWebSocketTask, url: URL, epoch: UInt64) {
         let relayKey = url.absoluteString
         task.receive { [weak self] result in
             guard let self else { return }
@@ -526,18 +555,17 @@ public final class RelayWatcher: @unchecked Sendable {
                 if case .string(let text) = message {
                     self.handleRelayMessage(text, fromRelay: relayKey)
                 }
-                self.receiveLoop(task: task, url: url)
+                self.receiveLoop(task: task, url: url, epoch: epoch)
             case .failure:
                 let shouldReconnect = self.lock.withLock { () -> Bool in
-                    if self.tasksByURL[url] === task {
-                        self.tasksByURL.removeValue(forKey: url)
-                        self.subStateByRelay.removeValue(forKey: relayKey)
-                    }
-                    return self.isRunning
+                    guard self.tasksByURL[url] === task else { return false }
+                    self.tasksByURL.removeValue(forKey: url)
+                    self.subStateByRelay.removeValue(forKey: relayKey)
+                    return self.isRunning && self.runEpoch == epoch
                 }
                 guard shouldReconnect else { return }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
-                    self?.connect(url: url)
+                    self?.connect(url: url, expectedEpoch: epoch)
                 }
             }
         }
@@ -633,11 +661,10 @@ public final class RelayWatcher: @unchecked Sendable {
         // evict legitimate dedup entries, or force disk rewrites with unregistered pubkeys.
         var deliveries: [(pubkey: String, devices: [DeviceRegistration])] = []
         var prunedPreviouslySubscribed = false
-        let subscribedSnapshot = lock.withLock { Set(lastSubscribedPubkeys ?? []) }
         for pubkey in recipientPubkeys {
             let devices = store.devices(forPubkeyHex: pubkey, now: currentNow)
             if devices.isEmpty {
-                if subscribedSnapshot.contains(pubkey) {
+                if lock.withLock({ lastSubscribedPubkeySet.contains(pubkey) }) {
                     prunedPreviouslySubscribed = true
                 }
                 continue
@@ -645,7 +672,9 @@ public final class RelayWatcher: @unchecked Sendable {
             deliveries.append((pubkey: pubkey, devices: devices))
         }
         if prunedPreviouslySubscribed {
-            sweepExpiredAndRefreshIfNeeded()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.sweepExpiredAndRefreshIfNeeded()
+            }
         }
         guard !deliveries.isEmpty else { return }
 
@@ -674,6 +703,11 @@ public final class RelayWatcher: @unchecked Sendable {
         }
 
         let storeRef = self.store
+        // Avoid retaining up to 128 KiB of ciphertext per in-flight APNs retry when it already
+        // exceeds APNSClient's 4 KiB envelope cap (APNSClient strips `gw` and sends `gw_oversized`).
+        let deliveryCiphertext = ciphertext.utf8.count > APNSClient.maxAPNSBodyBytes
+            ? Self.oversizedCiphertextSentinel
+            : ciphertext
         for (pubkey, devices) in deliveries {
             for device in devices {
                 guard !lock.withLock({ isStopped }) else { return }
@@ -682,31 +716,29 @@ public final class RelayWatcher: @unchecked Sendable {
                 }
                 let initialToken = device.token
                 let taskID = UUID()
-                let deliveryTask = Task { [weak self] in
-                    defer {
-                        self?.removeDeliveryTask(id: taskID)
-                    }
-                    guard let self else {
-                        storeRef.clearInFlight(eventID: eventID, deviceToken: initialToken)
-                        return
-                    }
-                    await self.deliverToDeviceWithBoundedRetry(
-                        pubkey: pubkey,
-                        initialDevice: device,
-                        eventID: eventID,
-                        ephemeralPubkey: ephemeralPubkey,
-                        ciphertext: ciphertext
-                    )
-                }
-                let shouldCancelImmediately = lock.withLock { () -> Bool in
-                    if isStopped {
-                        return true
+                let scheduled = lock.withLock { () -> Bool in
+                    guard !isStopped else { return false }
+                    let deliveryTask = Task { [weak self] in
+                        defer {
+                            self?.removeDeliveryTask(id: taskID)
+                        }
+                        guard let self else {
+                            storeRef.clearInFlight(eventID: eventID, deviceToken: initialToken)
+                            return
+                        }
+                        await self.deliverToDeviceWithBoundedRetry(
+                            pubkey: pubkey,
+                            initialDevice: device,
+                            eventID: eventID,
+                            ephemeralPubkey: ephemeralPubkey,
+                            ciphertext: deliveryCiphertext
+                        )
                     }
                     deliveryTasks[taskID] = deliveryTask
-                    return false
+                    return true
                 }
-                if shouldCancelImmediately {
-                    deliveryTask.cancel()
+                if !scheduled {
+                    storeRef.clearInFlight(eventID: eventID, deviceToken: initialToken)
                 }
             }
         }

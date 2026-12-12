@@ -71,6 +71,11 @@ struct TriBandRadioSheetView: View {
         .onAppear {
             lora.refreshAirtimeWindow()
         }
+        .onDisappear {
+            if case .scanning = lora.connectionState {
+                lora.stopScanningForRadios()
+            }
+        }
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 580)
         #endif

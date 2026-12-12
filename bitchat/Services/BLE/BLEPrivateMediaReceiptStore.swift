@@ -81,6 +81,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     private final class Runtime: @unchecked Sendable {
         let lock = NSLock()
         var snapshot: LedgerSnapshot?
+        var pendingUnlinkMessageIDs: Set<String> = []
         var cachedFilesRoot: URL?
         var cachedIncomingDirectoryPaths: Set<String> = []
     }
@@ -120,6 +121,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     func resetForPanic() {
         runtime.lock.lock()
         runtime.snapshot = nil
+        runtime.pendingUnlinkMessageIDs.removeAll(keepingCapacity: false)
         runtime.cachedFilesRoot = nil
         runtime.cachedIncomingDirectoryPaths.removeAll(keepingCapacity: false)
         runtime.lock.unlock()
@@ -279,6 +281,15 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         guard !newIDs.isEmpty else { return true }
 
         let stableIDSet = Set(stableIDs)
+        var otherOwnedPaths = Set<String>()
+        for (otherID, record) in snapshot.records where !stableIDSet.contains(otherID) {
+            if let path = record.relativePath {
+                otherOwnedPaths.insert(path)
+            }
+            if let pending = record.pendingUnlinkPaths {
+                otherOwnedPaths.formUnion(pending)
+            }
+        }
         var updated = snapshot
         for messageID in newIDs {
             let relativePaths = Array(Set([
@@ -289,12 +300,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             guard !relativePaths.isEmpty,
                   relativePaths.count <= Self.maximumDeletionPathsPerMessage,
                   relativePaths.allSatisfy({ isSafeDeletionTarget(relativePath: $0) }),
-                  !snapshot.records.contains(where: { otherID, record in
-                      otherID != messageID
-                          && !stableIDSet.contains(otherID)
-                          && (record.relativePath.map(relativePaths.contains) == true
-                              || !(Set(record.pendingUnlinkPaths ?? []).isDisjoint(with: relativePaths)))
-                  }) else {
+                  !relativePaths.contains(where: { otherOwnedPaths.contains($0) }) else {
                 return false
             }
 
@@ -316,6 +322,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             return false
         }
         runtime.snapshot = updated
+        runtime.pendingUnlinkMessageIDs.formUnion(newIDs)
         retryPendingUnlinks(in: &updated, ledgerURL: ledgerURL)
         return true
     }
@@ -430,6 +437,9 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
 
         runtime.snapshot = snapshot
+        runtime.pendingUnlinkMessageIDs = Set(snapshot.records.compactMap { id, record in
+            record.kind == .tombstone && !(record.pendingUnlinkPaths ?? []).isEmpty ? id : nil
+        })
         retryPendingUnlinks(in: &snapshot, ledgerURL: ledgerURL)
         return true
     }
@@ -553,22 +563,33 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     // MARK: - Maintenance & Persistence
 
     private func retryPendingUnlinks(in snapshot: inout LedgerSnapshot, ledgerURL: URL) {
+        guard !runtime.pendingUnlinkMessageIDs.isEmpty else { return }
         var changed = false
-        for (messageID, var record) in snapshot.records {
-            guard record.kind == .tombstone,
+        var stillPending = Set<String>()
+        for messageID in runtime.pendingUnlinkMessageIDs {
+            guard var record = snapshot.records[messageID],
+                  record.kind == .tombstone,
                   let paths = record.pendingUnlinkPaths,
                   !paths.isEmpty else {
                 continue
             }
             let remaining = paths.filter { !removePayload(atRelativePath: $0) }
+            if !remaining.isEmpty {
+                stillPending.insert(messageID)
+            }
             if remaining != paths {
                 record.pendingUnlinkPaths = remaining.isEmpty ? nil : remaining
                 snapshot.records[messageID] = record
                 changed = true
             }
         }
-        if changed, persist(snapshot, to: ledgerURL) {
-            runtime.snapshot = snapshot
+        if changed {
+            if persist(snapshot, to: ledgerURL) {
+                runtime.snapshot = snapshot
+                runtime.pendingUnlinkMessageIDs = stillPending
+            }
+        } else {
+            runtime.pendingUnlinkMessageIDs = stillPending
         }
     }
 
