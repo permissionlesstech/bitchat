@@ -646,6 +646,94 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    @Test("uploadEncryptedBlob sends to the same server once more after a Tor session rebuild cancels the request")
+    func encryptedUploadRetriesOnceAfterSessionRebuildCancel() async throws {
+        let sender = try NostrIdentity.generate()
+        let plaintext = Data("voice-note-rebuild-\(UUID().uuidString)".utf8)
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // `TorURLSession.rebuild()` cancels the first request; this task is not
+        // cancelled. The app then stays in the background for 10 minutes, so
+        // the retry needs a new auth event.
+        let attempts = Box<[String]>([])
+        let authEvents = Box<[NostrEvent]>([])
+        let torWaits = Box<Int>(0)
+        let clock = Box<Date>(Date(timeIntervalSince1970: 1_800_000_000))
+        let service = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: {
+                    let waits = torWaits.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if waits == 2 {
+                        clock.withLock { $0 = $0.addingTimeInterval(600) }
+                    }
+                    return true
+                },
+                isNetworkActivationAllowed: { true },
+                performRequest: { request, _ in
+                    let authEvent = try Self.decodeAuthEvent(from: request)
+                    authEvents.withLock { $0.append(authEvent) }
+                    let attempt = attempts.withLock { list -> Int in
+                        list.append(request.url?.absoluteString ?? "")
+                        return list.count
+                    }
+                    if attempt == 1 {
+                        throw URLError(.cancelled)
+                    }
+                    let body = try #require(request.httpBody)
+                    let hash = Data(SHA256.hash(data: body)).hexEncodedString()
+                    let resp = #"{"url":"https://blossom.example.com/\#(hash).bin","sha256":"\#(hash)"}"#
+                    return (Data(resp.utf8), 201)
+                },
+                now: { clock.withLock { $0 } }
+            )
+        )
+
+        let descriptor = try await service.uploadEncryptedBlob(
+            plaintext: plaintext,
+            mimeType: "audio/mp4",
+            fileName: "voice.m4a",
+            senderIdentity: sender
+        )
+        defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+        #expect(attempts.withLock { $0 } == [
+            "https://blossom.example.com/upload",
+            "https://blossom.example.com/upload"
+        ])
+        #expect(torWaits.withLock { $0 } == 2)
+        let events = authEvents.withLock { $0 }
+        try #require(events.count == 2)
+        #expect(events[1].created_at == events[0].created_at + 600)
+
+        // A second cancel in the same upload still ends it as cancelled.
+        let cancelAttempts = Box<Int>(0)
+        let alwaysCancelled = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in
+                    cancelAttempts.withLock { $0 += 1 }
+                    throw URLError(.cancelled)
+                },
+                now: { Date() }
+            )
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await alwaysCancelled.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice.m4a",
+                senderIdentity: sender
+            )
+        }
+        #expect(cancelAttempts.withLock { $0 } == 2)
+    }
+
     @Test("downloadAndDecryptBlob fails with diskCacheDisabled before any Tor wait or network request")
     func downloadAndDecryptBlobFailsBeforeNetworkWhenDiskCacheDisabled() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

@@ -446,6 +446,7 @@ final class BlossomMediaService {
     ) async throws -> URL {
         var remainingCandidates = candidateBaseURLs
         var lastError: Error?
+        var retriedAfterSessionRebuild = false
         while !remainingCandidates.isEmpty {
             guard panicGeneration == generation, !Task.isCancelled else {
                 throw CancellationError()
@@ -513,7 +514,23 @@ final class BlossomMediaService {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError where urlError.code == .cancelled {
-                throw CancellationError()
+                // `TorURLSession.rebuild()` (return to foreground, Tor restart)
+                // cancels in-flight requests without cancelling this task. Wait
+                // for Tor and send to the same server once more; the loop signs
+                // a new auth event. A cancelled task or a panic wipe still stops here.
+                guard !retriedAfterSessionRebuild,
+                      panicGeneration == generation,
+                      !Task.isCancelled else {
+                    throw CancellationError()
+                }
+                retriedAfterSessionRebuild = true
+                guard dependencies.isNetworkActivationAllowed() else {
+                    throw BlossomMediaError.networkDisabled
+                }
+                guard await dependencies.awaitTorReady() else {
+                    throw BlossomMediaError.torNotReady
+                }
+                remainingCandidates.insert(baseURL, at: 0)
             } catch BlossomMediaError.networkDisabled {
                 throw BlossomMediaError.networkDisabled
             } catch {
