@@ -221,6 +221,13 @@ final class VerificationModel {
             }
             .store(in: &cancellables)
 
+        chatViewModel.peerCapabilitiesDidChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.trustRevision &+= 1
+            }
+            .store(in: &cancellables)
+
         // Vouch state changes (ChatVouchCoordinator.notifyPeerTrustChanged)
         // are signalled via this notification rather than a published
         // property, so an open fingerprint sheet refreshes its vouched badge

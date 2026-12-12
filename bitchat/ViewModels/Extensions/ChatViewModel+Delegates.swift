@@ -359,6 +359,7 @@ extension ChatViewModel {
 
         case .peerConnected(let peerID):
             transportEventCoordinator.didConnectToPeerSynchronously(peerID)
+            reconcilePeerCapabilities(for: peerID)
             mediaTransferCoordinator.peerDidReconnect(peerID)
             replayOrHandshakePendingGroupKeyUpdates(for: peerID)
             groupCoordinator.flushPendingMeshDeliveries()
@@ -366,12 +367,14 @@ extension ChatViewModel {
         case .peerDisconnected(let peerID):
             transportEventCoordinator.didDisconnectFromPeerSynchronously(peerID)
             mediaTransferCoordinator.peerDidDisconnect(peerID)
+            reconcilePeerCapabilities(for: peerID)
 
         case .peerListUpdated(let peers):
             peerListCoordinator.didUpdatePeerListSynchronously(peers)
             // A peer-list update follows every verified announce, which is
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)
+            reconcilePeerCapabilities(for: peers)
             for peerID in peers {
                 replayOrHandshakePendingGroupKeyUpdates(for: peerID)
             }

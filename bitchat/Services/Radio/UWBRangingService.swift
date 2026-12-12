@@ -302,7 +302,6 @@ final class UWBRangingService: ObservableObject {
 
     private struct PeerSessionMeta {
         var purpose: UWBRangingPurpose
-        var groupID: Data?
         let localTokenData: Data
         var remoteTokenData: Data?
         var remoteNonce: Data?
@@ -603,10 +602,11 @@ final class UWBRangingService: ObservableObject {
             // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
             // and this is the peer's reciprocal reply -> run our session without replying
             // again so the exchange terminates in exactly two messages.
+            // For `.crewRadar`, both sides have already authorized `payload.groupID` above
+            // and UWB ranging is per-peer, so simultaneous starts for different shared
+            // groups still converge here in two messages without ping-ponging.
             if existing.remoteTokenData == nil {
-                let purposeMatches = existing.purpose == payload.purpose
-                    && (existing.purpose != .crewRadar || existing.groupID == payload.groupID)
-                if purposeMatches {
+                if existing.purpose == payload.purpose {
                     guard backend.runSession(for: shortPeer, remoteTokenData: payload.discoveryTokenData) else {
                         SecureLogger.warning("UWB: failed to run NISession with remote token from \(shortPeer.id.prefix(8))…", category: .ble)
                         stopSession(for: shortPeer, notifyPeer: false)
@@ -644,10 +644,9 @@ final class UWBRangingService: ObservableObject {
 
             // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
             // and the peer replaced its NISession to start Point-to-Verify), or a
-            // cross-purpose/group replacement arrived while awaiting a Crew Radar reply.
+            // cross-purpose upgrade arrived while awaiting a Crew Radar reply.
             let changed = existing.remoteTokenData != payload.discoveryTokenData
                 || existing.purpose != payload.purpose
-                || (payload.purpose == .crewRadar && existing.groupID != payload.groupID)
                 || (payload.purpose == .proximityVerify && existing.remoteNonce != payload.challengeNonce)
             guard changed else { return }
 
@@ -683,7 +682,6 @@ final class UWBRangingService: ObservableObject {
             }
 
             existing.purpose = payload.purpose
-            existing.groupID = payload.groupID
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteNonce = payload.challengeNonce
             sessions[shortPeer] = existing
@@ -828,7 +826,6 @@ final class UWBRangingService: ObservableObject {
 
         sessions[peerID] = PeerSessionMeta(
             purpose: purpose,
-            groupID: groupID,
             localTokenData: localToken,
             remoteTokenData: nil,
             remoteNonce: nil,

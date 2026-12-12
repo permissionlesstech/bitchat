@@ -169,6 +169,44 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
     @Published private var canonicalNicknameStorage: String = ""
     var nicknamePublisher: Published<String>.Publisher { $canonicalNicknameStorage }
+    /// Signals capability-only announce changes (e.g. a connected peer toggling
+    /// UWB on or off) without triggering unrelated `ChatViewModel` redraws.
+    let peerCapabilitiesDidChange = PassthroughSubject<Void, Never>()
+    private var observedPeerCapabilities: [PeerID: PeerCapabilities] = [:]
+
+    func reconcilePeerCapabilities(for peers: [PeerID]) {
+        var next: [PeerID: PeerCapabilities] = [:]
+        next.reserveCapacity(peers.count)
+        for peerID in peers {
+            let shortID = peerID.toShort()
+            let capabilities = meshService.peerCapabilities(shortID)
+            if !capabilities.isEmpty {
+                next[shortID] = capabilities
+            }
+        }
+        guard next != observedPeerCapabilities else { return }
+        observedPeerCapabilities = next
+        peerCapabilitiesDidChange.send()
+    }
+
+    func reconcilePeerCapabilities(for peerID: PeerID) {
+        let shortID = peerID.toShort()
+        let updated = meshService.peerCapabilities(shortID)
+        let previous = observedPeerCapabilities[shortID] ?? []
+        guard updated != previous else { return }
+        if updated.isEmpty {
+            observedPeerCapabilities.removeValue(forKey: shortID)
+        } else {
+            observedPeerCapabilities[shortID] = updated
+        }
+        peerCapabilitiesDidChange.send()
+    }
+
+    func clearObservedPeerCapabilities() {
+        guard !observedPeerCapabilities.isEmpty else { return }
+        observedPeerCapabilities.removeAll()
+        peerCapabilitiesDidChange.send()
+    }
     var nickname: String {
         get { canonicalNicknameStorage }
         set {

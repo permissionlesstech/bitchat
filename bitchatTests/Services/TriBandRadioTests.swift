@@ -18,6 +18,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 @testable import bitchat
@@ -939,6 +940,88 @@ struct UWBRangingServiceTests {
         } else {
             Issue.record("Expected ranging state after verify reply, got \(service.verificationState)")
         }
+    }
+
+    @Test func simultaneousCrossGroupCrewRadarExchangesTerminateInTwoMessages() {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-crew-token".utf8)
+        backendB.tokenToReturn = Data("bob-crew-token".utf8)
+
+        let alice = UWBRangingService(backend: backendA, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let group1 = Data(repeating: 0x11, count: 16)
+        let group2 = Data(repeating: 0x22, count: 16)
+        let sharedGroups: Set<Data> = [group1, group2]
+
+        alice.hasEstablishedNoiseSession = { _ in true }
+        alice.peerSupportsUWB = { _ in true }
+        alice.isAuthorizedCrewRangingPeer = { peer, gid in peer == bobID && sharedGroups.contains(gid) }
+        bob.hasEstablishedNoiseSession = { _ in true }
+        bob.peerSupportsUWB = { _ in true }
+        bob.isAuthorizedCrewRangingPeer = { peer, gid in peer == aliceID && sharedGroups.contains(gid) }
+
+        // Queue deliveries rather than delivering re-entrantly so the two initial
+        // cross-group handshakes cross in flight.
+        enum Recipient { case alice, bob }
+        var queue: [(Recipient, Data)] = []
+        var aToBCount = 0
+        var bToACount = 0
+        alice.sendHandshakePayload = { payload, _ in
+            aToBCount += 1
+            queue.append((.bob, payload))
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            bToACount += 1
+            queue.append((.alice, payload))
+        }
+
+        #expect(alice.startCrewRanging(with: bobID, groupID: group1))
+        #expect(bob.startCrewRanging(with: aliceID, groupID: group2))
+        #expect(queue.count == 2)
+
+        var deliveries = 0
+        while !queue.isEmpty && deliveries < 20 {
+            let (recipient, payload) = queue.removeFirst()
+            deliveries += 1
+            switch recipient {
+            case .alice:
+                alice.handleInboundHandshakePayload(payload, from: bobID)
+            case .bob:
+                bob.handleInboundHandshakePayload(payload, from: aliceID)
+            }
+        }
+
+        #expect(queue.isEmpty)
+        #expect(deliveries == 2)
+        #expect(aToBCount == 1)
+        #expect(bToACount == 1)
+        #expect(backendA.ranPeers.count == 1)
+        #expect(backendB.ranPeers.count == 1)
+        #expect(backendA.ranPeers.first?.1 == Data("bob-crew-token".utf8))
+        #expect(backendB.ranPeers.first?.1 == Data("alice-crew-token".utf8))
+
+        // A follow-up group-only Crew Radar message reusing the same token must not echo.
+        let sameTokenOtherGroup = UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("bob-crew-token".utf8),
+            groupID: group1,
+            timestampMs: 1_765_000_005_000
+        )!
+        alice.handleInboundHandshakePayload(sameTokenOtherGroup.encode(), from: bobID)
+        #expect(queue.isEmpty)
+        #expect(aToBCount == 1)
+        #expect(backendA.ranPeers.count == 1)
     }
 
     @Test func verificationCardHidesWhenPeerLacksUWBUnlessSessionIsAlreadyActive() {
@@ -2052,5 +2135,87 @@ struct TriBandRadioCoordinatorTests {
         #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedCreatorGroupID))
         viewModel.unverifyFingerprint(for: aliceShortPeer)
         #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedCreatorGroupID))
+    }
+
+    @Test func verificationModelInvalidatesOnCapabilityOnlyAnnounceForConnectedPeer() async {
+        let keychain = MockKeychain()
+        let keychainHelper = MockKeychainHelper()
+        let idBridge = NostrIdentityBridge(keychain: keychainHelper)
+        let identityManager = MockIdentityManager(keychain)
+        let locationDefaults = makeIsolatedDefaults()
+        let locationManager = LocationChannelManager(storage: locationDefaults)
+        let defaults = makeIsolatedDefaults()
+        let transport = MockTransport()
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            transport: transport,
+            locationManager: locationManager,
+            userDefaults: defaults,
+            panicMediaWipe: {}
+        )
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        var privateConversationModel: PrivateConversationModel? = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verificationModel = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel!
+        )
+
+        let peerNoiseKey = Data((0..<32).map { UInt8($0 + 0x20) })
+        let peerID = PeerID(hexData: peerNoiseKey).toShort()
+        transport.connectedPeers.insert(peerID)
+        transport.peerNicknames[peerID] = "alice"
+        transport.peerFingerprints[peerID] = peerNoiseKey.sha256Fingerprint()
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        #expect(!verificationModel.peerSupportsUWB(for: peerID))
+
+        // Release PrivateConversationModel so this test pins VerificationModel's own
+        // capability-change subscription without incidental selection updates.
+        privateConversationModel = nil
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let enableChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = verificationModel.peerSupportsUWB(for: peerID)
+        } onChange: {
+            enableChanges.withLock { $0 += 1 }
+        }
+
+        // Peer enables UWB while staying connected (no nickname, roster, or encryption change).
+        transport.peerCapabilitiesByID[peerID] = [.uwbRanging]
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        let enableDeadline = Date().addingTimeInterval(2.0)
+        while enableChanges.withLock({ $0 }) == 0 && Date() < enableDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(enableChanges.withLock { $0 } == 1)
+        #expect(verificationModel.peerSupportsUWB(for: peerID))
+
+        // Unchanged keepalive announce must not spuriously invalidate VerificationModel.
+        let keepaliveChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = verificationModel.peerSupportsUWB(for: peerID)
+        } onChange: {
+            keepaliveChanges.withLock { $0 += 1 }
+        }
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(keepaliveChanges.withLock { $0 } == 0)
+
+        // Peer disabling UWB while still connected invalidates again and hides the card.
+        transport.peerCapabilitiesByID[peerID] = []
+        viewModel.didReceiveTransportEvent(.peerListUpdated([peerID]))
+        let disableDeadline = Date().addingTimeInterval(2.0)
+        while keepaliveChanges.withLock({ $0 }) == 0 && Date() < disableDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(keepaliveChanges.withLock { $0 } == 1)
+        #expect(!verificationModel.peerSupportsUWB(for: peerID))
     }
 }
