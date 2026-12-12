@@ -2094,19 +2094,16 @@ struct TriBandRadioCoordinatorTests {
         viewModel.groupStore.removeGroup(withID: groupID)
         #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: groupID, locallyInitiated: true))
 
-        // A group we created authorizes its verified/participated members automatically, never non-members.
-        let ownedGroupID = Data(repeating: 0x62, count: 16)
-        let ownedGroup = BitchatGroup(
-            groupID: ownedGroupID,
-            name: "my-crew",
-            epoch: 1,
-            members: [
-                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x0B, count: 32), nickname: "me"),
-                GroupMember(fingerprint: aliceFP, signingKey: Data(repeating: 0x0A, count: 32), nickname: "alice")
-            ],
-            creatorFingerprint: myFP
-        )
-        #expect(viewModel.groupStore.upsert(ownedGroup, key: Data(repeating: 0x33, count: 32)))
+        // A group actually created locally via GroupStore.createGroup records local
+        // participation and authorizes its members, never non-members.
+        let meMember = GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x0B, count: 32), nickname: "me")
+        let aliceMember = GroupMember(fingerprint: aliceFP, signingKey: Data(repeating: 0x0A, count: 32), nickname: "alice")
+        let malloryMember = GroupMember(fingerprint: malloryFP, signingKey: Data(repeating: 0x0C, count: 32), nickname: "mallory")
+        let created = viewModel.groupStore.createGroup(named: "my-crew", creator: meMember)
+        #expect(created != nil)
+        let ownedGroupID = created!.groupID
+        let rotated = viewModel.groupStore.rotateKey(groupID: ownedGroupID, members: [meMember, aliceMember])
+        #expect(rotated != nil)
         #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: ownedGroupID))
         #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: ownedGroupID))
 
@@ -2115,26 +2112,41 @@ struct TriBandRadioCoordinatorTests {
         #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: ownedGroupID))
         transport.peerFingerprints.removeValue(forKey: malloryPeer)
 
-        // Verified peer/creator on a non-participated group is also authorized,
-        // and unverifying revokes authorization when not otherwise participated.
-        let verifiedCreatorGroupID = Data(repeating: 0x63, count: 16)
-        let verifiedCreatorGroup = BitchatGroup(
-            groupID: verifiedCreatorGroupID,
+        // Spoofed co-admin invite from stranger claiming OUR fingerprint as creatorFingerprint
+        // must NOT authorize the stranger when the group was never locally created/participated.
+        let spoofedSelfCreatorGroupID = Data(repeating: 0x64, count: 16)
+        let spoofedSelfCreatorGroup = BitchatGroup(
+            groupID: spoofedSelfCreatorGroupID,
+            name: "spoofed-self",
+            epoch: 1,
+            members: [meMember, malloryMember],
+            creatorFingerprint: myFP,
+            adminFingerprints: [myFP, malloryFP]
+        )
+        #expect(viewModel.groupStore.upsert(spoofedSelfCreatorGroup, key: Data(repeating: 0x55, count: 32)))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: spoofedSelfCreatorGroupID))
+
+        // Verified live sender on a non-participated group is authorized, and unverifying
+        // revokes authorization; a stranger spoofing a verified peer as creatorFingerprint
+        // in a co-admin invite is still rejected.
+        let verifiedSenderGroupID = Data(repeating: 0x63, count: 16)
+        let verifiedSenderGroup = BitchatGroup(
+            groupID: verifiedSenderGroupID,
             name: "friends",
             epoch: 1,
-            members: [
-                GroupMember(fingerprint: aliceFP, signingKey: Data(repeating: 0x0A, count: 32), nickname: "alice"),
-                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x0B, count: 32), nickname: "me")
-            ],
-            creatorFingerprint: aliceFP
+            members: [aliceMember, meMember, malloryMember],
+            creatorFingerprint: aliceFP,
+            adminFingerprints: [aliceFP, malloryFP]
         )
-        #expect(viewModel.groupStore.upsert(verifiedCreatorGroup, key: Data(repeating: 0x44, count: 32)))
-        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedCreatorGroupID))
+        #expect(viewModel.groupStore.upsert(verifiedSenderGroup, key: Data(repeating: 0x44, count: 32)))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: verifiedSenderGroupID))
         transport.peerFingerprints[aliceShortPeer] = aliceFP
         viewModel.verifyFingerprint(for: aliceShortPeer)
-        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedCreatorGroupID))
+        #expect(viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(malloryPeer, inGroupID: verifiedSenderGroupID))
         viewModel.unverifyFingerprint(for: aliceShortPeer)
-        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedCreatorGroupID))
+        #expect(!viewModel.isAuthorizedCrewRangingPeer(aliceShortPeer, inGroupID: verifiedSenderGroupID))
     }
 
     @Test func verificationModelInvalidatesOnCapabilityOnlyAnnounceForConnectedPeer() async {

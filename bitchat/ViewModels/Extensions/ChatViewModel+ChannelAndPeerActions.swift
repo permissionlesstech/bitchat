@@ -469,9 +469,10 @@ extension ChatViewModel {
     /// Verifies that an inbound Crew Radar UWB handshake from `peerID` belongs
     /// to an active local group `groupID` where both this device and the live
     /// Noise-authenticated peer are current members. Rejects unsolicited
-    /// zero-click group invites from untrusted strangers unless the group was
-    /// locally created/participated, has Crew Radar ranging/sharing active, or
-    /// the group creator or sender is favorited or verified.
+    /// zero-click group invites from untrusted strangers (including co-admin
+    /// invites that claim a spoofed `creatorFingerprint`) unless this device
+    /// locally created/participated in the group, has Crew Radar ranging/sharing
+    /// active, or has already verified or favorited the live sender.
     @MainActor
     func isAuthorizedCrewRangingPeer(
         _ peerID: PeerID,
@@ -502,14 +503,8 @@ extension ChatViewModel {
             return false
         }
         if locallyInitiated
-            || group.creatorFingerprint == myFingerprint
             || groupStore.isLocallyParticipated(groupID: group.groupID)
             || CrewRadarStore.shared.isSharingLocation(for: group.groupID) {
-            return true
-        }
-        if !identityManager.isBlocked(fingerprint: group.creatorFingerprint),
-           isVerifiedFingerprint(group.creatorFingerprint)
-            || FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
             return true
         }
         return isVerifiedFingerprint(senderFingerprint)
