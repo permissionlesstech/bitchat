@@ -890,6 +890,538 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("reloadIdentityAfterRestore clears SecureIdentityStateManager, PeerIdentityStore, and LocalWebOfTrustService on identity replacement")
+    func reloadIdentityAfterRestoreClearsIdentityStateAndWebOfTrustOnIdentityReplacement() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let aliceNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let daveNoiseKey = TestHelpers.generateRandomData(length: 32)
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: daveNoiseKey)
+                LocalWebOfTrustService.shared.resetForPanic()
+                BridgeCourierService.shared.wipe()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = SecureIdentityStateManager(keychain)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+            ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+
+            let personaA = try NostrIdentity.generate()
+            let personaB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(personaA)
+
+            let conversations = ConversationStore()
+            let peerIdentityStore = PeerIdentityStore()
+            let suite = "priv-conv-restore-identity-wot-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+            let locationManager = LocationChannelManager(storage: storage)
+            let locationModel = LocationChannelsModel(manager: locationManager)
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: ble,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicNetworkLifecycle: .noop
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                locationChannelsModel: locationModel,
+                peerIdentityStore: peerIdentityStore,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            let verificationModel = VerificationModel(
+                chatViewModel: vm,
+                privateConversationModel: model,
+                peerIdentityStore: peerIdentityStore
+            )
+            let peerListModel = PeerListModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                locationChannelsModel: locationModel,
+                peerIdentityStore: peerIdentityStore
+            )
+
+            let aliceNostr = try NostrIdentity.generate()
+            let bobNostr = try NostrIdentity.generate()
+            let carolNostr = try NostrIdentity.generate()
+            let daveNostr = try NostrIdentity.generate()
+            let aliceFP = aliceNoiseKey.sha256Fingerprint()
+            let bobFP = bobNoiseKey.sha256Fingerprint()
+            let daveFP = daveNoiseKey.sha256Fingerprint()
+            let alicePeerID = PeerID(hexData: aliceNoiseKey)
+            let bobPeerID = PeerID(hexData: bobNoiseKey)
+            let bobSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+
+            @MainActor
+            func seedPersonaIdentityAndWoT() {
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: aliceNoiseKey,
+                    peerNostrPublicKey: aliceNostr.npub,
+                    peerNickname: "Alice"
+                )
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: bobNoiseKey,
+                    peerNostrPublicKey: bobNostr.npub,
+                    peerNickname: "Bob"
+                )
+                vm.unifiedPeerService.refreshPeers()
+
+                vm.verifyFingerprint(for: alicePeerID)
+                peerIdentityStore.setEncryptionStatus(.noiseVerified, for: alicePeerID)
+                identityManager.updateSocialIdentity(
+                    SocialIdentity(
+                        fingerprint: aliceFP,
+                        localPetname: "PersonaA-Alice",
+                        claimedNickname: "Alice",
+                        trustLevel: .verified,
+                        isFavorite: true,
+                        isBlocked: false,
+                        notes: "Persona A private note"
+                    )
+                )
+                identityManager.applyAuthenticatedPeerState(
+                    fingerprint: bobFP,
+                    noisePublicKey: bobNoiseKey,
+                    signingPublicKey: bobSigningKey,
+                    markPrivateMediaCapable: true
+                )
+                #expect(identityManager.recordVouch(
+                    voucheeFingerprint: bobFP,
+                    voucherFingerprint: aliceFP,
+                    timestamp: Date()
+                ))
+                identityManager.setBlocked(daveFP, isBlocked: true)
+                identityManager.setAssociatedNostrBlock(
+                    forFingerprint: daveFP,
+                    nostrPubkeyHex: daveNostr.publicKeyHex
+                )
+                LocalWebOfTrustService.shared.blockNostrAuthor(carolNostr.publicKeyHex)
+                vm.unifiedPeerService.refreshPeers()
+            }
+
+            seedPersonaIdentityAndWoT()
+
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .verified)
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .vouched(voucherCount: 1))
+            #expect(LocalWebOfTrustService.shared.isTrustedAuthor(aliceNostr.publicKeyHex))
+            #expect(LocalWebOfTrustService.shared.isTrustedAuthor(bobNostr.publicKeyHex))
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys() == Set([
+                carolNostr.publicKeyHex,
+                daveNostr.publicKeyHex
+            ]))
+            #expect(verificationModel.fingerprintPresentation(for: alicePeerID).isVerified)
+            #expect(verificationModel.fingerprintPresentation(for: alicePeerID).localPetname == "PersonaA-Alice")
+            #expect(verificationModel.fingerprintPresentation(for: bobPeerID).isVouched)
+
+            let preRestoreRowsPopulated = await TestHelpers.waitUntil(
+                {
+                    let aliceRow = peerListModel.meshRows.first(where: { $0.peerID == alicePeerID })
+                    let bobRow = peerListModel.meshRows.first(where: { $0.peerID == bobPeerID })
+                    return aliceRow?.showsVerifiedBadgeWhenOffline == true
+                        && aliceRow?.displayName == "PersonaA-Alice"
+                        && bobRow?.showsVouchedBadge == true
+                },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(preRestoreRowsPopulated)
+
+            // 1. Replace with Persona B (backup retains Alice and Bob as ordinary favorites, so
+            //    LocalWebOfTrustService still resolves their keys and must treat both as untrusted).
+            //    Also seed Persona B's own short peer ID in `ble.peerRegistry` (simulating a nearby
+            //    peer during device linking) and confirm `reloadIdentityAfterRestore` refreshes
+            //    rosters AFTER switching `ble.myPeerID` so self is never included in peer rosters.
+            let noiseB = Curve25519.KeyAgreement.PrivateKey()
+            let signingB = Curve25519.Signing.PrivateKey()
+            let adoptedSelfPeerID = PeerID(publicKey: noiseB.publicKey.rawRepresentation)
+            _ = ble.peerRegistry.mutate {
+                $0.upsertVerifiedAnnounce(
+                    peerID: adoptedSelfPeerID,
+                    nickname: "PersonaBSource",
+                    noisePublicKey: noiseB.publicKey.rawRepresentation,
+                    signingPublicKey: signingB.publicKey.rawRepresentation,
+                    isConnected: true,
+                    now: Date()
+                )
+            }
+            vm.unifiedPeerService.refreshPeers()
+            #expect(vm.unifiedPeerService.peers.contains(where: { $0.peerID == adoptedSelfPeerID }))
+
+            let previous = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-b",
+                    noiseStaticPrivateKey: noiseB.rawRepresentation,
+                    ed25519SigningPrivateKey: signingB.rawRepresentation,
+                    nostrPrivateKey: personaB.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previous)
+
+            #expect(ble.myPeerID == adoptedSelfPeerID)
+            #expect(!vm.unifiedPeerService.peers.contains(where: { $0.peerID == adoptedSelfPeerID }))
+            #expect(!vm.unifiedPeerService.connectedPeerIDs.contains(adoptedSelfPeerID))
+            #expect(!vm.allPeers.contains(where: { $0.peerID == adoptedSelfPeerID }))
+            #expect(vm.peerIndex[adoptedSelfPeerID] == nil)
+
+            #expect(!identityManager.isBlocked(fingerprint: daveFP))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: daveNostr.publicKeyHex))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(identityManager.getBlockedNostrPubkeys().isEmpty)
+            #expect(!identityManager.isVerified(fingerprint: aliceFP))
+            #expect(identityManager.getVerifiedFingerprints().isEmpty)
+            #expect(!peerIdentityStore.isVerified(aliceFP))
+            #expect(peerIdentityStore.verifiedFingerprints.isEmpty)
+            #expect(peerIdentityStore.encryptionStatuses.isEmpty)
+            #expect(!vm.isVerifiedFingerprint(aliceFP))
+            #expect(!identityManager.isVouched(fingerprint: bobFP))
+            #expect(identityManager.validVouchers(for: bobFP).isEmpty)
+            #expect(!vm.isVouchedFingerprint(bobFP))
+            #expect(identityManager.getSocialIdentity(for: aliceFP) == nil)
+            #expect(identityManager.authenticatedSigningPublicKey(forFingerprint: bobFP) == nil)
+            #expect(!identityManager.hasObservedPrivateMediaCapability(fingerprint: bobFP))
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .none)
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .none)
+            #expect(!LocalWebOfTrustService.shared.isTrustedAuthor(aliceNostr.publicKeyHex))
+            #expect(!LocalWebOfTrustService.shared.isTrustedAuthor(bobNostr.publicKeyHex))
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
+            #expect(vm.unifiedPeerService.peers.allSatisfy { $0.localPetname == nil })
+            #expect(vm.allPeers.allSatisfy { $0.localPetname == nil })
+
+            let postRestorePresentationAlice = verificationModel.fingerprintPresentation(for: alicePeerID)
+            #expect(!postRestorePresentationAlice.isVerified)
+            #expect(postRestorePresentationAlice.localPetname == nil)
+            let postRestorePresentationBob = verificationModel.fingerprintPresentation(for: bobPeerID)
+            #expect(!postRestorePresentationBob.isVouched)
+            #expect(postRestorePresentationBob.voucherCount == 0)
+
+            let postRestoreRowsCleared = await TestHelpers.waitUntil(
+                {
+                    let aliceRow = peerListModel.meshRows.first(where: { $0.peerID == alicePeerID })
+                    let bobRow = peerListModel.meshRows.first(where: { $0.peerID == bobPeerID })
+                    return aliceRow?.showsVerifiedBadgeWhenOffline == false
+                        && aliceRow?.displayName == "Alice"
+                        && bobRow?.showsVouchedBadge == false
+                },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(postRestoreRowsCleared)
+
+            // Cold relaunch against the same keychain must not resurrect Persona A's identity cache.
+            let relaunchedIdentityManager = SecureIdentityStateManager(keychain)
+            #expect(!relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
+            #expect(!relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(!relaunchedIdentityManager.isVerified(fingerprint: aliceFP))
+            #expect(!relaunchedIdentityManager.isVouched(fingerprint: bobFP))
+            #expect(relaunchedIdentityManager.getSocialIdentity(for: aliceFP) == nil)
+
+            // 2. Noise-static-key-only change (same Nostr key) also wipes identity state and WoT.
+            seedPersonaIdentityAndWoT()
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .verified)
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .vouched(voucherCount: 1))
+            #expect(identityManager.isBlocked(fingerprint: daveFP))
+
+            let noiseC = Curve25519.KeyAgreement.PrivateKey()
+            let previousBeforeNoiseSwap = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-c",
+                    noiseStaticPrivateKey: noiseC.rawRepresentation,
+                    ed25519SigningPrivateKey: signingB.rawRepresentation,
+                    nostrPrivateKey: personaB.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousBeforeNoiseSwap)
+
+            #expect(!identityManager.isBlocked(fingerprint: daveFP))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(!identityManager.isVerified(fingerprint: aliceFP))
+            #expect(!peerIdentityStore.isVerified(aliceFP))
+            #expect(!identityManager.isVouched(fingerprint: bobFP))
+            #expect(identityManager.getSocialIdentity(for: aliceFP) == nil)
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .none)
+            #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .none)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore preserves SecureIdentityStateManager, PeerIdentityStore, and LocalWebOfTrustService on same-identity restore or locked keychain")
+    func reloadIdentityAfterRestorePreservesIdentityStateAndWebOfTrustOnSameIdentityOrLockedKeychain() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let aliceNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let daveNoiseKey = TestHelpers.generateRandomData(length: 32)
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: daveNoiseKey)
+                LocalWebOfTrustService.shared.resetForPanic()
+                BridgeCourierService.shared.wipe()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = SecureIdentityStateManager(keychain)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+            ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+
+            let personaA = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(personaA)
+            let initialNoiseKey = try #require(keychain.getIdentityKey(forKey: "noiseStaticKey"))
+            let initialSigningKey = try #require(keychain.getIdentityKey(forKey: "ed25519SigningKey"))
+
+            let conversations = ConversationStore()
+            let peerIdentityStore = PeerIdentityStore()
+            let suite = "priv-conv-restore-same-wot-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: ble,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicNetworkLifecycle: .noop
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            let aliceNostr = try NostrIdentity.generate()
+            let bobNostr = try NostrIdentity.generate()
+            let carolNostr = try NostrIdentity.generate()
+            let daveNostr = try NostrIdentity.generate()
+            let aliceFP = aliceNoiseKey.sha256Fingerprint()
+            let bobFP = bobNoiseKey.sha256Fingerprint()
+            let daveFP = daveNoiseKey.sha256Fingerprint()
+            let alicePeerID = PeerID(hexData: aliceNoiseKey)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: aliceNoiseKey,
+                peerNostrPublicKey: aliceNostr.npub,
+                peerNickname: "Alice"
+            )
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: bobNoiseKey,
+                peerNostrPublicKey: bobNostr.npub,
+                peerNickname: "Bob"
+            )
+            vm.unifiedPeerService.refreshPeers()
+
+            vm.verifyFingerprint(for: alicePeerID)
+            identityManager.updateSocialIdentity(
+                SocialIdentity(
+                    fingerprint: aliceFP,
+                    localPetname: "PersonaA-Alice",
+                    claimedNickname: "Alice",
+                    trustLevel: .verified,
+                    isFavorite: true,
+                    isBlocked: false,
+                    notes: "Keep me"
+                )
+            )
+            #expect(identityManager.recordVouch(
+                voucheeFingerprint: bobFP,
+                voucherFingerprint: aliceFP,
+                timestamp: Date()
+            ))
+            identityManager.setBlocked(daveFP, isBlocked: true)
+            identityManager.setAssociatedNostrBlock(
+                forFingerprint: daveFP,
+                nostrPubkeyHex: daveNostr.publicKeyHex
+            )
+            LocalWebOfTrustService.shared.blockNostrAuthor(carolNostr.publicKeyHex)
+
+            @MainActor
+            func expectPersonaStatePreserved() {
+                #expect(identityManager.isBlocked(fingerprint: daveFP))
+                #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: daveNostr.publicKeyHex))
+                #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+                #expect(identityManager.isVerified(fingerprint: aliceFP))
+                #expect(peerIdentityStore.isVerified(aliceFP))
+                #expect(identityManager.isVouched(fingerprint: bobFP))
+                let social = identityManager.getSocialIdentity(for: aliceFP)
+                #expect(social?.localPetname == "PersonaA-Alice")
+                #expect(social?.notes == "Keep me")
+                #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .verified)
+                #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .vouched(voucherCount: 1))
+                #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys() == Set([
+                    carolNostr.publicKeyHex,
+                    daveNostr.publicKeyHex
+                ]))
+            }
+
+            // 1. Same-identity restore with previous Nostr identity preserves all identity state and WoT.
+            let previousSame = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-a",
+                    noiseStaticPrivateKey: initialNoiseKey,
+                    ed25519SigningPrivateKey: initialSigningKey,
+                    nostrPrivateKey: personaA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousSame)
+            expectPersonaStatePreserved()
+
+            // 2. Reload with `previousNostrIdentity == nil` and unchanged keys also preserves it.
+            model.reloadIdentityAfterRestore(previousNostrIdentity: nil)
+            expectPersonaStatePreserved()
+
+            // 3. Transient Keychain lock errors during reload must not wipe identity state or WoT.
+            let uncachedBridge = NostrIdentityBridge(keychain: keychain)
+            let lockedModel = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                peerIdentityStore: peerIdentityStore,
+                nostrIdentityBridge: uncachedBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            keychain.simulatedGenericReadError = .deviceLocked
+            keychain.simulatedReadError = .deviceLocked
+            defer {
+                keychain.simulatedGenericReadError = nil
+                keychain.simulatedReadError = nil
+            }
+            lockedModel.reloadIdentityAfterRestore(previousNostrIdentity: personaA)
+            expectPersonaStatePreserved()
+
+            keychain.simulatedGenericReadError = nil
+            keychain.simulatedReadError = nil
+
+            #expect(!ble.hasEphemeralStaticIdentityKey)
+            #expect(!ble.hasEphemeralSigningKey)
+            #expect(ble.noiseStaticPublicKeyData() == (try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: initialNoiseKey).publicKey.rawRepresentation))
+
+            // Cold relaunch confirms persisted state remained intact in Keychain.
+            let relaunchedIdentityManager = SecureIdentityStateManager(keychain)
+            #expect(relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
+            #expect(relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(relaunchedIdentityManager.isVerified(fingerprint: aliceFP))
+            #expect(relaunchedIdentityManager.isVouched(fingerprint: bobFP))
+            #expect(relaunchedIdentityManager.getSocialIdentity(for: aliceFP)?.localPetname == "PersonaA-Alice")
+
+            // 4. Locked-boot ephemeral BLE identity followed by unlock and same-identity restore
+            //    must reload real keys without wiping Persona A's persisted identity cache.
+            let lockedBootSuite = "priv-conv-restore-locked-boot-\(UUID().uuidString)"
+            let lockedBootStorage = UserDefaults(suiteName: lockedBootSuite) ?? .standard
+            lockedBootStorage.removePersistentDomain(forName: lockedBootSuite)
+            defer { lockedBootStorage.removePersistentDomain(forName: lockedBootSuite) }
+
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedGenericReadError = .deviceLocked
+            let lockedBootBridge = NostrIdentityBridge(keychain: keychain)
+            let lockedBootIdentityManager = SecureIdentityStateManager(keychain)
+            let lockedBootBLE = BLEService(
+                keychain: keychain,
+                idBridge: lockedBootBridge,
+                identityManager: lockedBootIdentityManager,
+                initializeBluetoothManagers: false
+            )
+            lockedBootBLE.courierStore = CourierStore(persistsToDisk: false)
+            lockedBootBLE.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+            #expect(lockedBootBLE.hasEphemeralStaticIdentityKey)
+            #expect(lockedBootBLE.hasEphemeralSigningKey)
+
+            let lockedBootVM = ChatViewModel(
+                keychain: keychain,
+                idBridge: lockedBootBridge,
+                identityManager: lockedBootIdentityManager,
+                transport: lockedBootBLE,
+                conversations: ConversationStore(),
+                peerIdentityStore: PeerIdentityStore(),
+                locationManager: LocationChannelManager(storage: lockedBootStorage),
+                userDefaults: lockedBootStorage,
+                panicNetworkLifecycle: .noop
+            )
+            let lockedBootModel = PrivateConversationModel(
+                chatViewModel: lockedBootVM,
+                conversations: lockedBootVM.conversations,
+                peerIdentityStore: lockedBootVM.peerIdentityStore,
+                nostrIdentityBridge: lockedBootBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            keychain.simulatedReadError = nil
+            keychain.simulatedGenericReadError = nil
+
+            let lockedBootPrevious = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-a",
+                    noiseStaticPrivateKey: initialNoiseKey,
+                    ed25519SigningPrivateKey: initialSigningKey,
+                    nostrPrivateKey: personaA.privateKey
+                ),
+                keychain: keychain,
+                idBridge: lockedBootBridge,
+                favorites: FavoritesPersistenceService(keychain: keychain),
+                groupStore: lockedBootVM.groupStore
+            )
+            lockedBootModel.reloadIdentityAfterRestore(previousNostrIdentity: lockedBootPrevious)
+
+            #expect(!lockedBootBLE.hasEphemeralStaticIdentityKey)
+            #expect(!lockedBootBLE.hasEphemeralSigningKey)
+            #expect(lockedBootBLE.noiseStaticPublicKeyData() == (try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: initialNoiseKey).publicKey.rawRepresentation))
+
+            let postLockedBootManager = SecureIdentityStateManager(keychain)
+            #expect(postLockedBootManager.isBlocked(fingerprint: daveFP))
+            #expect(postLockedBootManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(postLockedBootManager.isVerified(fingerprint: aliceFP))
+            #expect(postLockedBootManager.isVouched(fingerprint: bobFP))
+            #expect(postLockedBootManager.getSocialIdentity(for: aliceFP)?.localPetname == "PersonaA-Alice")
+        }
+    }
+
     @Test("auto-listen policy uses canonical Noise fingerprint across offline 64-hex and online 16-hex DM transitions")
     func autoListenPolicyCanonicalKeyOfflineOnlineAndLegacyMigration() async {
         await SharedStateTestGate.shared.withExclusiveAccess {

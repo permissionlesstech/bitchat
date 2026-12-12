@@ -400,7 +400,8 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+        let didIdentityChange = nostrIdentityChanged || hasNoiseOrSigningKeyChange()
+        if didIdentityChange {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
@@ -417,6 +418,15 @@ final class PrivateConversationModel {
             chatViewModel.clearReadReceiptsForPanic()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
+            chatViewModel.identityManager.clearAllIdentityData()
+            chatViewModel.peerIdentityStore.clearAll()
+            if peerIdentityStore !== chatViewModel.peerIdentityStore {
+                peerIdentityStore.clearAll()
+            }
+            LocalWebOfTrustService.shared.resetForPanic()
+            chatViewModel.unifiedPeerService.resetForPanic()
+            chatViewModel.allPeers = []
+            chatViewModel.peerIndex.removeAll(keepingCapacity: false)
             verificationService.resetForPanic()
             chatViewModel.verificationCoordinator.resetForPanic()
             PTTSettings.clearChatAutoListenPolicies()
@@ -425,6 +435,17 @@ final class PrivateConversationModel {
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {
             ble.reloadIdentityFromKeychain()
+        }
+        if didIdentityChange {
+            chatViewModel.unifiedPeerService.refreshPeers()
+            let refreshedPeers = chatViewModel.unifiedPeerService.peers
+            var uniquePeers: [PeerID: BitchatPeer] = [:]
+            uniquePeers.reserveCapacity(refreshedPeers.count)
+            for peer in refreshedPeers where uniquePeers[peer.peerID] == nil {
+                uniquePeers[peer.peerID] = peer
+            }
+            chatViewModel.allPeers = refreshedPeers
+            chatViewModel.peerIndex = uniquePeers
         }
         chatViewModel.invalidateEncryptionCache()
         for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
@@ -448,11 +469,13 @@ final class PrivateConversationModel {
 
         func publicKeyChanged(
             currentPublicKey: Data,
+            isEphemeralCurrentKey: Bool,
             keychainAccount: String,
             derivePublicKey: (Data) throws -> Data
         ) -> Bool {
-            guard !currentPublicKey.isEmpty,
-                  let rawPrivateKey = ble.keychain.getIdentityKey(forKey: keychainAccount),
+            guard !isEphemeralCurrentKey,
+                  !currentPublicKey.isEmpty,
+                  case .success(let rawPrivateKey) = ble.keychain.getIdentityKeyWithResult(forKey: keychainAccount),
                   let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
                 return false
             }
@@ -461,10 +484,12 @@ final class PrivateConversationModel {
 
         return publicKeyChanged(
             currentPublicKey: ble.noiseStaticPublicKeyData(),
+            isEphemeralCurrentKey: ble.hasEphemeralStaticIdentityKey,
             keychainAccount: "noiseStaticKey",
             derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
         ) || publicKeyChanged(
             currentPublicKey: ble.noiseSigningPublicKeyData(),
+            isEphemeralCurrentKey: ble.hasEphemeralSigningKey,
             keychainAccount: "ed25519SigningKey",
             derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
         )

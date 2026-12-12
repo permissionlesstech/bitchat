@@ -627,10 +627,27 @@ final class BLEService: NSObject, @unchecked Sendable {
         sendAnnounce(forceSend: true)
     }
 
+    var hasEphemeralStaticIdentityKey: Bool {
+        onEngine { noiseService.usesEphemeralStaticIdentityKey }
+    }
+
+    var hasEphemeralSigningKey: Bool {
+        onEngine { noiseService.usesEphemeralSigningKey }
+    }
+
     /// Atomically reloads `NoiseEncryptionService` from Keychain after an
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain() {
+        for account in ["noiseStaticKey", "ed25519SigningKey"] {
+            switch keychain.getIdentityKeyWithResult(forKey: account) {
+            case .success, .itemNotFound:
+                continue
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
+                return
+            }
+        }
         onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
