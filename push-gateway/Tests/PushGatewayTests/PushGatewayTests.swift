@@ -810,6 +810,39 @@ struct PushGatewayTests {
         #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
     }
 
+    @Test func nonHexPubkeysFromPeersAndStoreFilesAreDropped() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let pubkey = Self.hashPubkey
+        let signed = "+1" + String(pubkey.dropFirst(2))
+        let devices = [
+            pubkey: [Self.hashDevice(Self.hashToken, updatedAt: base)],
+            signed: [Self.hashDevice(Self.hashToken, updatedAt: base)]
+        ]
+
+        let store = RegistrationStore(now: { base })
+        _ = store.merge(snapshot: RegistrationSnapshot(devicesByPubkey: devices), now: base)
+        #expect(store.allRegisteredPubkeys == [pubkey])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-hex-keys-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        // The current snapshot format, then the pre-cluster format.
+        let files: [Data] = try [
+            JSONEncoder().encode(RegistrationSnapshot(devicesByPubkey: devices)),
+            JSONEncoder().encode(devices)
+        ]
+        for (index, file) in files.enumerated() {
+            let url = tempDir.appendingPathComponent("registrations-\(index).json")
+            try file.write(to: url)
+            let reloaded = RegistrationStore(persistenceURL: url, now: { base })
+            #expect(reloaded.allRegisteredPubkeys == [pubkey])
+            reloaded.flush()
+        }
+        let rewritten = try String(contentsOf: tempDir.appendingPathComponent("registrations-0.json"), encoding: .utf8)
+        #expect(!rewritten.contains(signed))
+    }
+
     @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
         let base = Date(timeIntervalSince1970: 1_750_000_000)
         let pubkey = Self.hashPubkey
