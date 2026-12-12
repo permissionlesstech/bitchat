@@ -147,8 +147,9 @@ public final class TorManager: ObservableObject {
     /// foreground shortcuts do not bypass `restartArti()` after a failed start,
     /// early exit, or timed-out runtime reap.
     private var hasAttemptedStart = false
-    /// Set by `goDormantOnBackground()` because Arti has no real dormant/wake
-    /// path and must be restarted once the app returns to foreground.
+    /// Set by `goDormantOnBackground()`. The Rust FFI has `arti_go_dormant` /
+    /// `arti_wake` (Arti's `DormantMode`), but Swift does not bind or call
+    /// them, so Arti must be restarted once the app returns to foreground.
     private var isDormant = false
     // shutdownCompletely() resets `didStart` asynchronously (after Arti has
     // actually stopped). A startIfNeeded() arriving in that window must not be
@@ -750,7 +751,8 @@ public final class TorManager: ObservableObject {
     }
 
     public func goDormantOnBackground() {
-        // Arti doesn't support real dormant mode, so just mark as not ready.
+        // The Rust FFI has `arti_go_dormant` / `arti_wake`, but Swift does not
+        // bind or call them, so just mark as not ready.
         // iOS will suspend the runtime anyway. On foreground we do a full restart.
         // Clear isStarting so foreground recovery can proceed if bootstrap was interrupted.
         SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .tor)

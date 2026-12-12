@@ -113,9 +113,11 @@ final class GeoChannelCoordinator {
 
     /// Regional geohashes eligible for background sampling.
     /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
-    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6), block (7, ~153m),
-    /// and building (8) cells are never subscribed passively while the user stays
-    /// on Mesh. Bookmarks are explicit user choices and remain eligible.
+    /// so neighborhood (6), block (7, ~153m), and building (8) cells are never
+    /// subscribed passively while the user stays on Mesh.
+    /// `docs/GeohashPresenceSpec.md` sets this limit for presence broadcasts;
+    /// this app uses the same limit for passive sampling. Bookmarks are
+    /// explicit user choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
         guard permissionState == .authorized else { return [] }
         return locationManager.availableChannels
