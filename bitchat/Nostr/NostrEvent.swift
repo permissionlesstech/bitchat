@@ -29,6 +29,27 @@ struct NostrEvent: Codable, Sendable {
         self.id = "" // Will be set during signing
     }
     
+    init(
+        id: String = "",
+        pubkey: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String? = nil
+    ) throws {
+        guard Self.isWithinInboundTagLimits(tags) else {
+            throw NostrError.invalidEvent
+        }
+        self.id = id
+        self.pubkey = pubkey
+        self.created_at = createdAt
+        self.kind = kind
+        self.tags = tags
+        self.content = content
+        self.sig = sig
+    }
+
     init(from dict: [String: Any]) throws {
         guard let pubkey = dict["pubkey"] as? String,
               let createdAt = dict["created_at"] as? Int,
@@ -38,17 +59,15 @@ struct NostrEvent: Codable, Sendable {
             throw NostrError.invalidEvent
         }
 
-        guard Self.isWithinInboundTagLimits(tags) else {
-            throw NostrError.invalidEvent
-        }
-        
-        self.id = dict["id"] as? String ?? ""
-        self.pubkey = pubkey
-        self.created_at = createdAt
-        self.kind = kind
-        self.tags = tags
-        self.content = content
-        self.sig = dict["sig"] as? String
+        try self.init(
+            id: dict["id"] as? String ?? "",
+            pubkey: pubkey,
+            createdAt: createdAt,
+            kind: kind,
+            tags: tags,
+            content: content,
+            sig: dict["sig"] as? String
+        )
     }
 
     /// Bounds untrusted relay tag arrays so attackers cannot force large
@@ -166,35 +185,91 @@ struct NostrEvent: Codable, Sendable {
     }
 
     /// Streams canonical NIP-01 JSON `[0,<pubkey>,<created_at>,<kind>,<tags>,<content>]`
-    /// directly into `CC_SHA256_CTX` via a 512-byte stack buffer (zero ObjC bridging,
+    /// directly into `CC_SHA256_CTX` via a 512-byte buffer (zero ObjC bridging,
     /// zero intermediate `Data` allocation). Matches `JSONSerialization` with
     /// `.withoutEscapingSlashes` byte-for-byte.
     private func computeEventIdDigest(into digest: inout (UInt64, UInt64, UInt64, UInt64)) {
-        var ctx = CC_SHA256_CTX()
-        CC_SHA256_Init(&ctx)
+        var sink = SHA256Sink()
 
-        var scratch = [UInt8](repeating: 0, count: 512)
-        var scratchCount = 0
+        // [0,<pubkey>,<created_at>,<kind>,<tags>,<content>]
+        Self.writeASCII("[0,", to: &sink)
+        Self.writeJSONString(pubkey, to: &sink)
+        sink.writeByte(UInt8(ascii: ","))
+        Self.writeJSONInt(created_at, to: &sink)
+        sink.writeByte(UInt8(ascii: ","))
+        Self.writeJSONInt(kind, to: &sink)
+        sink.writeByte(UInt8(ascii: ","))
+        Self.writeJSONTags(tags, to: &sink)
+        sink.writeByte(UInt8(ascii: ","))
+        Self.writeJSONString(content, to: &sink)
+        sink.writeByte(UInt8(ascii: "]"))
+        sink.finalize(into: &digest)
+    }
 
-        @inline(__always)
-        func flush() {
-            if scratchCount > 0 {
-                scratch.withUnsafeBufferPointer { buf in
-                    _ = CC_SHA256_Update(&ctx, buf.baseAddress, CC_LONG(scratchCount))
-                }
-                scratchCount = 0
+    /// Serializes the event as UTF-8 JSON matching `JSONEncoder` with
+    /// `[.sortedKeys, .withoutEscapingSlashes]`, without allocating a
+    /// `JSONEncoder` or using `Codable` reflection.
+    func jsonString() throws -> String {
+        var estimatedTagBytes = 0
+        for tag in tags {
+            estimatedTagBytes &+= 4
+            for elem in tag {
+                estimatedTagBytes &+= elem.utf8.count &+ 4
             }
+        }
+        let estimatedCapacity = 88
+            &+ id.utf8.count
+            &+ pubkey.utf8.count
+            &+ content.utf8.count
+            &+ (sig?.utf8.count ?? 0)
+            &+ estimatedTagBytes
+        var sink = ByteBufferSink(capacity: estimatedCapacity)
+
+        Self.writeASCII("{\"content\":", to: &sink)
+        Self.writeJSONString(content, to: &sink)
+        Self.writeASCII(",\"created_at\":", to: &sink)
+        Self.writeJSONInt(created_at, to: &sink)
+        Self.writeASCII(",\"id\":", to: &sink)
+        Self.writeJSONString(id, to: &sink)
+        Self.writeASCII(",\"kind\":", to: &sink)
+        Self.writeJSONInt(kind, to: &sink)
+        Self.writeASCII(",\"pubkey\":", to: &sink)
+        Self.writeJSONString(pubkey, to: &sink)
+        if let sig {
+            Self.writeASCII(",\"sig\":", to: &sink)
+            Self.writeJSONString(sig, to: &sink)
+        }
+        Self.writeASCII(",\"tags\":", to: &sink)
+        Self.writeJSONTags(tags, to: &sink)
+        sink.writeByte(UInt8(ascii: "}"))
+        return String(decoding: sink.bytes, as: UTF8.self)
+    }
+}
+
+private protocol JSONByteSink {
+    mutating func writeByte(_ byte: UInt8)
+    mutating func writeBytes(_ ptr: UnsafePointer<UInt8>, count: Int)
+}
+
+private extension NostrEvent {
+    struct SHA256Sink: JSONByteSink {
+        private var ctx = CC_SHA256_CTX()
+        private var scratch = [UInt8](repeating: 0, count: 512)
+        private var scratchCount = 0
+
+        init() {
+            CC_SHA256_Init(&ctx)
         }
 
         @inline(__always)
-        func emitByte(_ byte: UInt8) {
+        mutating func writeByte(_ byte: UInt8) {
             if scratchCount == 512 { flush() }
             scratch[scratchCount] = byte
             scratchCount &+= 1
         }
 
         @inline(__always)
-        func emitBytes(_ ptr: UnsafePointer<UInt8>, count: Int) {
+        mutating func writeBytes(_ ptr: UnsafePointer<UInt8>, count: Int) {
             guard count > 0 else { return }
             if count >= 256 {
                 flush()
@@ -209,125 +284,147 @@ struct NostrEvent: Codable, Sendable {
         }
 
         @inline(__always)
-        func emitInt(_ value: Int) {
-            let num = value
-            if num == 0 {
-                emitByte(UInt8(ascii: "0"))
-                return
-            }
-            var negative = false
-            var mag: UInt64
-            if num < 0 {
-                negative = true
-                mag = UInt64(bitPattern: Int64(0) &- Int64(num))
-            } else {
-                mag = UInt64(num)
-            }
-            var digits = (
-                UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-                UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
-            )
-            var len = 0
-            withUnsafeMutableBytes(of: &digits) { raw in
-                let dst = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                while mag > 0 {
-                    dst[len] = UInt8(48 &+ (mag % 10))
-                    mag /= 10
-                    len &+= 1
+        private mutating func flush() {
+            if scratchCount > 0 {
+                scratch.withUnsafeBufferPointer { buf in
+                    _ = CC_SHA256_Update(&ctx, buf.baseAddress, CC_LONG(scratchCount))
                 }
-                if negative { emitByte(UInt8(ascii: "-")) }
-                while len > 0 {
-                    len &-= 1
-                    emitByte(dst[len])
-                }
+                scratchCount = 0
             }
         }
 
-        @inline(__always)
-        func emitJSONString(_ value: String) {
-            emitByte(UInt8(ascii: "\""))
-            var copy = value
-            copy.withUTF8 { utf8 in
-                guard let base = utf8.baseAddress else { return }
-                let count = utf8.count
-                var runStart = 0
-                var i = 0
-                while i < count {
-                    let b = base[i]
-                    if b >= 0x20 && b != UInt8(ascii: "\"") && b != UInt8(ascii: "\\") {
-                        i &+= 1
-                        continue
-                    }
-                    if i > runStart {
-                        emitBytes(base.advanced(by: runStart), count: i &- runStart)
-                    }
-                    emitByte(UInt8(ascii: "\\"))
-                    switch b {
-                    case UInt8(ascii: "\""): emitByte(UInt8(ascii: "\""))
-                    case UInt8(ascii: "\\"): emitByte(UInt8(ascii: "\\"))
-                    case 0x08: emitByte(UInt8(ascii: "b"))
-                    case 0x09: emitByte(UInt8(ascii: "t"))
-                    case 0x0A: emitByte(UInt8(ascii: "n"))
-                    case 0x0C: emitByte(UInt8(ascii: "f"))
-                    case 0x0D: emitByte(UInt8(ascii: "r"))
-                    default:
-                        // \u00XX lowercase hex matching JSONSerialization / NIP-01
-                        emitByte(UInt8(ascii: "u"))
-                        emitByte(UInt8(ascii: "0"))
-                        emitByte(UInt8(ascii: "0"))
-                        let hi = b &>> 4
-                        let lo = b & 0x0F
-                        emitByte(hi < 10 ? hi &+ 48 : hi &+ 87)
-                        emitByte(lo < 10 ? lo &+ 48 : lo &+ 87)
-                    }
-                    i &+= 1
-                    runStart = i
-                }
-                if count > runStart {
-                    emitBytes(base.advanced(by: runStart), count: count &- runStart)
-                }
+        mutating func finalize(into digest: inout (UInt64, UInt64, UInt64, UInt64)) {
+            flush()
+            withUnsafeMutableBytes(of: &digest) { raw in
+                _ = CC_SHA256_Final(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), &ctx)
             }
-            emitByte(UInt8(ascii: "\""))
-        }
-
-        // [0,<pubkey>,<created_at>,<kind>,<tags>,<content>]
-        emitByte(UInt8(ascii: "["))
-        emitByte(UInt8(ascii: "0"))
-        emitByte(UInt8(ascii: ","))
-        emitJSONString(pubkey)
-        emitByte(UInt8(ascii: ","))
-        emitInt(created_at)
-        emitByte(UInt8(ascii: ","))
-        emitInt(kind)
-        emitByte(UInt8(ascii: ","))
-        emitByte(UInt8(ascii: "["))
-        for (ti, tag) in tags.enumerated() {
-            if ti > 0 { emitByte(UInt8(ascii: ",")) }
-            emitByte(UInt8(ascii: "["))
-            for (ei, elem) in tag.enumerated() {
-                if ei > 0 { emitByte(UInt8(ascii: ",")) }
-                emitJSONString(elem)
-            }
-            emitByte(UInt8(ascii: "]"))
-        }
-        emitByte(UInt8(ascii: "]"))
-        emitByte(UInt8(ascii: ","))
-        emitJSONString(content)
-        emitByte(UInt8(ascii: "]"))
-        flush()
-
-        withUnsafeMutableBytes(of: &digest) { raw in
-            _ = CC_SHA256_Final(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), &ctx)
         }
     }
 
-    func jsonString() throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let data = try encoder.encode(self)
-        return String(data: data, encoding: .utf8) ?? ""
+    struct ByteBufferSink: JSONByteSink {
+        var bytes: [UInt8] = []
+
+        init(capacity: Int) {
+            bytes.reserveCapacity(capacity)
+        }
+
+        @inline(__always)
+        mutating func writeByte(_ byte: UInt8) {
+            bytes.append(byte)
+        }
+
+        @inline(__always)
+        mutating func writeBytes(_ ptr: UnsafePointer<UInt8>, count: Int) {
+            guard count > 0 else { return }
+            bytes.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+        }
+    }
+
+    @inline(__always)
+    static func writeASCII<S: JSONByteSink>(_ literal: StaticString, to sink: inout S) {
+        literal.withUTF8Buffer { buf in
+            if let base = buf.baseAddress {
+                sink.writeBytes(base, count: buf.count)
+            }
+        }
+    }
+
+    @inline(__always)
+    static func writeJSONInt<S: JSONByteSink>(_ value: Int, to sink: inout S) {
+        if value == 0 {
+            sink.writeByte(UInt8(ascii: "0"))
+            return
+        }
+        var negative = false
+        var mag: UInt64
+        if value < 0 {
+            negative = true
+            mag = UInt64(bitPattern: Int64(0) &- Int64(value))
+        } else {
+            mag = UInt64(value)
+        }
+        var digits = (
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+        )
+        var len = 0
+        withUnsafeMutableBytes(of: &digits) { raw in
+            let dst = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            while mag > 0 {
+                dst[len] = UInt8(48 &+ (mag % 10))
+                mag /= 10
+                len &+= 1
+            }
+            if negative { sink.writeByte(UInt8(ascii: "-")) }
+            while len > 0 {
+                len &-= 1
+                sink.writeByte(dst[len])
+            }
+        }
+    }
+
+    @inline(__always)
+    static func writeJSONString<S: JSONByteSink>(_ value: String, to sink: inout S) {
+        sink.writeByte(UInt8(ascii: "\""))
+        var copy = value
+        copy.withUTF8 { utf8 in
+            guard let base = utf8.baseAddress else { return }
+            let count = utf8.count
+            var runStart = 0
+            var i = 0
+            while i < count {
+                let b = base[i]
+                if b >= 0x20 && b != UInt8(ascii: "\"") && b != UInt8(ascii: "\\") {
+                    i &+= 1
+                    continue
+                }
+                if i > runStart {
+                    sink.writeBytes(base.advanced(by: runStart), count: i &- runStart)
+                }
+                sink.writeByte(UInt8(ascii: "\\"))
+                switch b {
+                case UInt8(ascii: "\""): sink.writeByte(UInt8(ascii: "\""))
+                case UInt8(ascii: "\\"): sink.writeByte(UInt8(ascii: "\\"))
+                case 0x08: sink.writeByte(UInt8(ascii: "b"))
+                case 0x09: sink.writeByte(UInt8(ascii: "t"))
+                case 0x0A: sink.writeByte(UInt8(ascii: "n"))
+                case 0x0C: sink.writeByte(UInt8(ascii: "f"))
+                case 0x0D: sink.writeByte(UInt8(ascii: "r"))
+                default:
+                    // \u00XX lowercase hex matching JSONSerialization / NIP-01
+                    sink.writeByte(UInt8(ascii: "u"))
+                    sink.writeByte(UInt8(ascii: "0"))
+                    sink.writeByte(UInt8(ascii: "0"))
+                    let hi = b &>> 4
+                    let lo = b & 0x0F
+                    sink.writeByte(hi < 10 ? hi &+ 48 : hi &+ 87)
+                    sink.writeByte(lo < 10 ? lo &+ 48 : lo &+ 87)
+                }
+                i &+= 1
+                runStart = i
+            }
+            if count > runStart {
+                sink.writeBytes(base.advanced(by: runStart), count: count &- runStart)
+            }
+        }
+        sink.writeByte(UInt8(ascii: "\""))
+    }
+
+    @inline(__always)
+    static func writeJSONTags<S: JSONByteSink>(_ tags: [[String]], to sink: inout S) {
+        sink.writeByte(UInt8(ascii: "["))
+        for (ti, tag) in tags.enumerated() {
+            if ti > 0 { sink.writeByte(UInt8(ascii: ",")) }
+            sink.writeByte(UInt8(ascii: "["))
+            for (ei, elem) in tag.enumerated() {
+                if ei > 0 { sink.writeByte(UInt8(ascii: ",")) }
+                writeJSONString(elem, to: &sink)
+            }
+            sink.writeByte(UInt8(ascii: "]"))
+        }
+        sink.writeByte(UInt8(ascii: "]"))
     }
 }
 

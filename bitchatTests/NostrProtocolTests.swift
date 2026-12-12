@@ -511,6 +511,80 @@ struct NostrProtocolTests {
         #expect(event.tags.count == 2)
     }
 
+    @Test func nostrEventJsonStringMatchesJSONEncoderByteForByte() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let decoder = JSONDecoder()
+
+        let specialContent = "hello \"world\"\\path/to/file\u{0000}\u{0008}\t\n\u{000B}\u{000C}\r\u{001F}\u{007F} 🔐 café 日本語"
+        let unsigned = try NostrEvent(
+            id: String(repeating: "a", count: 64),
+            pubkey: String(repeating: "b", count: 64),
+            createdAt: 1_700_000_123,
+            kind: 14,
+            tags: [["p", String(repeating: "c", count: 64)], ["r", "https://example.com/a/b?x=1&y=\"2\""]],
+            content: specialContent,
+            sig: nil
+        )
+        let unsignedJSON = try unsigned.jsonString()
+        let unsignedExpected = try String(data: encoder.encode(unsigned), encoding: .utf8)
+        #expect(unsignedJSON == unsignedExpected)
+        let decodedUnsigned = try decoder.decode(NostrEvent.self, from: Data(unsignedJSON.utf8))
+        #expect(decodedUnsigned.id == unsigned.id)
+        #expect(decodedUnsigned.content == unsigned.content)
+        #expect(decodedUnsigned.tags == unsigned.tags)
+        #expect(decodedUnsigned.sig == nil)
+
+        let signed = try NostrEvent(
+            id: String(repeating: "1", count: 64),
+            pubkey: String(repeating: "2", count: 64),
+            createdAt: -42,
+            kind: 0,
+            tags: [],
+            content: "",
+            sig: String(repeating: "f", count: 128)
+        )
+        let signedJSON = try signed.jsonString()
+        let signedExpected = try String(data: encoder.encode(signed), encoding: .utf8)
+        #expect(signedJSON == signedExpected)
+        let decodedSigned = try decoder.decode(NostrEvent.self, from: Data(signedJSON.utf8))
+        #expect(decodedSigned.sig == signed.sig)
+        #expect(decodedSigned.created_at == -42)
+    }
+
+    @Test func nostrEventDirectInitEnforcesTagLimits() throws {
+        let oversizedTags = [["g", String(repeating: "x", count: TransportConfig.nostrMaxEventTagValueBytes + 1)]]
+        #expect(throws: NostrError.invalidEvent) {
+            _ = try NostrEvent(
+                pubkey: String(repeating: "1", count: 64),
+                createdAt: 1_700_000_000,
+                kind: 1,
+                tags: oversizedTags,
+                content: "hello"
+            )
+        }
+    }
+
+    @Test func nip17MessageRoundTripWithEscapedAndUnicodeContent() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let content = "Line 1\nLine 2\t\"quoted\"\\slash/url\u{0007} 🚀 naïve"
+
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: content,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let decrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: giftWrap,
+            recipientIdentity: recipient
+        )
+
+        #expect(decrypted.content == content)
+        #expect(decrypted.senderPubkey == sender.publicKeyHex)
+        #expect(decrypted.format == .nip44v2)
+    }
+
     // MARK: - Helpers
     private static func validInboundEventDict() -> [String: Any] {
         [
