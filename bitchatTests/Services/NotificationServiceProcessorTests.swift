@@ -1491,6 +1491,30 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
 
+        // An oversized push has no gift wrap to check the sender against block
+        // and mute lists, so it stays quiet when the lock is unavailable too.
+        let oversized = UNMutableNotificationContent()
+        oversized.sound = .default
+        oversized.interruptionLevel = .timeSensitive
+        oversized.relevanceScore = 1.0
+        oversized.userInfo = [
+            "event_id": String(repeating: "f", count: 64),
+            "gw_oversized": true
+        ]
+        let oversizedResult = NotificationServiceProcessor.process(
+            content: oversized,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(oversizedResult == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(oversized))
+        #expect(oversized.body == NotificationServiceProcessor.fallbackBody)
+        #expect(oversized.sound == nil)
+        #expect(oversized.interruptionLevel == .passive)
+        #expect(oversized.relevanceScore == 0)
+
         // 2. Non-wipe bridge operations must fail closed when lock acquisition fails.
         PushNotificationExtensionBridge.sync(
             nostrPrivateKey: recipient.privateKey,

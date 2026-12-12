@@ -442,6 +442,15 @@ enum NotificationServiceProcessor {
         mutable.userInfo = updatedInfo
     }
 
+    /// When a gift wrap genuinely exceeded APNs's 4 KB limit, sender block/mute
+    /// status cannot be verified inline: downgrade to quiet passive delivery
+    /// rather than ringing loud time-sensitive alerts.
+    private static func applyQuietUnverifiedDelivery(to mutable: UNMutableNotificationContent) {
+        mutable.sound = nil
+        mutable.interruptionLevel = .passive
+        mutable.relevanceScore = 0
+    }
+
     private static func shouldSuppressDelivery(
         senderHex: String,
         candidateIDs: [String],
@@ -527,6 +536,9 @@ enum NotificationServiceProcessor {
                 // after a reboot until first unlock, for example. Write and
                 // attach nothing, and keep the sanitized generic alert, as
                 // when the message cannot be decrypted.
+                if incomingGiftWrap == nil && isOversizedGiftWrap {
+                    applyQuietUnverifiedDelivery(to: mutable)
+                }
                 return nil
             case .ready(let baseline, let metadata, let deliveredSet, let seenSet):
                 baselineGeneration = baseline
@@ -554,12 +566,7 @@ enum NotificationServiceProcessor {
                   now: now
               ) else {
             if incomingGiftWrap == nil && isOversizedGiftWrap {
-                // When a gift wrap genuinely exceeded APNs's 4 KB limit, sender block/mute
-                // status cannot be verified inline: downgrade to quiet passive delivery
-                // rather than ringing loud time-sensitive alerts.
-                mutable.sound = nil
-                mutable.interruptionLevel = .passive
-                mutable.relevanceScore = 0
+                applyQuietUnverifiedDelivery(to: mutable)
             }
             return nil
         }
