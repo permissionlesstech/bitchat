@@ -21,7 +21,7 @@ struct IdentitySyncSheetView: View {
     let currentNickname: String
     let groupStore: GroupStore
     let onNicknameRestored: (String) -> Void
-    let onIdentityReloaded: (NostrIdentity?) -> Void
+    let onIdentityReloaded: (NostrIdentity?, Bool) -> Void
     let onLinkedDevicesChanged: (() -> Void)?
 
     @State private var backupPassphrase = ""
@@ -42,7 +42,7 @@ struct IdentitySyncSheetView: View {
         groupStore: GroupStore,
         linkingService: DeviceLinkingService = .shared,
         onNicknameRestored: @escaping (String) -> Void,
-        onIdentityReloaded: @escaping (NostrIdentity?) -> Void,
+        onIdentityReloaded: @escaping (NostrIdentity?, Bool) -> Void,
         onLinkedDevicesChanged: (() -> Void)? = nil
     ) {
         self.currentNickname = currentNickname
@@ -482,13 +482,15 @@ struct IdentitySyncSheetView: View {
         statusBanner = nil
         do {
             let (payload, source) = try linkingService.openLinkCode(incomingLinkCode, pin: incomingLinkPin)
+            var didReplaceIdentity = false
             let previousNostrIdentity = try IdentityRecoveryKit.restore(
                 payload: payload,
                 groupStore: groupStore,
-                onNicknameRestored: onNicknameRestored
+                onNicknameRestored: onNicknameRestored,
+                onDidReplaceIdentity: { didReplaceIdentity = $0 }
             )
             linkingService.addLinkedDevice(source)
-            onIdentityReloaded(previousNostrIdentity)
+            onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
             incomingLinkCode = ""
             incomingLinkPin = ""
             statusBanner = String(localized: "identity.link.success", defaultValue: "Device linked! Shared keys and groups restored.", comment: "Confirmation after linking a secondary device")
@@ -554,12 +556,14 @@ struct IdentitySyncSheetView: View {
                     try IdentityRecoveryKit.open(encoded: encoded, passphrase: passphrase)
                 }.value
                 guard !Task.isCancelled else { return }
+                var didReplaceIdentity = false
                 let previousNostrIdentity = try IdentityRecoveryKit.restore(
                     payload: payload,
                     groupStore: groupStore,
-                    onNicknameRestored: onNicknameRestored
+                    onNicknameRestored: onNicknameRestored,
+                    onDidReplaceIdentity: { didReplaceIdentity = $0 }
                 )
-                onIdentityReloaded(previousNostrIdentity)
+                onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
                 restoreBackupInput = ""
                 restorePassphrase = ""
                 statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")

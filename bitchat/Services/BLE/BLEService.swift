@@ -5,6 +5,8 @@ import Foundation
 import Combine
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// BLEService — Bluetooth Mesh Transport
@@ -214,6 +216,10 @@ final class BLEService: NSObject, @unchecked Sendable {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
     let localIdentityState = BLELocalIdentityStateStore()
+    /// Engine-confined latch set when `reloadIdentityFromKeychain()` is deferred
+    /// by a transient Keychain error so protected-data unlock or app activation
+    /// retries the reload once Keychain access recovers.
+    private var pendingIdentityReload = false
 
     // MARK: - Advertising Privacy
     // No Local Name by default for maximum privacy. No rotating alias.
@@ -453,7 +459,21 @@ final class BLEService: NSObject, @unchecked Sendable {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        #elseif os(macOS)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
         #endif
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleProtectedDataDidBecomeAvailable),
+            name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
         
         // Tag BLE queue for re-entrancy detection
         bleQueue.setSpecific(key: bleQueueKey, value: ())
@@ -609,6 +629,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         // Clear the old identity's bounded early-ciphertext queue again after
         // those callbacks drain so none can repopulate it after the first wipe.
         onEngine {
+            pendingIdentityReload = false
             noisePacketHandler.resetForPanic()
         }
         clearEmergencySessionState()
@@ -639,16 +660,17 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain() {
-        for account in ["noiseStaticKey", "ed25519SigningKey"] {
-            switch keychain.getIdentityKeyWithResult(forKey: account) {
-            case .success, .itemNotFound:
-                continue
-            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
-                return
+        let didReload: Bool = onEngine {
+            for account in ["noiseStaticKey", "ed25519SigningKey"] {
+                switch keychain.getIdentityKeyWithResult(forKey: account) {
+                case .success, .itemNotFound:
+                    continue
+                case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                    pendingIdentityReload = true
+                    SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
+                    return false
+                }
             }
-        }
-        onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
             ingressLinks.removeAll()
@@ -667,7 +689,10 @@ final class BLEService: NSObject, @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
+            pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
+            return true
         }
+        guard didReload else { return }
         if !isPanicSuspended {
             restartGossipManager()
         }
@@ -684,6 +709,17 @@ final class BLEService: NSObject, @unchecked Sendable {
                 BridgeCourierService.shared.refresh()
             }
         }
+    }
+
+    @objc private func handleProtectedDataDidBecomeAvailable() {
+        retryPendingIdentityReloadIfNeeded()
+    }
+
+    func retryPendingIdentityReloadIfNeeded() {
+        guard !isPanicSuspended else { return }
+        let shouldRetry = onEngine { pendingIdentityReload }
+        guard shouldRetry else { return }
+        reloadIdentityFromKeychain()
     }
 
     func resetIdentityForPanic(
@@ -752,6 +788,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         // (it would sign with the new identity while carrying the old sender).
         // refreshPeerIdentity() executes inline here via its re-entrancy check.
         onEngine {
+            pendingIdentityReload = false
             noiseService.clearEphemeralStateForPanic()
             noiseService.clearPersistentIdentity()
 

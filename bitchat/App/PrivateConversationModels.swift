@@ -388,7 +388,10 @@ final class PrivateConversationModel {
         return isEnabled
     }
 
-    func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+    func reloadIdentityAfterRestore(
+        previousNostrIdentity: NostrIdentity? = nil,
+        didReplaceIdentity: Bool? = nil
+    ) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
         NostrProtocol.clearCachedSharedKeys()
@@ -400,7 +403,7 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        let didIdentityChange = nostrIdentityChanged || hasNoiseOrSigningKeyChange()
+        let didIdentityChange = didReplaceIdentity ?? (nostrIdentityChanged || hasNoiseOrSigningKeyChange())
         if didIdentityChange {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
