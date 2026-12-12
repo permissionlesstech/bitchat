@@ -137,6 +137,9 @@ struct ContentView: View {
                 voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
                     uiModel?.makeVoiceCaptureSession(for: target) ?? VoiceNoteCaptureSession()
                 }
+                uiModel?.setVoiceCapturePanicHandler({ [weak voiceRecordingVM] in
+                    voiceRecordingVM?.panicWipe()
+                }, id: draftModel.id)
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
@@ -292,6 +295,7 @@ struct ContentView: View {
                 draftModel.cancelAutocompleteDebounce()
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
+                appEnvironmentModels?.conversationUIModel.setVoiceCapturePanicHandler(nil, id: draftModel.id)
             }
     }
 
@@ -770,6 +774,9 @@ struct ContentView: View {
                 completion: uiModel.sendVoiceNote(at:target:)
             )
         }
+        manager.onSystemTransmitCanceled = { [weak voiceRecordingVM] in
+            voiceRecordingVM?.panicWipe()
+        }
     }
     #endif
 
@@ -806,7 +813,7 @@ struct ContentView: View {
     static func prepareForPanic(
         voiceRecordingVM: VoiceRecordingViewModel?,
         draftModel: ComposerDraftModel?,
-        leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel() },
+        leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true) },
         clearImagePreview: () -> Void = {}
     ) {
         // Abort active/finalizing PTT capture synchronously before

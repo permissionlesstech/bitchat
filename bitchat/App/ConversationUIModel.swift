@@ -68,6 +68,10 @@ final class ConversationUIModel {
         chatViewModel.currentTheme = theme
     }
 
+    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+        chatViewModel.setVoiceCapturePanicHandler(handler, id: id)
+    }
+
     @discardableResult
     func sendMessage(_ message: String) -> Bool {
         chatViewModel.sendMessage(message)
