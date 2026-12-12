@@ -576,10 +576,11 @@ final class HomeFeedManager: ObservableObject {
         pendingFollowingEOSEIDs.insert(subID)
         isLoadingFollowing = true
         let filter = NostrFilter.authorNotes(authors, since: nil, limit: 200)
+        let requestedAuthors = Set(authors)
 
         dependencies.subscribeDefaultRelays(filter, subID, { [weak self] event in
             guard let self, self.followingSubscriptionID == subID else { return }
-            self.ingestFollowingEvent(event)
+            self.ingestRelayFollowingEvent(event, requestedAuthors: requestedAuthors)
         }, { [weak self] in
             guard let self, self.followingSubscriptionID == subID else { return }
             self.pendingFollowingEOSEIDs.remove(subID)
@@ -628,10 +629,11 @@ final class HomeFeedManager: ObservableObject {
         pendingFollowingEOSEIDs.insert(subID)
         isLoadingFollowing = true
         let filter = NostrFilter.authorNotes(authors, since: nil, limit: 150)
+        let requestedAuthors = Set(authors)
 
         dependencies.subscribeGeoRelays(filter, subID, relays, .nostrGeo(gh), { [weak self] event in
             guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
-            self.ingestFollowingEvent(event)
+            self.ingestRelayFollowingEvent(event, requestedAuthors: requestedAuthors)
         }, { [weak self] in
             guard let self, self.geoFollowingSubscriptionIDs[gh] == subID else { return }
             self.pendingFollowingEOSEIDs.remove(subID)
@@ -664,9 +666,10 @@ final class HomeFeedManager: ObservableObject {
             pendingFollowingEOSEIDs.insert(subID)
             isLoadingFollowing = true
             let filter = NostrFilter.authorNotes(authors, since: nil, limit: 200)
+            let requestedAuthors = Set(authors)
             dependencies.subscribeDefaultRelays(filter, subID, { [weak self] event in
                 guard let self, self.followingSubscriptionID == subID else { return }
-                self.ingestFollowingEvent(event)
+                self.ingestRelayFollowingEvent(event, requestedAuthors: requestedAuthors)
             }, { [weak self] in
                 guard let self, self.followingSubscriptionID == subID else { return }
                 self.pendingFollowingEOSEIDs.remove(subID)
@@ -678,6 +681,15 @@ final class HomeFeedManager: ObservableObject {
             }
         }
         subscribeMissingGeoFollows()
+    }
+
+    /// Ingests an event that a relay sent on a following subscription.
+    /// The relay manager does not match events against the REQ filter, so a
+    /// relay can send a note from any author. Keep only the authors that the
+    /// REQ asked for.
+    private func ingestRelayFollowingEvent(_ event: NostrEvent, requestedAuthors: Set<String>) {
+        guard requestedAuthors.contains(event.pubkey.lowercased()) else { return }
+        ingestFollowingEvent(event)
     }
 
     private func ingestFollowingEvent(_ event: NostrEvent) {
