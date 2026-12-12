@@ -80,10 +80,12 @@ protocol MeshGroupMessaging: AnyObject {
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID)
     func broadcastGroupMessage(_ envelope: Data)
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID)
+    func discardPendingNostrRouteExchanges()
 }
 
 extension MeshGroupMessaging {
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {}
+    func discardPendingNostrRouteExchanges() {}
 }
 
 /// Bulletin board: broadcast a pre-signed board payload (post or

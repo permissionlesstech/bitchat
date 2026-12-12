@@ -216,7 +216,7 @@ extension ChatViewModel {
         meshService.addPeerAuthenticatedObserver { [weak self] peerID, fingerprint in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                self.privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: peerID)
                 self.groupCoordinator.replayPendingGroupKeyUpdates(forFingerprint: fingerprint, peerID: peerID)
             }
         }

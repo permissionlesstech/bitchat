@@ -914,31 +914,33 @@ final class PeerListModel {
         }
 
         // 2b. Contacts learned from mutual 1:1 DM Nostr route exchanges
-        for (noiseKey, route) in blockLookup.routes {
-            let peerID = PeerID(hexData: noiseKey)
-            let validNoiseKey = noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
-                ? noiseKey
-                : nil
-            let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
-            guard !blockLookup.isNostrPubkeyBlocked(route.nostrPubkeyHex),
-                  !blockLookup.isBlocked(
-                      peerID: peerID,
-                      noiseKey: validNoiseKey,
-                      fingerprint: fingerprint,
-                      peer: allPeersByFingerprint[fingerprint]
-                  ) else { continue }
-            favoriteFingerprintByPeerID[peerID] = fingerprint
-            if rowsByKey[fingerprint] != nil { continue }
-            let (targetPeerID, row) = makeContactInboxRow(
-                noiseKey: noiseKey,
-                fingerprint: fingerprint,
-                fallbackNickname: route.peerNickname,
-                fallbackDate: route.updatedAt,
-                isFavorite: false,
-                nostrAvailable: true
-            )
-            favoriteFingerprintByPeerID[targetPeerID] = fingerprint
-            rowsByKey[fingerprint] = row
+        if !chatViewModel.isStealthMode {
+            for (noiseKey, route) in blockLookup.routes {
+                let peerID = PeerID(hexData: noiseKey)
+                let validNoiseKey = noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
+                    ? noiseKey
+                    : nil
+                let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
+                guard !blockLookup.isNostrPubkeyBlocked(route.nostrPubkeyHex),
+                      !blockLookup.isBlocked(
+                          peerID: peerID,
+                          noiseKey: validNoiseKey,
+                          fingerprint: fingerprint,
+                          peer: allPeersByFingerprint[fingerprint]
+                      ) else { continue }
+                favoriteFingerprintByPeerID[peerID] = fingerprint
+                if rowsByKey[fingerprint] != nil { continue }
+                let (targetPeerID, row) = makeContactInboxRow(
+                    noiseKey: noiseKey,
+                    fingerprint: fingerprint,
+                    fallbackNickname: route.peerNickname,
+                    fallbackDate: route.updatedAt,
+                    isFavorite: false,
+                    nostrAvailable: true
+                )
+                favoriteFingerprintByPeerID[targetPeerID] = fingerprint
+                rowsByKey[fingerprint] = row
+            }
         }
 
         // 3. Any other direct conversations that have messages (e.g. mesh passerby or GeoDM)

@@ -46,6 +46,10 @@ final class ChatPrivateConversationCoordinator {
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
+    private var routeRefreshPeers: Set<Data> = []
+    private var lastRouteRefreshReply: [Data: Date] = [:]
+    private static let routeRefreshRequest = ":route-refresh-v1"
+    private static let routeRefreshReplyInterval: TimeInterval = 10
 
     init(context: any ChatPrivateConversationContext) {
         self.context = context
@@ -62,6 +66,8 @@ final class ChatPrivateConversationCoordinator {
         pendingGeohashDMs.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
+        routeRefreshPeers.removeAll()
+        lastRouteRefreshReply.removeAll()
         seenInboundGeoDMs.removeAll()
     }
 
@@ -250,13 +256,10 @@ final class ChatPrivateConversationCoordinator {
             || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
-        // If we are chatting live over BLE (direct or multi-hop) and route
-        // exchange is authorized (mutual DM or trusted contact), silently share
-        // our signed Nostr route over Noise so subsequent DMs keep flowing over
-        // Nostr once we walk out of radio range.
-        if isConnected || isReachable {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        // If we are chatting live over BLE (direct or multi-hop) and bilateral
+        // route exchange consent exists, silently share our signed Nostr route
+        // over Noise so subsequent DMs keep flowing over Nostr outside radio range.
+        maybeExchangeNostrRouteOverNoise(with: peerID)
         // Otherwise the message stays "sending"; router callbacks move it to
         // sent (on NIP-01 OK), carried (📦) when a courier/bridge copy ships,
         // delivered/read on acks, or failed when the outbox TTL expires.
@@ -325,9 +328,7 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        maybeExchangeNostrRouteOverNoise(with: peerID)
     }
 
     private func sendGeohashEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
@@ -1066,17 +1067,9 @@ final class ChatPrivateConversationCoordinator {
             }
         }
 
-        // Once eligible (mutual 1:1 DM or trusted contact), exchange signed
-        // Nostr routing keys over the authenticated Noise session so future DMs
-        // work seamlessly over Nostr when out of Bluetooth range.
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
-    }
-
-    /// Attempts a signed Nostr route exchange over Noise when a BLE peer
-    /// authenticates or a private media message is sent.
-    func exchangeNostrRouteIfEligible(with peerID: PeerID) {
+        // Once bilateral consent exists (mutual 1:1 DM or mutual contact), exchange
+        // signed Nostr routing keys over the authenticated Noise session so future
+        // DMs work seamlessly over Nostr when out of Bluetooth range.
         maybeExchangeNostrRouteOverNoise(with: peerID)
     }
 
@@ -1084,13 +1077,24 @@ final class ChatPrivateConversationCoordinator {
     /// the next BLE encounter can re-exchange if either side missed it.
     func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {
         sentNostrRouteExchanges.remove(peerNoiseKey)
+        routeRefreshPeers.remove(peerNoiseKey)
+        lastRouteRefreshReply.removeValue(forKey: peerNoiseKey)
+    }
+
+    func resetNostrRouteExchangesForStealth(learnedRouteNoiseKeys: [Data] = []) {
+        routeRefreshPeers.formUnion(learnedRouteNoiseKeys)
+        routeRefreshPeers.formUnion(sentNostrRouteExchanges)
+        sentNostrRouteExchanges.removeAll()
+        lastRouteRefreshReply.removeAll()
     }
 
     /// Processes a signed `NoisePayloadType.nostrRouteExchange` received over
-    /// an authenticated Noise session. Requires a valid Schnorr proof binding
-    /// the peer's Nostr npub to the exact Noise static key of this session.
+    /// an authenticated Noise session. Requires Everyday Mode, local DM/contact
+    /// consent, and a valid Schnorr proof binding the peer's Nostr npub to the
+    /// exact Noise static key of this session.
     func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
-        guard let payloadString = String(data: payload, encoding: .utf8),
+        guard !context.isStealthMode,
+              let payloadString = String(data: payload, encoding: .utf8),
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             return
@@ -1098,8 +1102,18 @@ final class ChatPrivateConversationCoordinator {
         let myNoiseKey = context.myNoisePublicKey()
         guard peerNoiseKey != myNoiseKey else { return }
 
+        let shortPeerID = peerID.toShort()
         let stablePeerID = PeerID(hexData: peerNoiseKey)
-        guard !context.isPeerBlocked(peerID), !context.isPeerBlocked(stablePeerID) else {
+        guard !context.isPeerBlocked(peerID),
+              !context.isPeerBlocked(shortPeerID),
+              !context.isPeerBlocked(stablePeerID) else {
+            return
+        }
+
+        // Reject unsolicited BLE strangers so zero-interaction passersby cannot
+        // plant persistent route state or trigger hybrid Nostr/Tor activation.
+        guard hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
+                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true else {
             return
         }
 
@@ -1116,6 +1130,10 @@ final class ChatPrivateConversationCoordinator {
             SecureLogger.warning("🚫 Dropping Nostr route exchange with mismatched Noise key from \(peerID.id.prefix(8))…", category: .security)
             return
         }
+        guard let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: verified.nostrNpub),
+              !context.isNostrBlocked(pubkeyHexLowercased: nostrHex) else {
+            return
+        }
         if let existingOwner = context.favoriteNoiseKey(forNostrPubkey: verified.nostrNpub),
            existingOwner != peerNoiseKey {
             SecureLogger.warning("🚫 Dropping Nostr route exchange claiming another peer's npub", category: .security)
@@ -1129,20 +1147,28 @@ final class ChatPrivateConversationCoordinator {
         )
         SecureLogger.info("🌐 Learned verified Nostr DM route over Noise for \(peerID.id.prefix(8))…", category: .session)
 
-        // Reciprocate when mutual 1:1 DM consent or explicit contact trust exists.
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        // Reciprocate when bilateral 1:1 DM or mutual contact consent exists.
+        let requestsRefresh = payloadString.hasSuffix(Self.routeRefreshRequest)
+        maybeExchangeNostrRouteOverNoise(with: peerID, replyingToRefresh: requestsRefresh)
     }
 
-    private func maybeExchangeNostrRouteOverNoise(with peerID: PeerID) {
-        guard !peerID.isGeoDM, !peerID.isGroup,
+    func maybeExchangeNostrRouteOverNoise(with peerID: PeerID) {
+        maybeExchangeNostrRouteOverNoise(with: peerID, replyingToRefresh: false)
+    }
+
+    private func maybeExchangeNostrRouteOverNoise(with peerID: PeerID, replyingToRefresh: Bool) {
+        guard !context.isStealthMode,
+              !peerID.isGeoDM, !peerID.isGroup,
+              context.isPeerConnected(peerID) || context.isPeerReachable(peerID),
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
               peerNoiseKey != context.myNoisePublicKey(),
-              !sentNostrRouteExchanges.contains(peerNoiseKey) else {
+              replyingToRefresh || !sentNostrRouteExchanges.contains(peerNoiseKey) else {
             return
         }
+        let now = Date()
+        if replyingToRefresh, let last = lastRouteRefreshReply[peerNoiseKey],
+           now.timeIntervalSince(last) < Self.routeRefreshReplyInterval { return }
         let shortPeerID = peerID.toShort()
         let stablePeerID = PeerID(hexData: peerNoiseKey)
         guard !context.isPeerBlocked(peerID),
@@ -1161,26 +1187,42 @@ final class ChatPrivateConversationCoordinator {
                   noisePublicKey: myNoiseKey,
                   signingPublicKey: mySigningKey,
                   nostrIdentity: myNostrIdentity
-              ),
-              let payload = signed.favoriteAcceptancePayload().data(using: .utf8) else {
+              ) else {
             return
         }
+        // Existing clients parse the signed bundle and ignore trailing fields.
+        // Updated recipients answer a refresh even if they already sent once;
+        // the reply has no request marker, so it cannot make a reply loop.
+        var payload = signed.favoriteAcceptancePayload()
+        if routeRefreshPeers.remove(peerNoiseKey) != nil && !replyingToRefresh {
+            payload += Self.routeRefreshRequest
+        }
+        if replyingToRefresh { lastRouteRefreshReply[peerNoiseKey] = now }
         sentNostrRouteExchanges.insert(peerNoiseKey)
-        context.sendNostrRouteExchangePayload(payload, to: peerID)
+        context.sendNostrRouteExchangePayload(Data(payload.utf8), to: peerID)
     }
 
-    /// True when we may safely share our signed Nostr route with `peerID` over
-    /// Noise: either both sides have exchanged a 1:1 DM (mutual consent), or we
-    /// explicitly trust the contact (verified fingerprint or favorited).
+    /// True when we may share our signed Nostr route with `peerID` over Noise:
+    /// requires bilateral consent — either both sides have exchanged a 1:1 DM
+    /// or the contact relationship is mutual (`isMutual`).
     private func isEligibleForNostrRouteExchange(with peerID: PeerID, peerNoiseKey: Data) -> Bool {
         if hasMutualDMConversation(with: peerID, peerNoiseKey: peerNoiseKey) {
             return true
         }
-        if context.isVerifiedFingerprint(peerNoiseKey.sha256Fingerprint()) {
+        if context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isMutual == true {
             return true
         }
-        if context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true {
-            return true
+        return false
+    }
+
+    private func hasSentDMMessage(to peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
+        for alias in aliases {
+            if context.privateMessages(for: alias).contains(where: {
+                $0.sender != "system" && $0.senderPeerID == context.myPeerID
+            }) {
+                return true
+            }
         }
         return false
     }

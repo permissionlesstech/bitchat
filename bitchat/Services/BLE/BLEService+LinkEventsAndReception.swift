@@ -1229,7 +1229,21 @@ extension BLEService {
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
         let payloads = onEngine { () -> [BLEPendingTypedPayload] in
-            pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            let pending = pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            // Handle route payloads before leaving the engine. A Stealth purge
+            // cannot then miss a binding held in an in-flight drain's local list.
+            return pending.filter { item in
+                guard item.payload.first == NoisePayloadType.nostrRouteExchange.rawValue else { return true }
+                guard canSendTypedNoisePayload(item.payload) else { return false }
+                do {
+                    let packet = try makeEncryptedNoisePacket(item.payload, to: peerID)
+                    guard canSendTypedNoisePayload(item.payload) else { return false }
+                    broadcastPacket(packet)
+                } catch {
+                    SecureLogger.error("Failed to send queued Nostr route exchange: \(error)")
+                }
+                return false
+            }
         }
         guard !payloads.isEmpty else { return }
         SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)

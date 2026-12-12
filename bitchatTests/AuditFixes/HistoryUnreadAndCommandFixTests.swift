@@ -841,6 +841,7 @@ struct HistoryUnreadAndCommandFixTests {
             var sentReadReceipts: Set<String> = []
             var selectedPrivateChatPeer: PeerID?
             var isAppActive = true
+            var isStealthMode = false
             var sendReadReceiptsEnabled = true
             var isNostrRelayConnected = true
             var nostrKeyMapping: [PeerID: String] = [:]

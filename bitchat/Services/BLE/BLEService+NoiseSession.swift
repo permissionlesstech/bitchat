@@ -508,6 +508,15 @@ extension BLEService {
         )
     }
 
+    func discardPendingNostrRouteExchanges() {
+        onEngine { pendingNoiseSessionQueues.discardNostrRouteExchanges() }
+    }
+
+    func canSendTypedNoisePayload(_ payload: Data) -> Bool {
+        payload.first != NoisePayloadType.nostrRouteExchange.rawValue
+            || PrivacyModeSettings.currentMode() != .stealth
+    }
+
     func sendOrQueueNoisePayload(
         _ typedPayload: Data,
         to peerID: PeerID,
@@ -527,6 +536,8 @@ extension BLEService {
             }
             return
         }
+        // Check the live mode on the engine, after the caller's async hop.
+        guard canSendTypedNoisePayload(typedPayload) else { return }
         // Sessions and pending Noise queues are keyed by the short 16-hex
         // routing ID; callers (e.g. couriered DMs, offline-favorite threads)
         // may pass the full 64-hex noise key.

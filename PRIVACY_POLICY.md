@@ -32,11 +32,12 @@ bitchat is designed for private, account-free communication. This policy describ
    - Group names, rosters, co-admin lists, creator identity, Crew Mode flag, and key epoch are stored as protected files in Application Support.
    - Current group keys are stored in the keychain. Group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
 
-4. **Encrypted private chat history (Everyday Mode) and disappearing timers**
+4. **Encrypted private chat history and learned 1:1 Nostr routes (Everyday Mode) and disappearing timers**
    - In **Everyday Mode** (the default for fresh 2.x installs), private direct-message and private-group timelines can be saved locally in an encrypted file (`private-chats.sealed`) sealed with ChaCha20-Poly1305 using a device-only key stored in the keychain. Public mesh and location-channel timelines are never written to this file.
-   - You can set per-conversation disappearing message timers (24 hours, 7 days, or RAM-only ephemeral), turn local history off in Settings, or switch to **Stealth Mode** (which keeps timelines in RAM only and immediately deletes any saved history file).
-   - Upgrades from 1.x keep RAM-only timelines until you explicitly choose Everyday Mode or enable local history in Settings.
-   - Panic wipe deletes the encrypted history file and its key immediately.
+   - When both sides participate in a 1:1 direct message or share a mutual favorite in Everyday Mode, cryptographically verified Nostr public-key bindings learned over Noise (`NoisePayloadType.nostrRouteExchange`) can also be saved locally in a bounded ChaCha20-Poly1305-sealed file (`nostr/peer_routes.sealed`, up to 256 routes) under its own device-only keychain key so 1:1 DMs continue over Nostr outside Bluetooth range without fabricating a favorite star.
+   - You can set per-conversation disappearing message timers (24 hours, 7 days, or RAM-only ephemeral), turn local history off in Settings (keeping timelines and learned 1:1 Nostr routes in RAM only and deleting both sealed files), or switch to **Stealth Mode** (which disables `nostrRouteExchange` completely, keeps timelines in RAM only, and immediately deletes saved history and learned peer-route files).
+   - Upgrades from 1.x keep RAM-only timelines and routes until you explicitly choose Everyday Mode or enable local history in Settings.
+   - Panic wipe deletes both encrypted files and their keychain keys immediately.
 
 5. **Queued and carried private messages**
    - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox. The outbox is sealed with ChaCha20-Poly1305 and its key is stored in the keychain.
@@ -86,6 +87,7 @@ Depending on the feature you use, nearby peers can receive:
 - Announce metadata such as supported capability flags and a bounded list of short direct-neighbor identifiers. When the bridge is enabled, an announce can also include its coarse rendezvous geohash cell.
 - Public mesh messages, public notices, and group-control packets you intentionally send.
 - Private ciphertext addressed to them, or opaque courier ciphertext they agree to carry.
+- In Everyday Mode only, after bilateral 1:1 direct-message or mutual-contact consent over an authenticated Noise session, a signed binding of your Noise/Ed25519 identity and Nostr public key (`NoisePayloadType.nostrRouteExchange`) to that specific peer so your 1:1 conversation can continue over Nostr outside Bluetooth range. Never sent or accepted in Stealth Mode or to one-way/unsolicited peers.
 - Radio metadata available to the receiver, such as approximate Bluetooth signal strength.
 
 Noise identity keys can persist across sessions; do not treat them as anonymous identifiers. Panic wipe rotates local identity state.
@@ -186,7 +188,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 ## Data Retention Summary
 
 - **In-memory public timelines, active connections, Offline Crew Mode pins, and Tri-Band Radio runtime state:** until the app closes, state is cleared, or (for Crew GPS pins) the beacon's TTL expires (default 30 minutes) or (for UWB samples) 10 seconds elapse.
-- **Encrypted private chat history (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
+- **Encrypted private chat history and learned 1:1 Nostr peer routes (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only, for chat history), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
 - **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
 - **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first.

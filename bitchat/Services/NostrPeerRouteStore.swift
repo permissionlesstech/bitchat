@@ -39,12 +39,15 @@ final class NostrPeerRouteStore: ObservableObject {
     private var routeByShortPeerID: [PeerID: Route] = [:]
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let persistenceEnabledProvider: () -> Bool
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
     private var isInitialLoadPending = false
     private var needsPersistAfterLoad = false
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
+    private var lastPersistenceEnabled: Bool
+    private var privacySettingsChanges: AnyCancellable?
 
     var isInitialLoadSettled: Bool {
         !isInitialLoadPending
@@ -54,9 +57,13 @@ final class NostrPeerRouteStore: ObservableObject {
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
-        loadSynchronously: Bool = TestEnvironment.isRunningTests
+        loadSynchronously: Bool = TestEnvironment.isRunningTests,
+        notificationCenter: NotificationCenter = .default,
+        persistenceEnabledProvider: @escaping () -> Bool = { PrivacyModeSettings.shouldPersistPrivateHistory() }
     ) {
         self.keychain = keychain
+        self.persistenceEnabledProvider = persistenceEnabledProvider
+        self.lastPersistenceEnabled = persistenceEnabledProvider()
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -65,11 +72,34 @@ final class NostrPeerRouteStore: ObservableObject {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            if loadSynchronously {
-                loadFromDisk()
+            privacySettingsChanges = notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
+                .sink { [weak self] _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.syncPersistencePreference() }
+                    } else {
+                        Task { @MainActor [weak self] in self?.syncPersistencePreference() }
+                    }
+                }
+            if lastPersistenceEnabled {
+                if loadSynchronously {
+                    loadFromDisk()
+                } else {
+                    loadFromDiskAsync()
+                }
             } else {
-                loadFromDiskAsync()
+                clearPersistedData()
             }
+        }
+    }
+
+    private func syncPersistencePreference() {
+        let enabled = persistenceEnabledProvider()
+        guard lastPersistenceEnabled != enabled else { return }
+        lastPersistenceEnabled = enabled
+        if enabled {
+            persist()
+        } else {
+            clearPersistedData()
         }
     }
 
@@ -163,16 +193,20 @@ final class NostrPeerRouteStore: ObservableObject {
         persist()
     }
 
-    func wipe() {
+    func clearPersistedData() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false
         needsPersistAfterLoad = false
         removedFingerprintsDuringLoad.removeAll()
         loadUnavailable = false
-        routes.removeAll()
         cachedKey = nil
         _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         fileStore.removeIgnoringErrors()
+    }
+
+    func wipe() {
+        routes.removeAll()
+        clearPersistedData()
     }
 
     private func rebuildReverseIndex() {
@@ -220,6 +254,10 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     private func loadFromDisk() {
+        guard persistenceEnabledProvider() else {
+            clearPersistedData()
+            return
+        }
         AppSupportFileStore.drainPendingWrites()
         guard let fileURL = fileStore.fileURL,
               FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -301,6 +339,10 @@ final class NostrPeerRouteStore: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycleGeneration == generation else { return }
+                guard self.persistenceEnabledProvider() else {
+                    self.clearPersistedData()
+                    return
+                }
                 self.isInitialLoadPending = false
                 let removedFingerprints = self.removedFingerprintsDuringLoad
                 self.removedFingerprintsDuringLoad.removeAll()
@@ -340,6 +382,10 @@ final class NostrPeerRouteStore: ObservableObject {
 
     private func persist() {
         guard fileStore.fileURL != nil, !loadUnavailable else { return }
+        guard persistenceEnabledProvider() else {
+            clearPersistedData()
+            return
+        }
         if isInitialLoadPending {
             needsPersistAfterLoad = true
             return

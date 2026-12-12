@@ -338,12 +338,14 @@ extension ChatViewModel {
         var routes: [PeerID: String] = [:]
 
         // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
-        for (noiseKey, route) in nostrPeerRouteStore.routes {
-            let fingerprint = noiseKey.sha256Fingerprint()
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
-            routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
-            routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+        if !isStealthMode {
+            for (noiseKey, route) in nostrPeerRouteStore.routes {
+                let fingerprint = noiseKey.sha256Fingerprint()
+                guard !identityManager.isBlocked(fingerprint: fingerprint),
+                      !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+                routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
+                routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+            }
         }
 
         // 2. Shared encrypted private-group members whose Nostr pubkeys were
@@ -400,7 +402,7 @@ extension ChatViewModel {
                fav.relationship.isFavorite {
                 return true
             }
-            if nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
+            if !isStealthMode, nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
                 return true
             }
             return false
