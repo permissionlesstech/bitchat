@@ -134,7 +134,11 @@ final class GatewayService: ObservableObject {
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
     private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
 
-    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
+    init(
+        defaults: UserDefaults = .standard,
+        now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self.defaults = defaults
         self.isEnabled = defaults.bool(forKey: Self.enabledKey)
         self.relayEngine = CarrierRelayEngine(
@@ -147,7 +151,8 @@ final class GatewayService: ObservableObject {
                 maxEventAgeSeconds: Limits.maxEventAgeSeconds,
                 maxTrackedEventIDs: Limits.maxTrackedEventIDs
             ),
-            now: now
+            now: now,
+            monotonicNow: monotonicNow
         )
     }
 

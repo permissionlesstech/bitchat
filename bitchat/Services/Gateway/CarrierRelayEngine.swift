@@ -38,17 +38,26 @@ final class CarrierRelayEngine {
 
     private(set) var queuedUplinks: [QueuedUplink] = []
     private(set) var pendingDownlinks: [(event: NostrEvent, scope: String)] = []
-    private var uplinkDepositTimes: [PeerID: [Date]] = [:]
-    private var downlinkSendTimes: [Date] = []
+    private var uplinkDepositTimes: [PeerID: [ContinuousClock.Instant]] = [:]
+    private var downlinkSendTimes: [ContinuousClock.Instant] = []
     private var downlinkDrainScheduled = false
     private var downlinkDrainTask: Task<Void, Never>?
 
     private let config: Config
+    /// Wall clock: only judges `created_at`, which is wall time.
     private let now: () -> Date
+    /// The per-minute budgets and the drain delay run on this clock, so a
+    /// wall-clock step cannot hold a full window shut or empty it early.
+    private let monotonicNow: () -> ContinuousClock.Instant
 
-    init(config: Config, now: @escaping () -> Date) {
+    init(
+        config: Config,
+        now: @escaping () -> Date,
+        monotonicNow: @escaping () -> ContinuousClock.Instant
+    ) {
         self.config = config
         self.now = now
+        self.monotonicNow = monotonicNow
         self.meshBroadcastEventIDs = BoundedIDSet(capacity: config.maxTrackedEventIDs)
         self.publishedEventIDs = BoundedIDSet(capacity: config.maxTrackedEventIDs)
         self.rebroadcastEventIDs = BoundedIDSet(capacity: config.maxTrackedEventIDs)
@@ -128,8 +137,8 @@ final class CarrierRelayEngine {
     }
 
     func allowUplinkDeposit(from depositor: PeerID) -> Bool {
-        let currentTime = now()
-        let cutoff = currentTime.addingTimeInterval(-60)
+        let currentTime = monotonicNow()
+        let cutoff = currentTime.advanced(by: .seconds(-60))
         var times = uplinkDepositTimes[depositor, default: []]
         times.removeAll { $0 < cutoff }
         guard times.count < config.uplinkEventsPerMinutePerDepositor else {
@@ -163,7 +172,7 @@ final class CarrierRelayEngine {
         scheduleTimer: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?,
         onScheduledDrain: @escaping @MainActor () -> Void
     ) {
-        let cutoff = now().addingTimeInterval(-60)
+        let cutoff = monotonicNow().advanced(by: .seconds(-60))
         downlinkSendTimes.removeAll { $0 < cutoff }
         while !pendingDownlinks.isEmpty,
               downlinkSendTimes.count < config.downlinkEventsPerMinute {
@@ -173,7 +182,7 @@ final class CarrierRelayEngine {
                   let payload = carrier.encode() else { continue }
             send(payload, event)
             rebroadcastEventIDs.insert(event.id)
-            downlinkSendTimes.append(now())
+            downlinkSendTimes.append(monotonicNow())
         }
         scheduleDownlinkDrainIfNeeded(
             jitterDelay: nil,
@@ -192,8 +201,9 @@ final class CarrierRelayEngine {
         if let jitterDelay {
             delay = jitterDelay
         } else {
-            let oldest = downlinkSendTimes.min() ?? now()
-            delay = max(0.05, 60 - now().timeIntervalSince(oldest))
+            let currentTime = monotonicNow()
+            let oldest = downlinkSendTimes.min() ?? currentTime
+            delay = max(0.05, 60 - oldest.duration(to: currentTime) / .seconds(1))
         }
         downlinkDrainScheduled = true
         let fire: @MainActor () -> Void = { [weak self] in

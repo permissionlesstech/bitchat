@@ -22,6 +22,7 @@ struct GatewayServiceTests {
     private final class Fixture {
         private final class ClockBox {
             var now = Date()
+            var instant = ContinuousClock.now
         }
 
         var relaysConnected = true
@@ -46,7 +47,11 @@ struct GatewayServiceTests {
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             let clock = clock
-            service = GatewayService(defaults: defaults) { clock.now }
+            service = GatewayService(
+                defaults: defaults,
+                now: { clock.now },
+                monotonicNow: { clock.instant }
+            )
             service.publishToRelays = { [weak self] event, geohash in
                 self?.published.append((event, geohash))
             }
@@ -77,7 +82,14 @@ struct GatewayServiceTests {
             }
         }
 
+        /// Real time passes: both clocks move.
         func advance(_ seconds: TimeInterval) {
+            clock.now = clock.now.addingTimeInterval(seconds)
+            clock.instant = clock.instant.advanced(by: .seconds(seconds))
+        }
+
+        /// The wall clock steps (NTP, a manual change); no real time passes.
+        func stepWallClock(_ seconds: TimeInterval) {
             clock.now = clock.now.addingTimeInterval(seconds)
         }
 
@@ -252,6 +264,25 @@ struct GatewayServiceTests {
         fixture.advance(61)
         try deposit(try makeEvent(), into: fixture, from: depositor)
         #expect(fixture.published.count == GatewayService.Limits.uplinkEventsPerMinutePerDepositor + 2)
+    }
+
+    @Test("a backward wall-clock step does not hold the deposit window shut")
+    func uplinkRateLimitIgnoresWallClockStep() throws {
+        let fixture = Fixture()
+        let depositor = PeerID(str: "aabbccddeeff0011")
+        let limit = GatewayService.Limits.uplinkEventsPerMinutePerDepositor
+
+        for _ in 0...limit {
+            try deposit(try makeEvent(), into: fixture, from: depositor)
+        }
+        #expect(fixture.published.count == limit)
+
+        // The wall clock steps back 5 minutes, then a minute passes.
+        fixture.stepWallClock(-300)
+        fixture.advance(61)
+        try deposit(try makeEvent(), into: fixture, from: depositor)
+
+        #expect(fixture.published.count == limit + 1)
     }
 
     @Test("bounds the offline uplink queue per depositor and in total, evicting oldest")
@@ -472,6 +503,22 @@ struct GatewayServiceTests {
         fixture.advance(61)
         fixture.fireScheduledDrains()
         #expect(fixture.broadcasts.count == overBudget)
+    }
+
+    @Test("a backward wall-clock step does not push the drain timer past the window")
+    func downlinkDrainDelayIgnoresWallClockStep() throws {
+        let fixture = Fixture()
+        for _ in 0..<GatewayService.Limits.downlinkEventsPerMinute {
+            fixture.service.rebroadcastRelayEvent(try makeEvent(), geohash: Self.geohash)
+        }
+        #expect(fixture.scheduledDrains.isEmpty)
+
+        // The wall clock steps back 5 minutes; the next event finds the budget spent.
+        fixture.stepWallClock(-300)
+        fixture.service.rebroadcastRelayEvent(try makeEvent(), geohash: Self.geohash)
+
+        let delay = try #require(fixture.scheduledDrains.last?.delay)
+        #expect(delay <= 60)
     }
 
     // MARK: - Receiver downlink handling

@@ -290,7 +290,8 @@ final class BridgeService: ObservableObject {
                 maxEventAgeSeconds: Limits.maxEventAgeSeconds,
                 maxTrackedEventIDs: Limits.maxTrackedEventIDs
             ),
-            now: now
+            now: now,
+            monotonicNow: monotonicNow
         )
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
