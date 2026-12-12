@@ -243,6 +243,7 @@ extension ChatViewModel {
     /// Add a local system message to a private chat (no network send)
     @MainActor
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
+        guard !isPanicResetting else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,

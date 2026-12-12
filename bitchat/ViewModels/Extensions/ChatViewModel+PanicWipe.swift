@@ -52,6 +52,7 @@ extension ChatViewModel {
         // Invalidate detached media preparation, in-flight geohash PoW mining,
         // uncommitted public timeline batches, and close live capture file
         // handles before clearing state or removing the media directory.
+        commandProcessor.resetForPanic()
         outgoingCoordinator.resetForPanic()
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()

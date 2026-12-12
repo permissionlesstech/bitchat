@@ -1016,6 +1016,43 @@ final class CashuWalletStore: ObservableObject {
         return encoded
     }
 
+    /// Reverts an unsent outbound token produced by `prepareSendToken` back to
+    /// `.unspent` proofs and removes its pending send record.
+    /// Must only be called when the encoded token was never transmitted.
+    @discardableResult
+    func cancelUnsentPreparedToken(_ rawToken: String) -> Bool {
+        _ = reloadIfNeeded()
+        guard !loadUnavailable else { return false }
+        guard let txIndex = transactions.firstIndex(where: {
+            $0.direction == .sent && $0.state == .pendingRecipient && $0.tokenString == rawToken
+        }) else {
+            return false
+        }
+        let tx = transactions[txIndex]
+        let matchingIndices = proofs.indices.filter {
+            proofs[$0].sentTokenID == tx.id && proofs[$0].status == .pendingSend
+        }
+        let lockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+        guard !matchingIndices.isEmpty,
+              matchingIndices.allSatisfy({ !lockedIDs.contains(proofs[$0].id) }),
+              !proofs.contains(where: { $0.sentTokenID == tx.id && $0.status != .pendingSend }) else {
+            return false
+        }
+        let savedProofs = proofs
+        let savedTransactions = transactions
+        for idx in matchingIndices {
+            proofs[idx].status = .unspent
+            proofs[idx].sentTokenID = nil
+        }
+        transactions.remove(at: txIndex)
+        guard persistToDisk() else {
+            proofs = savedProofs
+            transactions = savedTransactions
+            return false
+        }
+        return true
+    }
+
     private static func encodeTokenRespectingLimit(
         _ token: CashuToken,
         maxEncodedUTF8Bytes: Int?
