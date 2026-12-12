@@ -32,7 +32,6 @@ final class AppRuntime {
     let peerListModel: PeerListModel
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
-    let sharedContentImportModel: SharedContentImportModel
     let environmentModels: AppEnvironmentModels
 
     private let routes: AppRouteCoordinator
@@ -176,7 +175,6 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
-        self.sharedContentImportModel = sharedContentImportModel
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,

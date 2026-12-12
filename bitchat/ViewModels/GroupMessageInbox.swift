@@ -331,31 +331,32 @@ private extension GroupMessageInbox {
     ) {
         guard let context else { return }
         let myFingerprint = context.myNoiseFingerprint()
+        let target = SyncTarget(groupID: group.groupID, adminFingerprint: adminFP)
         guard !myFingerprint.isEmpty,
-              !context.isFingerprintBlocked(adminFP) else {
+              !context.isFingerprintBlocked(target.adminFingerprint) else {
             return
         }
-        let cooldownKey = SyncTarget(groupID: group.groupID, adminFingerprint: adminFP)
         if !bypassCooldown,
-           let lastSent = lastKeySyncRequestAt[cooldownKey],
+           let lastSent = lastKeySyncRequestAt[target],
            currentNow.timeIntervalSince(lastSent) < Self.keySyncRequestCooldownSeconds {
             return
         }
 
-        let nostrPeerID = context.nostrReachablePeerID(forFingerprint: adminFP)
-        let nostrPubkeyHex = group.members.first(where: { $0.fingerprint == adminFP }).flatMap { context.resolvedNostrPubkeyHex(for: $0) }
+        let nostrPeerID = context.nostrReachablePeerID(forFingerprint: target.adminFingerprint)
+        let nostrPubkeyHex = group.members.first(where: { $0.fingerprint == target.adminFingerprint })
+            .flatMap { context.resolvedNostrPubkeyHex(for: $0) }
         let canSendNostr = (nostrPeerID != nil || nostrPubkeyHex != nil) && context.isNostrDMRelayConnected()
 
         // Even if the admin's BLE peer hasn't completed Noise authentication yet,
         // `sendGroupKeyUpdatePayload` queues behind a lazy Noise handshake (or we
         // trigger the handshake explicitly via `ChatGroupNoiseSessionProviding`).
-        let shortAdminPeerID = meshPeerID ?? PeerID(str: String(adminFP.prefix(16)))
+        let shortAdminPeerID = meshPeerID ?? PeerID(str: String(target.adminFingerprint.prefix(16)))
         let isMeshConnected = meshPeerID != nil || context.isPeerConnected(shortAdminPeerID)
         guard isMeshConnected || canSendNostr else { return }
 
         let timestampMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
         guard let request = GroupKeySyncRequestPayload.makeSigned(
-            groupID: group.groupID,
+            groupID: target.groupID,
             currentEpoch: group.epoch,
             observedEpoch: observedEpoch,
             requesterFingerprint: myFingerprint,
@@ -365,7 +366,7 @@ private extension GroupMessageInbox {
             return
         }
 
-        lastKeySyncRequestAt[cooldownKey] = currentNow
+        lastKeySyncRequestAt[target] = currentNow
         if isMeshConnected {
             if let sessionProvider = context as? any ChatGroupNoiseSessionProviding,
                !sessionProvider.hasEstablishedNoiseSession(with: shortAdminPeerID) {

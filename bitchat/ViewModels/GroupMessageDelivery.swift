@@ -366,29 +366,29 @@ final class GroupMessageDelivery {
                 let deliveryKey = DeliveryID(groupID: entry.groupID, messageID: entry.messageID, fingerprint: memberFingerprint)
                 guard inFlightDeliveries.insert(deliveryKey).inserted else { continue }
 
-                context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self] succeeded in
+                context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self, epoch = entry.epoch] succeeded in
                     guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                     self.inFlightDeliveries.remove(deliveryKey)
                     guard let outboxStore = context.groupOutboxStore,
-                          let current = context.groupStore.group(withID: entry.groupID),
-                          current.epoch == entry.epoch, current.isMember(fingerprint: memberFingerprint) else { return }
+                          let current = context.groupStore.group(withID: deliveryKey.groupID),
+                          current.epoch == epoch, current.isMember(fingerprint: deliveryKey.fingerprint) else { return }
                     if succeeded {
                         let (_, shouldMarkSent) = outboxStore.markDelivered(
-                            messageID: entry.messageID,
-                            groupID: entry.groupID,
-                            memberFingerprint: memberFingerprint
+                            messageID: deliveryKey.messageID,
+                            groupID: deliveryKey.groupID,
+                            memberFingerprint: deliveryKey.fingerprint
                         )
                         if shouldMarkSent {
-                            context.setPrivateMessageDeliveryStatus(.sent, forMessageID: entry.messageID)
+                            context.setPrivateMessageDeliveryStatus(.sent, forMessageID: deliveryKey.messageID)
                         }
                     } else if context.isNostrDMRelayConnected() {
                         // Only burn retry budget when a DM relay was still up
                         // (e.g. relay rejected/timed out); offline drops keep
                         // the entry intact for reconnect.
                         if let dropped = outboxStore.recordRelayAttemptFailure(
-                            messageID: entry.messageID,
-                            groupID: entry.groupID,
-                            memberFingerprint: memberFingerprint
+                            messageID: deliveryKey.messageID,
+                            groupID: deliveryKey.groupID,
+                            memberFingerprint: deliveryKey.fingerprint
                         ) {
                             if !dropped.hadMeshDelivery && !dropped.hadAnyNostrConfirmation {
                                 self.markGroupMessageFailed(dropped.messageID)
