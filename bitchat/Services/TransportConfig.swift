@@ -21,6 +21,21 @@ enum TransportConfig {
     static let privateMediaCapabilityProofRetryDelaySeconds: TimeInterval = 1.8
     static let privateMediaCapabilityProofProbeMinIntervalSeconds: TimeInterval = 1.0
     static let privateMediaCapabilityProofMaxProbesPerGeneration: Int = 3
+
+    // Opt-in hybrid post-quantum session upgrade. Each init carries a fresh
+    // 1.2 KB X-Wing key and is retried only while no response has arrived.
+    // The initiator's confirmation is retransmitted until the responder's
+    // answer promotes the new keys; ordinary traffic stays on the old keys
+    // meanwhile, so giving up never loses messages.
+    static let hybridRekeyInitRetryIntervalSeconds: TimeInterval = 8
+    static let hybridRekeyMaxInitAttempts: Int = 3
+    static let hybridRekeyConfirmRetryIntervalSeconds: TimeInterval = 4
+    static let hybridRekeyMaxConfirmTransmissions: Int = 4
+    // An attempt whose inits all went unanswered is abandoned (the session
+    // stays classical) and restarted after this back-off, a bounded number
+    // of times per session.
+    static let hybridRekeyRestartBackoffSeconds: TimeInterval = 300
+    static let hybridRekeyMaxRestartsPerSession: Int = 2
     static let privateMediaCapabilityProofPendingPeerCap: Int = 64
     static let privateMediaCapabilityProofWaitersPerPeerCap: Int = 16
     /// Accepted private-media receipts and explicit-deletion tombstones each

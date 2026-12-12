@@ -239,6 +239,9 @@ extension BLEService {
                 deferOutboundUntilConvergence: deferOutboundUntilConvergence,
                 sendInitialStateAndAnnounce: false
             )
+            if !deferOutboundUntilConvergence {
+                resumeHybridRekeyAfterRestore(for: normalizedPeerID, sessionGeneration: generation)
+            }
             return
         }
 
@@ -370,8 +373,13 @@ extension BLEService {
         }
     }
 
-    private func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
-        let capabilities = localIdentityState.snapshot().advertisedCapabilities
+    func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
+        var capabilities = localIdentityState.snapshot().advertisedCapabilities
+        // The post-quantum offer rides only this Noise-authenticated state,
+        // never the public announce, so it adds no passive fingerprint.
+        if offeredHybridRekeyKEM != nil {
+            capabilities.insert(.hybridPQRekey)
+        }
         let state = AuthenticatedPeerStatePacket(
             capabilities: capabilities,
             signingPublicKey: noiseService.getSigningPublicKeyData()
@@ -452,6 +460,11 @@ extension BLEService {
         // Bounded echo lets initiator/responder converge even when message 3,
         // the initial proof, or an earlier echo was dropped on BLE.
         sendAuthenticatedPeerStateEcho(to: normalizedPeerID)
+        startHybridRekeyIfEligible(
+            with: normalizedPeerID,
+            sessionGeneration: generation,
+            peerCapabilities: state.capabilities
+        )
         // Purge any prekey bundle cached under a different/legacy signing key
         // and verify any pending bundle that arrived before Noise auth landed.
         prekeyBundleStore.invalidate(forNoiseKey: publicKey, unlessSignedBy: state.signingPublicKey)
@@ -463,6 +476,7 @@ extension BLEService {
 
     func noteNoiseSessionCleared(for peerID: PeerID) {
         let normalizedPeerID = peerID.toShort()
+        hybridRekeyAttempts.remove(for: normalizedPeerID)
         let reset = privateMediaSessions.clearSession(for: normalizedPeerID)
         if let reset {
             schedulePrivateMediaProofTimeout(

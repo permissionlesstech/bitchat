@@ -129,6 +129,7 @@ final class ChatViewModelBootstrapper {
         configureBridge()
         configureBridgeCourier()
         configureTriBandRadio()
+        configurePostQuantum()
         bindTeleportState()
         registerObservers()
     }
@@ -824,6 +825,17 @@ private extension ChatViewModelBootstrapper {
     /// Wires the Tri-Band Radio Fabric (`UWBRangingService`, `WiFiBulkTransferService`,
     /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
     /// capability announces, private media delivery, and LoRa packet injection.
+    /// Toggling the post-quantum preference re-evaluates live sessions so
+    /// contacts upgrade without waiting for their next handshake.
+    func configurePostQuantum() {
+        guard let transport = viewModel.meshService as? HybridPostQuantumTransport else { return }
+        NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)
+            .sink { [weak transport] _ in
+                transport?.refreshHybridRekeyPreference()
+            }
+            .store(in: &viewModel.cancellables)
+    }
+
     func configureTriBandRadio() {
         guard let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
         TriBandRadioCoordinator.shared.configure(

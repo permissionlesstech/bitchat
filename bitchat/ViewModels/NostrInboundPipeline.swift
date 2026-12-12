@@ -792,7 +792,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 if !isGeohashDM {
                     context.handleNostrGroupKeyUpdate(payload.data, from: convKey)
                 }
-            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState, .nostrRouteExchange, .uwbHandshake, .wifiBulkOffer, .wifiBulkAccept:
+            case .verifyChallenge, .verifyResponse, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState, .nostrRouteExchange, .uwbHandshake, .wifiBulkOffer, .wifiBulkAccept, .hybridRekeyInit, .hybridRekeyResponse, .hybridRekeyConfirm:
                 break
             }
         }

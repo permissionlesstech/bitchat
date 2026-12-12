@@ -66,6 +66,7 @@ struct AppInfoView: View {
     @State private var privacyMode = PrivacyModeSettings.mode
     @State private var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State private var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    @State private var postQuantumEnabled = PostQuantumSettings.storedEnabled()
     #if os(iOS)
     @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
@@ -683,6 +684,22 @@ struct AppInfoView: View {
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.alertRed)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if PostQuantumSettings.isSupported {
+                        Divider().opacity(0.35)
+
+                        settingToggle(
+                            title: Text(String(localized: "app_info.settings.post_quantum.title", defaultValue: "Post-Quantum Private Chats", comment: "Title of the opt-in setting that adds a hybrid post-quantum key exchange to private chat sessions")),
+                            subtitle: Text(String(localized: "app_info.settings.post_quantum.subtitle", defaultValue: "Adds a quantum-resistant key exchange to private chats with contacts who also turn this on. Experimental.", comment: "Subtitle explaining the opt-in hybrid post-quantum private chat upgrade")),
+                            isOn: Binding(
+                                get: { postQuantumEnabled },
+                                set: { newValue in
+                                    postQuantumEnabled = newValue
+                                    PostQuantumSettings.setEnabled(newValue)
+                                }
+                            )
+                        )
                     }
                 }
             }
