@@ -389,6 +389,8 @@ enum PushNotificationExtensionBridge {
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
         withPreferenceWriteLock(tightening: !persist, store: store, lockFileURL: resolvedLockURL) {
             _ = store.synchronize()
+            // Preference first, removal second: an extension commit that is in
+            // flight re-reads the preference after its own writes.
             store.set(persist, forKey: persistHistoryKey)
             SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
             if !persist {
@@ -421,6 +423,8 @@ enum PushNotificationExtensionBridge {
             maxWait: lockWaitLimit
         ) { lockFD in
             _ = store?.synchronize()
+            // Generation first, removal second: an extension commit that is in
+            // flight re-reads the generation after its own writes.
             _ = NotificationServiceProcessor.advancePanicGenerationLocked(
                 in: store,
                 lockFileFD: lockFD ?? -1

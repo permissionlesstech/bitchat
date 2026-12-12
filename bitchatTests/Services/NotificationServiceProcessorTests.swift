@@ -1428,6 +1428,129 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
     }
 
+    /// Builds the state for a commit that stalls while it holds the lock file:
+    /// a synced bridge with previews on and history kept, one push to process,
+    /// and a second lock path that cannot be opened. A bridge call made with
+    /// that second path goes ahead without the lock file, as the bounded wait
+    /// does when the holder is another process.
+    private struct StalledCommitFixture {
+        let defaults: UserDefaults
+        let suiteName: String
+        let tempDir: URL
+        let lockFileURL: URL
+        let unopenableLockURL: URL
+        let recipient: NostrIdentity
+        let content: UNMutableNotificationContent
+        let eventID: String
+        let now: Date
+
+        init() throws {
+            let sender = try NostrIdentity.generate()
+            recipient = try NostrIdentity.generate()
+            now = Date()
+            suiteName = "nse-stalled-commit-\(UUID().uuidString)"
+            defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nse-stalled-commit-dir-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            lockFileURL = tempDir.appendingPathComponent(".pushExt.lock", isDirectory: false)
+            let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+            try Data("blocker".utf8).write(to: parentFileURL)
+            unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+                in: defaults,
+                lockFileURL: lockFileURL
+            )
+            let wrap = try NostrProtocol.createNIP17PrivateMessage(
+                content: "Written while the commit was stalled",
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender
+            )
+            eventID = wrap.id
+            content = UNMutableNotificationContent()
+            content.userInfo = [
+                "event_id": wrap.id,
+                "gw": ["p": wrap.pubkey, "c": wrap.content]
+            ]
+        }
+
+        func cleanUp() {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    @Test func stalledCommitTakesItsWritesBackWhenAWipeWentAheadWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.clearAll(
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        #expect(result == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+    }
+
+    @Test func stalledCommitHonorsPreferencesTightenedWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(
+                    false,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+                PushNotificationExtensionBridge.syncHideMessagePreviews(
+                    true,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        // The push is still announced, but without the content-bearing handoff
+        // and without the preview that the two writes just turned off.
+        #expect(result != nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(fixture.content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(
+            defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)?
+                .contains(fixture.eventID) == true
+        )
+    }
+
     @Test func concurrentNSEAndClearAllStressLeavesCleanAppGroupAfterFinalWipe() async throws {
         final class UncheckedBox<T>: @unchecked Sendable {
             let value: T

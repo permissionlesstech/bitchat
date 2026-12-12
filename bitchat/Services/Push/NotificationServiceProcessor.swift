@@ -276,6 +276,12 @@ enum NotificationServiceProcessor {
     /// runs under the in-process `NSLock`, with a `nil` descriptor when the
     /// lock file cannot be opened or locked, or when another process holds it
     /// for longer than `maxWait`.
+    ///
+    /// A body that runs without the lock file must change its marker (the
+    /// panic generation or a preference) before it removes data. The
+    /// extension reads both again after its own writes and takes them back
+    /// when either changed, so a holder that was stalled inside its commit
+    /// cannot put removed data back.
     static func withSharedStateLockAllowingFailure<T>(
         defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil,
@@ -512,7 +518,8 @@ enum NotificationServiceProcessor {
         now: Date = Date(),
         initialPanicGeneration: UInt64? = nil,
         lockFileURL: URL? = nil,
-        beforeCommit: (() -> Void)? = nil
+        beforeCommit: (() -> Void)? = nil,
+        beforeCommitWrite: (() -> Void)? = nil
     ) -> DecryptedPushDM? {
         let incomingUserInfo = mutable.userInfo as? [String: Any]
         let incomingEventID = incomingUserInfo?["event_id"] as? String
@@ -650,6 +657,8 @@ enum NotificationServiceProcessor {
                     return .suppressed
                 }
 
+                beforeCommitWrite?()
+
                 let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
                 let resolvedRumorID = decrypted.rumorID.flatMap { $0.isEmpty ? nil : $0 }
                     ?? incomingEventID.flatMap { $0.isEmpty ? nil : $0 }
@@ -683,10 +692,32 @@ enum NotificationServiceProcessor {
                 sharedDefaults.set(delivered, forKey: deliveredEventIDsKey)
                 _ = sharedDefaults.synchronize()
 
+                // Read the markers once more after writing. A wipe or a
+                // privacy-tightening write goes ahead without the lock file when
+                // this process holds it for too long (see
+                // `withSharedStateLockAllowingFailure`). Each of them changes its
+                // marker first and removes data second, so a change seen here
+                // means the writes above may have landed after that removal.
+                let verifiedGen = readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+                guard verifiedGen == baselineGeneration else {
+                    sharedDefaults.removeObject(forKey: pendingHandoffsKey)
+                    sharedDefaults.removeObject(forKey: deliveredEventIDsKey)
+                    _ = sharedDefaults.synchronize()
+                    return .fenced
+                }
+                var committedHandoffID = storedHandoff ? handoffID : nil
+                let persistAfterWrite = (sharedDefaults.object(forKey: persistHistoryKey) as? Bool) ?? false
+                if livePersistHistory && !persistAfterWrite {
+                    sharedDefaults.removeObject(forKey: pendingHandoffsKey)
+                    _ = sharedDefaults.synchronize()
+                    committedHandoffID = nil
+                }
+                let hideAfterWrite = (sharedDefaults.object(forKey: hidePreviewsKey) as? Bool) ?? true
+
                 return .committed(
-                    hidePreviews: liveHidePreviews,
+                    hidePreviews: liveHidePreviews || hideAfterWrite,
                     metadata: liveMetadata,
-                    handoffID: storedHandoff ? handoffID : nil
+                    handoffID: committedHandoffID
                 )
             }
 
