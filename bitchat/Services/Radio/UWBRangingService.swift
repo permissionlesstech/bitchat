@@ -305,6 +305,7 @@ final class UWBRangingService: ObservableObject {
         let localTokenData: Data
         var remoteTokenData: Data?
         var remoteNonce: Data?
+        var remoteTimestampMs: UInt64
         let startedAt: Date
     }
 
@@ -599,6 +600,24 @@ final class UWBRangingService: ObservableObject {
         }
 
         if var existing = sessions[shortPeer] {
+            // Protect in-flight Point-to-Verify sessions from background/reordered
+            // Crew Radar handshakes while still allowing a genuinely newer Crew
+            // Radar session to recover if the peer's `.stop` was dropped on BLE.
+            if existing.purpose == .proximityVerify && payload.purpose == .crewRadar {
+                let isReadyToConfirm: Bool = {
+                    if case .readyToConfirm(shortPeer, _, _, _) = verificationState {
+                        return true
+                    }
+                    return false
+                }()
+                let isAwaitingReply = existing.remoteTokenData == nil
+                let isStaleOrSameToken = existing.remoteTokenData == payload.discoveryTokenData
+                    || payload.timestampMs < existing.remoteTimestampMs
+                if isAwaitingReply || isReadyToConfirm || isStaleOrSameToken {
+                    return
+                }
+            }
+
             // Subcase A: We initiated or replaced this session (`remoteTokenData == nil`)
             // and this is the peer's reciprocal reply -> run our session without replying
             // again so the exchange terminates in exactly two messages.
@@ -614,6 +633,7 @@ final class UWBRangingService: ObservableObject {
                     }
                     existing.remoteTokenData = payload.discoveryTokenData
                     existing.remoteNonce = payload.challengeNonce
+                    existing.remoteTimestampMs = payload.timestampMs
                     sessions[shortPeer] = existing
                     activeSessionPeers.insert(shortPeer)
 
@@ -633,11 +653,6 @@ final class UWBRangingService: ObservableObject {
                             )
                         }
                     }
-                    return
-                }
-                // Do not let a background Crew Radar handshake clobber an in-flight
-                // user-initiated proximity verification awaiting its reciprocal reply.
-                if existing.purpose == .proximityVerify && payload.purpose == .crewRadar {
                     return
                 }
             }
@@ -684,6 +699,7 @@ final class UWBRangingService: ObservableObject {
             existing.purpose = payload.purpose
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteNonce = payload.challengeNonce
+            existing.remoteTimestampMs = payload.timestampMs
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -748,6 +764,7 @@ final class UWBRangingService: ObservableObject {
         }
         meta.remoteTokenData = payload.discoveryTokenData
         meta.remoteNonce = payload.challengeNonce
+        meta.remoteTimestampMs = payload.timestampMs
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -829,6 +846,7 @@ final class UWBRangingService: ObservableObject {
             localTokenData: localToken,
             remoteTokenData: nil,
             remoteNonce: nil,
+            remoteTimestampMs: 0,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)

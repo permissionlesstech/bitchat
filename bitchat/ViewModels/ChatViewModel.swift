@@ -202,6 +202,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerCapabilitiesDidChange.send()
     }
 
+    private func seedObservedPeerCapabilities() {
+        var initial: [PeerID: PeerCapabilities] = [:]
+        for snapshot in meshService.currentPeerSnapshots() {
+            let shortID = snapshot.peerID.toShort()
+            let capabilities = meshService.peerCapabilities(shortID)
+            if !capabilities.isEmpty {
+                initial[shortID] = capabilities
+            }
+        }
+        observedPeerCapabilities = initial
+    }
+
     func clearObservedPeerCapabilities() {
         guard !observedPeerCapabilities.isEmpty else { return }
         observedPeerCapabilities.removeAll()
@@ -1149,6 +1161,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
         }
+        seedObservedPeerCapabilities()
     }
 
     /// Tracks whether the app is currently active in the foreground so an open

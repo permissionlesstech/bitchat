@@ -843,14 +843,25 @@ private extension ChatViewModelBootstrapper {
             onPeerVerifiedByUWB: { [weak viewModel] peerID in
                 viewModel?.verifyFingerprint(for: peerID)
             },
-            isCrewGroupMember: { [weak viewModel] peerID, groupID, locallyInitiated in
+            groupMembershipToken: { [weak viewModel] groupID in
+                viewModel?.groupStore.membershipToken(for: groupID)
+            },
+            isCrewGroupMember: { [weak viewModel] peerID, groupID, initiatedMembershipToken in
                 viewModel?.isAuthorizedCrewRangingPeer(
                     peerID,
                     inGroupID: groupID,
-                    locallyInitiated: locallyInitiated
+                    initiatedMembershipToken: initiatedMembershipToken
                 ) ?? false
             }
         )
+        viewModel.groupStore.$groups
+            .dropFirst()
+            .sink { groups in
+                TriBandRadioCoordinator.shared.pruneInitiatedCrewGroups(
+                    activeGroupIDs: Set(groups.map(\.groupID))
+                )
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     @MainActor

@@ -477,22 +477,18 @@ extension ChatViewModel {
     func isAuthorizedCrewRangingPeer(
         _ peerID: PeerID,
         inGroupID groupID: Data,
-        locallyInitiated: Bool = false
+        initiatedMembershipToken: UUID? = nil
     ) -> Bool {
         let shortPeer = peerID.toShort()
         guard !isPeerBlocked(shortPeer),
+              hasEstablishedNoiseSession(with: shortPeer),
+              let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer),
+              !sessionKey.isEmpty,
               let group = groupStore.group(withID: groupID) else {
             return false
         }
-        let senderFingerprint: String? = {
-            if let sessionKey = meshService.noiseSessionPublicKeyData(for: shortPeer) {
-                return sessionKey.sha256Fingerprint()
-            }
-            return meshService.getFingerprint(for: shortPeer)
-        }()
-        guard let senderFingerprint,
-              !senderFingerprint.isEmpty,
-              !identityManager.isBlocked(fingerprint: senderFingerprint) else {
+        let senderFingerprint = sessionKey.sha256Fingerprint()
+        guard !identityManager.isBlocked(fingerprint: senderFingerprint) else {
             return false
         }
         let myFingerprint = myNoiseFingerprint()
@@ -502,7 +498,14 @@ extension ChatViewModel {
               group.isMember(fingerprint: senderFingerprint) else {
             return false
         }
-        if locallyInitiated
+        let hasActiveLocalInitiation: Bool = {
+            guard let initiatedMembershipToken,
+                  let currentToken = groupStore.membershipToken(for: group.groupID) else {
+                return false
+            }
+            return currentToken == initiatedMembershipToken
+        }()
+        if hasActiveLocalInitiation
             || groupStore.isLocallyParticipated(groupID: group.groupID)
             || CrewRadarStore.shared.isSharingLocation(for: group.groupID) {
             return true

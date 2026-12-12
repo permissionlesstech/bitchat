@@ -664,13 +664,15 @@ struct VerificationSheetView: View {
             // advertises `.uwbRanging` (or an active verification is already underway).
             if let peerID = verificationModel.selectedPeerID,
                !verificationModel.isVerified(peerID: peerID),
-               uwbService.shouldAdvertiseCapability,
-               Self.shouldShowUWBVerificationCard(
-                   for: peerID,
-                   peerSupportsUWB: verificationModel.peerSupportsUWB(for: peerID),
-                   verificationState: uwbService.verificationState
-               ) {
-                uwbProximityVerificationCard(for: peerID)
+               uwbService.shouldAdvertiseCapability {
+                let uwbPeerID = verificationModel.uwbPeerID(for: peerID)
+                if Self.shouldShowUWBVerificationCard(
+                    for: uwbPeerID,
+                    peerSupportsUWB: verificationModel.peerSupportsUWB(for: peerID),
+                    verificationState: uwbService.verificationState
+                ) {
+                    uwbProximityVerificationCard(for: uwbPeerID)
+                }
             }
 
             // Optional: Remove verification for selected peer (if verified)
