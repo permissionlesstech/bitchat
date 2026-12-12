@@ -377,8 +377,8 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     private var desiredActive = false
     private var isDismissed = false
     private var didConfigureSession = false
-    private weak var previewLayer: AVCaptureVideoPreviewLayer?
     #if os(iOS)
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
     #endif
@@ -406,7 +406,9 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     ) {
         self.onCode = onCode
         self.onUnavailable = onUnavailable
+        #if os(iOS)
         self.previewLayer = previewLayer
+        #endif
         previewLayer.session = session
 
         // Check authorization before creating AVCaptureDeviceInput so tests and
@@ -533,8 +535,8 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     func teardown() {
         #if os(iOS)
         stopRotationUpdates()
-        #endif
         previewLayer = nil
+        #endif
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.isDismissed = true
