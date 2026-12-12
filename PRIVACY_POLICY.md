@@ -24,7 +24,7 @@ bitchat is designed for private, account-free communication. This policy describ
 
 2. **Nickname, preferences, and relationships**
    - Your nickname, settings, favorites, petnames, read-receipt identifiers, per-peer Nostr interop preferences, and bounded operational metadata are stored locally.
-   - Your **private following list** for Home Feed (followed Nostr public keys and optional local aliases) is stored locally in the system keychain; bitchat does not publish a public Nostr `kind 3` contact list.
+   - Your **private following list** for Home Feed (followed Nostr public keys, optional local aliases, the date of each follow, and up to four place geohashes per followed account) is stored locally in the system keychain; bitchat does not publish a public Nostr `kind 3` contact list. A place is recorded when you follow an account from a post, thread, or channel of that place, or when you open the profile of an account you already follow there.
    - If you opt in to a **Public Handle**, your chosen display name and bio are stored locally and published as a public Nostr `kind 0` profile event on relays. Public Handle is off by default.
    - The share extension can retain one item you choose to share in the app-group preferences for up to 24 hours. The app shows the destination and a preview for review; it does not send the item automatically. The item is cleared when you add it to the composer, cancel, panic-wipe, or it expires.
 
