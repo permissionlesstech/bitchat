@@ -12,10 +12,24 @@ peer's Noise session before BLE fragmentation.
   private-media change. Decoders canonicalize it to `privateFile`; they never
   emit it.
 - `NoisePayloadType.authenticatedPeerState` is permanently assigned `0x21`.
-  It is emitted after every completed/rekeyed Noise XX session and echoed at
-  most once when the remote state arrives, so message-3/proof reordering over
+  It is emitted after every completed/rekeyed Noise XX session and echoed
+  when the remote state arrives, so message-3/proof reordering over
   different mesh links converges. This type is part of the protocol security
   boundary and is not removed when the media migration ends.
+- Each side bounds its `0x21` sends per Noise session generation
+  (`TransportConfig.privateMediaCapabilityProof*`). It sends one initial
+  state. While the peer's state is still missing, it re-sends up to 3 times:
+  once 1.8 s after the handshake, and when a private-media send waits for the
+  state on an established session. It echoes the first received `0x21` at
+  once, and up to 3 later ones. Re-sends and later echoes are rate-limited
+  with a 1 s minimum gap. The caps give at most 8 `0x21` payloads per side
+  and generation. Current Android builds send one initial state and one echo,
+  and do not re-send.
+- The wait for the peer's `0x21` is 8 s (5 s on current Android builds). For
+  a pinned peer, a timeout with no waiting transfer does not block private
+  media for the session: the next send re-sends `0x21` and waits again, while
+  re-sends remain. For a pinned peer, a timeout with a waiting transfer still
+  blocks raw fallback, as does a valid no-bit `0x21`.
 - The `0x21` payload starts with version `0x01`, followed by one-byte
   type/length/value fields. Version 1 requires canonical TLV `0x01` (the
   minimal little-endian `PeerCapabilities` bitfield, 1-8 bytes) and TLV `0x02`
