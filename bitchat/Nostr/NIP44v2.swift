@@ -228,6 +228,16 @@ enum NIP44v2 {
         payload: String,
         conversationKey: Data
     ) throws -> String {
+        let data = try decryptData(payload: payload, conversationKey: conversationKey)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Decrypts a NIP-44 v2 payload directly to UTF-8-validated `Data` without
+    /// allocating an intermediate `String` for callers that decode JSON bytes.
+    static func decryptData(
+        payload: String,
+        conversationKey: Data
+    ) throws -> Data {
         guard !payload.isEmpty, payload.utf8.first != UInt8(ascii: "#") else {
             throw Error.invalidPayload
         }
@@ -267,10 +277,39 @@ enum NIP44v2 {
 
         padded = chacha20XOR(data: ciphertext, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
         unpadded = try unpad(padded)
-        guard let text = String(data: unpadded, encoding: .utf8) else {
+        guard isValidUTF8(unpadded) else {
             throw Error.invalidUTF8
         }
-        return text
+        return Data(unpadded)
+    }
+
+    /// Validates UTF-8 without allocating a `String` or bridging through `NSString`.
+    static func isValidUTF8(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return true
+            }
+            let count = raw.count
+            var i = 0
+            while i < count && base[i] < 0x80 {
+                i &+= 1
+            }
+            if i == count {
+                return true
+            }
+            var iter = UnsafeBufferPointer(start: base.advanced(by: i), count: count &- i).makeIterator()
+            var parser = Unicode.UTF8.ForwardParser()
+            while true {
+                switch parser.parseScalar(from: &iter) {
+                case .valid:
+                    continue
+                case .emptyInput:
+                    return true
+                case .error:
+                    return false
+                }
+            }
+        }
     }
 
     private static func wipe(_ data: inout Data) {
