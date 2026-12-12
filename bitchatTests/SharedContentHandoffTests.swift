@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Security
 import Testing
 @testable import bitchat
 
@@ -179,6 +180,78 @@ struct SharedContentHandoffTests {
 
         #expect(model.offer?.payload == newer)
         #expect(context.store.pending(now: now) == newer)
+    }
+
+    @Test("The share sealing key uses its own Keychain group, not the push group")
+    func shareKeyUsesItsOwnKeychainGroup() throws {
+        #expect(SystemSharedContentKeyStore.resolvedAccessGroup(
+            mainBundleID: "chat.bitchat",
+            appIdentifierPrefix: nil,
+            developmentTeamID: "ABCDE12345",
+            shareKeychainGroup: "chat.bitchat.share"
+        ) == "ABCDE12345.chat.bitchat.share")
+        // A missing or unexpanded group key falls back to `<bundle ID>.share`, never `.push`.
+        #expect(SystemSharedContentKeyStore.resolvedAccessGroup(
+            mainBundleID: "chat.bitchat.TEAM",
+            appIdentifierPrefix: nil,
+            developmentTeamID: "ABCDE12345",
+            shareKeychainGroup: "$(SHARE_KEYCHAIN_GROUP)"
+        ) == "ABCDE12345.chat.bitchat.TEAM.share")
+        #expect(SystemSharedContentKeyStore.resolvedAccessGroup(
+            mainBundleID: "chat.bitchat",
+            appIdentifierPrefix: "$(AppIdentifierPrefix)",
+            developmentTeamID: "$(DEVELOPMENT_TEAM)",
+            shareKeychainGroup: "chat.bitchat.share"
+        ) == nil)
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+        func plist(_ path: String) throws -> [String: Any] {
+            let data = try Data(contentsOf: repoRoot.appendingPathComponent(path))
+            return try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+        }
+        func keychainGroups(_ path: String) throws -> [String] {
+            try #require(try plist(path)["keychain-access-groups"] as? [String])
+        }
+        for infoPlist in ["bitchat/Info.plist", "bitchatShareExtension/Info.plist"] {
+            #expect(try plist(infoPlist)["ShareKeychainGroup"] as? String == "$(SHARE_KEYCHAIN_GROUP)")
+        }
+        // The share extension parses items from other apps, so it must not
+        // hold the push group: that group stores the account Nostr private key.
+        #expect(try keychainGroups("bitchatShareExtension/bitchatShareExtension.entitlements")
+            == ["$(AppIdentifierPrefix)$(SHARE_KEYCHAIN_GROUP)"])
+        let appGroups = try keychainGroups("bitchat/bitchat.entitlements")
+        #expect(appGroups.first == "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)")
+        #expect(appGroups.contains("$(AppIdentifierPrefix)$(SHARE_KEYCHAIN_GROUP)"))
+
+        // The release config names the same group the fallback derives.
+        let config = try String(
+            contentsOf: repoRoot.appendingPathComponent("Configs/Release.xcconfig"),
+            encoding: .utf8
+        )
+        #expect(config.contains("PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat\n"))
+        #expect(config.contains("SHARE_KEYCHAIN_GROUP = chat.bitchat.share\n"))
+    }
+
+    @Test("A failed Keychain save fails the stage instead of keeping the key in memory")
+    func failedKeychainSaveFailsTheStage() {
+        let context = makeStore()
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let keyStore = SystemSharedContentKeyStore(
+            scopeID: "failed-save-\(UUID().uuidString)",
+            forceInMemory: false,
+            writeItem: { _, _ in errSecInteractionNotAllowed }
+        )
+        let store = SharedContentStore(defaults: context.defaults, keyStore: keyStore)
+        let now = Date(timeIntervalSince1970: 6_000_000)
+
+        #expect(throws: SharedContentHandoffError.encodingFailed) {
+            try store.stage(.text("keep me", createdAt: now), now: now)
+        }
+        #expect(context.defaults.object(forKey: SharedContentStore.storageKey) == nil)
     }
 
     @Test("App group ID prefers configured Info.plist AppGroupID and ignores unexpanded placeholders")
