@@ -106,7 +106,9 @@ struct HomeFeedManagerTests {
                 publicIdentity: { me },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                now: { now }
+                now: { now },
+                // The own reply below arrives from the relay, so the REQ must ask for the own key.
+                isPublicHandleEnabled: { true }
             )
         )
 
@@ -468,6 +470,190 @@ struct HomeFeedManagerTests {
 
         manager.activate(bookmarks: [], followedPubkeys: [])
         #expect(subscribedAuthors == [[me.publicKeyHex.lowercased()]])
+        manager.deactivate()
+    }
+
+    // MARK: - Author check on following subscriptions
+
+    /// Relay handlers and profile requests captured from one `HomeFeedManager`.
+    private final class FollowingCapture {
+        var defaultHandler: ((NostrEvent) -> Void)?
+        var geoHandlers: [String: (NostrEvent) -> Void] = [:]
+        var profileRequests: [String] = []
+        var registeredIDs = Set<String>()
+        var acceptsSubscriptions = true
+    }
+
+    private func makeAuthorCheckManager(
+        capture: FollowingCapture,
+        now: Date,
+        me: NostrIdentity? = nil,
+        networkAvailable: AnyPublisher<Void, Never> = Empty(completeImmediately: false).eraseToAnyPublisher()
+    ) -> HomeFeedManager {
+        HomeFeedManager(
+            dependencies: HomeFeedDependencies(
+                acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                releasePlaceManager: { _ in },
+                subscribeDefaultRelays: { _, id, handler, _ in
+                    guard capture.acceptsSubscriptions else { return }
+                    capture.registeredIDs.insert(id)
+                    capture.defaultHandler = handler
+                },
+                unsubscribe: { capture.registeredIDs.remove($0) },
+                sendDefaultRelays: { _ in },
+                publicIdentity: { me },
+                ensureProfiles: { capture.profileRequests.append(contentsOf: $0) },
+                isNetworkActivationAllowed: { capture.acceptsSubscriptions },
+                now: { now },
+                isPublicHandleEnabled: { me != nil },
+                geoRelayLookup: { gh, _ in ["wss://geo-\(gh).example"] },
+                subscribeGeoRelays: { _, id, _, context, handler, _ in
+                    guard capture.acceptsSubscriptions else { return }
+                    capture.registeredIDs.insert(id)
+                    capture.geoHandlers[context.rawValue] = handler
+                },
+                hasRegisteredSubscription: { capture.registeredIDs.contains($0) },
+                networkBecameAvailable: { networkAvailable }
+            )
+        )
+    }
+
+    @Test("Geo-follow subscription drops a note from an author that its REQ did not ask for")
+    func geoFollowSubscriptionDropsUnrequestedAuthors() throws {
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let capture = FollowingCapture()
+        let manager = makeAuthorCheckManager(capture: capture, now: now)
+
+        // Alice is followed in 9q8yy and Bob in u4pru.
+        manager.activate(
+            bookmarks: [],
+            followedPubkeys: [alice.publicKeyHex, bob.publicKeyHex],
+            followedPubkeysByGeohash: [
+                "9q8yy": [alice.publicKeyHex],
+                "u4pru": [bob.publicKeyHex]
+            ]
+        )
+        let sfHandler = try #require(capture.geoHandlers[TorURLSession.IsolationContext.nostrGeo("9q8yy").rawValue])
+        capture.profileRequests.removeAll()
+
+        func placeNote(_ content: String, by author: NostrIdentity, offset: TimeInterval) throws -> NostrEvent {
+            try NostrProtocol.createGeohashTextNote(
+                content: content,
+                geohash: "9q8yy",
+                senderIdentity: author,
+                nickname: "alice",
+                createdAt: now.addingTimeInterval(offset)
+            )
+        }
+        let strangerNote = try placeNote("not followed", by: stranger, offset: 0)
+        let bobNote = try placeNote("followed in another place", by: bob, offset: 1)
+        let aliceNote = try placeNote("followed here", by: alice, offset: 2)
+
+        sfHandler(strangerNote)
+        sfHandler(bobNote)
+        sfHandler(aliceNote)
+
+        #expect(manager.items.map(\.id) == [aliceNote.id.lowercased()])
+        #expect(
+            manager.filteredItems(scope: .following, sort: .latest, filter: .all).map(\.id)
+                == [aliceNote.id.lowercased()]
+        )
+        // No profile lookup for a key that the relay chose.
+        #expect(!capture.profileRequests.contains(stranger.publicKeyHex.lowercased()))
+
+        // The default-relay REQ asked for Bob, so the same note is accepted there.
+        let defaultHandler = try #require(capture.defaultHandler)
+        defaultHandler(bobNote)
+        #expect(Set(manager.items.map(\.id)) == [aliceNote.id.lowercased(), bobNote.id.lowercased()])
+
+        manager.deactivate()
+    }
+
+    @Test("Default following subscription drops unrequested authors and keeps the own Public Handle")
+    func defaultFollowingSubscriptionDropsUnrequestedAuthors() throws {
+        let me = try NostrIdentity.generate()
+        let alice = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let capture = FollowingCapture()
+        let manager = makeAuthorCheckManager(capture: capture, now: now, me: me)
+
+        manager.activate(bookmarks: [], followedPubkeys: [alice.publicKeyHex])
+        let defaultHandler = try #require(capture.defaultHandler)
+        capture.profileRequests.removeAll()
+
+        func publicNote(_ content: String, by author: NostrIdentity, offset: TimeInterval) throws -> NostrEvent {
+            try NostrProtocol.createPublicTextNote(
+                content: content,
+                senderIdentity: author,
+                nickname: "alice",
+                createdAt: now.addingTimeInterval(offset)
+            )
+        }
+        let strangerNote = try publicNote("not followed", by: stranger, offset: 0)
+        let aliceNote = try publicNote("followed", by: alice, offset: 1)
+        let ownNote = try publicNote("own public handle", by: me, offset: 2)
+
+        defaultHandler(strangerNote)
+        defaultHandler(aliceNote)
+        defaultHandler(ownNote)
+
+        #expect(Set(manager.items.map(\.id)) == [aliceNote.id.lowercased(), ownNote.id.lowercased()])
+        #expect(!capture.profileRequests.contains(stranger.publicKeyHex.lowercased()))
+
+        manager.deactivate()
+    }
+
+    @Test("Recovered following subscriptions drop unrequested authors")
+    func recoveredFollowingSubscriptionsDropUnrequestedAuthors() async throws {
+        let alice = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let capture = FollowingCapture()
+        capture.acceptsSubscriptions = false
+        let networkAvailable = PassthroughSubject<Void, Never>()
+        let manager = makeAuthorCheckManager(
+            capture: capture,
+            now: now,
+            networkAvailable: networkAvailable.eraseToAnyPublisher()
+        )
+
+        // The first subscriptions are dropped. The recovery path opens them later.
+        manager.activate(
+            bookmarks: [],
+            followedPubkeys: [alice.publicKeyHex],
+            followedPubkeysByGeohash: ["9q8yy": [alice.publicKeyHex]]
+        )
+        #expect(capture.defaultHandler == nil)
+        capture.acceptsSubscriptions = true
+        networkAvailable.send(())
+        let geoKey = TorURLSession.IsolationContext.nostrGeo("9q8yy").rawValue
+        let recovered = await TestHelpers.waitUntil {
+            capture.defaultHandler != nil && capture.geoHandlers[geoKey] != nil
+        }
+        try #require(recovered)
+
+        let strangerNote = try NostrProtocol.createPublicTextNote(
+            content: "not followed",
+            senderIdentity: stranger,
+            nickname: "alice",
+            createdAt: now
+        )
+        let aliceNote = try NostrProtocol.createPublicTextNote(
+            content: "followed",
+            senderIdentity: alice,
+            nickname: "alice",
+            createdAt: now.addingTimeInterval(1)
+        )
+        capture.defaultHandler?(strangerNote)
+        capture.geoHandlers[geoKey]?(strangerNote)
+        capture.defaultHandler?(aliceNote)
+
+        #expect(manager.items.map(\.id) == [aliceNote.id.lowercased()])
+
         manager.deactivate()
     }
 }
