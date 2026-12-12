@@ -124,4 +124,18 @@ struct PublicChatSearchTests {
         #expect(second.activeMessageID == "m1")
         #expect(second.jumpRequestID == 1)
     }
+
+    @Test func deinitCancelsPendingRefresh() async throws {
+        let store = ConversationStore()
+        let timeline = PublicChatModel(conversations: store)
+        store.append(message(1), to: .mesh)
+        var search: PublicChatSearch? = PublicChatSearch()
+        search?.open()
+        search?.query = "meetup"
+        search?.scheduleRefresh(in: timeline, queryChanged: true)
+        let pending = try #require(search?.pendingRefresh)
+        search = nil
+        #expect(pending.isCancelled)
+        await pending.value
+    }
 }

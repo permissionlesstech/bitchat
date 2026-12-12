@@ -268,4 +268,33 @@ struct MessageOutboxPageTests {
             #expect(reloaded[peer]?.map(\.messageID) == expected)
         }
     }
+
+    @Test
+    func nonPersistentPagesNeverFallBackToDefaultDirectory() throws {
+        var pages = MessageOutboxPages(fileURL: nil)
+        let key = SymmetricKey(size: .bits256)
+        let nonPersistentRoot = AppSupportFileStore(
+            persistsToDisk: false,
+            subdirectory: "courier",
+            fileName: "outbox.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        var writtenURLs: [URL] = []
+        try pages.write([peer: messages(24)], key: key, root: nonPersistentRoot) { _, url, _ in
+            writtenURLs.append(url)
+        }
+        #expect(writtenURLs.isEmpty)
+
+        let indexData = try JSONSerialization.data(
+            withJSONObject: ["pagesByPeer": [peer.id: [UUID().uuidString]]]
+        )
+        var readURLs: [URL] = []
+        #expect(throws: CocoaError.self) {
+            _ = try pages.read(indexData, key: key) { url in
+                readURLs.append(url)
+                return Data()
+            }
+        }
+        #expect(readURLs.isEmpty)
+    }
 }

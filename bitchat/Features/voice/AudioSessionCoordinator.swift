@@ -572,6 +572,7 @@ final class VoiceNotePlaybackSession {
         onInterrupted: @escaping @MainActor () -> Void,
         onPrepared: @escaping @MainActor (AVAudioPlayer?) -> Void
     ) {
+        release()
         let request = UUID()
         currentRequest = request
         let coordinator = coordinatorOverride ?? .shared
@@ -612,8 +613,11 @@ final class VoiceNotePlaybackSession {
                     candidate.player.stop()
                     coordinator.release(token)
                 }
-                if self?.currentRequest == request {
-                    self?.currentRequest = nil
+                if let self, self.currentRequest == request {
+                    if !prepared && token.canStartPlayback {
+                        SecureLogger.error("Voice note player refused to prepare", category: .voice)
+                    }
+                    self.currentRequest = nil
                     onPrepared(nil)
                 }
                 return

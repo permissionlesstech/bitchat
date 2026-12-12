@@ -106,7 +106,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         }) { [weak self] prepared in
             guard let self else { return }
             guard let prepared else {
-                self.failPlaybackStart()
+                self.cancelPlaybackStart()
                 return
             }
             self.player = prepared
@@ -116,7 +116,8 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                 prepared.currentTime = self.currentTime
             }
             guard prepared.play() else {
-                self.failPlaybackStart()
+                SecureLogger.error("Voice note player refused to start " + self.url.lastPathComponent, category: .voice)
+                self.cancelPlaybackStart()
                 return
             }
             self.startTimer()
@@ -203,8 +204,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return player != nil
     }
 
-    private func failPlaybackStart() {
-        SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .voice)
+    private func cancelPlaybackStart() {
         pause()
         exclusivity.deactivate(self)
     }

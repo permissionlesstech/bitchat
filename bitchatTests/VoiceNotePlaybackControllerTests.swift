@@ -411,4 +411,30 @@ struct VoiceNotePlaybackControllerTests {
         #expect(decodeSession.activationCalls.isEmpty)
         #expect(!corruptPlayer.isPlaying)
     }
+
+    @Test func restartingPlaybackSessionDirectlyReleasesPreviousToken() async throws {
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let playbackSession = VoiceNotePlaybackSession(coordinator: coordinator)
+        var firstReady = false
+        playbackSession.start(try AVAudioPlayer(contentsOf: url), onInterrupted: {}) { prepared in
+            firstReady = prepared != nil
+        }
+        await waitUntil { firstReady }
+        #expect(session.activationCalls == [true])
+
+        var secondReady = false
+        playbackSession.start(try AVAudioPlayer(contentsOf: url), onInterrupted: {}) { prepared in
+            secondReady = prepared != nil
+        }
+        await waitUntil { secondReady }
+
+        playbackSession.release()
+        await waitUntil { session.activationCalls.last == false }
+        await coordinator.drain()
+        #expect(session.activationCalls == [true, false, true, false])
+    }
 }

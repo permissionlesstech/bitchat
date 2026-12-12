@@ -30,6 +30,7 @@ struct MessageOutboxPages {
 
     private func pageStore(_ id: UUID) -> AppSupportFileStore {
         AppSupportFileStore(
+            persistsToDisk: directory != nil,
             fileURL: directory?.appendingPathComponent(id.uuidString),
             subdirectory: "courier",
             fileName: id.uuidString,

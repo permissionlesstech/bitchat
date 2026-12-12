@@ -98,9 +98,7 @@ The Places feed filters visible posts as the query changes. Use
 in both compact and split layouts. A chat timeline keeps its rows and
 provides a match count and jump buttons. The
 [compact header test](../bitchatTests/ViewSmokeTests.swift) renders both
-headers at 320 points and attaches this comparison to the iOS test result.
-
-![Places filter above chat navigation with the same query](places-and-chat-search.png)
+headers at 320 points and attaches the comparison screenshot to the iOS test result.
 
 ## Further reading
 

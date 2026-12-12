@@ -20,7 +20,11 @@ final class PublicChatSearch {
     private(set) var jumpRequestID = 0
 
     private var matches: [String] = []
-    @ObservationIgnored private(set) var pendingRefresh: Task<Void, Never>?
+    @ObservationIgnored private(set) nonisolated(unsafe) var pendingRefresh: Task<Void, Never>?
+
+    deinit {
+        pendingRefresh?.cancel()
+    }
 
     var matchCount: Int { matches.count }
 
