@@ -632,10 +632,11 @@ final class GroupStore: ObservableObject {
         needsPersistAfterLoad = false
         loadUnavailable = false
         removedGroupIDsWhileUnavailable.removeAll()
+        // Delete by prefix: groups with a pending or failed load are not in `groups`.
+        scrubDurableKeys()
         for group in groups {
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
         }
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         cachedEncryptionKey = nil
         groups.removeAll()
         keyCache.removeAll()
@@ -919,11 +920,6 @@ final class GroupStore: ObservableObject {
             loadUnavailable = false
             removedGroupIDsWhileUnavailable.removeAll()
             Self.secureDeleteFile(at: fileURL)
-            return
-        }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            removedGroupIDsWhileUnavailable.removeAll()
             return
         }
 
