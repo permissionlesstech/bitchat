@@ -1072,11 +1072,26 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
+                switch change {
+                case .cleared(.direct(let handle)), .removed(.direct(let handle)):
+                    self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)
+                case .messageRemoved(.direct, let messageID):
+                    self.privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
+                default:
+                    break
+                }
                 if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
                     self.schedulePersistPrivateHistory()
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
             }
             .store(in: &cancellables)
 

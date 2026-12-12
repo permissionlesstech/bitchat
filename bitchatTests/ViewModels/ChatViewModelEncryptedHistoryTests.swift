@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import os
 import Testing
 import UserNotifications
 @testable import bitchat
@@ -24,6 +25,8 @@ struct ChatViewModelEncryptedHistoryTests {
         readReceiptsDefaults: UserDefaults? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         identityManager: (any SecureIdentityStateManagerProtocol)? = nil,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { true },
         notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
         let suiteName = "cvm-hist-\(UUID().uuidString)"
@@ -48,6 +51,8 @@ struct ChatViewModelEncryptedHistoryTests {
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
             encryptedHistoryStore: historyStore,
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: nostrActivationAllowed,
             notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
@@ -1597,6 +1602,245 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm3.pendingPushHandoffAckIDs == ["push-panic-1"])
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
+    }
+
+    private func makeGeoDMTestViewModel(
+        senderIdentity: NostrIdentity,
+        allowNostr: OSAllocatedUnfairLock<Bool>,
+        sentGeoRecipients: OSAllocatedUnfairLock<[String]>
+    ) -> (vm: ChatViewModel, dmTransport: NostrTransport, cleanup: () -> Void) {
+        let keychain = MockKeychain()
+        let dmNostrTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                geohashForIdentity: { _ in nil }
+            )
+        )
+        let geoNostrTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    let recipient = event.tags.first(where: { $0.first == "p" && $0.count > 1 })?[1] ?? ""
+                    sentGeoRecipients.withLock { $0.append(recipient) }
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                geohashForIdentity: { _ in "u4pru" }
+            )
+        )
+        let (vm, _, url, defaults, suiteName) = makeViewModel(
+            keychain: keychain,
+            nostrTransport: dmNostrTransport,
+            nostrActivationAllowed: { allowNostr.withLock { $0 } }
+        )
+        vm.geohashNostrTransportStorage = geoNostrTransport
+        return (vm, dmNostrTransport, {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        })
+    }
+
+    @Test("Blocking a geohash peer prunes queued GeoDMs across UI block, command block, and block notification")
+    func pendingGeohashDMsPrunedAcrossBlockPaths() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let blockUIRecipient = try NostrIdentity.generate()
+        let blockCmdRecipient = try NostrIdentity.generate()
+        let blockNotifRecipient = try NostrIdentity.generate()
+        let allowedRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let uiPeer = PeerID(nostr_: blockUIRecipient.publicKeyHex)
+        let cmdPeer = PeerID(nostr_: blockCmdRecipient.publicKeyHex)
+        let notifPeer = PeerID(nostr_: blockNotifRecipient.publicKeyHex)
+        let allowedPeer = PeerID(nostr_: allowedRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (uiPeer, blockUIRecipient),
+            (cmdPeer, blockCmdRecipient),
+            (notifPeer, blockNotifRecipient),
+            (allowedPeer, allowedRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+        let notifMsgID = try #require(vm.conversations.conversationsByID[.directPeer(notifPeer)]?.messages.first?.id)
+
+        // 1. UI block via blockGeohashUser -> unblocking before reconnect must not resurrect.
+        vm.blockGeohashUser(pubkeyHexLowercased: blockUIRecipient.publicKeyHex, displayName: "ui-blocked")
+        vm.unblockGeohashUser(pubkeyHexLowercased: blockUIRecipient.publicKeyHex, displayName: "ui-blocked")
+
+        // 2. `/block` path via geohashBlockListDidChange -> unblocking before reconnect must not resurrect.
+        vm.identityManager.setNostrBlocked(blockCmdRecipient.publicKeyHex, isBlocked: true)
+        vm.geohashBlockListDidChange()
+        vm.identityManager.setNostrBlocked(blockCmdRecipient.publicKeyHex, isBlocked: false)
+
+        // 3. Feed / mesh-associated block notification path -> unblocking before reconnect must not resurrect.
+        vm.identityManager.setNostrBlocked(blockNotifRecipient.publicKeyHex, isBlocked: true)
+        NotificationCenter.default.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+        let notifPruned = await TestHelpers.waitUntil(
+            {
+                if case .failed = vm.conversations.deliveryStatus(forMessageID: notifMsgID) {
+                    return true
+                }
+                return false
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(notifPruned)
+        vm.identityManager.setNostrBlocked(blockNotifRecipient.publicKeyHex, isBlocked: false)
+
+        // Reconnect relays and flush: only the unblocked peer's GeoDM is sent.
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [allowedRecipient.publicKeyHex])
+    }
+
+    @Test("Clearing or deleting a GeoDM conversation discards its queued GeoDMs across /clear, clearHistory, and inbox delete")
+    func pendingGeohashDMsDiscardedAcrossClearAndDeletePaths() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let slashClearRecipient = try NostrIdentity.generate()
+        let sheetClearRecipient = try NostrIdentity.generate()
+        let inboxDeleteRecipient = try NostrIdentity.generate()
+        let survivingRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let slashClearPeer = PeerID(nostr_: slashClearRecipient.publicKeyHex)
+        let sheetClearPeer = PeerID(nostr_: sheetClearRecipient.publicKeyHex)
+        let inboxDeletePeer = PeerID(nostr_: inboxDeleteRecipient.publicKeyHex)
+        let survivingPeer = PeerID(nostr_: survivingRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (slashClearPeer, slashClearRecipient),
+            (sheetClearPeer, sheetClearRecipient),
+            (inboxDeletePeer, inboxDeleteRecipient),
+            (survivingPeer, survivingRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+
+        // 1. `/clear` path
+        vm.clearPrivateChat(slashClearPeer)
+        // 2. Contact detail "Clear Chat" (`PrivateConversationModel.clearHistory` -> `conversations.clear`)
+        vm.conversations.clear(.directPeer(sheetClearPeer))
+        // 3. Inbox swipe delete
+        vm.deleteInboxConversation(peerID: inboxDeletePeer, pinKey: inboxDeletePeer.id, isGroup: false)
+
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [survivingRecipient.publicKeyHex])
+    }
+
+    @Test("Disappearing-message expiration discards queued offline GeoDMs before relay reconnect")
+    func pendingGeohashDM_discardedWhenDisappearingMessageExpiresOffline() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let expiredRecipient = try NostrIdentity.generate()
+        let survivingRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let expiredPeer = PeerID(nostr_: expiredRecipient.publicKeyHex)
+        let survivingPeer = PeerID(nostr_: survivingRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (expiredPeer, expiredRecipient),
+            (survivingPeer, survivingRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+
+        // Expire the message in `expiredPeer`'s thread via disappearing timer pruning
+        // (`pruneAllExpiredPrivateMessages` uses a future reference date to force expiry
+        // while `survivingPeer` remains `.off`).
+        vm.setDisappearingTimer(.hours24, for: expiredPeer)
+        vm.pruneAllExpiredPrivateMessages(now: Date().addingTimeInterval(25 * 3600))
+        #expect(vm.privateMessages(for: expiredPeer).isEmpty)
+
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [survivingRecipient.publicKeyHex])
     }
 }
 

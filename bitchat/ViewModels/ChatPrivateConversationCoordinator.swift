@@ -65,6 +65,47 @@ final class ChatPrivateConversationCoordinator {
         seenInboundGeoDMs.removeAll()
     }
 
+    private static func blockedDeliveryReason() -> String {
+        String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+    }
+
+    private func cancelGeoDMRetryIfEmpty() {
+        guard pendingGeohashDMs.isEmpty else { return }
+        geoDMRetryTask?.cancel()
+        geoDMRetryTask = nil
+    }
+
+    /// Discards queued GeoDMs for `peerID` (e.g. when a GeoDM thread is cleared
+    /// or deleted) so a later relay reconnect cannot send discarded drafts.
+    func discardPendingGeohashDMs(for peerID: PeerID) {
+        pendingGeohashDMs.removeAll { $0.peerID == peerID }
+        cancelGeoDMRetryIfEmpty()
+    }
+
+    /// Discards a single queued GeoDM by `messageID`.
+    func discardPendingGeohashDM(messageID: String) {
+        pendingGeohashDMs.removeAll { $0.messageID == messageID }
+        cancelGeoDMRetryIfEmpty()
+    }
+
+    /// Removes any queued GeoDMs addressed to a Nostr pubkey that is now blocked
+    /// and marks still-present thread rows as failed instead of leaving them `.sending`.
+    func pruneBlockedPendingGeohashDMs() {
+        guard !pendingGeohashDMs.isEmpty else { return }
+        pendingGeohashDMs.removeAll { item in
+            guard context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) else {
+                return false
+            }
+            context.setPrivateDeliveryStatus(
+                .failed(reason: Self.blockedDeliveryReason()),
+                forMessageID: item.messageID,
+                peerID: item.peerID
+            )
+            return true
+        }
+        cancelGeoDMRetryIfEmpty()
+    }
+
     /// Returns `false` if the identity `recipientPubkeyHex` already handled
     /// this message ID. The same ID sent to another of our identities is a
     /// new message for that identity: dropping it would withhold its
@@ -514,6 +555,9 @@ final class ChatPrivateConversationCoordinator {
     func flushPendingGeohashDMs(now: Date = Date()) {
         guard !pendingGeohashDMs.isEmpty else { return }
 
+        pruneBlockedPendingGeohashDMs()
+        guard !pendingGeohashDMs.isEmpty else { return }
+
         // Expire items older than 24 hours.
         var fresh: [PendingGeoDM] = []
         for item in pendingGeohashDMs {
@@ -528,15 +572,23 @@ final class ChatPrivateConversationCoordinator {
             }
         }
         pendingGeohashDMs = fresh
+        cancelGeoDMRetryIfEmpty()
 
-        guard context.isNostrRelayConnected else { return }
+        guard !pendingGeohashDMs.isEmpty, context.isNostrRelayConnected else { return }
         let generation = wipeGeneration
+        let snapshot = pendingGeohashDMs
 
-        for item in pendingGeohashDMs {
+        for item in snapshot {
+            guard pendingGeohashDMs.contains(where: { $0.messageID == item.messageID }) else { continue }
+            if context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
+                pruneBlockedPendingGeohashDMs()
+                continue
+            }
             guard inFlightGeoDMIDs.insert(item.messageID).inserted else { continue }
             guard let identity = try? context.deriveNostrIdentity(forGeohash: item.geohash) else {
                 inFlightGeoDMIDs.remove(item.messageID)
                 pendingGeohashDMs.removeAll { $0.messageID == item.messageID }
+                cancelGeoDMRetryIfEmpty()
                 context.setPrivateDeliveryStatus(
                     .failed(reason: String(localized: "content.delivery.reason.send_error", comment: "Failure reason for a generic send error")),
                     forMessageID: item.messageID,
@@ -557,14 +609,26 @@ final class ChatPrivateConversationCoordinator {
             ) { [weak self] accepted in
                 guard let self, self.wipeGeneration == generation else { return }
                 self.inFlightGeoDMIDs.remove(item.messageID)
+                guard let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) else {
+                    return
+                }
                 if accepted {
-                    self.pendingGeohashDMs.removeAll { $0.messageID == item.messageID }
+                    self.pendingGeohashDMs.remove(at: idx)
+                    self.cancelGeoDMRetryIfEmpty()
                     self.context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
-                } else if self.context.isNostrRelayConnected,
-                          let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) {
+                } else if self.context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
+                    let blocked = self.pendingGeohashDMs.remove(at: idx)
+                    self.cancelGeoDMRetryIfEmpty()
+                    self.context.setPrivateDeliveryStatus(
+                        .failed(reason: Self.blockedDeliveryReason()),
+                        forMessageID: blocked.messageID,
+                        peerID: blocked.peerID
+                    )
+                } else if self.context.isNostrRelayConnected {
                     self.pendingGeohashDMs[idx].attempts += 1
                     if self.pendingGeohashDMs[idx].attempts >= 8 {
                         let dropped = self.pendingGeohashDMs.remove(at: idx)
+                        self.cancelGeoDMRetryIfEmpty()
                         self.context.setPrivateDeliveryStatus(
                             .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
                             forMessageID: dropped.messageID,
