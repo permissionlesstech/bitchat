@@ -40,6 +40,18 @@ struct ConnectivityIssueTests {
         #expect(ConnectivityIssue.resolveTorOnly(torBlocked: false, torTransientStatus: nil) == nil)
     }
 
+    @Test("The people sheet leaves Tor to an open DM that routes over Nostr, so a blocked Tor shows once")
+    func peopleSheetLeavesTorToNostrRoutedChat() {
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOn, torBlocked: true, openChatAvailability: .nostrQueued) == nil)
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOn, torBlocked: true, openChatAvailability: .nostrAvailable) == nil)
+        // Mesh chats and the people list keep the mirrored Tor banner: nothing else shows it there.
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOn, torBlocked: true, openChatAvailability: .meshReachable) == .torBlocked)
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOn, torBlocked: true, openChatAvailability: .bluetoothConnected) == .torBlocked)
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOn, torBlocked: true, openChatAvailability: nil) == .torBlocked)
+        // Bluetooth problems still show in a Nostr-routed DM.
+        #expect(ConnectivityIssue.resolveForPeopleSheet(bluetoothState: .poweredOff, torBlocked: true, openChatAvailability: .nostrQueued) == .bluetoothOff)
+    }
+
     @Test("Transient flag distinguishes informational progress states from degraded alerts")
     func transientClassification() {
         #expect(ConnectivityIssue.torStarting.isTransient)
