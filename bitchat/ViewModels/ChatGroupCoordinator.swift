@@ -1855,9 +1855,18 @@ private extension ChatGroupCoordinator {
         } else {
             clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
         }
-        let cooldownPrefix = "\(state.groupID.hexEncodedString()):"
-        for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(cooldownPrefix) {
-            lastKeySyncRequestAt.removeValue(forKey: key)
+        // Allow new key-sync requests only when this state changed the key. A
+        // state that changes nothing, such as an admin's answer to our own
+        // request, keeps the cooldown. Otherwise repeated envelopes with a
+        // higher epoch restart the requests on every answer.
+        let changedKey = isNewMembership
+            || replacedConcurrentKey
+            || state.epoch > (existing?.epoch ?? 0)
+        if changedKey {
+            let cooldownPrefix = "\(state.groupID.hexEncodedString()):"
+            for key in Array(lastKeySyncRequestAt.keys) where key.hasPrefix(cooldownPrefix) {
+                lastKeySyncRequestAt.removeValue(forKey: key)
+            }
         }
 
         if isNewMembership {

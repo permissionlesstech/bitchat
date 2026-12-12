@@ -440,6 +440,113 @@ struct GroupKeyRotationAndLinkingTests {
         #expect(!memberBCtxMessages(keptCtx, for: group.peerID).contains("expires-after-60s"))
     }
 
+    @Test("Repeated newer-epoch envelopes send at most one key-sync request per admin per cooldown")
+    func forgedEnvelopeStreamKeepsKeySyncCooldown() throws {
+        let adminIdentity = SimulatedBLEIdentity(seed: 0xE1, nickname: "admin")
+        let memberIdentity = SimulatedBLEIdentity(seed: 0xE2, nickname: "member")
+
+        let clockLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_800_200_000))
+        let now: @Sendable () -> Date = { clockLock.withLock { $0 } }
+
+        let adminStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let memberStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let adminCtx = SimulatedBLENodeContext(identity: adminIdentity, groupStore: adminStore)
+        let memberCtx = SimulatedBLENodeContext(identity: memberIdentity, groupStore: memberStore)
+        adminCtx.registerKnownPeer(memberIdentity)
+        memberCtx.registerKnownPeer(adminIdentity)
+        let adminCoord = ChatGroupCoordinator(context: adminCtx, now: now)
+        let memberCoord = ChatGroupCoordinator(context: memberCtx, now: now)
+
+        adminCtx.onSendInvite = { payload, peerID in
+            guard peerID == memberIdentity.peerID else { return }
+            memberCoord.handleGroupInvitePayload(from: adminIdentity.peerID, payload: payload)
+        }
+        adminCtx.onSendKeyUpdate = { payload, peerID in
+            guard peerID == memberIdentity.peerID else { return }
+            memberCoord.handleGroupKeyUpdatePayload(from: adminIdentity.peerID, payload: payload)
+        }
+        memberCtx.onSendKeyUpdate = { payload, peerID in
+            guard peerID == adminIdentity.peerID else { return }
+            adminCoord.handleGroupKeyUpdatePayload(from: memberIdentity.peerID, payload: payload)
+        }
+        adminCtx.setBLELinkState(with: memberIdentity, connected: true, authenticated: true)
+        memberCtx.setBLELinkState(with: adminIdentity, connected: true, authenticated: true)
+
+        _ = adminCoord.createGroup(named: "ops")
+        let group = try #require(adminStore.groups.first)
+        _ = adminCoord.inviteMember(peerID: memberIdentity.peerID, into: group.peerID)
+        let joined = try #require(memberStore.group(withID: group.groupID))
+
+        // An envelope at a newer epoch that this member cannot open.
+        let newerEpochEnvelope = try GroupMessageEnvelope(
+            groupID: joined.groupID,
+            epoch: joined.epoch + 1,
+            nonce: Data(repeating: 0x01, count: 12),
+            ciphertext: Data(repeating: 0x02, count: 48)
+        ).encode()
+        func requestsToAdmin() -> Int {
+            memberCtx.sentKeyUpdates.filter { $0.peerID == adminIdentity.peerID }.count
+        }
+
+        // Each request gets the admin's unchanged state as the answer. That
+        // answer must not restart the requests.
+        for _ in 0..<5 {
+            memberCoord.handleGroupMessagePayload(newerEpochEnvelope, timestamp: now())
+        }
+        #expect(requestsToAdmin() == 1)
+        #expect(memberStore.group(withID: group.groupID)?.epoch == joined.epoch)
+
+        clockLock.withLock { $0 = $0.addingTimeInterval(ChatGroupCoordinator.keySyncRequestCooldownSeconds + 1) }
+        memberCoord.handleGroupMessagePayload(newerEpochEnvelope, timestamp: now())
+        #expect(requestsToAdmin() == 2)
+    }
+
+    @Test("An invite with unsigned TLV 0x08 from a v2.0.0/v2.1.0 admin applies without its routing")
+    func olderAdminInviteAppliesWithoutUnsignedRouting() throws {
+        let adminIdentity = SimulatedBLEIdentity(seed: 0xF1, nickname: "admin")
+        let memberIdentity = SimulatedBLEIdentity(seed: 0xF2, nickname: "member")
+        let adminNostrHex = try NostrIdentity.generate().publicKeyHex
+
+        let memberStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let memberCtx = SimulatedBLENodeContext(identity: memberIdentity, groupStore: memberStore)
+        memberCtx.registerKnownPeer(adminIdentity)
+        memberCtx.setBLELinkState(with: adminIdentity, connected: true, authenticated: true)
+        let memberCoord = ChatGroupCoordinator(context: memberCtx)
+
+        // The shape v2.0.0 and v2.1.0 send: the creator's Nostr key in TLV 0x08
+        // and only the legacy signature, no TLV 0x0C.
+        var adminMember = adminIdentity.member
+        adminMember.nostrPubkeyHex = adminNostrHex
+        let members = [adminMember, memberIdentity.member]
+        let groupID = Data(repeating: 0x5A, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: 0x33, count: BitchatGroup.keyLength)
+        let rosterBlob = try #require(GroupRosterCoding.encode(members))
+        let legacySignature = try #require(adminIdentity.sign(GroupStatePayload.signingContent(
+            groupID: groupID, epoch: 1, key: key, rosterBlob: rosterBlob, name: "field"
+        )))
+        let invite = try #require(GroupStatePayload(
+            groupID: groupID,
+            name: "field",
+            key: key,
+            epoch: 1,
+            members: members,
+            creatorFingerprint: adminIdentity.fingerprint,
+            signature: legacySignature,
+            signatureV3: nil
+        ).encode())
+        let fields = try #require(GroupTLV.parse(invite))
+        #expect(fields.contains { $0.0 == 0x08 })
+        #expect(!fields.contains { $0.0 == 0x0C })
+
+        memberCoord.handleGroupInvitePayload(from: adminIdentity.peerID, payload: invite)
+
+        let joined = try #require(memberStore.group(withID: groupID))
+        #expect(joined.epoch == 1)
+        #expect(memberStore.key(forGroupID: groupID) == key)
+        // The unsigned routing is never used.
+        #expect(joined.members.allSatisfy { $0.nostrPubkeyHex == nil })
+    }
+
     @Test("ChatViewModel+Delegates triggers lazy handshake on BLE connect and replays pending group key update once authenticated")
     func chatViewModelDelegatesTriggersHandshakeAndReplaysGroupKeyOnBLEReconnect() throws {
         let suiteName = "audit.group.vm.delegates.\(UUID().uuidString)"
