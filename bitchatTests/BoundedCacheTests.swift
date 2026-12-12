@@ -96,4 +96,102 @@ struct BoundedCacheTests {
         #expect(reinsertedC)
         #expect(cache.value(for: "c") == 30)
     }
+
+    @Test func futureDatedHeadDoesNotKeepExpiredEntriesBehindIt() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+
+        cache.set("future", value: 1, now: t0.addingTimeInterval(10_000))
+        cache.set("old", value: 2, now: t0)
+
+        let now = t0.addingTimeInterval(11)
+        cache.pruneExpired(now: now)
+
+        #expect(cache.count == 1)
+        #expect(cache.value(for: "future", now: now) == 1)
+        #expect(cache.value(for: "old", now: now) == nil)
+    }
+
+    @Test func smallBackwardStepExpiresTheEntryBehindAStillFreshHead() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1005))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1000))
+
+        let atBoundary = Date(timeIntervalSinceReferenceDate: 1010)
+        cache.pruneExpired(now: atBoundary)
+        #expect(cache.value(for: "b", now: atBoundary) == 2)
+
+        let caughtUp = Date(timeIntervalSinceReferenceDate: 1011)
+        cache.pruneExpired(now: caughtUp)
+        #expect(cache.value(for: "a", now: caughtUp) == 1)
+        #expect(cache.value(for: "b", now: caughtUp) == nil)
+
+        // Boundary must not rescan: a second pass at the same instant stays put.
+        cache.pruneExpired(now: caughtUp)
+        #expect(cache.count == 1)
+    }
+
+    @Test func duplicateHitsStayCheapUntilTheOutOfOrderEntryCanExpire() {
+        var cache = BoundedCache<String, Int>(capacity: 8, ttl: 10)
+        let insertedA = cache.containsOrInsert("a", value: 1, nowSeconds: 1005)
+        let insertedB = cache.containsOrInsert("b", value: 2, nowSeconds: 1000)
+        let duplicateA = cache.containsOrInsert("a", value: 9, nowSeconds: 1010)
+        #expect(!insertedA)
+        #expect(!insertedB)
+        #expect(duplicateA)
+        #expect(cache.contains("b", nowSeconds: 1010))
+        #expect(!cache.contains("b", nowSeconds: 1011))
+        #expect(cache.contains("a", nowSeconds: 1011))
+    }
+
+    @Test func midQueueInversionExpiresBehindANewerLiveEntry() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1000))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1008))
+        cache.set("c", value: 3, now: Date(timeIntervalSinceReferenceDate: 1003))
+
+        let now = Date(timeIntervalSinceReferenceDate: 1014)
+        cache.pruneExpired(now: now)
+        #expect(cache.value(for: "a", now: now) == nil)
+        #expect(cache.value(for: "c", now: now) == nil)
+        #expect(cache.value(for: "b", now: now) == 2)
+    }
+
+    @Test func removedHeadStillExpiresTheOutOfOrderEntryBehindIt() {
+        var cache = BoundedCache<String, Int>(capacity: 4, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1000))
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1008))
+        cache.set("c", value: 3, now: Date(timeIntervalSinceReferenceDate: 1003))
+        #expect(cache.remove("a") == 1)
+
+        let now = Date(timeIntervalSinceReferenceDate: 1014)
+        cache.pruneExpired(now: now)
+        #expect(cache.value(for: "c", now: now) == nil)
+        #expect(cache.value(for: "b", now: now) == 2)
+    }
+
+    @Test func fullCacheDropsTheExpiredEntryInsteadOfTheFreshHead() {
+        var cache = BoundedCache<String, Int>(capacity: 2, ttl: 10)
+        #expect(!cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
+        #expect(cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
+        #expect(!cache.containsOrInsert("stale", value: 2, nowSeconds: 990))
+
+        let inserted = cache.containsOrInsert("next", value: 3, nowSeconds: 1001)
+        #expect(!inserted)
+        #expect(cache.contains("fresh", nowSeconds: 1001))
+        #expect(!cache.contains("stale", nowSeconds: 1001))
+        #expect(cache.contains("next", nowSeconds: 1001))
+    }
+
+    @Test func emptyingTheCacheClearsTheTimestampWatermark() {
+        var cache = BoundedCache<String, Int>(capacity: 2, ttl: 10)
+        cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 10_000))
+        cache.pruneExpired(now: Date(timeIntervalSinceReferenceDate: 10_011))
+        #expect(cache.count == 0)
+
+        cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1000))
+        let stillLive = Date(timeIntervalSinceReferenceDate: 1005)
+        cache.pruneExpired(now: stillLive)
+        #expect(cache.value(for: "b", now: stillLive) == 2)
+    }
 }
