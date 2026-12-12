@@ -377,7 +377,17 @@ final class PushWakeupService: ObservableObject {
         guard !dependencies.isStealthMode() else { return }
         let hex = tokenData.hexEncodedString()
         guard !hex.isEmpty else { return }
-        let previousHex = loadStoredDeviceTokenHex()
+        let previousHex: String?
+        switch keychain.getIdentityKeyWithResult(forKey: Self.apnsTokenKeychainAccount) {
+        case .success(let data):
+            previousHex = String(data: data, encoding: .utf8)
+        case .itemNotFound:
+            previousHex = nil
+        default:
+            // An unreadable token is not a rotation. Keep the token and its
+            // registration evidence together until the next APNs callback.
+            return
+        }
         let previousGateway = PushWakeupSettings.registeredGatewayURL(in: defaults)
         guard keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) else { return }
         hasDeviceToken = true
@@ -460,9 +470,7 @@ final class PushWakeupService: ObservableObject {
 
     func handleStealthModeActivated() async {
         wipeGeneration &+= 1
-        let gen = wipeGeneration
         PushWakeupSettings.setEnabled(false, in: defaults)
-        PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         PushNotificationExtensionBridge.clearAll()
         if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
             SharedContentStore(defaults: sharedDefaults).setEphemeralPrivacyMode(true)
@@ -471,14 +479,17 @@ final class PushWakeupService: ObservableObject {
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let configured = PushWakeupSettings.gatewayURL(in: defaults)
         let target = !registered.isEmpty ? registered : configured
-        if !target.isEmpty {
-            await unregisterFromGateway(gatewayURL: target)
-            guard wipeGeneration == gen else { return }
-        }
+        let token = loadStoredDeviceTokenHex()
+
+        // Finish local teardown before any suspension. The remote removal is
+        // best effort and still checks its generation in unregisterFromGateway.
         forgetRegistration()
         _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
         hasDeviceToken = false
         state = .disabled
+        if !target.isEmpty, let token {
+            await unregisterFromGateway(gatewayURL: target, tokenHexOverride: token)
+        }
     }
 
     func handleIdentityReplaced(previousIdentity: NostrIdentity?) async {

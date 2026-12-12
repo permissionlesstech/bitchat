@@ -537,6 +537,70 @@ struct PushWakeupServiceTests {
         ))
     }
 
+    @Test @MainActor func unreadablePriorTokenDoesNotDiscardRegistration() async throws {
+        let suite = "push-transient-token-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = MockKeychain()
+        let identity = try NostrIdentity.generate()
+        let token = Data(repeating: 8, count: 32)
+        let service = makeRevocationService(defaults: defaults, keychain: keychain, identity: identity)
+        service.updateDeviceToken(token)
+        await service.configure(enabled: true)
+        let synced = try #require(PushWakeupSettings.lastSyncedAt(in: defaults))
+        let offline = makeRevocationService(defaults: defaults, keychain: keychain, identity: identity, allowed: false)
+        try #require(offline.preparePanicRevocation() != nil)
+
+        keychain.simulatedReadErrorKeys = ["apnsDeviceToken"]
+        keychain.simulatedReadError = .deviceLocked
+        offline.updateDeviceToken(token)
+        keychain.simulatedReadError = nil
+        #expect(PushWakeupSettings.lastSyncedAt(in: defaults) == synced)
+        #expect(PushWakeupSettings.registeredGatewayURL(in: defaults) == PushWakeupSettings.defaultGatewayURL)
+        #expect(offline.preparePanicRevocation() != nil)
+    }
+
+    @Test @MainActor func stealthRemovesTokenEvenIfIdentityChangesDuringUnregister() async throws {
+        let suite = "push-stealth-restore-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = MockKeychain()
+        let oldIdentity = try NostrIdentity.generate()
+        let activeIdentity = MutableBox<NostrIdentity?>(oldIdentity)
+        let newIdentity = try NostrIdentity.generate()
+        let stealth = MutableFlag(false)
+        let started = MutableFlag(false)
+        let reply = AsyncGate()
+        let service = PushWakeupService(keychain: keychain, defaults: defaults, dependencies: .init(
+            isNetworkActivationAllowed: { true }, isTorEnabled: { true }, awaitTorReady: { true },
+            isStealthMode: { stealth.value },
+            performRequest: { request in
+                if request.url?.path == "/v1/unregister", !started.value {
+                    started.value = true
+                    await reply.wait()
+                }
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            },
+            currentNostrIdentity: { activeIdentity.value }, requestSystemPushRegistration: {},
+            favorites: { [:] }, blockedNostrPubkeys: { [] }, syncExtensionBridge: { _ in }, now: { Date() }
+        ))
+        service.updateDeviceToken(Data(repeating: 9, count: 32))
+        await service.configure(enabled: true)
+        try #require(service.hasDeviceToken)
+        stealth.value = true
+        let cleanup = Task { await service.handleStealthModeActivated() }
+        #expect(await TestHelpers.waitUntil { started.value })
+        #expect(keychain.getIdentityKey(forKey: "apnsDeviceToken") == nil)
+        #expect(keychain.getIdentityKey(forKey: "pushRegistrationScope.v1") == nil)
+        activeIdentity.value = newIdentity
+        await service.handleIdentityReplaced(previousIdentity: oldIdentity)
+        await reply.open()
+        await cleanup.value
+        #expect(!service.hasDeviceToken)
+        #expect(keychain.getIdentityKey(forKey: "apnsDeviceToken") == nil)
+        #expect(service.state == .disabled)
+    }
+
     @Test @MainActor func panicRevocationNeedsASubmissionNotJustPushConsent() async throws {
         let suite = "push-no-submission-\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
