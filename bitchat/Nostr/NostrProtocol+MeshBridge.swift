@@ -680,6 +680,34 @@ extension NostrProtocol {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    struct GeohashChatReaction {
+        let geohash: String
+        let targetID: String
+        let targetAuthor: String?
+        let emoji: String
+        let reactor: String
+    }
+
+    /// Place Feed shares kind 7 and #g. A chat reaction must reference a full
+    /// event ID; NIP-25 puts the target last when there are multiple e/p tags.
+    static func parseGeohashChatReaction(_ event: NostrEvent, geohash: String) -> GeohashChatReaction? {
+        let channel = geohash.lowercased()
+        guard event.kind == EventKind.reaction.rawValue,
+              event.tags.contains(where: { $0.count >= 2 && $0[0] == "g" && $0[1].lowercased() == channel }),
+              event.tags.allSatisfy({ $0.first != "k" || ($0.count >= 2 && $0[1] == "20000") }),
+              let e = event.tags.last(where: { $0.first == "e" }), e.count >= 2,
+              e[1].utf8.count == 64, isValidHexIdentifier(e[1]) else { return nil }
+        var author: String?
+        if let p = event.tags.last(where: { $0.first == "p" }) {
+            guard p.count >= 2, p[1].utf8.count == 64, isValidHexIdentifier(p[1]) else { return nil }
+            author = p[1].lowercased()
+        }
+        let content = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let emoji = content == "-" ? "👎" : normalizeReactionContent(content) else { return nil }
+        return GeohashChatReaction(geohash: channel, targetID: e[1].lowercased(), targetAuthor: author,
+                                   emoji: emoji, reactor: event.pubkey.lowercased())
+    }
+
     /// Parse a NIP-25 kind-7 reaction event into its target event ID (first
     /// valid `e` tag, ignoring any additional appended `e` tags) and normalized
     /// display emoji.

@@ -419,6 +419,28 @@ enum MessageInteractionCodec {
     struct ReactionSummary {
         let reactionsByMessageID: [String: [AggregatedReaction]]
         let consumedControlMessageIDs: Set<String>
+        var legacyActors: [String: [String: Set<String>]] = [:]
+
+        /// The timeline cache tracks legacy toggle messages. Read live kind-7
+        /// state on the row itself, even when the timeline IDs haven't changed.
+        func reactions(for message: BitchatMessage) -> [AggregatedReaction] {
+            let legacy = reactionsByMessageID[message.id] ?? []
+            let received = message.geohashReactionActors
+            guard !received.isEmpty else { return legacy }
+            var result = legacy
+            for emoji in received.keys.sorted() {
+                guard let actors = received[emoji] else { continue }
+                let combined = actors.union(legacyActors[message.id]?[emoji] ?? [])
+                let chip = AggregatedReaction(emoji: emoji, count: combined.count,
+                                              includesCurrentUser: combined.contains("__me__"))
+                if let index = result.firstIndex(where: { $0.emoji == emoji }) {
+                    result[index] = chip
+                } else {
+                    result.append(chip)
+                }
+            }
+            return result
+        }
     }
 
     /// Aggregates reactions across a timeline, toggling when the same actor
@@ -453,7 +475,7 @@ enum MessageInteractionCodec {
             consumedIDs.insert(message.id)
 
             let isMe = isCurrentUser(message)
-            let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
+            let actorKey = isMe ? "__me__" : (message.geohashAuthorPubkey ?? message.senderPeerID?.id ?? "name:\(message.sender)")
             if isMe {
                 currentUserActorKeys.insert(actorKey)
             }
@@ -496,7 +518,8 @@ enum MessageInteractionCodec {
 
         return ReactionSummary(
             reactionsByMessageID: result,
-            consumedControlMessageIDs: consumedIDs
+            consumedControlMessageIDs: consumedIDs,
+            legacyActors: actorsByTargetAndEmoji
         )
     }
 

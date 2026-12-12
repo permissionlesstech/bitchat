@@ -140,7 +140,8 @@ final class GeoPresenceTracker {
         // crafted Kind 20001 presence heartbeats with non-empty payloads.
         guard event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue else { return }
         guard let rawContent = event.content.trimmedOrNilIfEmpty,
-              rawContent.count <= 16_000 else { return }
+              rawContent.count <= 16_000,
+              MessageInteractionCodec.parseReaction(from: rawContent) == nil else { return }
         let content = rawContent
         // Spam neither hints at a lively nearby chat nor notifies. Same
         // event ID as the open channel's copy, so it is judged only once.
@@ -215,7 +216,8 @@ final class GeoPresenceTracker {
             timestamp: ts,
             isRelay: false,
             senderPeerID: PeerID(nostr: event.pubkey),
-            mentions: mentions.isEmpty ? nil : mentions
+            mentions: mentions.isEmpty ? nil : mentions,
+            geohashAuthorPubkey: event.pubkey
         )
         if context.appendGeohashMessageIfAbsent(message, toGeohash: gh) {
             context.notifyGeohashActivity(geohash: gh, bodyPreview: preview)

@@ -125,7 +125,8 @@ final class MessageReactionSummaryCache {
     ) -> MessageInteractionCodec.ReactionSummary {
         let summary = MessageInteractionCodec.ReactionSummary(
             reactionsByMessageID: reactionsByMessageID,
-            consumedControlMessageIDs: consumedControlMessageIDs
+            consumedControlMessageIDs: consumedControlMessageIDs,
+            legacyActors: actorsByTargetAndEmoji
         )
         lastContextKey = contextKey
         lastCount = count
@@ -201,7 +202,7 @@ final class MessageReactionSummaryCache {
         }
 
         let isMe = isCurrentUser(message)
-        let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
+        let actorKey = isMe ? "__me__" : (message.geohashAuthorPubkey ?? message.senderPeerID?.id ?? "name:\(message.sender)")
 
         var byEmoji = actorsByTargetAndEmoji[targetMessageID, default: [:]]
         var actors = byEmoji[parsed.emoji, default: []]

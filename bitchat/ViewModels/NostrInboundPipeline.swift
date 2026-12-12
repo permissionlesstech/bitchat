@@ -44,6 +44,7 @@ protocol NostrInboundPipelineContext: AnyObject, Sendable {
     func recordGeoParticipant(pubkeyHex: String, seenAt: Date) -> Bool
 
     // MARK: Inbound public messages
+    func applyGeohashReaction(_ reaction: NostrProtocol.GeohashChatReaction, isSelf: Bool)
     @discardableResult
     func handlePublicMessage(_ message: BitchatMessage) -> Bool
     func checkForMentions(_ message: BitchatMessage)
@@ -103,6 +104,8 @@ protocol NostrInboundPipelineContext: AnyObject, Sendable {
 }
 
 extension NostrInboundPipelineContext {
+    func applyGeohashReaction(_ reaction: NostrProtocol.GeohashChatReaction, isSelf: Bool) {}
+
     /// The app may have learned a verified Noise binding since the notification
     /// extension took its snapshot. Resolve the account sender at delivery time.
     func accountDMConversationKey(for pubkey: String, fallback: PeerID? = nil) -> PeerID {
@@ -206,10 +209,41 @@ extension NostrInboundPipelineContext {
     }
 }
 
+extension ConversationStore {
+    /// Update the original row, never append a synthetic chat/control message.
+    /// A target already accepted into the UI batch will publish on its normal flush.
+    func applyGeohashReaction(
+        _ reaction: NostrProtocol.GeohashChatReaction,
+        isSelf: Bool,
+        pending: PublicMessagePipeline? = nil,
+        allowSender: () -> Bool
+    ) {
+        let id = ConversationID.geohash(reaction.geohash)
+        let stored = conversationsByID[id]?.message(withID: reaction.targetID)
+        guard let target = stored ?? pending?.pendingMessage(withID: reaction.targetID, in: id),
+              let author = target.geohashAuthorPubkey,
+              reaction.targetAuthor == nil || reaction.targetAuthor == author,
+              MessageInteractionCodec.parseReaction(from: target.content) == nil,
+              // An unrelated Place Feed event must not use the sender's chat budget.
+              allowSender(),
+              target.addGeohashReaction(emoji: reaction.emoji, actor: isSelf ? "__me__" : reaction.reactor)
+        else { return }
+        if stored != nil {
+            upsertByID(target, in: id)
+        }
+    }
+}
+
 extension ChatViewModel {
     // `currentGeohash`, the identity/blocking members, key mapping, and the
     // inbound message handlers already have witnesses on `ChatViewModel`.
     // The members below flatten nested service accesses into intent-named calls.
+
+    func applyGeohashReaction(_ reaction: NostrProtocol.GeohashChatReaction, isSelf: Bool) {
+        conversations.applyGeohashReaction(reaction, isSelf: isSelf, pending: publicMessagePipeline) {
+            allowPublicMessage(senderKey: SpamFilter.nostrSenderKey(pubkeyHex: reaction.reactor), contentKey: nil)
+        }
+    }
 
     func hasProcessedNostrEvent(_ eventID: String) -> Bool {
         deduplicationService.hasProcessedNostrEvent(eventID)
@@ -374,7 +408,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
         // traffic. The signature was already verified (exactly once, off the
         // main actor) by NostrRelayManager before delivery.
         guard (event.kind == NostrProtocol.EventKind.ephemeralEvent.rawValue
-            || event.kind == NostrProtocol.EventKind.geohashPresence.rawValue),
+            || event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
+            || event.kind == NostrProtocol.EventKind.reaction.rawValue),
               !context.hasProcessedNostrEvent(event.id)
         else {
             return
@@ -404,6 +439,15 @@ final class NostrInboundPipeline: @unchecked Sendable {
             }
             return false
         }()
+
+        // Stored reactions aren't presence, mentions, chat rows or haptics.
+        if event.kind == NostrProtocol.EventKind.reaction.rawValue {
+            if let gh = context.currentGeohash,
+               let reaction = NostrProtocol.parseGeohashChatReaction(event, geohash: gh) {
+                context.applyGeohashReaction(reaction, isSelf: isSelf)
+            }
+            return
+        }
 
         let eventTime = Date(timeIntervalSince1970: TimeInterval(event.created_at))
         let seenAt = isHistoryReplay ? eventTime : Date()
@@ -450,7 +494,8 @@ final class NostrInboundPipeline: @unchecked Sendable {
             timestamp: min(eventTime, Date()),
             isRelay: false,
             senderPeerID: PeerID(nostr: event.pubkey),
-            mentions: mentions.isEmpty ? nil : mentions
+            mentions: mentions.isEmpty ? nil : mentions,
+            geohashAuthorPubkey: lowercasedPubkey
         )
 
         if context.handlePublicMessage(message), !isHistoryReplay {

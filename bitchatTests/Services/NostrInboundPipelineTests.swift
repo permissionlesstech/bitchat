@@ -15,6 +15,116 @@ import Testing
 @MainActor
 struct NostrInboundPipelineTests {
 
+    @Test("NIP-25 updates a known geohash row without chat, presence or notification side effects")
+    func geohashChatReaction() throws {
+        let me = try NostrIdentity.generate()
+        let author = try NostrIdentity.generate()
+        let reactor = try NostrIdentity.generate()
+        let gh = "u4pru"
+        let ctx = MockInboundPipelineContext(accountIdentity: me)
+        ctx.currentGeohash = gh
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+        let chat = try NostrProtocol.createEphemeralGeohashEvent(content: "hello", geohash: gh, senderIdentity: author)
+        pipeline.handleNostrEvent(chat)
+        let target = try #require(ctx.publicMessages.first)
+        #expect(target.geohashAuthorPubkey == author.publicKeyHex)
+        ctx.store.setActiveChannel(.location(GeohashChannel(level: .city, geohash: gh)))
+        ctx.store.append(target, to: .geohash(gh))
+        let model = PublicChatModel(conversations: ctx.store)
+        let cache = MessageReactionSummaryCache()
+        func chips() -> [AggregatedReaction] {
+            cache.summary(contextKey: gh, messages: model.messages, isCurrentUser: { _ in false }).reactions(for: target)
+        }
+        #expect(chips().isEmpty)
+        let revision = model.timelineRevision
+        let tags = [["g", gh], ["e", chat.id], ["p", author.publicKeyHex], ["k", "20000"]]
+        func react(_ signer: NostrIdentity, _ tags: [[String]], _ content: String) throws -> NostrEvent {
+            try NostrEvent(pubkey: signer.publicKeyHex, createdAt: Date(), kind: .reaction,
+                           tags: tags, content: content).sign(with: signer.schnorrSigningKey())
+        }
+        let event = try react(reactor, tags, "🔥")
+        pipeline.handleNostrEvent(event, isHistoryReplay: true)
+        #expect(model.timelineRevision > revision)
+        #expect(chips() == [AggregatedReaction(emoji: "🔥", count: 1, includesCurrentUser: false)])
+        let afterReaction = model.timelineRevision
+        pipeline.handleNostrEvent(event)
+        // Same actor, different signed event, still one vote (not a toggle).
+        pipeline.handleNostrEvent(try react(reactor, [["g", gh], ["e", chat.id]], "🔥"))
+        #expect(model.timelineRevision == afterReaction)
+        pipeline.handleNostrEvent(try react(me, tags, "🔥"))
+        #expect(chips() == [AggregatedReaction(emoji: "🔥", count: 2, includesCurrentUser: true)])
+        #expect(model.messages.map(\.id) == [chat.id])
+        #expect(ctx.publicMessages.count == 1)
+        #expect(ctx.recordedGeoParticipants.count == 1)
+        #expect(ctx.checkedMentions.count == 1)
+        #expect(ctx.hapticsSent.count == 1)
+        #expect(ctx.keyMappings[PeerID(nostr: reactor.publicKeyHex)] == nil)
+
+        let beforeInvalid = model.timelineRevision
+        let checks = ctx.reactionRateChecks
+        let wrongAuthor = String(author.publicKeyHex.prefix(8)) + String(repeating: "0", count: 56)
+        for invalid in [
+            [["g", gh], ["e", chat.id], ["p", wrongAuthor]],
+            [["g", gh], ["e", chat.id], ["k", "1"]],
+            [["g", gh], ["e", chat.id], ["e", String(repeating: "a", count: 64)]],
+            [["g", gh], ["e", String(chat.id.prefix(8))]],
+            [["g", "dr5ru"], ["e", chat.id]],
+            [["e", chat.id]], [["g", gh]]
+        ] {
+            pipeline.handleNostrEvent(try react(reactor, invalid, "👍"))
+        }
+        pipeline.handleNostrEvent(try react(reactor, tags, "not an emoji"))
+        ctx.blockedPubkeys.insert(reactor.publicKeyHex)
+        pipeline.handleNostrEvent(try react(reactor, tags, "👍"))
+        #expect(model.timelineRevision == beforeInvalid)
+        #expect(ctx.reactionRateChecks == checks)
+        #expect(chips().count == 1)
+        let restored = try JSONDecoder().decode(BitchatMessage.self, from: JSONEncoder().encode(target))
+        #expect(restored.geohashAuthorPubkey == nil)
+        #expect(restored.geohashReactionActors.isEmpty)
+    }
+
+    @Test("Full IDs, channel scope, pending targets and mixed legacy/NIP-25 reactions")
+    func geohashReactionResolution() throws {
+        let store = ConversationStore()
+        let pending = PublicMessagePipeline()
+        defer { pending.reset() }
+        let author = String(repeating: "b", count: 64)
+        let reactor = String(repeating: "a", count: 64)
+        let gh = "u4pru"
+        func row(_ id: String, _ text: String, by pubkey: String) -> BitchatMessage {
+            BitchatMessage(id: id, sender: "user", content: text, timestamp: Date(), isRelay: false,
+                           senderPeerID: PeerID(nostr: pubkey), geohashAuthorPubkey: pubkey)
+        }
+        let first = row("deadbeef" + String(repeating: "1", count: 56), "first", by: author)
+        let second = row("deadbeef" + String(repeating: "2", count: 56), "second", by: author)
+        store.append(first, to: .geohash(gh))
+        pending.enqueue(second, to: .geohash(gh))
+        for (content, emoji) in [("+", "❤️"), ("", "❤️"), ("-", "👎")] {
+            let event = NostrEvent(pubkey: reactor, createdAt: Date(), kind: .reaction, tags: [
+                ["g", gh], ["e", first.id], ["e", second.id], ["p", reactor], ["p", author]
+            ], content: content)
+            let reaction = try #require(NostrProtocol.parseGeohashChatReaction(event, geohash: gh))
+            #expect(reaction.emoji == emoji)
+            store.applyGeohashReaction(reaction, isSelf: false, pending: pending) { true }
+        }
+        #expect(first.geohashReactionActors.isEmpty)
+        #expect(second.geohashReactionActors == ["❤️": [reactor], "👎": [reactor]])
+        #expect(store.conversation(for: .geohash(gh)).messages.count == 1)
+        let legacy = row("control", "[react:deadbeef:❤️]", by: reactor)
+        let summary = MessageReactionSummaryCache().summary(contextKey: gh, messages: [second, legacy]) { _ in false }
+        #expect(summary.reactions(for: second).first == AggregatedReaction(emoji: "❤️", count: 1, includesCurrentUser: false))
+        #expect(summary.consumedControlMessageIDs == [legacy.id])
+        let elsewhere = NostrProtocol.GeohashChatReaction(geohash: "dr5ru", targetID: second.id,
+                                                        targetAuthor: author, emoji: "🔥", reactor: reactor)
+        store.applyGeohashReaction(elsewhere, isSelf: false, pending: pending) { true }
+        let limited = NostrProtocol.GeohashChatReaction(geohash: gh, targetID: second.id,
+                                                      targetAuthor: author, emoji: "🔥", reactor: reactor)
+        store.applyGeohashReaction(limited, isSelf: false, pending: pending) { false }
+        #expect(second.geohashReactionActors["🔥"] == nil)
+        #expect(store.conversationsByID[.geohash("dr5ru")] == nil)
+    }
+
     @Test("Standard NIP-17 plaintext DM resolves favorite/hybrid/fallback convKey and records interop mode")
     func standardNIP17PlaintextDMDelivery() async throws {
         let sender = try NostrIdentity.generate()
@@ -413,6 +523,15 @@ struct NostrInboundPipelineTests {
 
 @MainActor
 private final class MockInboundPipelineContext: NostrInboundPipelineContext, GeoPresenceContext {
+    let store = ConversationStore()
+    var reactionRateChecks = 0
+    func applyGeohashReaction(_ reaction: NostrProtocol.GeohashChatReaction, isSelf: Bool) {
+        store.applyGeohashReaction(reaction, isSelf: isSelf) {
+            reactionRateChecks += 1
+            return true
+        }
+    }
+
     var currentGeohash: String?
     var activeChannel: ChannelID = .mesh
     var lastGeoNotificationAt: [String: Date] = [:]

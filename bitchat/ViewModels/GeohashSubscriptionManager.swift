@@ -334,9 +334,14 @@ final class GeohashSubscriptionManager {
         )
         let expectedGeohash = channel.geohash.lowercased()
         let geoIsolationContext = TorURLSession.IsolationContext.nostrGeo(expectedGeohash)
+        // Keep the chat/presence history budget independent of stored reactions.
+        // NIP-25's optional k tag is checked locally against a known chat target.
+        var reactions = filter
+        reactions.kinds = [NostrProtocol.EventKind.reaction.rawValue]
         replayingGeoSubscriptionID = subID
         relayManager.subscribe(
             filter: filter,
+            additionalFilters: [reactions],
             id: subID,
             relayUrls: subRelays,
             isolationContext: geoIsolationContext,
@@ -350,6 +355,9 @@ final class GeohashSubscriptionManager {
                         return
                     }
                     self.inbound.handleNostrEvent(event, isHistoryReplay: self.replayingGeoSubscriptionID == subID)
+                    // Feed reactions share this filter. Don't introduce a new mesh
+                    // downlink for them (or for chat reactions) via this subscription.
+                    guard event.kind != NostrProtocol.EventKind.reaction.rawValue else { return }
                     // Gateway downlink: rebroadcast verified, channel-matched relay
                     // events onto the mesh (no-op unless gateway mode is on).
                     self.dependencies.rebroadcastRelayEvent(event, channel.geohash, true)

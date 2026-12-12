@@ -208,6 +208,7 @@ struct ChatOutgoingCoordinatorContextTests {
         #expect(geoContext.channel == channel)
         #expect(geoContext.teleported)
         #expect(geoContext.event.id == echo.id)
+        #expect(echo.geohashAuthorPubkey == geoContext.event.pubkey)
 
         // Identity derivation failure: system message, no echo, no send.
         context.deriveNostrIdentityError = MockChatOutgoingContext.IdentityUnavailable()
