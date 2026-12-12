@@ -303,6 +303,131 @@ struct HybridRekeyMeshTests {
     }
 }
 
+extension HybridRekeyMeshTests {
+    @Test
+    func delayedResponseAfterPauseCompletesInsteadOfBeingReplaced() throws {
+        // Hold the responder's answer: the second X-Wing-sized packet.
+        let holder = PacketHolder()
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            Self.isUpgradeKeyPacket(packet) ? holder.passFirstHoldSecond(packet) : packet
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+        b.service.hybridRekeyKEMProvider = { Self.testKEM() }
+
+        establish(mesh, a, b)
+        let response = try #require(holder.held)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let initiator = aIsInitiator ? a : b
+        let responder = aIsInitiator ? b : a
+        let initiatorIndex = aIsInitiator ? 0 : 1
+        let responderIndex = aIsInitiator ? 1 : 0
+
+        // The retry timers fired while the responder was out of reach and
+        // spent the whole init budget, so the attempt is paused at its limit.
+        let paused = initiator.service.hybridRekeyAttempts.update(
+            for: responder.service.myPeerID,
+            generation: try #require(initiator.service.noiseService.sessionGeneration(for: responder.service.myPeerID))
+        ) { attempt in
+            attempt.initsSent = TransportConfig.hybridRekeyMaxInitAttempts
+            attempt.paused = true
+            return true
+        }
+        #expect(paused)
+
+        // The delayed response is the first traffic after the pause. It must
+        // complete the upgrade, not be clobbered by resumed retry work.
+        initiator.service._test_ingestFrame(
+            response,
+            link: .central(mesh.linkUUID(from: responderIndex, at: initiatorIndex))
+        )
+        mesh.pump()
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+        let attempt = try #require(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID))
+        #expect(!attempt.abandoned)
+        #expect(attempt.initsSent == TransportConfig.hybridRekeyMaxInitAttempts)
+    }
+
+    @Test
+    func reEnabledResponderWithStalePendingKeysLetsInitiatorRestart() {
+        // Let the first init through, then drop every X-Wing-sized packet:
+        // the responder keeps pending keys whose response never arrives.
+        let holder = PacketHolder()
+        let dropping = LockedFlag()
+        dropping.value = true
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            guard dropping.value, Self.isUpgradeKeyPacket(packet) else { return packet }
+            return holder.passFirstDropRest(packet)
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        let aliceOffers = LockedFlag()
+        let bobOffers = LockedFlag()
+        aliceOffers.value = true
+        bobOffers.value = true
+        a.service.hybridRekeyKEMProvider = { aliceOffers.value ? Self.testKEM() : nil }
+        b.service.hybridRekeyKEMProvider = { bobOffers.value ? Self.testKEM() : nil }
+
+        establish(mesh, a, b)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let responder = aIsInitiator ? b : a
+        let responderOffers = aIsInitiator ? bobOffers : aliceOffers
+        #expect(status(responder, with: aIsInitiator ? a : b) == .upgrading)
+
+        // The responder's user turns it off long enough for the initiator to
+        // give up, then turns it back on.
+        responderOffers.value = false
+        responder.service.refreshHybridRekeyPreference()
+        mesh.pump()
+        for _ in 0...TransportConfig.hybridRekeyMaxInitAttempts {
+            mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
+        }
+        responderOffers.value = true
+        responder.service.refreshHybridRekeyPreference()
+        mesh.pump()
+        dropping.value = false
+
+        // The renewed offer reaches the initiator, so its back-off restart
+        // runs and both opted-in peers end up on hybrid keys.
+        mesh.advanceTime(by: TransportConfig.hybridRekeyRestartBackoffSeconds)
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+    }
+}
+
+/// Lets the first matching packet through and holds or drops later ones.
+private final class PacketHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen = 0
+    private var _held: BitchatPacket?
+
+    var held: BitchatPacket? {
+        lock.withLock { _held }
+    }
+
+    func passFirstHoldSecond(_ packet: BitchatPacket) -> BitchatPacket? {
+        lock.withLock {
+            seen += 1
+            if seen == 2 {
+                _held = packet
+                return nil
+            }
+            return packet
+        }
+    }
+
+    func passFirstDropRest(_ packet: BitchatPacket) -> BitchatPacket? {
+        lock.withLock {
+            seen += 1
+            return seen == 1 ? packet : nil
+        }
+    }
+}
+
 private final class LockedFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var _value = false

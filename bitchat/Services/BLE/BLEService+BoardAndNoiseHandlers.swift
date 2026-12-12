@@ -283,12 +283,19 @@ extension BLEService {
                         ) == generation
                     }
                 )
-                // Peer traffic proves the link is up again: resume or nudge
-                // any paused hybrid upgrade step for this exact session.
-                self.noteHybridRekeyPeerTraffic(
-                    from: peerID,
-                    sessionGeneration: result.sessionGeneration
-                )
+                // Peer traffic proves the link is up again, so a paused
+                // hybrid upgrade step may resume. Hop behind this packet's
+                // own dispatch (the engine queue is serial): a delayed
+                // upgrade response must complete the attempt before retry
+                // work could replace or abandon it.
+                let generation = result.sessionGeneration
+                if let attempt = self.hybridRekeyAttempts.attempt(for: peerID.toShort()),
+                   attempt.sessionGeneration == generation,
+                   !attempt.finished {
+                    self.messageQueue.async { [weak self] in
+                        self?.noteHybridRekeyPeerTraffic(from: peerID, sessionGeneration: generation)
+                    }
+                }
                 return BLENoiseDecryptionResult(
                     plaintext: result.plaintext,
                     sessionGeneration: result.sessionGeneration

@@ -144,7 +144,10 @@ extension BLEService {
                             allowRestartingAbandoned: true
                         )
                     case .responder:
-                        if status == .classical {
+                        // Also while pending keys from an unanswered round
+                        // remain: the initiator may still hold our earlier
+                        // withdrawal and refuse to restart without this.
+                        if status != .hybrid {
                             self.emitAuthenticatedPeerStatePacket(to: peerID)
                         }
                     }
@@ -191,10 +194,10 @@ extension BLEService {
         }
     }
 
-    /// Called for every ciphertext that authenticated from `peerID`. Traffic
-    /// proves the link works, so a paused step resumes, and an initiator
-    /// still waiting for the responder's answer re-sends its confirmation
-    /// (throttled). Engine-only and cheap when no attempt is in progress.
+    /// Called after a ciphertext from `peerID` authenticated and was
+    /// dispatched. Traffic proves the link works, so a paused step resumes,
+    /// and an initiator still waiting for the responder's answer re-sends
+    /// its confirmation (throttled). Engine-only.
     func noteHybridRekeyPeerTraffic(from peerID: PeerID, sessionGeneration generation: UUID) {
         let peerID = peerID.toShort()
         guard let attempt = hybridRekeyAttempts.attempt(for: peerID),
