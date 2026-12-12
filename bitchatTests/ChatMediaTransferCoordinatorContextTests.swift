@@ -2496,6 +2496,134 @@ struct ChatMediaTransferCoordinatorContextTests {
             }
             return false
         })
+        #expect(coordinator.initialCapabilityReprobeStateCount == 0)
+    }
+
+    @Test @MainActor
+    func reprobeStateIsClearedWhenARetainedSendEndsAsFailed() async throws {
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let context = MockChatMediaTransferContext()
+        context.selectedPrivateChatPeer = peer
+        context.bleMediaReachableOverride = true
+        context.privateMediaPolicy = .encrypted
+        context.supportsAuthenticatedPrivateMediaReceipts = true
+        context.resolvesPrivateMediaPolicyImmediately = false
+        let fileName = "voice_7777888899990000.m4a"
+        let preparer = StaticVoiceNotePreparer(fileName: fileName)
+        let coordinator = ChatMediaTransferCoordinator(
+            context: context,
+            prepareVoiceNotePacket: { url in
+                try preparer.prepare(url)
+            },
+            reconnectRetryLimits: PrivateMediaReconnectRetryLimits(
+                maxRetainedPackets: 1,
+                maxRetainedBytes: 1_024,
+                maxRetriesPerMessage: 1,
+                retentionSeconds: 0,
+                maxRetriesPerReconnect: 1
+            )
+        )
+        let voiceURL = try makeCoordinatorVoiceURL(fileName: fileName)
+        defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+
+        coordinator.sendVoiceNote(at: voiceURL, target: .privateChat(peer))
+        try #require(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 1 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let firstSend = try #require(context.privateFileSends.first)
+        let messageID = try #require(coordinator.transferIdToMessageIDs[firstSend.transferId]?.first)
+
+        // The first unresolved rejection uses the one re-probe.
+        context.privateMediaPolicy = .awaitingCapabilityProof
+        coordinator.handleTransferEvent(
+            .rejected(id: firstSend.transferId, reason: coordinator.privateMediaCapabilityUnresolvedReason)
+        )
+        #expect(context.pendingPrivateMediaPolicyResolutionCount == 1)
+        context.privateMediaPolicy = .encrypted
+        context.resolveNextPrivateMediaPolicy(.encrypted)
+        try #require(await TestHelpers.waitUntil(
+            { context.privateFileSends.count == 2 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let secondSend = try #require(context.privateFileSends.last)
+        #expect(coordinator.retainedReconnectRetryCount == 1)
+
+        // The second rejection leaves the message to its retained record.
+        // That record then expires and ends the send as failed.
+        coordinator.handleTransferEvent(
+            .rejected(id: secondSend.transferId, reason: coordinator.privateMediaCapabilityUnresolvedReason)
+        )
+        coordinator._test_expireReconnectRetries()
+
+        #expect(coordinator.retainedReconnectRetryCount == 0)
+        #expect(context.deliveryStatusUpdates.contains {
+            if $0.messageID == messageID, case .failed = $0.status { return true }
+            return false
+        })
+        #expect(coordinator.initialCapabilityReprobeStateCount == 0)
+    }
+
+    @Test @MainActor
+    func reprobeStateIsClearedWhenAReprobedSendLeavesByRemoteUpload() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let peer = PeerID(hexData: Data(repeating: 0x29, count: 32))
+            let suiteName = "blossom-coordinator-reprobe-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let blossom = BlossomMediaService(
+                defaults: defaults,
+                dependencies: BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        let json = "{\"url\":\"https://blossom.primal.net/encrypted-blob-reprobe.bin\"}"
+                        return (Data(json.utf8), 200)
+                    },
+                    now: { Date() }
+                )
+            )
+            let context = MockChatMediaTransferContext()
+            context.selectedPrivateChatPeer = peer
+            context.bleMediaReachableOverride = true
+            context.privateMediaPolicy = .encrypted
+            context.resolvesPrivateMediaPolicyImmediately = false
+            context.nostrIdentityForMedia = try NostrIdentity.generate()
+
+            let coordinator = ChatMediaTransferCoordinator(context: context, blossomMediaService: blossom)
+            let voiceURL = try makeCoordinatorVoiceURL(fileName: "voice_reprobe_remote.m4a")
+            defer { try? FileManager.default.removeItem(at: voiceURL.deletingLastPathComponent()) }
+
+            coordinator.sendVoiceNote(at: voiceURL, target: .privateChat(peer))
+            try #require(await TestHelpers.waitUntil(
+                { context.privateFileSends.count == 1 },
+                timeout: TestConstants.settleTimeout
+            ))
+            let firstSend = try #require(context.privateFileSends.first)
+
+            // The first unresolved rejection uses the one re-probe.
+            context.privateMediaPolicy = .awaitingCapabilityProof
+            coordinator.handleTransferEvent(
+                .rejected(id: firstSend.transferId, reason: coordinator.privateMediaCapabilityUnresolvedReason)
+            )
+            #expect(context.pendingPrivateMediaPolicyResolutionCount == 1)
+
+            // The mesh link drops while the proof is pending, so the send
+            // leaves by the remote upload and its placeholder is removed.
+            context.bleMediaReachableOverride = false
+            context.resolveNextPrivateMediaPolicy(.awaitingCapabilityProof)
+            try #require(await TestHelpers.waitUntil(
+                { !context.sentRemoteEncryptedMediaMarkers.isEmpty },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(context.outgoingMediaRemovals.count == 1)
+            if let sent = context.sentRemoteEncryptedMediaMarkers.first,
+               let decoded = EncryptedRemoteMedia.parseMarker(from: sent.marker) {
+                blossom.invalidateEncryptedMediaCache(for: decoded)
+            }
+
+            #expect(coordinator.initialCapabilityReprobeStateCount == 0)
+        }
     }
 }
 

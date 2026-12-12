@@ -115,6 +115,12 @@ final class ChatMediaTransferCoordinator {
     private var pendingInitialCapabilityReprobes: [String: (packet: BitchatFilePacket, peerID: PeerID)] = [:]
     private var reprobedInitialCapabilityMessageIDs: Set<String> = []
 
+    /// Messages that still hold capability re-probe state. A send that has
+    /// ended must not be counted here.
+    var initialCapabilityReprobeStateCount: Int {
+        pendingInitialCapabilityReprobes.count + reprobedInitialCapabilityMessageIDs.count
+    }
+
     deinit {
         for task in reconnectRetryExpiryTasks.values {
             task.cancel()
@@ -567,6 +573,7 @@ final class ChatMediaTransferCoordinator {
                     // Swap out the temporary local placeholder with the real
                     // encrypted marker message so it travels through NIP-17 /
                     // GroupCrypto, durable outbox, encrypted history, and linked devices.
+                    self.clearInitialCapabilityReprobeState(for: placeholderMessageID)
                     self.clearTransferMapping(for: placeholderMessageID)
                     context.removeOutgoingMediaMessage(withID: placeholderMessageID)
                     context.sendRemoteEncryptedMediaMarker(marker, to: peerID)
@@ -800,9 +807,14 @@ final class ChatMediaTransferCoordinator {
         return messageID
     }
 
-    func handleMediaSendFailure(messageID: String, reason: String) {
+    /// Drops the one-time capability re-probe state of a send that has ended.
+    func clearInitialCapabilityReprobeState(for messageID: String) {
         pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
         reprobedInitialCapabilityMessageIDs.remove(messageID)
+    }
+
+    func handleMediaSendFailure(messageID: String, reason: String) {
+        clearInitialCapabilityReprobeState(for: messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: false
@@ -835,8 +847,7 @@ final class ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
-            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-            reprobedInitialCapabilityMessageIDs.remove(messageID)
+            clearInitialCapabilityReprobeState(for: messageID)
             let ownsRetainedRecord =
                 reconnectRetryRecords[messageID]?.activeTransferID == id
             let retryAfterCompletion = ownsRetainedRecord
@@ -869,8 +880,7 @@ final class ChatMediaTransferCoordinator {
             guard let messageID = currentMessageID(forTransferID: id) else {
                 return
             }
-            pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-            reprobedInitialCapabilityMessageIDs.remove(messageID)
+            clearInitialCapabilityReprobeState(for: messageID)
             if isRetainedPrivateMediaTransfer(id, messageID: messageID) {
                 finishRetainedTransfer(
                     id,
@@ -1068,8 +1078,7 @@ final class ChatMediaTransferCoordinator {
     }
 
     private func cancelAllMediaSendOwners(messageID: String) {
-        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-        reprobedInitialCapabilityMessageIDs.remove(messageID)
+        clearInitialCapabilityReprobeState(for: messageID)
         // This releases the retained packet and expiry/retry owner. When its
         // exact active transfer still owns the mapping, it cancels that owner
         // before any deletion persistence or UI mutation can proceed.
@@ -1124,8 +1133,7 @@ final class ChatMediaTransferCoordinator {
         guard PrivateMediaMessageIdentity.isStableID(messageID) else {
             return
         }
-        pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
-        reprobedInitialCapabilityMessageIDs.remove(messageID)
+        clearInitialCapabilityReprobeState(for: messageID)
         discardReconnectRetry(
             messageID: messageID,
             cancelActiveTransfer: true
