@@ -3358,6 +3358,9 @@ struct PushGatewayTests {
         #expect(Hex.data("") == Data())
         #expect(Hex.data("abc") == nil)
         #expect(Hex.data("zz") == nil)
+        // `UInt8(_:radix:)` accepts a sign, so an older decoder read these as bytes.
+        #expect(Hex.data("+1") == nil)
+        #expect(Hex.data("-0") == nil)
         var expected = Data()
         var hex = ""
         for value in 0...255 {
