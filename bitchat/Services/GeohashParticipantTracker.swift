@@ -34,6 +34,10 @@ protocol GeohashParticipantContext: AnyObject {
 @MainActor
 final class GeohashParticipantTracker: ObservableObject {
 
+    /// Maximum tracked participants per geohash to bound memory and roster
+    /// rebuild cost under spoofed ephemeral pubkey floods.
+    static let maxParticipantsPerGeohash = TransportConfig.geoNicknameParticipantsCap
+
     /// Activity cutoff duration (defaults to 5 minutes)
     let activityCutoff: TimeInterval
 
@@ -126,6 +130,9 @@ final class GeohashParticipantTracker: ObservableObject {
         let previous = participants[gh]?[key]
         if let previous, previous >= stamp { return true }
         participants[gh, default: [:]][key] = stamp
+        if let count = participants[gh]?.count, count > Self.maxParticipantsPerGeohash {
+            enforceParticipantCap(for: gh, cutoff: cutoff, preserving: key)
+        }
         armRefreshTimerIfNeeded()
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
@@ -134,6 +141,22 @@ final class GeohashParticipantTracker: ObservableObject {
         // so each batch needs at most one roster sort.
         scheduleCoalescedRefresh(includesActive: activeGeohash == gh)
         return true
+    }
+
+    private func enforceParticipantCap(for geohash: String, cutoff: Date, preserving newestKey: String) {
+        guard var map = participants[geohash], map.count > Self.maxParticipantsPerGeohash else { return }
+        map = map.filter { $0.value >= cutoff || $0.key == newestKey }
+        if map.count > Self.maxParticipantsPerGeohash {
+            let excess = map.count - Self.maxParticipantsPerGeohash
+            let victims = map
+                .filter { $0.key != newestKey }
+                .sorted { $0.value < $1.value }
+                .prefix(excess)
+            for (victimKey, _) in victims {
+                map.removeValue(forKey: victimKey)
+            }
+        }
+        participants[geohash] = map
     }
 
     private func scheduleCoalescedRefresh(includesActive: Bool) {

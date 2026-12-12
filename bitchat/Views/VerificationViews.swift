@@ -2,7 +2,7 @@ import BitFoundation
 import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
-import AVFoundation
+@preconcurrency import AVFoundation
 import os
 #if os(iOS)
 import UIKit
@@ -290,8 +290,7 @@ struct CameraScannerView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PreviewView, coordinator: CameraScannerCoordinator) {
         uiView.onMoveToWindow = nil
-        coordinator.stopRotationUpdates()
-        coordinator.setActive(false)
+        coordinator.teardown()
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }
@@ -342,7 +341,7 @@ struct CameraScannerView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: PreviewView, coordinator: CameraScannerCoordinator) {
-        coordinator.setActive(false)
+        coordinator.teardown()
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }
@@ -372,15 +371,33 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     private var onCode: ((String) -> Void)?
     private var onUnavailable: (() -> Void)?
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "chat.bitchat.camera.session", qos: .userInitiated)
     private var isRunning = false
     private var permissionGranted = false
     private var desiredActive = false
+    private var isDismissed = false
     private var didConfigureSession = false
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
     #if os(iOS)
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
     #endif
+
+    deinit {
+        #if os(iOS)
+        rotationObservation?.invalidate()
+        rotationObservation = nil
+        rotationCoordinator = nil
+        #endif
+        let captureSession = session
+        if captureSession.isRunning {
+            sessionQueue.async {
+                if captureSession.isRunning {
+                    captureSession.stopRunning()
+                }
+            }
+        }
+    }
 
     func setup(
         previewLayer: AVCaptureVideoPreviewLayer,
@@ -396,35 +413,42 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
         // cold launches do not trigger a TCC prompt just by constructing input.
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            permissionGranted = true
-            if !configureSessionIfNeeded() {
-                reportUnavailable()
+            sessionQueue.async { [weak self] in
+                guard let self, !self.isDismissed else { return }
+                self.permissionGranted = true
+                if !self.configureSessionOnQueue() {
+                    self.reportUnavailable()
+                    return
+                }
+                self.syncRunningStateOnQueue()
             }
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                DispatchQueue.main.async {
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                self.sessionQueue.async { [weak self] in
+                    guard let self, !self.isDismissed else { return }
                     self.permissionGranted = granted
                     if granted {
-                        if !self.configureSessionIfNeeded() {
+                        if !self.configureSessionOnQueue() {
                             self.reportUnavailable()
                             return
                         }
-                        if self.desiredActive && !self.isRunning {
-                            self.setActive(true)
-                        }
+                        self.syncRunningStateOnQueue()
                     } else {
                         self.reportUnavailable()
                     }
                 }
             }
         default:
-            permissionGranted = false
+            sessionQueue.async { [weak self] in
+                self?.permissionGranted = false
+            }
             reportUnavailable()
         }
     }
 
     @discardableResult
-    private func configureSessionIfNeeded() -> Bool {
+    private func configureSessionOnQueue() -> Bool {
         guard !didConfigureSession else { return true }
         session.beginConfiguration()
         session.sessionPreset = .high
@@ -446,11 +470,13 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
             output.metadataObjectTypes = [.qr]
         }
         session.commitConfiguration()
-        previewLayer?.session = session
-        #if os(iOS)
-        setupRotationCoordinator(for: device)
-        #endif
         didConfigureSession = true
+        #if os(iOS)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setupRotationCoordinator(for: device)
+        }
+        #endif
         return true
     }
 
@@ -491,23 +517,43 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     #endif
 
     private func reportUnavailable() {
-        DispatchQueue.main.async {
-            self.onUnavailable?()
+        DispatchQueue.main.async { [weak self] in
+            self?.onUnavailable?()
         }
     }
 
     func setActive(_ active: Bool) {
-        desiredActive = active
-        guard permissionGranted, didConfigureSession else { return }
-        if active && !isRunning {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isDismissed else { return }
+            self.desiredActive = active
+            self.syncRunningStateOnQueue()
+        }
+    }
+
+    func teardown() {
+        #if os(iOS)
+        stopRotationUpdates()
+        #endif
+        previewLayer = nil
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.isDismissed = true
+            self.desiredActive = false
+            self.syncRunningStateOnQueue()
+        }
+    }
+
+    private func syncRunningStateOnQueue() {
+        let shouldRun = !isDismissed && desiredActive && permissionGranted && didConfigureSession
+        if shouldRun && !isRunning {
             isRunning = true
-            DispatchQueue.global(qos: .userInitiated).async {
-                if !self.session.isRunning { self.session.startRunning() }
+            if !session.isRunning {
+                session.startRunning()
             }
-        } else if !active && isRunning {
+        } else if !shouldRun && isRunning {
             isRunning = false
-            DispatchQueue.global(qos: .userInitiated).async {
-                if self.session.isRunning { self.session.stopRunning() }
+            if session.isRunning {
+                session.stopRunning()
             }
         }
     }

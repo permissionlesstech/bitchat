@@ -321,13 +321,19 @@ final class Conversation: ObservableObject, Identifiable {
     @discardableResult
     fileprivate func setUnread(_ unread: Bool, firstUnreadMessageID candidateID: String? = nil) -> Bool {
         if !unread {
-            let changed = isUnread || firstUnreadMessageID != nil
-            isUnread = false
-            firstUnreadMessageID = nil
-            return changed
+            guard isUnread || firstUnreadMessageID != nil else { return false }
+            if isUnread {
+                isUnread = false
+            }
+            if firstUnreadMessageID != nil {
+                firstUnreadMessageID = nil
+            }
+            return true
         }
         let wasUnread = isUnread
-        isUnread = true
+        if !wasUnread {
+            isUnread = true
+        }
         let resolvedAnchor = earlierMessageID(firstUnreadMessageID, candidateID)
         if firstUnreadMessageID != resolvedAnchor {
             firstUnreadMessageID = resolvedAnchor
@@ -768,7 +774,9 @@ final class ConversationStore: ObservableObject {
             mergeSessionUnreadAnchor(anchorID, for: id)
         }
         let wasUnread = unreadConversations.contains(id)
-        unreadConversations.remove(id)
+        if wasUnread {
+            unreadConversations.remove(id)
+        }
         conversationsByID[id]?.setUnread(false)
         guard wasUnread else { return }
         changes.send(.unreadChanged(id, isUnread: false))
@@ -777,7 +785,9 @@ final class ConversationStore: ObservableObject {
     func markUnread(_ id: ConversationID, firstUnreadMessageID: String? = nil) {
         let conversation = conversation(for: id)
         let becameUnread = !unreadConversations.contains(id)
-        unreadConversations.insert(id)
+        if becameUnread {
+            unreadConversations.insert(id)
+        }
         conversation.setUnread(true, firstUnreadMessageID: firstUnreadMessageID)
         guard becameUnread else { return }
         changes.send(.unreadChanged(id, isUnread: true))
