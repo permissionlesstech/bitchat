@@ -421,20 +421,31 @@ final class NostrFollowsStore {
         }
     }
 
+    /// Clears explicitly followed authors on identity replacement while keeping
+    /// merged follows synchronized with the restored identity's favorites.
+    func clearExplicitFollows() {
+        resetExplicitStorage()
+        refreshMergedFollows()
+    }
+
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.
     func resetForPanic() {
-        loadUnavailable = false
-        pendingFollows.removeAll(keepingCapacity: false)
-        pendingUnfollows.removeAll(keepingCapacity: false)
-        explicitFollows.removeAll(keepingCapacity: false)
+        resetExplicitStorage()
         explicitFollowByHex.removeAll(keepingCapacity: false)
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
-        keychain.delete(key: Self.storageKey, service: Self.keychainService)
         NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
+    private func resetExplicitStorage() {
+        loadUnavailable = false
+        pendingFollows.removeAll(keepingCapacity: false)
+        pendingUnfollows.removeAll(keepingCapacity: false)
+        explicitFollows.removeAll(keepingCapacity: false)
+        keychain.delete(key: Self.storageKey, service: Self.keychainService)
     }
 
     // MARK: - Persistence
