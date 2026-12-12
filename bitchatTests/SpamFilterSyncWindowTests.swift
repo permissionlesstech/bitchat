@@ -16,13 +16,18 @@ import Testing
 
     private final class Harness {
         var now = Date(timeIntervalSince1970: 2_000_000)
+        var arrival = ContinuousClock.now
         var nextID = 0
-        lazy var filter = SpamFilter(clock: { [unowned self] in self.now })
+        lazy var filter = SpamFilter(
+            clock: { [unowned self] in self.now },
+            arrivalClock: { [unowned self] in self.arrival }
+        )
 
         func send(_ content: String, sender: String = "noise:alice", minutesAgo: Double) -> SpamVerdict {
             defer { nextID += 1 }
             // A sync response arrives as one burst, 100 ms apart.
             now = now.addingTimeInterval(0.1)
+            arrival = arrival.advanced(by: .milliseconds(100))
             return filter.check(
                 senderKey: sender,
                 messageID: "m\(nextID)",
@@ -140,9 +145,24 @@ import Testing
         #expect(bob.filter { $0 == .allowed }.count == 30)
     }
 
+    @Test func wallClockStepDoesNotRefillTheSyncedHistoryBudget() {
+        let h = Harness()
+        let lines = Self.prose(32)
+        // 30 lines, one every 7 minutes, from 350 to 147 minutes ago: the whole budget.
+        let burst = (0..<30).map { h.send(lines[$0], minutesAgo: 350 - Double($0) * 7) }
+        let overBudget = h.send(lines[30], minutesAgo: 100)
+        // The wall clock jumps 10 minutes ahead; no real time passes.
+        h.now = h.now.addingTimeInterval(600)
+        let afterStep = h.send(lines[31], minutesAgo: 100)
+        #expect(burst.allSatisfy { $0 == .allowed })
+        #expect(overBudget == .messageRate)
+        #expect(afterStep == .messageRate)
+    }
+
     @Test func aSenderWhoBackdatesGainsLittleOverTheLiveRate() {
         var now = Date(timeIntervalSince1970: 2_000_000)
-        let filter = SpamFilter(clock: { now })
+        var arrival = ContinuousClock.now
+        let filter = SpamFilter(clock: { now }, arrivalClock: { arrival })
         let lines = Self.prose(600)
         // One message per second for 10 minutes, each claiming to be 10 s after the last,
         // starting 6 hours back: on message time alone, every one would pass.
@@ -150,6 +170,7 @@ import Testing
         var allowed = 0
         for (i, line) in lines.enumerated() {
             now = now.addingTimeInterval(1)
+            arrival = arrival.advanced(by: .seconds(1))
             let verdict = filter.check(
                 senderKey: "noise:mallory",
                 messageID: "b\(i)",

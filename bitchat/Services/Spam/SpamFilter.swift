@@ -63,11 +63,15 @@ final class SpamFilter: @unchecked Sendable {
         var lastActive: UInt64
         /// Arrival-time budget for synced history (`SpamFilterConfig.syncedHistoryBucket`); nil = full.
         var syncedHistoryTokens: Double?
-        var syncedHistoryRefilledAt: TimeInterval = 0
+        var syncedHistoryRefilledAt: ContinuousClock.Instant?
     }
 
     private let lock = NSLock()
+    /// Wall clock, for message times: they come from the sender's wall clock.
     private let clock: () -> Date
+    /// Arrival time for the synced-history budget. `ContinuousClock`, so a
+    /// wall-clock step does not refill the budget or hold it empty.
+    private let arrivalClock: () -> ContinuousClock.Instant
     private var _enabled = true
     private var _config: SpamFilterConfig
     private var senders: [String: SenderState] = [:]
@@ -83,9 +87,14 @@ final class SpamFilter: @unchecked Sendable {
     private var verdictOrder: [String] = []
     private var verdictHead = 0
 
-    init(config: SpamFilterConfig = SpamFilterConfig(), clock: @escaping () -> Date = Date.init) {
+    init(
+        config: SpamFilterConfig = SpamFilterConfig(),
+        clock: @escaping () -> Date = Date.init,
+        arrivalClock: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self._config = config
         self.clock = clock
+        self.arrivalClock = arrivalClock
     }
 
     var enabled: Bool {
@@ -418,10 +427,11 @@ final class SpamFilter: @unchecked Sendable {
         let isSyncedHistory = now - time > config.syncedHistoryAge
         if isSyncedHistory {
             let bucket = config.syncedHistoryBucket
-            let refill = max(0, now - state.syncedHistoryRefilledAt) * bucket.refillPerSecond
-            let tokens = min(bucket.capacity, (state.syncedHistoryTokens ?? bucket.capacity) + refill)
+            let arrival = arrivalClock()
+            let elapsed = state.syncedHistoryRefilledAt.map { max(0, $0.duration(to: arrival) / .seconds(1)) } ?? 0
+            let tokens = min(bucket.capacity, (state.syncedHistoryTokens ?? bucket.capacity) + elapsed * bucket.refillPerSecond)
             state.syncedHistoryTokens = tokens
-            state.syncedHistoryRefilledAt = now
+            state.syncedHistoryRefilledAt = arrival
             guard tokens >= 1 else { return .messageRate }
         }
         let characters = isText ? Double(content.unicodeScalars.count) : 0
