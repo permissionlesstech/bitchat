@@ -22,6 +22,7 @@ struct BridgeServiceTests {
     private final class Fixture {
         private final class ClockBox {
             var now = Date()
+            var instant = ContinuousClock.now
         }
 
         var relaysConnected = true
@@ -73,6 +74,7 @@ struct BridgeServiceTests {
             service = BridgeService(
                 defaults: defaults,
                 now: { clock.now },
+                monotonicNow: { clock.instant },
                 verifyEventSignature: verifyEventSignature
             )
             service.publishToRelays = { [weak self] event, cell, fromOwnLocation in
@@ -127,7 +129,14 @@ struct BridgeServiceTests {
             }
         }
 
+        /// Real time passes: both clocks move.
         func advance(_ seconds: TimeInterval) {
+            clock.now = clock.now.addingTimeInterval(seconds)
+            clock.instant = clock.instant.advanced(by: .seconds(seconds))
+        }
+
+        /// The wall clock steps (NTP, a manual change); no real time passes.
+        func stepWallClock(_ seconds: TimeInterval) {
             clock.now = clock.now.addingTimeInterval(seconds)
         }
 
@@ -854,6 +863,53 @@ struct BridgeServiceTests {
         fixture.advance(61)
         fixture.service.handleRendezvousEvent(event)
         #expect(verificationCount == BridgeService.Limits.signatureVerificationAttemptsPerMinute + 1)
+    }
+
+    @Test func backwardWallClockStepDoesNotHoldTheSignerWindowShut() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        let identity = try NostrIdentity.generate()
+        let limit = BridgeService.Limits.inboundEventsPerMinutePerSigner
+        let deliver = { (index: Int) throws in
+            fixture.service.handleRendezvousEvent(try self.makeRemoteEvent(
+                content: "step \(index)",
+                meshTimestampMs: Self.remoteMeshTimestampMs + UInt64(index),
+                identity: identity
+            ))
+        }
+
+        for index in 0...limit {
+            try deliver(index)
+        }
+        #expect(fixture.injected.count == limit)
+
+        // The wall clock steps back 5 minutes, then a minute passes.
+        fixture.stepWallClock(-300)
+        fixture.advance(61)
+        try deliver(limit + 1)
+
+        #expect(fixture.injected.count == limit + 1)
+    }
+
+    @Test func forwardWallClockStepDoesNotRefillSignatureChecks() throws {
+        var verificationCount = 0
+        let fixture = Fixture(enabled: true) { _ in
+            verificationCount += 1
+            return false
+        }
+        fixture.service.refreshRendezvous()
+        let event = try makeRemoteEvent()
+
+        for _ in 0..<(BridgeService.Limits.signatureVerificationAttemptsPerMinute + 20) {
+            fixture.service.handleRendezvousEvent(event)
+        }
+        #expect(verificationCount == BridgeService.Limits.signatureVerificationAttemptsPerMinute)
+
+        // The wall clock jumps 2 minutes ahead; no real time passes.
+        fixture.stepWallClock(120)
+        fixture.service.handleRendezvousEvent(event)
+
+        #expect(verificationCount == BridgeService.Limits.signatureVerificationAttemptsPerMinute)
     }
 
     @Test func staleParticipantsAgeOutOfTheCount() throws {

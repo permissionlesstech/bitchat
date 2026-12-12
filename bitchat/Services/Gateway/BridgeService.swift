@@ -237,10 +237,12 @@ final class BridgeService: ObservableObject {
         }
         return resolveCell()?.fromOwnLocation ?? false
     }
-    private var inboundEventTimes: [Date] = []
-    private var inboundEventTimesBySigner: [String: [Date]] = [:]
+    // The ingress budgets run on `monotonicNow`, not the wall clock. A
+    // wall-clock step then cannot hold a full window shut or refill a budget.
+    private var inboundEventTimes: [ContinuousClock.Instant] = []
+    private var inboundEventTimesBySigner: [String: [ContinuousClock.Instant]] = [:]
     private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
-    private var signatureVerificationLastRefillAt: Date?
+    private var signatureVerificationLastRefillAt: ContinuousClock.Instant?
     private var presenceTimerArmed = false
     private var presenceTimerTask: Task<Void, Never>?
     private var lastPresenceAt = Date.distantPast
@@ -250,6 +252,7 @@ final class BridgeService: ObservableObject {
 
     private let defaults: UserDefaults
     private let now: () -> Date
+    private let monotonicNow: () -> ContinuousClock.Instant
     private let verifyEventSignature: (NostrEvent) -> Bool
     private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
@@ -268,11 +271,13 @@ final class BridgeService: ObservableObject {
     init(
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
         verifyEventSignature: @escaping (NostrEvent) -> Bool = { $0.isValidSignature() },
         notificationCenter: NotificationCenter = .default
     ) {
         self.defaults = defaults
         self.now = now
+        self.monotonicNow = monotonicNow
         self.verifyEventSignature = verifyEventSignature
         self.isEnabled = Self.effectiveEnabled(in: defaults)
         self.relayEngine = CarrierRelayEngine(
@@ -708,8 +713,8 @@ final class BridgeService: ObservableObject {
     /// A valid signature proves control of one key, not that the sender is
     /// entitled to unbounded main-actor state or CPU.
     private func allowInboundEvent(from signer: String) -> Bool {
-        let date = now()
-        let cutoff = date.addingTimeInterval(-60)
+        let instant = monotonicNow()
+        let cutoff = instant.advanced(by: .seconds(-60))
         inboundEventTimes.removeAll { $0 < cutoff }
         guard inboundEventTimes.count < Limits.inboundEventsPerMinute else { return false }
 
@@ -720,8 +725,8 @@ final class BridgeService: ObservableObject {
             return false
         }
 
-        inboundEventTimes.append(date)
-        signerTimes.append(date)
+        inboundEventTimes.append(instant)
+        signerTimes.append(instant)
         inboundEventTimesBySigner[signer] = signerTimes
         if inboundEventTimesBySigner.count > Limits.maxTrackedEventIDs {
             inboundEventTimesBySigner = inboundEventTimesBySigner.filter { entry in
@@ -735,16 +740,16 @@ final class BridgeService: ObservableObject {
     /// Kept independent from accepted-event accounting so invalid events do
     /// not create signer state or poison any dedup cache.
     private func allowSignatureVerificationAttempt() -> Bool {
-        let date = now()
+        let instant = monotonicNow()
         if let lastRefillAt = signatureVerificationLastRefillAt {
-            let elapsed = max(0, date.timeIntervalSince(lastRefillAt))
+            let elapsed = max(0, lastRefillAt.duration(to: instant) / .seconds(1))
             let refillPerSecond = Double(Limits.signatureVerificationAttemptsPerMinute) / 60
             signatureVerificationTokens = min(
                 Double(Limits.signatureVerificationAttemptsPerMinute),
                 signatureVerificationTokens + elapsed * refillPerSecond
             )
         }
-        signatureVerificationLastRefillAt = date
+        signatureVerificationLastRefillAt = instant
         guard signatureVerificationTokens >= 1 else { return false }
         signatureVerificationTokens -= 1
         return true
