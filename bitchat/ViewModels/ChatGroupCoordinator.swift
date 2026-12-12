@@ -789,6 +789,16 @@ final class ChatGroupCoordinator {
         }
     }
 
+    /// Blocking a creator used to leave their groups in the store, and 64 of
+    /// those fill `BitchatGroup.maxGroups`, after which every later invite is
+    /// dropped. Leaving them frees the slots.
+    func leaveGroupsCreated(by fingerprint: String) {
+        guard !fingerprint.isEmpty else { return }
+        for group in context.groupStore.groups where group.creatorFingerprint == fingerprint {
+            _ = performLeaveGroup(group, closeChatAlways: false)
+        }
+    }
+
     func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
         guard let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
