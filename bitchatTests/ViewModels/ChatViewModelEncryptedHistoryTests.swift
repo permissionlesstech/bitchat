@@ -216,6 +216,63 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.disappearingTimer(for: peer) == .off)
     }
 
+    @Test("A deleted route contact stays deleted when the peer sends its Nostr route again")
+    func deletedRouteContactDoesNotReturnAfterRouteExchange() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let remoteNostr = try NostrIdentity.generate()
+            defer {
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // The peer's signed route bundle. The peer sends it on each new
+            // Noise session while it still has the chat.
+            let signed = try #require(FriendInvite.makeSigned(
+                nickname: "Alice",
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                nostrIdentity: remoteNostr
+            ))
+            let payload = try #require(signed.favoriteAcceptancePayload().data(using: .utf8))
+
+            // We sent a DM to the peer, so the first route exchange is accepted.
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "route-return-1",
+                    sender: vm.nickname,
+                    content: "hello",
+                    timestamp: Date().addingTimeInterval(-30),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "Alice",
+                    senderPeerID: vm.meshService.myPeerID
+                ),
+                to: .directPeer(stablePeerID)
+            )
+            vm.privateConversationCoordinator.handleNostrRouteExchangePayload(from: stablePeerID, payload: payload)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) != nil)
+
+            let model = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            let row = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            model.deleteInboxChat(row)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+
+            // After the delete we have no sent DM and no favorite. The same
+            // bundle must not store the route again.
+            vm.privateConversationCoordinator.handleNostrRouteExchangePayload(from: stablePeerID, payload: payload)
+
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+            let freshModel = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            #expect(!freshModel.inboxRows.contains(where: { $0.pinKey == fingerprint }))
+        }
+    }
+
     @Test("deleteInboxConversation removes learned Nostr route, favorite, alias conversations, and records replay tombstones")
     func deleteInboxConversationRemovesLearnedNostrRouteAndAliases() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
