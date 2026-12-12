@@ -266,7 +266,8 @@ enum IdentityRecoveryKit {
         idBridge: NostrIdentityBridge = .shared,
         favorites providedFavorites: FavoritesPersistenceService? = nil,
         groupStore: GroupStore? = nil,
-        onNicknameRestored: ((String) -> Void)? = nil
+        onNicknameRestored: ((String) -> Void)? = nil,
+        onDidReplaceIdentity: ((Bool) -> Void)? = nil
     ) throws -> NostrIdentity? {
         let favorites = providedFavorites ?? .shared
         try validateKeyMaterial(payload)
@@ -387,6 +388,7 @@ enum IdentityRecoveryKit {
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onNicknameRestored?(payload.nickname)
         }
+        onDidReplaceIdentity?(isReplacingDifferentIdentity)
         return previousNostrIdentity
     }
 
