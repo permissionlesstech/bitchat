@@ -3227,10 +3227,14 @@ final class NostrRelayManagerTests: XCTestCase {
 
     func test_timeoutConfirmedSend_coalescesWithInFlightKeepaliveWithoutResettingDeadlineOrFalseDisconnect() async throws {
         let relayURL = "wss://confirmed-timeout-coalesce-keepalive.example"
+        let poolKey = RelayPoolKey(url: relayURL)
+        // No pong deadline may fire while this test steps through its state.
+        // A stalled runner outran a real 0.08 s deadline here, and the test
+        // then saw a disconnect that the product did not cause.
         let (context, connection) = try await connectAndDeferKeepalive(
             relayURL: relayURL,
             intervalSeconds: 0.01,
-            pongTimeoutSeconds: 0.25
+            pongTimeoutSeconds: TestConstants.unlosableInterval
         )
         connection.deferSendCompletions = true
 
@@ -3253,7 +3257,6 @@ final class NostrRelayManagerTests: XCTestCase {
         inFlightHandler(nil)
 
         // Single pong settles Ping #1 and schedules Ping #2 cleanly without disconnecting.
-        context.manager.keepalivePongTimeoutSeconds = 0.08
         let secondPingSent = await waitUntil { connection.pendingPingHandlers.count == 1 }
         XCTAssertTrue(secondPingSent)
         XCTAssertEqual(connection.cancelCallCount, 0)
@@ -3261,6 +3264,8 @@ final class NostrRelayManagerTests: XCTestCase {
 
         // Now keep Ping #2 unanswered while repeated confirmed-send timeouts fire:
         // Ping #2's running pong deadline must NOT be cancelled/reset.
+        let secondPing = try XCTUnwrap(context.manager.keepalives[poolKey])
+        let secondPingDeadline = try XCTUnwrap(secondPing.task)
         for index in 0..<3 {
             let repeatedEvent = try makeSignedEvent(content: "blackhole-probe-\(index)")
             var repeatedResults: [Bool] = []
@@ -3270,7 +3275,15 @@ final class NostrRelayManagerTests: XCTestCase {
             XCTAssertTrue(repeatedTimedOut)
         }
         XCTAssertEqual(connection.pendingPingHandlers.count, 1)
+        let keepaliveAfterProbes = try XCTUnwrap(context.manager.keepalives[poolKey])
+        XCTAssertEqual(keepaliveAfterProbes.token, secondPing.token)
+        XCTAssertEqual(keepaliveAfterProbes.task, secondPingDeadline)
+        XCTAssertFalse(secondPingDeadline.isCancelled)
+        XCTAssertEqual(connection.cancelCallCount, 0)
 
+        // Ping #2 is still the live probe: its failure takes the socket down once.
+        let secondPingHandler = try XCTUnwrap(connection.popPendingPingHandler())
+        secondPingHandler(URLError(.timedOut))
         let disconnected = await waitUntil {
             connection.cancelCallCount == 1 &&
             context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == false &&
