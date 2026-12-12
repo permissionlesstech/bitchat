@@ -51,6 +51,10 @@ extension BLEService {
         // `handleAuthenticatedPeerState` also drains when that key arrives.
         drainPendingPrekeyBundles(for: result.peerID)
 
+        // A verified announce proves the peer is back in reach, even when it
+        // sends no encrypted traffic: resume a paused hybrid upgrade step.
+        resumeHybridRekeyAfterPeerReturned(result.peerID)
+
         // Bridge courier watch: a verified announce may add a peer whose
         // relay-parked drops we should start watching for.
         onVerifiedPeerAnnounce?(result.peerID)

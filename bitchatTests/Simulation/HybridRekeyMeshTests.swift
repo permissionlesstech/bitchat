@@ -330,8 +330,10 @@ extension HybridRekeyMeshTests {
             for: responder.service.myPeerID,
             generation: try #require(initiator.service.noiseService.sessionGeneration(for: responder.service.myPeerID))
         ) { attempt in
+            // A real pause leaves no live timer chain behind.
             attempt.initsSent = TransportConfig.hybridRekeyMaxInitAttempts
             attempt.paused = true
+            attempt.timerToken = UUID()
             return true
         }
         #expect(paused)
@@ -396,6 +398,105 @@ extension HybridRekeyMeshTests {
         mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
         #expect(status(a, with: b) == .hybrid)
         #expect(status(b, with: a) == .hybrid)
+    }
+}
+
+extension HybridRekeyMeshTests {
+    @Test
+    func offerReturningAfterBackoffRestartStillRestarts() throws {
+        let holder = PacketHolder()
+        let dropping = LockedFlag()
+        dropping.value = true
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            guard dropping.value, Self.isUpgradeKeyPacket(packet) else { return packet }
+            return holder.passFirstDropRest(packet)
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        let aliceOffers = LockedFlag()
+        let bobOffers = LockedFlag()
+        aliceOffers.value = true
+        bobOffers.value = true
+        a.service.hybridRekeyKEMProvider = { aliceOffers.value ? Self.testKEM() : nil }
+        b.service.hybridRekeyKEMProvider = { bobOffers.value ? Self.testKEM() : nil }
+
+        establish(mesh, a, b)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let initiator = aIsInitiator ? a : b
+        let responder = aIsInitiator ? b : a
+        let responderOffers = aIsInitiator ? bobOffers : aliceOffers
+
+        // The responder withdraws and stays off past the back-off restart.
+        responderOffers.value = false
+        responder.service.refreshHybridRekeyPreference()
+        mesh.pump()
+        for _ in 0...TransportConfig.hybridRekeyMaxInitAttempts {
+            mesh.advanceTime(by: TransportConfig.hybridRekeyInitRetryIntervalSeconds)
+        }
+        mesh.advanceTime(by: TransportConfig.hybridRekeyRestartBackoffSeconds)
+        let waiting = try #require(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID))
+        #expect(waiting.abandoned)
+        #expect(waiting.restartAwaitingOffer)
+        #expect(waiting.restarts == 0)
+
+        // When the offer returns, the deferred restart runs and both peers
+        // reach hybrid keys, spending exactly one restart.
+        dropping.value = false
+        responderOffers.value = true
+        responder.service.refreshHybridRekeyPreference()
+        mesh.pump()
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+        let restarted = try #require(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID))
+        #expect(restarted.restarts == 1)
+        #expect(!restarted.restartAwaitingOffer)
+    }
+}
+
+extension HybridRekeyMeshTests {
+    @Test
+    func pausedAttemptResumesWhenPeerAnnouncesWithoutTraffic() throws {
+        let dropping = LockedFlag()
+        dropping.value = true
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            dropping.value && Self.isUpgradeKeyPacket(packet) ? nil : packet
+        })
+        let a = mesh.addNode(nickname: "alice")
+        let b = mesh.addNode(nickname: "bob")
+        a.service.hybridRekeyKEMProvider = { Self.testKEM() }
+        b.service.hybridRekeyKEMProvider = { Self.testKEM() }
+
+        establish(mesh, a, b)
+        let aIsInitiator = role(a, with: b) == .initiator
+        let initiator = aIsInitiator ? a : b
+        let responder = aIsInitiator ? b : a
+        let responderIndex = aIsInitiator ? 1 : 0
+        let generation = try #require(initiator.service.noiseService.sessionGeneration(for: responder.service.myPeerID))
+
+        // The first init was lost and the retry timer then found the peer
+        // out of reach, so the attempt paused.
+        let paused = initiator.service.hybridRekeyAttempts.update(
+            for: responder.service.myPeerID,
+            generation: generation
+        ) { attempt in
+            // A real pause leaves no live timer chain behind.
+            attempt.paused = true
+            attempt.timerToken = UUID()
+            return true
+        }
+        #expect(paused)
+        dropping.value = false
+
+        // The peer comes back and only announces; no encrypted traffic.
+        responder.service._test_resetAnnounceThrottle()
+        mesh.forceAnnounce(from: responderIndex)
+        mesh.settleUntil { status(a, with: b) == .hybrid && status(b, with: a) == .hybrid }
+        #expect(status(a, with: b) == .hybrid)
+        #expect(status(b, with: a) == .hybrid)
+        // The same session upgraded through the resumed attempt.
+        #expect(initiator.service.noiseService.sessionGeneration(for: responder.service.myPeerID) == generation)
+        #expect(initiator.service.hybridRekeyAttempts.attempt(for: responder.service.myPeerID)?.initsSent == 2)
     }
 }
 

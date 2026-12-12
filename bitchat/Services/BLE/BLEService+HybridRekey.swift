@@ -13,6 +13,10 @@ struct BLEHybridRekeyAttempt {
     /// Every init went unanswered; the session reads as classical again.
     var abandoned = false
     var restarts = 0
+    /// The back-off restart came due while the peer had withdrawn its
+    /// offer. The next authenticated peer state that offers it again runs
+    /// that restart (still within the restart budget).
+    var restartAwaitingOffer = false
     /// The keys switched; nothing is left to do for this generation.
     var finished = false
     /// A scheduled step found the peer unreachable or the session
@@ -101,8 +105,20 @@ extension BLEService {
         guard peerCapabilities.contains(.hybridPQRekey),
               let kem = offeredHybridRekeyKEM,
               noiseService.sessionRole(for: peerID, sessionGeneration: generation) == .initiator,
-              noiseService.hybridRekeyStatus(for: peerID) == .classical,
-              hybridRekeyAttempts.begin(
+              noiseService.hybridRekeyStatus(for: peerID) == .classical else {
+            return
+        }
+        if !allowRestartingAbandoned,
+           let existing = hybridRekeyAttempts.attempt(for: peerID),
+           existing.sessionGeneration == generation,
+           existing.abandoned,
+           existing.restartAwaitingOffer {
+            // The peer offers the upgrade again after its back-off restart
+            // found the offer withdrawn: run that restart now.
+            restartHybridRekey(with: peerID, sessionGeneration: generation)
+            return
+        }
+        guard hybridRekeyAttempts.begin(
                 for: peerID,
                 generation: generation,
                 allowRestartingAbandoned: allowRestartingAbandoned
@@ -219,6 +235,19 @@ extension BLEService {
         resumeHybridRekey(with: peerID.toShort(), sessionGeneration: generation)
     }
 
+    /// A verified announce from a peer whose upgrade step paused while it
+    /// was out of reach resumes that step. Engine-only and cheap otherwise.
+    func resumeHybridRekeyAfterPeerReturned(_ peerID: PeerID) {
+        let peerID = peerID.toShort()
+        guard let attempt = hybridRekeyAttempts.attempt(for: peerID),
+              attempt.paused,
+              !attempt.finished,
+              attempt.sessionGeneration == noiseService.sessionGeneration(for: peerID) else {
+            return
+        }
+        resumeHybridRekey(with: peerID, sessionGeneration: attempt.sessionGeneration)
+    }
+
     // MARK: - Initiator Steps
 
     private func sendHybridRekeyInit(
@@ -327,10 +356,22 @@ extension BLEService {
 
     private func restartHybridRekey(with peerID: PeerID, sessionGeneration generation: UUID) {
         guard let kem = offeredHybridRekeyKEM,
-              privateMediaSessions.authenticatedCapabilities(for: peerID, generation: generation)?
-                .contains(.hybridPQRekey) == true,
               noiseService.sessionRole(for: peerID, sessionGeneration: generation) == .initiator,
               noiseService.hybridRekeyStatus(for: peerID) == .classical else {
+            return
+        }
+        guard privateMediaSessions.authenticatedCapabilities(for: peerID, generation: generation)?
+                .contains(.hybridPQRekey) == true else {
+            // Withdrawn for now: keep the restart (and its budget) until the
+            // peer's authenticated state offers the upgrade again.
+            hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
+                guard attempt.abandoned,
+                      attempt.restarts < TransportConfig.hybridRekeyMaxRestartsPerSession else {
+                    return false
+                }
+                attempt.restartAwaitingOffer = true
+                return true
+            }
             return
         }
         let restarted = hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
@@ -340,6 +381,7 @@ extension BLEService {
             }
             attempt.restarts += 1
             attempt.abandoned = false
+            attempt.restartAwaitingOffer = false
             attempt.initsSent = 0
             attempt.timerToken = UUID()
             return true

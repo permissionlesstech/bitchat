@@ -168,9 +168,9 @@ BLE mesh delivery is lossy and can reorder packets, so neither side switches unt
 
 Failed trial decryptions do not change cipher state, so trying the current, pending, and retired keys in turn is safe. Every limit below only bounds effort; none of them can lose a message.
 
-- The initiator sends an init at most `TransportConfig.hybridRekeyMaxInitAttempts` (3) times, 8 s apart. If none is answered, the attempt is abandoned and the session stays classical. It restarts after a 5-minute back-off, at most twice per session, and only while the peer still offers bit 13.
+- The initiator sends an init at most `TransportConfig.hybridRekeyMaxInitAttempts` (3) times, 8 s apart. If none is answered, the attempt is abandoned and the session stays classical. It restarts after a 5-minute back-off, at most twice per session, and only while the peer still offers bit 13. If the offer is withdrawn when the back-off ends, that restart waits until the peer's authenticated state offers it again.
 - The initiator sends its `keysReady` confirmation up to 4 times, 4 s apart. After that, any traffic from the responder proves the link works and re-sends it, at most once every 30 s, until step 4 arrives.
-- A step that comes due while the peer is out of reach, or while the session is quarantined during a reconnect, pauses instead of spending its budget. It resumes on the next traffic from the peer or when a quarantine rolls back. A replaced session cancels it.
+- A step that comes due while the peer is out of reach, or while the session is quarantined during a reconnect, pauses instead of spending its budget. It resumes on the next encrypted traffic or verified announce from the peer, or when a quarantine rolls back. A replaced session cancels it.
 - Turning the setting off stops attempts that have not exchanged keys yet. Sessions that already switched keep their keys.
 
 ## Integration with BitChat
