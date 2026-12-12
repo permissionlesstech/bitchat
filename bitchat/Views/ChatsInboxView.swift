@@ -110,11 +110,7 @@ struct ChatsInboxView: View {
                 pendingDeleteRow = nil
             }
         } message: { row in
-            if row.isGroup {
-                Text(verbatim: "Leave #\(row.displayName) and permanently erase its local chat history on this device?")
-            } else {
-                Text(verbatim: "Permanently delete local chat history with \(row.displayName) on this device?")
-            }
+            Text(verbatim: row.deleteConfirmationMessage)
         }
     }
 
