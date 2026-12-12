@@ -1280,7 +1280,8 @@ struct NotificationServiceProcessorTests {
                 startedCont.resume()
                 PushNotificationExtensionBridge.clearAll(
                     in: defaultsBox.value,
-                    lockFileURL: lockFileURL
+                    lockFileURL: lockFileURL,
+                    lockWaitLimit: 60
                 )
                 clearFinished.signal()
             }
@@ -1302,7 +1303,253 @@ struct NotificationServiceProcessorTests {
             ) == 1
         )
     }
+
+    @Test func clearAllStopsWaitingForAStalledLockHolderAndStillWipes() throws {
+        let suiteName = "nse-flock-bound-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let lockDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nse-flock-bound-dir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: lockDir) }
+        let lockFileURL = lockDir.appendingPathComponent(".pushExt.lock")
+
+        defaults.set(["evt-1"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+        defaults.set(false, forKey: PushNotificationExtensionBridge.hidePreviewsKey)
+
+        // An independent descriptor stands in for another process that holds
+        // the lock and never releases it while the calls below run.
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(fd >= 0)
+        while flock(fd, LOCK_EX) != 0 && errno == EINTR {}
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+
+        // The bounded variant gives up and reports that it runs without the file lock.
+        let descriptor = NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+            defaults: defaults,
+            lockFileURL: lockFileURL,
+            maxWait: 0.05
+        ) { $0 }
+        #expect(descriptor == nil)
+
+        // The wipe gives up the same way. It still clears the shared state and
+        // advances the generation in defaults.
+        PushNotificationExtensionBridge.clearAll(
+            in: defaults,
+            lockFileURL: lockFileURL,
+            lockWaitLimit: 0.05
+        )
+
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == nil)
+        let defaultsGeneration = (defaults.object(forKey: NotificationServiceProcessor.panicGenerationKey) as? NSNumber)?
+            .uint64Value
+        #expect(defaultsGeneration == 1)
+    }
     #endif
+
+    @Test func lockFailureNeverSkipsAPrivacyTighteningPreferenceWrite() throws {
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-lock-tighten-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nse-lock-tighten-dir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // A regular file as the parent forces open(..., O_CREAT) to fail with ENOTDIR.
+        let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("blocker".utf8).write(to: parentFileURL)
+        let unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+        let handoff = PushAuthenticatedHandoff(
+            id: UUID().uuidString,
+            recipientPubkeyHex: recipient.publicKeyHex,
+            senderPubkeyHex: String(repeating: "ab", count: 32),
+            peerID: nil,
+            rumorID: "seeded-rumor",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: "seeded content",
+            storedAt: Int(now.timeIntervalSince1970)
+        )
+        let sealedHandoffs = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff],
+                nostrPrivateKey: recipient.privateKey
+            )
+        )
+        defaults.set(sealedHandoffs, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        // Tightening writes go ahead without the lock file.
+        PushNotificationExtensionBridge.syncHideMessagePreviews(
+            true,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == true)
+
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+            false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+
+        // Loosening writes still fail closed.
+        PushNotificationExtensionBridge.syncHideMessagePreviews(
+            false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == true)
+
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+            true,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
+    }
+
+    /// Builds the state for a commit that stalls while it holds the lock file:
+    /// a synced bridge with previews on and history kept, one push to process,
+    /// and a second lock path that cannot be opened. A bridge call made with
+    /// that second path goes ahead without the lock file, as the bounded wait
+    /// does when the holder is another process.
+    private struct StalledCommitFixture {
+        let defaults: UserDefaults
+        let suiteName: String
+        let tempDir: URL
+        let lockFileURL: URL
+        let unopenableLockURL: URL
+        let recipient: NostrIdentity
+        let content: UNMutableNotificationContent
+        let eventID: String
+        let now: Date
+
+        init() throws {
+            let sender = try NostrIdentity.generate()
+            recipient = try NostrIdentity.generate()
+            now = Date()
+            suiteName = "nse-stalled-commit-\(UUID().uuidString)"
+            defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nse-stalled-commit-dir-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            lockFileURL = tempDir.appendingPathComponent(".pushExt.lock", isDirectory: false)
+            let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+            try Data("blocker".utf8).write(to: parentFileURL)
+            unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+                in: defaults,
+                lockFileURL: lockFileURL
+            )
+            let wrap = try NostrProtocol.createNIP17PrivateMessage(
+                content: "Written while the commit was stalled",
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender
+            )
+            eventID = wrap.id
+            content = UNMutableNotificationContent()
+            content.userInfo = [
+                "event_id": wrap.id,
+                "gw": ["p": wrap.pubkey, "c": wrap.content]
+            ]
+        }
+
+        func cleanUp() {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    @Test func stalledCommitTakesItsWritesBackWhenAWipeWentAheadWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.clearAll(
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        #expect(result == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+    }
+
+    @Test func stalledCommitHonorsPreferencesTightenedWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(
+                    false,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+                PushNotificationExtensionBridge.syncHideMessagePreviews(
+                    true,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        // The push is still announced, but without the content-bearing handoff
+        // and without the preview that the two writes just turned off.
+        #expect(result != nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(fixture.content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(
+            defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)?
+                .contains(fixture.eventID) == true
+        )
+    }
 
     @Test func concurrentNSEAndClearAllStressLeavesCleanAppGroupAfterFinalWipe() async throws {
         final class UncheckedBox<T>: @unchecked Sendable {
@@ -1497,20 +1744,6 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
-
-        PushNotificationExtensionBridge.syncHideMessagePreviews(
-            true,
-            in: defaults,
-            lockFileURL: unopenableLockURL
-        )
-        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
-
-        PushNotificationExtensionBridge.syncPersistPrivateHistory(
-            false,
-            in: defaults,
-            lockFileURL: unopenableLockURL
-        )
-        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
 
         PushNotificationExtensionBridge.recordSeenEventIDs(
             ["seen-while-locked-out"],
