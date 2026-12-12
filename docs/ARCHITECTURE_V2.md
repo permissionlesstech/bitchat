@@ -8,12 +8,14 @@ Start in [AppRuntime](../bitchat/App/AppRuntime.swift) to trace startup or
 
 | Responsibility | Owner |
 | --- | --- |
-| Startup, lifecycle, deep links, notifications, shared content, Tor and relay observers | `AppRuntime` |
+| Startup, lifecycle, Tor and relay observers | `AppRuntime` with `AppRuntimeDependencies` |
+| Deep links, notification handoffs, shared content and selection observers | [AppRouteCoordinator](../bitchat/App/AppRouteCoordinator.swift) with `NotificationResponseRoute` for notification taps |
 | In-memory timelines, message indexes, delivery status, unread boundaries and conversation selection | `ConversationStore` on the main actor |
-| Direct-message routing, pending sends and retries | `MessageRouter` and its outbox |
+| Direct-message retries, acknowledgements, expiry and cancellation | `MessageRouter` with `PrivateMessageOutbox` for in-memory queues and `MessageRoutes` for transport selection |
+| Group membership and changes | `ChatGroupCoordinator` delegates key distribution to `GroupKeyDelivery`, outgoing messages to `GroupMessageDelivery` and incoming messages to `GroupMessageInbox` |
 | Private history and saved read receipts when persistence is enabled | `EncryptedHistoryStore` |
 | Transport wiring and coordination | `ChatViewModelBootstrapper`, `ChatViewModel` and its feature coordinators |
-| Presentation, navigation and actions | Feature models assembled by `AppRuntime` |
+| Window presentation and navigation | `ContentView` composes `ContentNavigationRail`, `ContentPresentationModifier` and `PublicConversationPane`. `PublicChatSearch` tracks matches per window. |
 
 `BitchatApp` installs the runtime's [environment models](../bitchat/App/AppEnvironmentModels.swift)
 in the SwiftUI tree. A view can observe the feature it renders, such as
@@ -38,6 +40,13 @@ that only forward the models into a sheet can pass the non-observing
    The router tracks outstanding sends separately from the visible timeline.
 
 ## Retrying a private message
+
+[MessageRoutes](../bitchat/Services/MessageRoutes.swift) evaluates live
+transport availability. [CourierDirectory](../bitchat/Services/Courier/CourierDirectory.swift)
+looks up potential carriers. [PrivateMessageOutbox](../bitchat/Services/Courier/PrivateMessageOutbox.swift)
+updates the current queue by peer and ID so a synchronous receipt cannot
+be overwritten by a stale batch. Favorite status changes have a separate
+[queue](../bitchat/Services/FavoriteNotificationQueue.swift).
 
 [MessageRouter](../bitchat/Services/MessageRouter.swift) retains a private
 message before handing it to a transport. A connected BLE peer can still
