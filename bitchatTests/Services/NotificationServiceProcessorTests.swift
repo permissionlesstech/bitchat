@@ -1588,6 +1588,9 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.hexData("") == Data())
         #expect(NotificationServiceProcessor.hexData("abc") == nil)
         #expect(NotificationServiceProcessor.hexData("zz") == nil)
+        // `UInt8(_:radix:)` accepts a sign, so a pair parser would read these as bytes.
+        #expect(NotificationServiceProcessor.hexData("+1") == nil)
+        #expect(NotificationServiceProcessor.hexData("-0") == nil)
         var expected = Data()
         var hex = ""
         for value in 0...255 {
