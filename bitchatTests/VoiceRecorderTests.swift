@@ -80,7 +80,7 @@ private final class VoiceRecorderTestSession: SessionApplying, @unchecked Sendab
     }
 }
 
-private final class TestVoiceAudioRecorder: VoiceAudioRecording, @unchecked Sendable {
+final class TestVoiceAudioRecorder: VoiceAudioRecording, @unchecked Sendable {
     let prepareResult: Bool
     let recordResult: Bool
 
@@ -129,7 +129,7 @@ private final class TestVoiceAudioRecorder: VoiceAudioRecording, @unchecked Send
     }
 }
 
-private final class TestVoiceAudioRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
+final class TestVoiceAudioRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
     struct Plan: Sendable {
         let prepareResult: Bool
         let recordResult: Bool
@@ -166,41 +166,19 @@ private final class TestVoiceAudioRecorderFactory: VoiceAudioRecorderCreating, @
     }
 }
 
-/// One-shot async gate that proves `VoiceRecorder.stopRecording` has reached
-/// its actor-reentrant padding boundary, then holds it there until the test has
-/// exercised a competing owner. Unlike `Task.yield()` plus a short real sleep,
-/// this remains deterministic when the full test suite saturates the executor.
-private final class VoiceRecorderPaddingGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private let entered = VoiceRecorderAsyncEvent()
-    private var isOpen = false
-    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+/// Holds stopRecording at its padding hook until the test releases it.
+@MainActor
+final class VoiceRecorderPaddingGate {
+    private let release = VoiceRecorderAsyncEvent()
+    private(set) var hasEntered = false
 
     func wait() async {
-        await withCheckedContinuation { continuation in
-            let resumeImmediately = lock.withLock { () -> Bool in
-                guard !isOpen else { return true }
-                openWaiters.append(continuation)
-                return false
-            }
-            entered.signal()
-            if resumeImmediately {
-                continuation.resume()
-            }
-        }
-    }
-
-    func waitUntilEntered() async {
-        await entered.wait()
+        hasEntered = true
+        await release.wait()
     }
 
     func open() {
-        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
-            isOpen = true
-            defer { openWaiters.removeAll() }
-            return openWaiters
-        }
-        waiters.forEach { $0.resume() }
+        release.signal()
     }
 }
 
@@ -344,15 +322,17 @@ struct VoiceRecorderTests {
         try await finishingHold.start()
         let firstURL = try #require(factory.urls.first)
         let finishTask = Task { await finishingHold.finish() }
-        await paddingGate.waitUntilEntered()
+        do {
+            defer { paddingGate.open() }
+            try #require(await TestHelpers.waitUntil { paddingGate.hasEntered })
 
-        await #expect(throws: VoiceRecorder.RecorderError.recordingInProgress) {
-            try await rejectedHold.start()
+            await #expect(throws: VoiceRecorder.RecorderError.recordingInProgress) {
+                try await rejectedHold.start()
+            }
+            // This is the view-model error path that used to globally cancel the
+            // shared recorder and delete `firstURL` during the padding sleep.
+            await rejectedHold.cancel()
         }
-        // This is the view-model error path that used to globally cancel the
-        // shared recorder and delete `firstURL` during the padding sleep.
-        await rejectedHold.cancel()
-        paddingGate.open()
 
         #expect(await finishTask.value == firstURL)
         await coordinator.drain()
