@@ -669,6 +669,11 @@ final class GeohashSubscriptionManager {
         setupNostrMessageHandling()
     }
 
+    @MainActor
+    func resetDMRelayListPublisher() {
+        dmRelayListPublisher.reset()
+    }
+
     /// Replaces the account DM / group gift-wrap subscription AND any active
     /// geohash DM subscription against the current Nostr identity & device seed
     /// (e.g. after restoring a backup or completing device linking).
@@ -734,9 +739,17 @@ final class DMRelayListPublisher {
     private let defaults: UserDefaults
     /// The digest of the list being sent, so overlapping calls send it once.
     private var digestInFlight: String?
+    private var resetGeneration: UInt64 = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+    }
+
+    @MainActor
+    func reset() {
+        resetGeneration &+= 1
+        digestInFlight = nil
+        defaults.removeObject(forKey: Self.digestKey)
     }
 
     /// `send` reports whether at least one relay accepted the event (NIP-01 `OK`).
@@ -756,13 +769,14 @@ final class DMRelayListPublisher {
             mode: mode,
             lastDigest: defaults.string(forKey: Self.digestKey)
         ), update.digest != digestInFlight else { return }
+        let generation = resetGeneration
         digestInFlight = update.digest
         send(update.event) { [weak self] accepted in
             guard let self else { return }
-            if self.digestInFlight == update.digest {
+            if self.resetGeneration == generation, self.digestInFlight == update.digest {
                 self.digestInFlight = nil
             }
-            if accepted && isStillCurrent() {
+            if accepted && self.resetGeneration == generation && isStillCurrent() {
                 self.defaults.set(update.digest, forKey: Self.digestKey)
             }
         }

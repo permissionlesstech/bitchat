@@ -229,6 +229,9 @@ final class PrivateConversationModel {
     @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
+    @ObservationIgnored private let nostrFollowsStore: NostrFollowsStore
+    @ObservationIgnored private let nostrProfileStore: NostrProfileStore
+    @ObservationIgnored private let prekeyBundleStore: PrekeyBundleStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -249,7 +252,10 @@ final class PrivateConversationModel {
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
         notificationCenter: NotificationCenter = .default,
-        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
+        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil,
+        nostrFollowsStore: NostrFollowsStore? = nil,
+        nostrProfileStore: NostrProfileStore? = nil,
+        prekeyBundleStore: PrekeyBundleStore? = nil
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
@@ -266,6 +272,9 @@ final class PrivateConversationModel {
         self.verificationService = verificationService ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
+        self.nostrFollowsStore = nostrFollowsStore ?? .shared
+        self.nostrProfileStore = nostrProfileStore ?? .shared
+        self.prekeyBundleStore = prekeyBundleStore ?? .shared
         let initialPeerID = conversations.selectedPrivatePeerID
         self.selectedPeerID = initialPeerID
         self.selectedHeaderState = initialPeerID.flatMap { peerID in
@@ -420,6 +429,15 @@ final class PrivateConversationModel {
             verificationService.resetForPanic()
             chatViewModel.verificationCoordinator.resetForPanic()
             PTTSettings.clearChatAutoListenPolicies()
+            nostrFollowsStore.clearExplicitFollows()
+            nostrProfileStore.resetForPanic()
+            prekeyBundleStore.wipe()
+            if let ble = chatViewModel.meshService as? BLEService,
+               ble.prekeyBundleStore !== prekeyBundleStore {
+                ble.prekeyBundleStore.wipe()
+            }
+            chatViewModel.userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
+            chatViewModel.nostrCoordinator.subscriptions.resetDMRelayListPublisher()
             settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
