@@ -369,6 +369,7 @@ extension ChatViewModel {
 
         case .peerListUpdated(let peers):
             peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            messageRouter.flushUnsentMeshMessages(for: peers, via: meshService)
             // A peer-list update follows every verified announce, which is
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)

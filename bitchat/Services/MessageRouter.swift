@@ -714,6 +714,32 @@ final class MessageRouter {
         }
     }
 
+    /// A relayed announce can restore a route without a direct connection
+    /// event. Only hand off offline mail here. Repeated announces must not
+    /// spend the retry budget of messages already waiting for a receipt.
+    func flushUnsentMeshMessages(for peers: [PeerID], via mesh: Transport) {
+        guard !outbox.snapshot.isEmpty, !peers.isEmpty else { return }
+        let announced = Set(peers.map { $0.toShort() })
+        let aliases = outbox.snapshot.keys.filter { peerID in
+            let shortID = peerID.toShort()
+            return announced.contains(shortID)
+                && !mesh.isPeerConnected(shortID)
+                && mesh.isPeerReachable(shortID)
+                && mesh.canDeliverPromptly(to: shortID)
+        }.sorted()
+        let entries = outbox.entries(for: aliases) { _, message in
+            message.sendAttempts == 0 && routes.canTransportCarry(mesh, content: message.content)
+        }
+        let currentDate = now()
+        var changed = false
+        for entry in entries {
+            if flushQueuedMessage(entry.message, for: entry.peerID, fallbackPeerID: entry.peerID.toShort(), now: currentDate) {
+                changed = true
+            }
+        }
+        if changed { persistOutbox() }
+    }
+
     func flushOutbox(for peerID: PeerID) {
         favorites.flush(for: peerID)
         let aliases = outbox.aliases(for: peerID)

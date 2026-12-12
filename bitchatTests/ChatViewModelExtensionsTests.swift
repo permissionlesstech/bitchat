@@ -51,6 +51,40 @@ private func makeTestableViewModel(
 struct ChatViewModelPrivateChatExtensionTests {
 
     @Test @MainActor
+    func indirectPeerAnnouncementSendsOfflineBurstOnce() throws {
+        let (viewModel, transport) = makeTestableViewModel()
+        let recipient = PeerID(hexData: Data(repeating: 0xA5, count: 32))
+        let remote = recipient.toShort()
+        let relay = PeerID(str: "0203040506070809")
+        let burst = (1...8).map { "queued during outage \($0)" }
+        for text in burst {
+            viewModel.sendPrivateMessage(text, to: recipient)
+        }
+        let queuedIDs = viewModel.privateMessages(for: recipient).map(\.id)
+        try #require(queuedIDs.count == burst.count)
+        #expect(transport.sentPrivateMessages.isEmpty)
+
+        // Only the relay reconnects directly. The recipient returns via
+        // a forwarded announce with its short wire ID.
+        transport.connectedPeers.insert(relay)
+        viewModel.didReceiveTransportEvent(.peerConnected(relay))
+        viewModel.didReceiveTransportEvent(.peerListUpdated([relay]))
+        #expect(transport.sentPrivateMessages.isEmpty)
+
+        transport.reachablePeers.insert(remote)
+        viewModel.didReceiveTransportEvent(.peerListUpdated([relay, remote]))
+        let sent = transport.sentPrivateMessages
+        #expect(sent.map { $0.content } == burst)
+        #expect(sent.map { $0.messageID } == queuedIDs)
+        #expect(sent.allSatisfy { $0.peerID == remote })
+
+        // The unacknowledged burst is still retained. Another announce
+        // must not consume a second attempt for every queued message.
+        viewModel.didReceiveTransportEvent(.peerListUpdated([relay, remote]))
+        #expect(transport.sentPrivateMessages.count == burst.count)
+    }
+
+    @Test @MainActor
     func sendPrivateMessage_mesh_storesAndSends() async {
         let (viewModel, transport) = makeTestableViewModel()
         // Use valid hex string for PeerID (32 bytes = 64 hex chars for Noise key usually, or just valid hex)
