@@ -144,6 +144,11 @@ enum PrivateConversationAvailability: Equatable {
     case nostrAvailable
     case nostrQueued
     case offline
+
+    /// The chat sends over Nostr relays, so a Tor problem holds its messages back.
+    var routesOverNostr: Bool {
+        self == .nostrAvailable || self == .nostrQueued
+    }
 }
 
 enum ContactAvailability: Equatable {
