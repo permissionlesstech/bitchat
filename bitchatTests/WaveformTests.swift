@@ -121,8 +121,8 @@ struct WaveformTests {
         #expect((bins.max() ?? 0) > 0.5)
     }
 
-    @Test("WaveformCache.purge handles canonical/symlink URLs and invalidates in-flight computations")
-    func purgeCanonicalizesURLAndDiscardsInFlightCompletion() async throws {
+    @Test("WaveformCache.purge handles canonical/symlink URLs and restarts in-flight computations")
+    func purgeCanonicalizesURLAndRestartsInFlightCompute() async throws {
         let m4aURL = try makeValidM4A(durationSeconds: 0.4)
         let aliasDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("waveform-alias-\(UUID().uuidString)", isDirectory: true)
@@ -148,20 +148,22 @@ struct WaveformTests {
         #expect(cache.cachedWaveform(for: m4aURL) == nil)
         #expect(cache.cachedDuration(for: m4aURL) == nil)
 
-        // Deterministically park the background compute handler, purge mid-flight,
-        // release compute to return non-empty samples, and verify the post-compute
-        // barrier executes without writing stale samples into the cache.
+        // Park the first compute, purge mid-flight, and check that the waiting
+        // request is answered from a fresh compute while the parked result is
+        // dropped once it finishes.
         let (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
         let (settledStream, settledCont) = AsyncStream.makeStream(of: Void.self)
         let releaseGate = DispatchSemaphore(value: 0)
+        let calls = ComputeCallCounter()
         let controlledCache = WaveformCache(
             computeHandler: { _, _ in
+                guard calls.next() == 1 else { return ([0.9, 0.1], 0.3) }
                 startedCont.yield()
                 releaseGate.wait()
                 return ([0.25, 0.75, 0.5], 0.5)
             },
             onPostComputeBarrier: {
-                settledCont.finish()
+                settledCont.yield()
             }
         )
 
@@ -183,17 +185,20 @@ struct WaveformTests {
         #expect(started)
 
         controlledCache.purge(url: m4aURL)
-        let completionSamples = await completionTask?.value ?? [1.0]
-        #expect(completionSamples.isEmpty)
+        let completionSamples = await completionTask?.value ?? []
+        #expect(completionSamples == [0.9, 0.1])
 
         releaseGate.signal()
-        for await _ in settledStream {}
-        #expect(controlledCache.cachedWaveform(for: m4aURL) == nil)
-        #expect(controlledCache.cachedDuration(for: m4aURL) == nil)
+        var settled = settledStream.makeAsyncIterator()
+        _ = await settled.next()
+        _ = await settled.next()
+        #expect(calls.count == 2)
+        #expect(controlledCache.cachedWaveform(for: m4aURL) == [0.9, 0.1])
+        #expect(controlledCache.cachedDuration(for: m4aURL) == 0.3)
     }
 
-    @Test("purge via symlinked parent after unlinking evicts cached waveform and discards in-flight completion")
-    func purgeViaSymlinkedParentAfterUnlinkEvictsCachedWaveformAndDiscardsInFlightCompletion() async throws {
+    @Test("purge via symlinked parent after unlinking evicts cached waveform and answers waiters empty")
+    func purgeViaSymlinkedParentAfterUnlinkEvictsCachedWaveformAndAnswersWaitersEmpty() async throws {
         let baseDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("waveform-parent-symlink-\(UUID().uuidString)", isDirectory: true)
         let realDir = baseDir.appendingPathComponent("real", isDirectory: true)
@@ -244,14 +249,19 @@ struct WaveformTests {
         let (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
         let (settledStream, settledCont) = AsyncStream.makeStream(of: Void.self)
         let releaseGate = DispatchSemaphore(value: 0)
+        let calls = ComputeCallCounter()
         let controlledCache = WaveformCache(
-            computeHandler: { _, _ in
+            computeHandler: { url, _ in
+                guard calls.next() == 1 else {
+                    // The restarted compute sees the file as it is now: gone.
+                    return FileManager.default.fileExists(atPath: url.path) ? ([0.9, 0.1], 0.3) : nil
+                }
                 startedCont.yield()
                 releaseGate.wait()
                 return ([0.25, 0.75, 0.5], 0.5)
             },
             onPostComputeBarrier: {
-                settledCont.finish()
+                settledCont.yield()
             }
         )
 
@@ -278,9 +288,61 @@ struct WaveformTests {
         #expect(completionSamples.isEmpty)
 
         releaseGate.signal()
-        for await _ in settledStream {}
+        var settled = settledStream.makeAsyncIterator()
+        _ = await settled.next()
+        _ = await settled.next()
+        #expect(calls.count == 2)
         #expect(controlledCache.cachedWaveform(for: m4aURL) == nil)
         #expect(controlledCache.cachedDuration(for: m4aURL) == nil)
+    }
+
+    @Test("resetForPanic answers in-flight requests empty without computing again")
+    func resetForPanicAnswersInFlightRequestsEmpty() async throws {
+        let m4aURL = try makeValidM4A(durationSeconds: 0.4)
+        defer { try? FileManager.default.removeItem(at: m4aURL) }
+
+        let (startedStream, startedCont) = AsyncStream.makeStream(of: Void.self)
+        let (settledStream, settledCont) = AsyncStream.makeStream(of: Void.self)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let calls = ComputeCallCounter()
+        let controlledCache = WaveformCache(
+            computeHandler: { _, _ in
+                _ = calls.next()
+                startedCont.yield()
+                releaseGate.wait()
+                return ([0.25, 0.75, 0.5], 0.5)
+            },
+            onPostComputeBarrier: {
+                settledCont.yield()
+            }
+        )
+
+        var completionTask: Task<[Float], Never>?
+        let started = await withCheckedContinuation { continuation in
+            Task {
+                var iter = startedStream.makeAsyncIterator()
+                _ = await iter.next()
+                continuation.resume(returning: true)
+            }
+            completionTask = Task {
+                await withCheckedContinuation { inner in
+                    controlledCache.waveformAndDuration(for: m4aURL, bins: 3) { samples, _ in
+                        inner.resume(returning: samples)
+                    }
+                }
+            }
+        }
+        #expect(started)
+
+        controlledCache.resetForPanic()
+        let completionSamples = await completionTask?.value ?? [1.0]
+        #expect(completionSamples.isEmpty)
+
+        releaseGate.signal()
+        var settled = settledStream.makeAsyncIterator()
+        _ = await settled.next()
+        #expect(calls.count == 1)
+        #expect(controlledCache.cachedWaveform(for: m4aURL) == nil)
     }
 
     // MARK: - Fixtures
@@ -366,5 +428,25 @@ struct WaveformTests {
     private func appendLE<T: FixedWidthInteger>(_ data: inout Data, _ value: T) {
         var little = value.littleEndian
         withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+}
+
+/// Counts calls to a `WaveformCache` compute handler, which runs on a background queue.
+private final class ComputeCallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    /// Records a call and returns its 1-based number.
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
     }
 }
