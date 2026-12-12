@@ -34,7 +34,10 @@ enum PushWakeupFetchOutcome: Equatable, Sendable {
 enum PushWakeupSettings {
     static let enabledKey = "bitchat.pushWakeup.enabled"
     static let gatewayURLKey = "bitchat.pushWakeup.gatewayURL"
-    static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
+    // Keep the old URL readable until the next successful sync. New registrations
+    // must not be mistaken for legacy confirmations if their Keychain scope is lost.
+    private static let legacyRegisteredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL"
+    private static let registeredGatewayURLKey = "bitchat.pushWakeup.registeredGatewayURL.v2"
     static let lastSyncedAtKey = "bitchat.pushWakeup.lastSyncedAt"
     static let defaultGatewayURL = "https://bitchat-push.fly.dev"
     /// Refresh active registrations every 7 days so they never hit the gateway's 30-day inactivity TTL.
@@ -67,10 +70,16 @@ enum PushWakeupSettings {
     }
 
     static func registeredGatewayURL(in defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: registeredGatewayURLKey) ?? ""
+        defaults.string(forKey: registeredGatewayURLKey) ?? defaults.string(forKey: legacyRegisteredGatewayURLKey) ?? ""
+    }
+
+    static func hasLegacyRegistration(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: registeredGatewayURLKey) == nil
+            && !registeredGatewayURL(in: defaults).isEmpty && lastSyncedAt(in: defaults) != nil
     }
 
     static func setRegisteredGatewayURL(_ url: String, in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: legacyRegisteredGatewayURLKey)
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             defaults.removeObject(forKey: registeredGatewayURLKey)
@@ -112,6 +121,7 @@ enum PushWakeupSettings {
     static func reset(in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: gatewayURLKey)
+        defaults.removeObject(forKey: legacyRegisteredGatewayURLKey)
         defaults.removeObject(forKey: registeredGatewayURLKey)
         defaults.removeObject(forKey: lastSyncedAtKey)
     }

@@ -32,6 +32,16 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertFalse(recovered.isVerified(fingerprint: "other-fp"))
     }
 
+    func test_readOnlyNostrLookupNeverCreatesAnIdentity() throws {
+        let keychain = MockKeychain()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        XCTAssertNil(try bridge.getCurrentNostrIdentity(createIfMissing: false))
+        let cold = NostrIdentityBridge(keychain: keychain)
+        XCTAssertNil(try cold.getCurrentNostrIdentity(createIfMissing: false))
+        let registered = try XCTUnwrap(try bridge.getCurrentNostrIdentity())
+        XCTAssertEqual(try cold.getCurrentNostrIdentity(createIfMissing: false)?.publicKey, registered.publicKey)
+    }
+
     func test_nostrIdentityBridge_transientReadErrorsDoNotOverwriteIdentityOrDeviceSeed() throws {
         let keychain = MockKeychain()
         let bridge = NostrIdentityBridge(keychain: keychain)
