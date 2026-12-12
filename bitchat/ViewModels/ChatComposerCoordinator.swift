@@ -291,7 +291,7 @@ private extension ChatComposerCoordinator {
         case .location(let channel):
             var tokens = Set<String>()
             for (pubkey, nick) in context.geoNicknames {
-                if !prefix.isEmpty && !nick.normalizedNickname.lowercased().hasPrefix(prefix) {
+                if !prefix.isEmpty && !nick.hasNormalizedLowercasedPrefix(prefix) {
                     continue
                 }
                 guard !context.isNostrBlocked(pubkeyHexLowercased: pubkey) else { continue }

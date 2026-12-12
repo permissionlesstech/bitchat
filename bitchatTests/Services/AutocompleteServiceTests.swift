@@ -77,4 +77,23 @@ struct AutocompleteServiceTests {
 
         #expect(mentionResult == "hi @alice")
     }
+
+    @Test("Suggestions match ASCII and Unicode nicknames case-insensitively across NFD/NFC")
+    func suggestionsMatchCaseAndUnicodeEquivalence() {
+        let service = AutocompleteService()
+
+        let asciiResult = service.getSuggestions(
+            for: "hey @AL",
+            peers: ["bob", "Alice", "ALICE_2", "albert", "al\u{0301}"],
+            cursorPosition: 7
+        )
+        #expect(asciiResult.suggestions == ["@ALICE_2", "@Alice", "@albert"])
+
+        let unicodeResult = service.getSuggestions(
+            for: "hi @e\u{0301}m",
+            peers: ["Émile", "emily", "e\u{0301}merson"],
+            cursorPosition: 7
+        )
+        #expect(unicodeResult.suggestions == ["@Émile", "@e\u{0301}merson"])
+    }
 }
