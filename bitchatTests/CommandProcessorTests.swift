@@ -1690,4 +1690,9 @@ private final class MockCommandContextProvider: CommandContextProvider {
         groupCommands.append(("list", ""))
         return .handled
     }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool { false }
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool { true }
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool { true }
 }
