@@ -264,6 +264,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     var geoDMConfirmDecision: Bool = true
+    var deferGeoDMConfirmation = false
+    private(set) var pendingGeoDMConfirmations: [@MainActor (Bool) -> Void] = []
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         geoPrivateMessages.append((content, recipientHex, messageID))
@@ -277,7 +279,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         geoPrivateMessages.append((content, recipientHex, messageID))
-        completion(geoDMConfirmDecision)
+        if deferGeoDMConfirmation {
+            pendingGeoDMConfirmations.append(completion)
+        } else {
+            completion(geoDMConfirmDecision)
+        }
     }
 
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
@@ -2616,5 +2622,114 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
+    }
+
+    @Test @MainActor
+    func flushPendingGeohashDMs_dropsBlockedRecipientsBeforeSendAndSurvivesLaterUnblock() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let bobHex = String(repeating: "a", count: 64).uppercased()
+        let carolHex = String(repeating: "b", count: 64)
+        let bobPeer = PeerID(nostr_: bobHex)
+        let carolPeer = PeerID(nostr_: carolHex)
+
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.nostrKeyMapping[bobPeer] = bobHex
+        context.nostrKeyMapping[carolPeer] = carolHex
+        context.nostrRelayConnected = false
+
+        coordinator.sendGeohashDM("secret for bob", to: bobPeer)
+        coordinator.sendGeohashDM("hello carol", to: carolPeer)
+        let bobMessageID = try #require(context.privateChats[bobPeer]?.last?.id)
+        let carolMessageID = try #require(context.privateChats[carolPeer]?.last?.id)
+
+        // Block Bob while offline and flush before relay reconnects.
+        context.blockedNostrPubkeys.insert(bobHex.lowercased())
+        coordinator.flushPendingGeohashDMs()
+
+        #expect(context.geoPrivateMessages.isEmpty)
+        #expect(context.privateChats[bobPeer]?.first(where: { $0.id == bobMessageID })?.deliveryStatus == .failed(
+            reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+        ))
+        #expect(context.privateChats[carolPeer]?.first(where: { $0.id == carolMessageID })?.deliveryStatus == .sending)
+
+        // Unblock Bob before relays reconnect -> previously pruned GeoDM must never resurrect.
+        context.blockedNostrPubkeys.remove(bobHex.lowercased())
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+
+        #expect(context.geoPrivateMessages.map(\.content) == ["hello carol"])
+        #expect(context.privateChats[carolPeer]?.first(where: { $0.id == carolMessageID })?.deliveryStatus == .sent)
+        #expect(context.privateChats[bobPeer]?.first(where: { $0.id == bobMessageID })?.deliveryStatus == .failed(
+            reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+        ))
+    }
+
+    @Test @MainActor
+    func discardPendingGeohashDMs_clearsThreadAndMessageEntriesWithoutSendingOnReconnect() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let bobHex = String(repeating: "c", count: 64)
+        let carolHex = String(repeating: "d", count: 64)
+        let bobPeer = PeerID(nostr_: bobHex)
+        let carolPeer = PeerID(nostr_: carolHex)
+
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.nostrKeyMapping[bobPeer] = bobHex
+        context.nostrKeyMapping[carolPeer] = carolHex
+        context.nostrRelayConnected = false
+
+        coordinator.sendGeohashDM("bob thread msg", to: bobPeer)
+        coordinator.sendPrivateEmote("* me waves *", localEcho: "me waves", to: bobPeer)
+        coordinator.sendGeohashDM("carol msg 1", to: carolPeer)
+        coordinator.sendGeohashDM("carol msg 2", to: carolPeer)
+        let carolFirstID = try #require(context.privateChats[carolPeer]?.first?.id)
+
+        coordinator.discardPendingGeohashDMs(for: bobPeer)
+        coordinator.discardPendingGeohashDM(messageID: carolFirstID)
+
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+
+        #expect(context.geoPrivateMessages.map(\.content) == ["carol msg 2"])
+    }
+
+    @Test @MainActor
+    func inFlightGeoDMCompletion_ignoresStaleCallbacksAfterDiscardAndFailsImmediatelyOnBlock() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let bobHex = String(repeating: "e", count: 64)
+        let carolHex = String(repeating: "f", count: 64)
+        let bobPeer = PeerID(nostr_: bobHex)
+        let carolPeer = PeerID(nostr_: carolHex)
+
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.nostrKeyMapping[bobPeer] = bobHex
+        context.nostrKeyMapping[carolPeer] = carolHex
+        context.nostrRelayConnected = true
+        context.deferGeoDMConfirmation = true
+
+        coordinator.sendGeohashDM("in flight discard", to: bobPeer)
+        coordinator.sendGeohashDM("in flight block", to: carolPeer)
+        let bobMessageID = try #require(context.privateChats[bobPeer]?.last?.id)
+        let carolMessageID = try #require(context.privateChats[carolPeer]?.last?.id)
+        #expect(context.pendingGeoDMConfirmations.count == 2)
+
+        // 1. Thread cleared/discarded while publish is in flight: late OK must not mark `.sent`.
+        coordinator.discardPendingGeohashDMs(for: bobPeer)
+        context.pendingGeoDMConfirmations[0](true)
+        #expect(context.privateChats[bobPeer]?.first(where: { $0.id == bobMessageID })?.deliveryStatus == .sending)
+
+        // 2. Recipient blocked while publish is in flight and relay rejects (`accepted == false`):
+        // fails immediately with blocked reason instead of scheduling retries.
+        context.blockedNostrPubkeys.insert(carolHex)
+        context.pendingGeoDMConfirmations[1](false)
+        #expect(context.privateChats[carolPeer]?.first(where: { $0.id == carolMessageID })?.deliveryStatus == .failed(
+            reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+        ))
+
+        context.blockedNostrPubkeys.remove(carolHex)
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoPrivateMessages.count == 2)
     }
 }

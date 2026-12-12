@@ -79,6 +79,7 @@ extension ChatViewModel {
     /// Empties the peer's chat but keeps the conversation alive (`/clear`).
     @MainActor
     func clearPrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let sourceConversationID = ConversationID.directPeer(peerID)
         // An active live-voice row owns an open FileHandle and may be
         // republished as frames/final media arrive. Treat it like an in-flight
@@ -364,6 +365,7 @@ extension ChatViewModel {
     /// Removes the peer's chat entirely, including unread state.
     @MainActor
     func removePrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
         cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
@@ -442,6 +444,7 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
+        privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
         var removed: BitchatMessage?
         for id in Array(conversations.conversationIDs(forMessageID: messageID)) {
             guard case .direct = id else { continue }
