@@ -469,6 +469,56 @@ enum NotificationServiceProcessor {
         return processedContent
     }
 
+    /// Thread-safe per-request completion registry for `UNNotificationServiceExtension`.
+    /// Apple may reuse one `NotificationService` instance across overlapping push
+    /// deliveries, so handlers and pre-sanitized timeout fallbacks must be tracked per
+    /// `UNNotificationRequest.identifier` rather than in a single shared slot.
+    final class DeliveryRegistry: @unchecked Sendable {
+        private struct Entry {
+            let fallbackContent: UNNotificationContent
+            let contentHandler: (UNNotificationContent) -> Void
+        }
+
+        private let lock = NSLock()
+        private var pendingByRequestID: [String: Entry] = [:]
+
+        init() {}
+
+        func register(
+            requestID: String,
+            fallbackContent: UNNotificationContent,
+            contentHandler: @escaping (UNNotificationContent) -> Void
+        ) {
+            let displaced: Entry? = lock.withLock {
+                pendingByRequestID.updateValue(
+                    Entry(fallbackContent: fallbackContent, contentHandler: contentHandler),
+                    forKey: requestID
+                )
+            }
+            if let displaced {
+                displaced.contentHandler(displaced.fallbackContent)
+            }
+        }
+
+        func deliverOnce(requestID: String, content: UNNotificationContent) {
+            let entry: Entry? = lock.withLock {
+                pendingByRequestID.removeValue(forKey: requestID)
+            }
+            entry?.contentHandler(content)
+        }
+
+        func expireAll() {
+            let drained: [Entry] = lock.withLock {
+                let entries = Array(pendingByRequestID.values)
+                pendingByRequestID.removeAll()
+                return entries
+            }
+            for entry in drained {
+                entry.contentHandler(entry.fallbackContent)
+            }
+        }
+    }
+
     /// Atomically pops previously delivered suppressed notification identifiers (so the
     /// extension can remove stale quiet cards from Notification Center) and records
     /// `currentRequestID` when the current push is a non-filtered suppressed control.
@@ -892,27 +942,187 @@ enum NotificationServiceProcessor {
         return collapsed.count > 240 ? String(collapsed.prefix(240)) + "…" : collapsed
     }
 
-    static func containsCashuBearerToken(_ text: String) -> Bool {
-        for prefix in ["cashuA", "cashuB"] {
-            var searchStart = text.startIndex
-            while let range = text.range(of: prefix, range: searchStart..<text.endIndex) {
-                var idx = range.upperBound
-                var validCount = 0
-                while idx < text.endIndex && validCount < 12 {
-                    let ch = text[idx]
-                    guard ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "+" || ch == "/" || ch == "=") else {
-                        break
-                    }
-                    validCount += 1
-                    idx = text.index(after: idx)
+    /// Fast UTF-8 prefilter so plain-text search can skip token scanning when a string
+    /// contains neither `cashuA`/`cashuB`, a `cashu:` URI scheme, nor percent-encoded `c`.
+    static func mightContainCashuBearerToken(_ text: String) -> Bool {
+        text.utf8.withContiguousStorageIfAvailable(scanCashuHint)
+            ?? Array(text.utf8).withUnsafeBufferPointer(scanCashuHint)
+    }
+
+    private static func scanCashuHint(_ utf8: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = utf8.count
+        guard count >= 12 else { return false }
+        var i = 0
+        while i < count {
+            let b0 = utf8[i]
+            if b0 == UInt8(ascii: "%"), i + 2 < count,
+               utf8[i + 1] == UInt8(ascii: "6") || utf8[i + 1] == UInt8(ascii: "4"),
+               utf8[i + 2] == UInt8(ascii: "3") {
+                return true
+            }
+            if i + 5 < count,
+               (b0 | 0x20) == UInt8(ascii: "c"),
+               (utf8[i + 1] | 0x20) == UInt8(ascii: "a"),
+               (utf8[i + 2] | 0x20) == UInt8(ascii: "s"),
+               (utf8[i + 3] | 0x20) == UInt8(ascii: "h"),
+               (utf8[i + 4] | 0x20) == UInt8(ascii: "u") {
+                let next = utf8[i + 5]
+                if (b0 == UInt8(ascii: "c")
+                    && utf8[i + 1] == UInt8(ascii: "a")
+                    && utf8[i + 2] == UInt8(ascii: "s")
+                    && utf8[i + 3] == UInt8(ascii: "h")
+                    && utf8[i + 4] == UInt8(ascii: "u")
+                    && (next == UInt8(ascii: "A") || next == UInt8(ascii: "B")))
+                    || next == UInt8(ascii: ":") {
+                    return true
                 }
-                if validCount >= 12 {
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static let leadingTokenPunctuation = Set("\"'([{<>*_~`“‘«—–")
+    private static let trailingTokenPunctuation = Set("\"'.,;:!?)]}>*~`”’»")
+    private static let maxCashuPercentDecodeBytes = 160_000
+
+    static func containsCashuBearerToken(_ text: String) -> Bool {
+        guard mightContainCashuBearerToken(text) else { return false }
+        for rawSlice in text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+            let word = trimWrapperPunctuation(rawSlice)
+            guard word.utf8.count >= 12 else { continue }
+            if hasCaseInsensitiveASCIIPrefix(word, "http://") || hasCaseInsensitiveASCIIPrefix(word, "https://") {
+                // Skip HTTP(S) authority and path segments (e.g. `github.com/cashuBTC/nuts/...`),
+                // inspecting only query/fragment values where web-wallet redeem links place tokens.
+                guard let qfIndex = word.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
+                    continue
+                }
+                let suffix = word[word.index(after: qfIndex)...]
+                for part in suffix.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "&" || $0 == "=" }) {
+                    let candidate = decodePercentIfBounded(trimWrapperPunctuation(part))
+                    if hasBareCashuToken(in: candidate[...]) {
+                        return true
+                    }
+                }
+                continue
+            }
+            if hasCaseInsensitiveASCIIPrefix(word, "cashu://") {
+                let stripped = word.dropFirst(8)
+                let decoded = trimWrapperPunctuation(decodePercentIfBounded(stripped)[...])
+                if startsWithCashuPayload(decoded) {
+                    return true
+                }
+                continue
+            }
+            if hasCaseInsensitiveASCIIPrefix(word, "cashu:") {
+                let stripped = word.dropFirst(6)
+                let decoded = trimWrapperPunctuation(decodePercentIfBounded(stripped)[...])
+                if startsWithCashuPayload(decoded) {
+                    return true
+                }
+                continue
+            }
+            if hasBareCashuToken(in: word) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func trimWrapperPunctuation(_ slice: Substring) -> Substring {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end, leadingTokenPunctuation.contains(slice[start]) {
+            start = slice.index(after: start)
+        }
+        while end > start {
+            let prev = slice.index(before: end)
+            guard trailingTokenPunctuation.contains(slice[prev]) else { break }
+            end = prev
+        }
+        return slice[start..<end]
+    }
+
+    private static func hasCaseInsensitiveASCIIPrefix(_ slice: Substring, _ lowerPrefix: StaticString) -> Bool {
+        let prefixCount = lowerPrefix.utf8CodeUnitCount
+        guard slice.utf8.count >= prefixCount else { return false }
+        return lowerPrefix.withUTF8Buffer { pBuf in
+            var idx = slice.utf8.startIndex
+            for i in 0..<prefixCount {
+                let b = slice.utf8[idx]
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                if lower != pBuf[i] { return false }
+                idx = slice.utf8.index(after: idx)
+            }
+            return true
+        }
+    }
+
+    private static func decodePercentIfBounded(_ slice: Substring) -> String {
+        guard slice.utf8.count <= maxCashuPercentDecodeBytes,
+              slice.utf8.contains(UInt8(ascii: "%")),
+              let decoded = String(slice).removingPercentEncoding else {
+            return String(slice)
+        }
+        return decoded
+    }
+
+    private static func hasBareCashuToken(in slice: Substring) -> Bool {
+        for prefix in ["cashuA", "cashuB"] {
+            var searchStart = slice.startIndex
+            while let range = slice.range(of: prefix, range: searchStart..<slice.endIndex) {
+                let atValidBoundary: Bool
+                if range.lowerBound == slice.startIndex {
+                    atValidBoundary = true
+                } else {
+                    let prev = slice[slice.index(before: range.lowerBound)]
+                    // Markdown, typographic quotes and Unicode dashes can
+                    // wrap a token; URL/path separators and token characters
+                    // do not start a bare token.
+                    atValidBoundary = prev == "`" || prev == "=" ||
+                        (prev.isPunctuation && !"/\\_.-".contains(prev))
+                }
+                if atValidBoundary, startsWithCashuPayload(slice[range.lowerBound...]) {
                     return true
                 }
                 searchStart = range.upperBound
             }
         }
         return false
+    }
+
+    private static func startsWithCashuPayload(_ slice: Substring) -> Bool {
+        let isV3: Bool
+        if slice.hasPrefix("cashuA") {
+            isV3 = true
+        } else if slice.hasPrefix("cashuB") {
+            isV3 = false
+        } else {
+            return false
+        }
+        let body = slice.dropFirst(6)
+        // Standard-Base64 V3 JSON tokens (`{"...` -> `ey...` / `ew...`) may contain `/`;
+        // V4 CBOR (`cashuB`) is Base64URL and path-like `/` segments (`cashuBTC/nuts/...`) are never tokens.
+        let allowSlash = isV3 && (body.hasPrefix("ey") || body.hasPrefix("ew"))
+        var idx = body.startIndex
+        var validCount = 0
+        while idx < body.endIndex && validCount < 12 {
+            let ch = body[idx]
+            let isAllowed = ch.isASCII && (
+                ch.isLetter
+                    || ch.isNumber
+                    || ch == "-"
+                    || ch == "_"
+                    || ch == "+"
+                    || ch == "="
+                    || ch == "."
+                    || (allowSlash && ch == "/")
+            )
+            guard isAllowed else { break }
+            validCount += 1
+            idx = body.index(after: idx)
+        }
+        return validCount >= 12
     }
 
     /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
@@ -1080,7 +1290,9 @@ enum NotificationServiceProcessor {
         if rawContent.utf8.count > maxPlaintextBytes {
             // Preserve authenticated sender metadata so blocked/muted/already-seen
             // suppression still runs even when full content exceeds handoff limits.
-            let truncated = String(rawContent.prefix(512))
+            // Slice well past a quoted reply header + 240-char preview window so a
+            // Cashu token near the preview boundary cannot be truncated mid-prefix.
+            let truncated = String(rawContent.prefix(2048))
             let preview = sanitizePreviewText(truncated)
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,
