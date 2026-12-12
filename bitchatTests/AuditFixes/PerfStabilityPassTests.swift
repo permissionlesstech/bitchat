@@ -98,16 +98,24 @@ struct PerfStabilityPassTests {
         let conn = DummyConn()
         let connID = ObjectIdentifier(conn)
 
-        let gate = AsyncStream<Void>.makeStream()
+        let startGate = AsyncStream<Void>.makeStream()
+        let midDrainGate = AsyncStream<Void>.makeStream()
         let deallocated = OSAllocatedUnfairLock(initialState: 0)
         let consumed = OSAllocatedUnfairLock(initialState: 0)
         let frameSize = 256 * 1024
         let totalFrames = 40 // Below head > 64 compaction threshold, but 10 MiB > 4 MiB cap
+        let midDrainCount = 4
 
         let started = router.startPipeline(for: relayURL, connectionID: connID) { stream in
             Task {
-                for await _ in gate.stream { break }
-                for await _ in stream {
+                for await _ in startGate.stream { break }
+                var iterator = stream.makeAsyncIterator()
+                for _ in 0..<midDrainCount {
+                    guard await iterator.next() != nil else { return }
+                    consumed.withLock { $0 += 1 }
+                }
+                for await _ in midDrainGate.stream { break }
+                while await iterator.next() != nil {
                     consumed.withLock { $0 += 1 }
                 }
             }
@@ -128,8 +136,23 @@ struct PerfStabilityPassTests {
         #expect(freedWhilePaused >= totalFrames - 16)
 
         router.finishPipeline(for: relayURL)
-        gate.continuation.yield(())
-        gate.continuation.finish()
+        startGate.continuation.yield(())
+        startGate.continuation.finish()
+
+        // Wait until the consumer has popped `midDrainCount` frames while the rest stay buffered.
+        let midDeadline = Date().addingTimeInterval(2.0)
+        while consumed.withLock({ $0 }) < midDrainCount && Date() < midDeadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        // Consumed slots must release their payloads immediately before the queue drains or compacts.
+        let freedMidDeadline = Date().addingTimeInterval(2.0)
+        while deallocated.withLock({ $0 }) < freedWhilePaused + midDrainCount && Date() < freedMidDeadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(deallocated.withLock { $0 } >= freedWhilePaused + midDrainCount)
+
+        midDrainGate.continuation.yield(())
+        midDrainGate.continuation.finish()
 
         let deadline = Date().addingTimeInterval(2.0)
         while deallocated.withLock({ $0 }) < totalFrames && Date() < deadline {
@@ -174,8 +197,52 @@ struct PerfStabilityPassTests {
             }
         }
 
-        // Verify total drops still tracked accurately.
+        // Verify total drops still tracked accurately AND per-subscription map stays hard-capped at 2,048.
         #expect(router.totalDuplicateInboundEventDropCount == 2_600)
+        let retainedSubscriptions = (0..<2_600).filter {
+            router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-\($0)") > 0
+        }
+        #expect(retainedSubscriptions.count == 2_048)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-0") == 0)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-551") == 0)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-552") == 1)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-2599") == 1)
+
+        // Removing and re-adding the oldest retained subscription must not let its stale FIFO entry
+        // evict the newly recorded counter early.
+        let recycledSubID = "spoof-sub-552"
+        router.removeRecentInboundEvents(forSubscriptionID: recycledSubID)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: recycledSubID) == 0)
+
+        for subID in [recycledSubID, "spoof-sub-extra"] {
+            guard case .proceed(let epoch, let gen) = router.precheckInboundEvent(
+                subscriptionID: subID,
+                eventID: eventID,
+                relayUrl: "wss://relay.example"
+            ) else {
+                Issue.record("Expected precheck to proceed for \(subID)")
+                return
+            }
+            _ = router.recordVerifiedInboundEvent(
+                subscriptionID: subID,
+                eventID: eventID,
+                expectedResetEpoch: epoch,
+                expectedGeneration: gen
+            )
+            if case .duplicate = router.precheckInboundEvent(
+                subscriptionID: subID,
+                eventID: eventID,
+                relayUrl: "wss://relay.example"
+            ) {
+                // expected
+            } else {
+                Issue.record("Expected duplicate precheck for \(subID)")
+            }
+        }
+
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: recycledSubID) == 1)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-553") == 0)
+        #expect(router.duplicateInboundEventDropCount(forSubscriptionID: "spoof-sub-extra") == 1)
     }
 
     @Test("AudioSessionCoordinator handleMediaServicesWereReset resets cached state and interrupts holders")
@@ -289,15 +356,16 @@ struct PerfStabilityPassTests {
         #expect(model.unreadMeshMessageCount == 1)
     }
 
-    @Test("BoardStore caps non-orphan tombstones per author and globally")
-    func boardStoreCapsNonOrphanTombstones() throws {
+    @Test("BoardStore retains unexpired matched tombstones so deleted posts cannot reappear via gossip")
+    func boardStoreRetainsUnexpiredMatchedTombstones() throws {
         let clock = MutableClock(now: Date(timeIntervalSince1970: 1_700_000_000))
         let baseMs = UInt64(clock.now.timeIntervalSince1970 * 1000)
         let store = BoardStore(persistsToDisk: false, fileURL: nil, now: { clock.now })
         let author = Curve25519.Signing.PrivateKey()
         let key = author.publicKey.rawRepresentation
 
-        let cycles = BoardStore.Limits.maxTombstonesPerAuthor + 10
+        var firstDeletedPost: (wire: BoardWire, packet: BitchatPacket)?
+        let cycles = 25
         for idx in 0..<cycles {
             let ts = baseMs + UInt64(idx * 1000)
             let postID = Data((0..<16).map { byte in UInt8((idx + byte) & 0xFF) })
@@ -332,6 +400,9 @@ struct PerfStabilityPassTests {
                 signature: nil,
                 ttl: 5
             )
+            if idx == 0 {
+                firstDeletedPost = (postWire, postPacket)
+            }
             #expect(store.ingest(postWire, packet: postPacket) == .accepted)
 
             let tomb = BoardTombstonePacket(
@@ -353,9 +424,51 @@ struct PerfStabilityPassTests {
             #expect(store.ingest(tombWire, packet: tombPacket) == .accepted)
         }
 
-        // All posts were deleted, and retained tombstones for this author must be bounded.
+        // Unexpired matched tombstones must remain so gossip replay cannot resurrect deleted posts.
         #expect(store.posts(forGeohash: "9q8yy").isEmpty)
-        #expect(store.syncCandidates().count == BoardStore.Limits.maxTombstonesPerAuthor)
+        #expect(store.syncCandidates().count == cycles)
+        let replay = try #require(firstDeletedPost)
+        #expect(store.ingest(replay.wire, packet: replay.packet) == .rejected)
+        #expect(store.posts(forGeohash: "9q8yy").isEmpty)
+    }
+
+    @Test("PlaceFeedMediaUploadState ignores stale cancellation and error cleanups after a newer upload starts")
+    @MainActor
+    func placeFeedMediaUploadStateGuardsCleanupByGeneration() {
+        var state = PlaceFeedMediaUploadState()
+
+        let gen1 = state.begin()
+        let task1 = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        state.attach(task1, for: gen1)
+        #expect(state.isUploading)
+        #expect(state.task != nil)
+
+        // Reset (e.g. geohash switch) then start a fresh upload.
+        state.cancelActive(clearError: true)
+        #expect(task1.isCancelled)
+        #expect(!state.isUploading)
+        #expect(state.task == nil)
+
+        let gen2 = state.begin()
+        let task2 = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        state.attach(task2, for: gen2)
+        defer { task2.cancel() }
+
+        // Stale cancellation/error from upload #1 must not clobber upload #2's busy state or task.
+        let staleCancelApplied = state.finish(generation: gen1)
+        let staleErrorApplied = state.finish(generation: gen1, error: "stale error")
+        #expect(!staleCancelApplied)
+        #expect(!staleErrorApplied)
+        #expect(state.isUploading)
+        #expect(state.error == nil)
+        #expect(state.task != nil)
+        #expect(!task2.isCancelled)
+
+        // Completing the active generation cleanly clears busy state and task reference.
+        let activeFinishApplied = state.finish(generation: gen2)
+        #expect(activeFinishApplied)
+        #expect(!state.isUploading)
+        #expect(state.task == nil)
     }
 
     @Test("CarrierRelayEngine hard-caps uplinkDepositTimes under rotating spoofed PeerIDs")

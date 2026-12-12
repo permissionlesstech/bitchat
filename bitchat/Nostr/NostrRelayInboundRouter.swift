@@ -258,7 +258,10 @@ final class InboundFrameRouter: @unchecked Sendable {
     /// are rejected on commit.
     private var resetEpoch: UInt64 = 0
     private var duplicateInboundEventDropCount = 0
-    private var duplicateInboundEventDropCountBySubscription: [String: Int] = [:]
+    private var duplicateInboundEventDropCountBySubscription: [String: (count: Int, generation: UInt64)] = [:]
+    private var duplicateInboundEventDropOrder: [(subscriptionID: String, generation: UInt64)] = []
+    private var duplicateInboundEventDropOrderHead = 0
+    private var nextDuplicateDropGeneration: UInt64 = 0
 
     /// Start a relay's stream + consumer if one does not already exist.
     /// Returns true when a new pipeline was created. The bounded
@@ -492,6 +495,8 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionGenerationHead = 0
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
+        duplicateInboundEventDropOrder.removeAll(keepingCapacity: false)
+        duplicateInboundEventDropOrderHead = 0
         if clearReceivedCounts {
             messagesReceivedByRelay.removeAll()
         }
@@ -522,28 +527,48 @@ final class InboundFrameRouter: @unchecked Sendable {
     func duplicateInboundEventDropCount(forSubscriptionID subscriptionID: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0
+        return duplicateInboundEventDropCountBySubscription[subscriptionID]?.count ?? 0
     }
     #endif
 
     private func incrementDuplicateCountsLocked(for subscriptionID: String) -> (total: Int, subscription: Int) {
         duplicateInboundEventDropCount += 1
-        if let existing = duplicateInboundEventDropCountBySubscription[subscriptionID] {
-            let updated = existing + 1
-            duplicateInboundEventDropCountBySubscription[subscriptionID] = updated
-            return (duplicateInboundEventDropCount, updated)
+        if var existing = duplicateInboundEventDropCountBySubscription[subscriptionID] {
+            existing.count += 1
+            duplicateInboundEventDropCountBySubscription[subscriptionID] = existing
+            return (duplicateInboundEventDropCount, existing.count)
         }
-        if duplicateInboundEventDropCountBySubscription.count >= Self.maxTrackedDuplicateSubscriptions {
-            duplicateInboundEventDropCountBySubscription = duplicateInboundEventDropCountBySubscription.filter {
-                recentInboundEventKeysBySubscription[$0.key] != nil
+        while duplicateInboundEventDropCountBySubscription.count >= Self.maxTrackedDuplicateSubscriptions,
+              duplicateInboundEventDropOrderHead < duplicateInboundEventDropOrder.count {
+            let oldest = duplicateInboundEventDropOrder[duplicateInboundEventDropOrderHead]
+            duplicateInboundEventDropOrderHead += 1
+            if duplicateInboundEventDropCountBySubscription[oldest.subscriptionID]?.generation == oldest.generation {
+                duplicateInboundEventDropCountBySubscription.removeValue(forKey: oldest.subscriptionID)
             }
         }
-        if recentInboundEventKeysBySubscription[subscriptionID] != nil
-            || duplicateInboundEventDropCountBySubscription.count < Self.maxTrackedDuplicateSubscriptions {
-            duplicateInboundEventDropCountBySubscription[subscriptionID] = 1
-            return (duplicateInboundEventDropCount, 1)
-        }
+        compactDuplicateDropOrderIfNeededLocked()
+        nextDuplicateDropGeneration &+= 1
+        let generation = nextDuplicateDropGeneration
+        duplicateInboundEventDropCountBySubscription[subscriptionID] = (count: 1, generation: generation)
+        duplicateInboundEventDropOrder.append((subscriptionID: subscriptionID, generation: generation))
         return (duplicateInboundEventDropCount, 1)
+    }
+
+    private func compactDuplicateDropOrderIfNeededLocked() {
+        let shouldCompact = (duplicateInboundEventDropOrderHead >= 512
+            && duplicateInboundEventDropOrderHead * 2 >= duplicateInboundEventDropOrder.count)
+            || duplicateInboundEventDropOrder.count > Self.maxTrackedDuplicateSubscriptions * 2
+        guard shouldCompact else { return }
+        var compacted: [(subscriptionID: String, generation: UInt64)] = []
+        compacted.reserveCapacity(duplicateInboundEventDropCountBySubscription.count)
+        for idx in duplicateInboundEventDropOrderHead..<duplicateInboundEventDropOrder.count {
+            let entry = duplicateInboundEventDropOrder[idx]
+            if duplicateInboundEventDropCountBySubscription[entry.subscriptionID]?.generation == entry.generation {
+                compacted.append(entry)
+            }
+        }
+        duplicateInboundEventDropOrder = compacted
+        duplicateInboundEventDropOrderHead = 0
     }
 
     private func trimInboundEventCacheIfNeededLocked() {
