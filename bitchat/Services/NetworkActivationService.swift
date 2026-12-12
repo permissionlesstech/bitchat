@@ -40,11 +40,15 @@ extension NostrRelayManager: NetworkActivationRelayControlling {}
 extension TorURLSession: NetworkActivationProxyControlling {}
 
 /// Coordinates when the app is allowed to start Tor and connect to Nostr relays.
-/// Policy: permit start when (location permissions are authorized OR there
-/// exists at least one mutual favorite) AND the device has a usable network
-/// path. When there is provably no network at all we do not bootstrap Tor or
-/// spin relay reconnects — that only wastes battery on a mesh-only/offline
-/// device. BLE mesh is entirely independent of this gate.
+/// Policy: permit start when `basePolicyAllowed()` holds AND the device has a
+/// usable network path. The base policy holds when location permission is
+/// authorized, OR a mutual favorite exists, OR a location channel is selected,
+/// OR hybrid Nostr activity exists (an authorized multi-member group or a
+/// direct Nostr route), OR Home Feed is in use (an explicit follow or an
+/// enabled Public Handle). The privacy mode is not an input: one follow opens
+/// the gate in Stealth Mode too. When there is provably no network at all we
+/// do not bootstrap Tor or spin relay reconnects — that only wastes battery on
+/// a mesh-only/offline device. BLE mesh is entirely independent of this gate.
 @MainActor
 final class NetworkActivationService: ObservableObject {
     static let shared = NetworkActivationService()
@@ -393,8 +397,8 @@ final class NetworkActivationService: ObservableObject {
         }
     }
 
-    /// Base policy: who is allowed to use the network at all (permission or a
-    /// mutual favorite), ignoring current link state.
+    /// Base policy: who is allowed to use the network at all (any one of the
+    /// five signals below), ignoring current link state.
     private func basePolicyAllowed() -> Bool {
         let permOK = permissionProvider() == .authorized
         let hasMutual = !mutualFavoritesProvider().isEmpty
