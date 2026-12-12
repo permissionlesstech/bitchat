@@ -9,7 +9,10 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import Network
+import os
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("Blossom Encrypted Media Service Tests", .serialized)
@@ -989,6 +992,322 @@ struct BlossomEncryptedMediaServiceTests {
                 #expect(FileManager.default.fileExists(atPath: keepV2URL.path))
             }
         }
+    }
+
+    @Test("BlossomMediaService assigns distinct TorURLSession isolation contexts across public and encrypted DM uploads and downloads")
+    func blossomTrafficRoutesThroughDistinctIsolationContexts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-isolation-contexts-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (defaults, suiteName) = try makeIsolatedDefaults()
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                let sender = try NostrIdentity.generate()
+                let pngData = makeMinimalValidPNG()
+                let dmPlaintext = Data("isolated-dm-media-\(UUID().uuidString)".utf8)
+                let recordedContexts = Box<[TorURLSession.IsolationContext]>([])
+                let uploadedPublicBlob = Box<Data?>(nil)
+                let uploadedEncryptedBlob = Box<Data?>(nil)
+
+                let deps = BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        Issue.record("Legacy 2-arg performRequest should not run when performIsolatedRequest is set")
+                        return (Data(), 500)
+                    },
+                    performIsolatedRequest: { request, _, context in
+                        recordedContexts.withLock { $0.append(context) }
+                        switch context {
+                        case .blossomPublicUpload:
+                            let body = try #require(request.httpBody)
+                            uploadedPublicBlob.withLock { $0 = body }
+                            let hash = body.sha256Fingerprint()
+                            let json = #"{"url":"https://nostr.download/\#(hash).jpg","sha256":"\#(hash)"}"#
+                            return (Data(json.utf8), 200)
+                        case .blossomPublicDownload:
+                            let blob = try #require(uploadedPublicBlob.withLock { $0 })
+                            return (blob, 200)
+                        case .blossomDMUpload:
+                            let body = try #require(request.httpBody)
+                            uploadedEncryptedBlob.withLock { $0 = body }
+                            let hash = body.sha256Fingerprint()
+                            let json = #"{"url":"https://nostr.download/\#(hash).bin","sha256":"\#(hash)"}"#
+                            return (Data(json.utf8), 201)
+                        case .blossomDMDownload:
+                            let blob = try #require(uploadedEncryptedBlob.withLock { $0 })
+                            return (blob, 200)
+                        default:
+                            Issue.record("Unexpected Blossom isolation context: \(context.rawValue)")
+                            return (Data(), 500)
+                        }
+                    },
+                    now: { Date() }
+                )
+
+                let service = BlossomMediaService(defaults: defaults, dependencies: deps)
+
+                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                _ = try await service.fetchVerifiedImage(for: attachment)
+                let descriptor = try await service.uploadEncryptedBlob(
+                    plaintext: dmPlaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "dm-voice.m4a",
+                    senderIdentity: sender
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+                let (downloadedDM, _) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: false)
+                #expect(downloadedDM == dmPlaintext)
+
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+                let blobURL = try await service.downloadAndDecryptBlob(descriptor)
+                #expect(try Data(contentsOf: blobURL) == dmPlaintext)
+
+                let expectedContexts: [TorURLSession.IsolationContext] = [
+                    .blossomPublicUpload,
+                    .blossomPublicDownload,
+                    .blossomDMUpload,
+                    .blossomDMDownload,
+                    .blossomDMDownload
+                ]
+                #expect(recordedContexts.withLock { $0 } == expectedContexts)
+
+                // Overriding `performRequest` clears `performIsolatedRequest` so legacy
+                // test doubles continue intercepting requests cleanly.
+                let legacyOverrideUsed = Box<Bool>(false)
+                var overriddenDeps = deps
+                overriddenDeps.performRequest = { _, _ in
+                    legacyOverrideUsed.withLock { $0 = true }
+                    return (Data(), 204)
+                }
+                #expect(overriddenDeps.performIsolatedRequest == nil)
+                let req = URLRequest(url: try #require(URL(string: "https://nostr.download/test")))
+                let (_, status) = try await overriddenDeps.executeRequest(
+                    req,
+                    maxBytes: 1024,
+                    isolationContext: .blossomDMUpload
+                )
+                #expect(legacyOverrideUsed.withLock { $0 })
+                #expect(status == 204)
+            }
+        }
+    }
+
+    @Test("BlossomMediaDependencies.makeLive transmits distinct RFC 1929 SOCKS5 usernames across public and DM Blossom traffic")
+    func liveBlossomDependenciesSendDistinctSocks5IsolationCredentials() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-live-socks5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            let socksServer = try LoopbackSOCKS5AuthServer()
+            defer { socksServer.cancel() }
+
+            let portReady = await TestHelpers.waitUntil(
+                { socksServer.boundPort.withLock { $0 != nil } },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(portReady)
+            let port = try #require(socksServer.boundPort.withLock { $0 })
+            let captured = socksServer.captured
+
+            let torURLSession = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
+            defer { torURLSession.rebuild() }
+            torURLSession.setProxyMode(useTor: true)
+            let epoch = torURLSession.currentEpochNonce
+
+            let sessions: [URLSession] = [
+                torURLSession.session(for: .blossomPublicUpload),
+                torURLSession.session(for: .blossomPublicDownload),
+                torURLSession.session(for: .blossomDMUpload),
+                torURLSession.session(for: .blossomDMDownload)
+            ]
+            #expect(Set(sessions.map { ObjectIdentifier($0) }).count == 4)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let overlappingServer = "https://nostr.download"
+                let (defaults, suiteName) = try makeIsolatedDefaults(serverURL: overlappingServer)
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                var liveDeps = BlossomMediaDependencies.makeLive(torURLSession: torURLSession)
+                liveDeps.awaitTorReady = { true }
+                liveDeps.isNetworkActivationAllowed = { true }
+
+                let service = BlossomMediaService(defaults: defaults, dependencies: liveDeps)
+                let sender = try NostrIdentity.generate()
+                let pngData = makeMinimalValidPNG()
+
+                // 1. Public image upload -> .blossomPublicUpload
+                let publicUploadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+                } catch {}
+                let publicUploadAuths = captured.withLock { Array($0.dropFirst(publicUploadStart)) }
+                #expect(!publicUploadAuths.isEmpty)
+                #expect(publicUploadAuths.allSatisfy { $0.username == "blossom-public-upload" && $0.password == epoch })
+
+                // 2. Public image download -> .blossomPublicDownload
+                let publicAttachment = NostrProtocol.MediaAttachment(
+                    url: try #require(URL(string: "\(overlappingServer)/\(String(repeating: "a", count: 64)).jpg")),
+                    mimeType: "image/jpeg",
+                    sha256Hex: String(repeating: "a", count: 64),
+                    sizeBytes: 128,
+                    dimensions: "1x1"
+                )
+                let publicDownloadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.fetchVerifiedImage(for: publicAttachment)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail fetchVerifiedImage")
+                } catch {}
+                let publicDownloadAuths = captured.withLock { Array($0.dropFirst(publicDownloadStart)) }
+                #expect(!publicDownloadAuths.isEmpty)
+                #expect(publicDownloadAuths.allSatisfy { $0.username == "blossom-public-download" && $0.password == epoch })
+
+                // 3. Private DM/group encrypted upload -> .blossomDMUpload
+                let dmPlaintext = Data("wire-dm-payload-\(UUID().uuidString)".utf8)
+                let dmUploadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.uploadEncryptedBlob(
+                        plaintext: dmPlaintext,
+                        mimeType: "audio/mp4",
+                        fileName: "voice.m4a",
+                        senderIdentity: sender
+                    )
+                    Issue.record("Expected loopback SOCKS5 refusal to fail uploadEncryptedBlob")
+                } catch {}
+                let dmUploadAuths = captured.withLock { Array($0.dropFirst(dmUploadStart)) }
+                #expect(!dmUploadAuths.isEmpty)
+                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-dm-upload" && $0.password == epoch })
+
+                // 4. Private DM/group encrypted download -> .blossomDMDownload
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: dmPlaintext)
+                let dmDescriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "\(overlappingServer)/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice.m4a",
+                    s: dmPlaintext.count
+                )
+                let dmDownloadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.downloadAndDecryptData(dmDescriptor, allowDiskCache: false)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail downloadAndDecryptData")
+                } catch {}
+                let dmDownloadAuths = captured.withLock { Array($0.dropFirst(dmDownloadStart)) }
+                #expect(!dmDownloadAuths.isEmpty)
+                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-dm-download" && $0.password == epoch })
+            }
+        }
+    }
+}
+
+private struct CapturedSocksAuth: Equatable, Sendable {
+    let username: String
+    let password: String
+}
+
+private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "blossom.tor.socks5.test.server")
+    let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
+    let captured = OSAllocatedUnfairLock(initialState: [CapturedSocksAuth]())
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+
+        let boundPort = self.boundPort
+        let captured = self.captured
+        let queue = self.queue
+
+        listener.stateUpdateHandler = { [weak listener] state in
+            if case .ready = state, let port = listener?.port?.rawValue {
+                boundPort.withLock { $0 = port }
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 2, maximumLength: 260) { greeting, _, _, err in
+                guard err == nil, let greeting, greeting.count >= 2, greeting[0] == 0x05 else {
+                    conn.cancel()
+                    return
+                }
+                let nmethods = Int(greeting[1])
+                let finishGreeting: @Sendable (Data) -> Void = { fullGreeting in
+                    guard fullGreeting.count >= 2 + nmethods else {
+                        conn.cancel()
+                        return
+                    }
+                    conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { sendErr in
+                        guard sendErr == nil else {
+                            conn.cancel()
+                            return
+                        }
+                        conn.receive(minimumIncompleteLength: 3, maximumLength: 520) { authData, _, _, authErr in
+                            guard authErr == nil, let authData, authData.count >= 3, authData[0] == 0x01 else {
+                                conn.cancel()
+                                return
+                            }
+                            let ulen = Int(authData[1])
+                            guard authData.count >= 2 + ulen + 1 else {
+                                conn.cancel()
+                                return
+                            }
+                            let uBytes = authData.subdata(in: 2..<(2 + ulen))
+                            let plen = Int(authData[2 + ulen])
+                            guard authData.count >= 3 + ulen + plen else {
+                                conn.cancel()
+                                return
+                            }
+                            let pBytes = authData.subdata(in: (3 + ulen)..<(3 + ulen + plen))
+                            let user = String(data: uBytes, encoding: .utf8) ?? ""
+                            let pass = String(data: pBytes, encoding: .utf8) ?? ""
+                            captured.withLock { $0.append(CapturedSocksAuth(username: user, password: pass)) }
+                            conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { _ in
+                                conn.receive(minimumIncompleteLength: 4, maximumLength: 520) { _, _, _, _ in
+                                    conn.send(
+                                        content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+                                        completion: .contentProcessed { _ in conn.cancel() }
+                                    )
+                                }
+                            })
+                        }
+                    })
+                }
+                if greeting.count >= 2 + nmethods {
+                    finishGreeting(greeting)
+                } else {
+                    let missing = (2 + nmethods) - greeting.count
+                    conn.receive(minimumIncompleteLength: missing, maximumLength: missing) { rest, _, _, _ in
+                        finishGreeting(greeting + (rest ?? Data()))
+                    }
+                }
+            }
+        }
+        listener.start(queue: queue)
+    }
+
+    func cancel() {
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
+        listener.cancel()
     }
 }
 
