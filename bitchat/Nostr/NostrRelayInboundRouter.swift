@@ -23,7 +23,7 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let maxFrames: Int
     private let maxBytes: Int
-    private var entries: [(frame: InboundFrame, bytes: Int)] = []
+    private var entries: [(frame: InboundFrame, bytes: Int)?] = []
     private var head = 0
     private var bufferedBytes = 0
     private var isFinished = false
@@ -50,13 +50,13 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
         bufferedBytes += bytes
         while (entries.count - head) > maxFrames
             || ((entries.count - head) > 1 && bufferedBytes > maxBytes) {
-            bufferedBytes -= entries[head].bytes
+            if let shed = entries[head] {
+                bufferedBytes -= shed.bytes
+                entries[head] = nil
+            }
             head += 1
         }
-        if head > 64 && head * 2 >= entries.count {
-            entries.removeFirst(head)
-            head = 0
-        }
+        compactIfNeededLocked()
         lock.unlock()
     }
 
@@ -81,13 +81,9 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
-                if head < entries.count {
-                    let item = entries[head]
-                    bufferedBytes -= item.bytes
-                    head += 1
-                    compactIfNeededLocked()
+                if let frame = popNextEntryLocked() {
                     lock.unlock()
-                    continuation.resume(returning: item.frame)
+                    continuation.resume(returning: frame)
                     return
                 }
                 if isFinished || Task.isCancelled {
@@ -106,17 +102,24 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
     private func popBufferedLocked() -> InboundFrame? {
         lock.lock()
         defer { lock.unlock() }
+        return popNextEntryLocked()
+    }
+
+    private func popNextEntryLocked() -> InboundFrame? {
         guard head < entries.count else { return nil }
         let item = entries[head]
-        bufferedBytes -= item.bytes
+        entries[head] = nil
         head += 1
+        if let item {
+            bufferedBytes -= item.bytes
+        }
         compactIfNeededLocked()
-        return item.frame
+        return item?.frame
     }
 
     private func compactIfNeededLocked() {
         if head == entries.count {
-            entries.removeAll(keepingCapacity: true)
+            entries.removeAll(keepingCapacity: entries.capacity <= maxFrames * 2)
             head = 0
             bufferedBytes = 0
         } else if head > 64 && head * 2 >= entries.count {

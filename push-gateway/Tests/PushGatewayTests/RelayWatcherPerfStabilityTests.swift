@@ -60,7 +60,8 @@ struct RelayWatcherPerfStabilityTests {
             "sig": sigHex
         ]
         let frameData = try JSONSerialization.data(withJSONObject: ["EVENT", subID, event])
-        return (String(decoding: frameData, as: UTF8.self), id)
+        let frame = try #require(String(bytes: frameData, encoding: .utf8))
+        return (frame, id)
     }
 
     @Test("RelayWatcher emits gw_oversized for >4 KiB ciphertexts without retaining full payload and sweeps expired keys off-path")

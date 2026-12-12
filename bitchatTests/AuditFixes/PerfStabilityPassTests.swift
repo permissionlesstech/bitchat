@@ -90,6 +90,56 @@ struct PerfStabilityPassTests {
         #expect(drained.last?.hasPrefix("39") == true)
     }
 
+    @Test("InboundFrameRouter releases shed and consumed frame payloads immediately before queue compaction")
+    func inboundFrameRouterReleasesShedAndConsumedPayloadsImmediately() async {
+        let router = InboundFrameRouter()
+        let relayURL = "wss://shed-release.example"
+        final class DummyConn {}
+        let conn = DummyConn()
+        let connID = ObjectIdentifier(conn)
+
+        let gate = AsyncStream<Void>.makeStream()
+        let deallocated = OSAllocatedUnfairLock(initialState: 0)
+        let consumed = OSAllocatedUnfairLock(initialState: 0)
+        let frameSize = 256 * 1024
+        let totalFrames = 40 // Below head > 64 compaction threshold, but 10 MiB > 4 MiB cap
+
+        let started = router.startPipeline(for: relayURL, connectionID: connID) { stream in
+            Task {
+                for await _ in gate.stream { break }
+                for await _ in stream {
+                    consumed.withLock { $0 += 1 }
+                }
+            }
+        }
+        #expect(started)
+
+        for _ in 0..<totalFrames {
+            let storage = UnsafeMutableRawPointer.allocate(byteCount: frameSize, alignment: 1)
+            let data = Data(bytesNoCopy: storage, count: frameSize, deallocator: .custom { ptr, _ in
+                ptr.deallocate()
+                deallocated.withLock { $0 += 1 }
+            })
+            #expect(router.yield(InboundFrame(message: .data(data)), to: relayURL, from: connID))
+        }
+
+        // Before the consumer ever wakes up or compaction triggers, shed frames must already be freed.
+        let freedWhilePaused = deallocated.withLock { $0 }
+        #expect(freedWhilePaused >= totalFrames - 16)
+
+        router.finishPipeline(for: relayURL)
+        gate.continuation.yield(())
+        gate.continuation.finish()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while deallocated.withLock({ $0 }) < totalFrames && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(consumed.withLock { $0 } <= 16)
+        #expect(deallocated.withLock { $0 } == totalFrames)
+    }
+
     @Test("InboundFrameRouter bounds duplicate drop counters across arbitrary subscription IDs")
     func inboundFrameRouterBoundsDuplicateDropCounts() {
         let router = InboundFrameRouter()
