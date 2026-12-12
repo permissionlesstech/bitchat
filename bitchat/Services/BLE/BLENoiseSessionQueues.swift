@@ -85,6 +85,13 @@ struct BLENoiseSessionQueues {
         }
     }
 
+    /// Whether a private file waits in this peer's queue.
+    func hasPrivateFilePayload(for peerID: PeerID) -> Bool {
+        typedPayloadsByPeerID[peerID]?.contains {
+            NoisePayloadType.isPrivateFile(rawValue: $0.payload.first)
+        } ?? false
+    }
+
     #if DEBUG
     func typedPayloadCount(for peerID: PeerID) -> Int {
         typedPayloadsByPeerID[peerID]?.count ?? 0

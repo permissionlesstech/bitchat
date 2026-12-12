@@ -550,11 +550,19 @@ extension BLEService {
             }
             return
         }
+        // A private file parked in the transport queue waits for this proof
+        // too. If the expiry counted as idle, the policy would stay
+        // `.awaitingCapabilityProof`, the drain below would park the file
+        // again, and no deadline would be left to end it.
+        let hasQueuedPrivateMedia = onEngine {
+            pendingNoiseSessionQueues.hasPrivateFilePayload(for: peerID)
+        }
         let expiration = privateMediaSessions.expireProofDeadline(
             for: peerID,
             fingerprint: fingerprint,
             sessionGeneration: sessionGeneration,
-            nonce: nonce
+            nonce: nonce,
+            hasQueuedTransfer: hasQueuedPrivateMedia
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)

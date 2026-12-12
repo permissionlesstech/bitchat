@@ -86,6 +86,28 @@ struct BLENoiseSessionQueuesTests {
     }
 
     @Test
+    func hasPrivateFilePayloadSeesOnlyThatPeersQueuedFiles() {
+        let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let otherPeerID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        var queues = BLENoiseSessionQueues()
+
+        #expect(!queues.hasPrivateFilePayload(for: peerID))
+        queues.appendTypedPayload(Data([0x01, 0xBB]), for: peerID)
+        #expect(!queues.hasPrivateFilePayload(for: peerID))
+
+        queues.appendTypedPayload(
+            Data([NoisePayloadType.privateFile.rawValue, 0xAA]),
+            transferId: "media-1",
+            for: peerID
+        )
+        #expect(queues.hasPrivateFilePayload(for: peerID))
+        #expect(!queues.hasPrivateFilePayload(for: otherPeerID))
+
+        _ = queues.takeTypedPayloads(for: peerID)
+        #expect(!queues.hasPrivateFilePayload(for: peerID))
+    }
+
+    @Test
     func controlPayloadsDeduplicateAndRespectPerPeerCapWhilePreservingMedia() {
         let peerID = PeerID(str: "aaaaaaaaaaaaaaaa")
         var queues = BLENoiseSessionQueues()
