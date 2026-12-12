@@ -1038,6 +1038,243 @@ struct TorIsolationAndRoutingFixTests {
     }
 }
 
+// MARK: - Shared `.nostrGeo` Contexts
+
+/// The four places where `GeohashSubscriptionManager` closes a `.nostrGeo` context.
+enum GeoContextDisconnectTrigger: String, CaseIterable, Sendable {
+    case leaveChannelToMesh
+    case switchToOtherChannel
+    case samplingSetChange
+    case samplingEnd
+}
+
+@Suite("GeohashSubscriptionManager keeps a .nostrGeo context that another subscription uses", .serialized)
+struct SharedGeoContextDisconnectTests {
+    private static let relayURL = "wss://relay.primal.net"
+    private static let place = "9q8yy"
+    private static let otherPlace = "9q8yz"
+    private static let placeContext = TorURLSession.IsolationContext.nostrGeo(place)
+
+    @MainActor
+    private func makeChannels(
+        harness: ContextAwareRelayHarness
+    ) throws -> (GeohashSubscriptionManager, MinimalGeohashContext) {
+        // The caller keeps `geoContext` alive: the subscription manager holds it weakly.
+        let geoContext = MinimalGeohashContext(relayManager: harness.manager)
+        geoContext.identitiesByGeohash[Self.place] = try NostrIdentity.generate()
+        geoContext.identitiesByGeohash[Self.otherPlace] = try NostrIdentity.generate()
+        let presence = GeoPresenceTracker(context: geoContext)
+        let inbound = NostrInboundPipeline(context: geoContext, presence: presence)
+        let manager = GeohashSubscriptionManager(
+            context: geoContext,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { harness.manager },
+                closestRelays: { _, _ in [Self.relayURL] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+        return (manager, geoContext)
+    }
+
+    /// Puts the manager's own subscriptions into `.nostrGeo(place)`.
+    @MainActor
+    private func enter(
+        _ trigger: GeoContextDisconnectTrigger,
+        channels: GeohashSubscriptionManager,
+        geoContext: MinimalGeohashContext
+    ) throws {
+        switch trigger {
+        case .leaveChannelToMesh, .switchToOtherChannel:
+            channels.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: Self.place)))
+            try #require(geoContext.currentGeohash == Self.place)
+        case .samplingSetChange, .samplingEnd:
+            channels.beginGeohashSampling(for: [Self.place])
+            try #require(geoContext.geoSamplingSubs.values.contains(Self.place))
+        }
+    }
+
+    /// Removes them again through one of the four disconnect call sites.
+    @MainActor
+    private func fire(_ trigger: GeoContextDisconnectTrigger, channels: GeohashSubscriptionManager) {
+        switch trigger {
+        case .leaveChannelToMesh:
+            channels.switchLocationChannel(to: .mesh)
+        case .switchToOtherChannel:
+            channels.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: Self.otherPlace)))
+        case .samplingSetChange:
+            channels.beginGeohashSampling(for: [Self.otherPlace])
+        case .samplingEnd:
+            channels.endGeohashSampling()
+        }
+    }
+
+    @MainActor
+    private func placeConnection(harness: ContextAwareRelayHarness) async throws -> IsolatedMockConnection {
+        let connected = await TestHelpers.waitUntil(
+            { harness.sessionRegistry.connection(context: Self.placeContext, url: Self.relayURL) != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(connected)
+        return try #require(harness.sessionRegistry.connection(context: Self.placeContext, url: Self.relayURL))
+    }
+
+    @Test("A context with no other subscription is still closed", arguments: GeoContextDisconnectTrigger.allCases)
+    @MainActor
+    func closesUnusedContext(_ trigger: GeoContextDisconnectTrigger) async throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let (channels, geoContext) = try makeChannels(harness: harness)
+        #expect(!harness.manager.hasRegisteredSubscriptions(in: Self.placeContext))
+
+        try enter(trigger, channels: channels, geoContext: geoContext)
+        #expect(harness.manager.hasRegisteredSubscriptions(in: Self.placeContext))
+        let connection = try await placeConnection(harness: harness)
+
+        fire(trigger, channels: channels)
+
+        #expect(!harness.manager.hasRegisteredSubscriptions(in: Self.placeContext))
+        #expect(connection.cancelCount >= 1)
+        #expect(harness.evictedContexts.withLock { $0.contains(Self.placeContext) })
+
+        channels.endGeohashSampling()
+        harness.manager.disconnect()
+    }
+
+    @Test("A context that another subscription uses stays open", arguments: GeoContextDisconnectTrigger.allCases)
+    @MainActor
+    func keepsContextWithOtherSubscription(_ trigger: GeoContextDisconnectTrigger) async throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let (channels, geoContext) = try makeChannels(harness: harness)
+        try enter(trigger, channels: channels, geoContext: geoContext)
+
+        // Another owner subscribes for the same place, as a Place Feed does:
+        // no explicit context, so the relay manager resolves it from the filter.
+        let otherID = "place-feed"
+        harness.manager.subscribe(
+            filter: .geohashFeed([Self.place], since: nil, limit: 10),
+            id: otherID,
+            relayUrls: [Self.relayURL],
+            handler: { _ in }
+        )
+        try #require(harness.manager.hasRegisteredSubscription(id: otherID))
+        let connection = try await placeConnection(harness: harness)
+
+        fire(trigger, channels: channels)
+
+        #expect(harness.manager.hasRegisteredSubscription(id: otherID))
+        #expect(harness.manager.hasRegisteredSubscriptions(in: Self.placeContext))
+        #expect(connection.cancelCount == 0)
+        #expect(!harness.evictedContexts.withLock { $0.contains(Self.placeContext) })
+
+        // Once the other owner is gone, the same call site closes the context.
+        harness.manager.unsubscribe(id: otherID)
+        try enter(trigger, channels: channels, geoContext: geoContext)
+        fire(trigger, channels: channels)
+        #expect(connection.cancelCount >= 1)
+        #expect(harness.evictedContexts.withLock { $0.contains(Self.placeContext) })
+
+        channels.endGeohashSampling()
+        harness.manager.disconnect()
+    }
+
+    @Test("A saved place still gets new posts after the app goes to the background and returns")
+    @MainActor
+    func savedPlaceNotesSurviveBackgroundSamplingEnd() async throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let relay = harness.manager
+        let (channels, geoContext) = try makeChannels(harness: harness)
+
+        // A saved place is in the sampling set while the user is on Mesh.
+        channels.beginGeohashSampling(for: [Self.place])
+        try #require(geoContext.geoSamplingSubs.values.contains(Self.place))
+
+        // Home Feed holds a notes manager for the same place.
+        var notesIDs: [String] = []
+        let placeIdentity = try NostrIdentity.generate()
+        let notes = LocationNotesManager(
+            geohash: Self.place,
+            dependencies: LocationNotesDependencies(
+                relayLookup: { _, _ in [Self.relayURL] },
+                subscribe: { filter, id, relays, handler, onEOSE in
+                    notesIDs.append(id)
+                    relay.subscribe(
+                        filter: filter,
+                        id: id,
+                        relayUrls: relays,
+                        allowsEOSEGrace: true,
+                        handler: handler,
+                        onEOSE: onEOSE
+                    )
+                },
+                unsubscribe: { relay.unsubscribe(id: $0) },
+                sendEvent: { _, _ in },
+                deriveIdentity: { _ in placeIdentity },
+                now: { Date() }
+            )
+        )
+        let notesID = try #require(notesIDs.last)
+        try #require(relay.hasRegisteredSubscription(id: notesID))
+
+        func placePost(_ content: String) throws -> NostrEvent {
+            try NostrProtocol.createGeohashTextNote(
+                content: content,
+                geohash: Self.place,
+                senderIdentity: try NostrIdentity.generate(),
+                nickname: "alice",
+                createdAt: Date()
+            )
+        }
+
+        let firstConnection = try await placeConnection(harness: harness)
+        let before = try placePost("before the background")
+        try firstConnection.emitEvent(subscriptionID: notesID, event: before)
+        let loaded = await TestHelpers.waitUntil(
+            { notes.notes.map(\.id) == [before.id.lowercased()] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(loaded)
+
+        // Background, in the order of `AppRuntime.handleScenePhaseChange(.background)`.
+        channels.endGeohashSampling()
+        relay.disconnect()
+        #expect(relay.hasRegisteredSubscription(id: notesID))
+
+        // Foreground: the relays are reset and sampling starts again.
+        relay.resetAllConnections()
+        channels.beginGeohashSampling(for: [Self.place])
+        let reconnected = await TestHelpers.waitUntil(
+            {
+                guard let current = harness.sessionRegistry.connection(context: Self.placeContext, url: Self.relayURL) else {
+                    return false
+                }
+                return current !== firstConnection
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(reconnected)
+        let secondConnection = try #require(
+            harness.sessionRegistry.connection(context: Self.placeContext, url: Self.relayURL)
+        )
+
+        let after = try placePost("after the foreground")
+        try secondConnection.emitEvent(subscriptionID: notesID, event: after)
+        let arrived = await TestHelpers.waitUntil(
+            { notes.notes.contains { $0.id == after.id.lowercased() } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(arrived)
+        #expect(notesIDs.count == 1)
+
+        notes.cancel()
+        channels.endGeohashSampling()
+        relay.disconnect()
+    }
+}
+
 // MARK: - Test Doubles & Harnesses
 
 private func makeSignedTextEvent(content: String) throws -> NostrEvent {
