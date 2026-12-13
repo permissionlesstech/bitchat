@@ -88,6 +88,10 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     /// Optional artificial delay inside `startSenderListener` to exercise
     /// cancellation/teardown while listener startup is suspended in flight.
     var delayListenerStartNanoseconds: UInt64 = 0
+    /// When true, `receiveFromPeer` throws before connecting (e.g. Local Network TCC denied).
+    var failReceiveImmediately = false
+    /// When true, `receiveFromPeer` suspends before connecting (e.g. awaiting TCC prompt / mDNS).
+    var stallBeforeConnectForever = false
     /// When true, `receiveFromPeer` suspends until cancelled to simulate a
     /// peer that opens TCP and stops sending without closing the socket.
     var stallReceiveForever = false
@@ -130,9 +134,20 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         serviceToken: String,
         receiverAuth: Data,
         maxEncryptedBytes: Int,
+        onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
+        if failReceiveImmediately {
+            throw WiFiBulkLinkError.connectionFailed
+        }
+        if stallBeforeConnectForever {
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            throw WiFiBulkLinkError.cancelled
+        }
         if stallReceiveForever {
+            onConnected()
             while !Task.isCancelled {
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
@@ -161,6 +176,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         case .failure(let error):
             throw error
         }
+        onConnected()
         guard stream.count <= maxEncryptedBytes else {
             completion?(.failure(WiFiBulkLinkError.payloadTooLarge))
             throw WiFiBulkLinkError.payloadTooLarge
@@ -1095,6 +1111,7 @@ struct WiFiBulkTransferServiceTests {
                 serviceToken: offer.serviceToken,
                 receiverAuth: Data(repeating: 0xEE, count: WiFiBulkFrameCrypto.receiverAuthTagBytes),
                 maxEncryptedBytes: 64_000,
+                onConnected: {},
                 onProgress: { _ in }
             )
             Issue.record("Expected rogue probe to be rejected with authenticationFailed")
@@ -1112,6 +1129,177 @@ struct WiFiBulkTransferServiceTests {
         }
         #expect(senderSucceeded)
         #expect(receivedFile?.content == imageBytes)
+    }
+
+    @Test func wifiBulkOfferEnforcesFramedFilePayloadCeiling() throws {
+        #expect(WiFiBulkOfferPayload.maxBulkPayloadBytes == UInt32(FileTransferLimits.maxFramedFileBytes))
+
+        let key = Data(repeating: 0x11, count: WiFiBulkOfferPayload.transferKeyBytes)
+        let digest = Data(repeating: 0x22, count: WiFiBulkOfferPayload.sha256Bytes)
+
+        // Exact framed ceiling is valid (1 MiB file + max metadata framing).
+        let maxValid = WiFiBulkOfferPayload(
+            transferID: "tx-max-valid",
+            serviceToken: "bc-0102030405060708",
+            transportKind: .awdlBonjour,
+            payloadSize: UInt32(FileTransferLimits.maxFramedFileBytes),
+            payloadSHA256: digest,
+            transferKey: key
+        )
+        #expect(maxValid != nil)
+
+        // 1 byte over FileTransferLimits.maxFramedFileBytes (and 16 MiB) must be rejected
+        // so receivers never buffer multi-megabyte payloads that BitchatFilePacket rejects.
+        let overByOne = WiFiBulkOfferPayload(
+            transferID: "tx-over-1",
+            serviceToken: "bc-0102030405060708",
+            transportKind: .awdlBonjour,
+            payloadSize: UInt32(FileTransferLimits.maxFramedFileBytes) + 1,
+            payloadSHA256: digest,
+            transferKey: key
+        )
+        #expect(overByOne == nil)
+
+        // Manually crafted wire TLV carrying a 16 MiB payloadSize must fail decode.
+        var writer = TLVWriter(lengthWidth: .twoBytes, capacity: 160)
+        writer.append(0x01, byte: WiFiBulkOfferPayload.currentVersion)
+        writer.append(0x02, Data("tx-wire-16mib".utf8))
+        writer.append(0x03, Data("bc-0102030405060708".utf8))
+        writer.append(0x05, byte: WiFiBulkTransportKind.awdlBonjour.rawValue)
+        writer.append(0x06, bigEndian: UInt32(16 * 1024 * 1024))
+        writer.append(0x07, digest)
+        writer.append(0x08, key)
+        #expect(WiFiBulkOfferPayload.decode(writer.data) == nil)
+
+        // A maximal 1 MiB BitchatFilePacket encodes cleanly under the offer ceiling.
+        let oneMiBFile = BitchatFilePacket(
+            fileName: "max-photo.jpg",
+            fileSize: UInt64(FileTransferLimits.maxPayloadBytes),
+            mimeType: "image/jpeg",
+            content: Data(repeating: 0x7F, count: FileTransferLimits.maxPayloadBytes)
+        )
+        let encoded = try #require(oneMiBFile.encode())
+        #expect(encoded.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes))
+    }
+
+    @Test func receiverPreConnectFailureAndHangFallBackFastWithoutThirtySecondStall() async throws {
+        let alice = PeerID(str: "1111111111111111")
+        let bob = PeerID(str: "2222222222222222")
+        let file = BitchatFilePacket(
+            fileName: "clip.jpg",
+            fileSize: 32_768,
+            mimeType: "image/jpeg",
+            content: Data(repeating: 0x5A, count: 32_768)
+        )
+
+        // Case 1: Receiver socket fails before connecting (e.g. Local Network TCC denied).
+        // Even with long 5s offer / 30s transfer deadlines, receiver declines with
+        // `.transportUnavailable` and sender falls back to BLE immediately.
+        let senderDefaults1 = makeIsolatedDefaults()
+        let receiverDefaults1 = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: senderDefaults1)
+        PrivacyModeSettings.setMode(.everyday, in: receiverDefaults1)
+
+        let senderBackend1 = LoopbackWiFiBulkBackend()
+        let receiverBackend1 = LoopbackWiFiBulkBackend()
+        receiverBackend1.failReceiveImmediately = true
+
+        let sender1 = WiFiBulkTransferService(
+            backend: senderBackend1,
+            userDefaults: senderDefaults1,
+            offerTimeoutSeconds: 5.0,
+            transferTimeoutSeconds: 30.0
+        )
+        let receiver1 = WiFiBulkTransferService(
+            backend: receiverBackend1,
+            userDefaults: receiverDefaults1,
+            offerTimeoutSeconds: 5.0,
+            transferTimeoutSeconds: 30.0
+        )
+
+        var receivedAccepts1: [WiFiBulkAcceptPayload] = []
+        sender1.sendOfferPayload = { data, _ in
+            receiver1.handleInboundOfferPayload(data, from: alice)
+        }
+        receiver1.sendAcceptPayload = { data, _ in
+            if let decoded = WiFiBulkAcceptPayload.decode(data) {
+                receivedAccepts1.append(decoded)
+            }
+            sender1.handleInboundAcceptPayload(data, from: bob)
+        }
+
+        var fellBack1 = false
+        #expect(sender1.startBulkSend(file, to: bob, transferID: "tcc-denied", onFallbackToBLE: { fellBack1 = true }))
+        for _ in 0..<30 where !fellBack1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fellBack1)
+        #expect(receivedAccepts1.count == 1)
+        #expect(receivedAccepts1.first?.accepted == false)
+        #expect(receivedAccepts1.first?.declineReason == .transportUnavailable)
+        #expect(sender1.activeTransferCount == 0)
+        #expect(receiver1.activeTransferCount == 0)
+
+        // Case 2: Receiver hangs before connection setup (e.g. user staring at TCC prompt
+        // or mDNS browse hanging). Receiver MUST NOT emit `accepted: true` prematurely, so
+        // sender falls back on the short offer timeout rather than the 30s transfer timeout.
+        let senderDefaults2 = makeIsolatedDefaults()
+        let receiverDefaults2 = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: senderDefaults2)
+        PrivacyModeSettings.setMode(.everyday, in: receiverDefaults2)
+
+        let senderBackend2 = LoopbackWiFiBulkBackend()
+        let receiverBackend2 = LoopbackWiFiBulkBackend()
+        receiverBackend2.stallBeforeConnectForever = true
+
+        let sender2 = WiFiBulkTransferService(
+            backend: senderBackend2,
+            userDefaults: senderDefaults2,
+            offerTimeoutSeconds: 0.08,
+            transferTimeoutSeconds: 30.0
+        )
+        let receiver2 = WiFiBulkTransferService(
+            backend: receiverBackend2,
+            userDefaults: receiverDefaults2,
+            offerTimeoutSeconds: 0.08,
+            transferTimeoutSeconds: 30.0
+        )
+
+        var prematureAcceptSent = false
+        sender2.sendOfferPayload = { data, _ in
+            receiver2.handleInboundOfferPayload(data, from: alice)
+        }
+        receiver2.sendAcceptPayload = { data, _ in
+            if WiFiBulkAcceptPayload.decode(data)?.accepted == true {
+                prematureAcceptSent = true
+            }
+            sender2.handleInboundAcceptPayload(data, from: bob)
+        }
+
+        var fellBack2 = false
+        #expect(sender2.startBulkSend(file, to: bob, transferID: "tcc-hang", onFallbackToBLE: { fellBack2 = true }))
+        for _ in 0..<40 where !fellBack2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(!prematureAcceptSent)
+        #expect(fellBack2)
+        #expect(sender2.activeTransferCount == 0)
+        receiver2.cancelTransfer("tcc-hang")
+    }
+
+    @Test func liveNetworkBackendReportsAWDLBonjourTransport() {
+        let liveBackend = LiveNetworkWiFiBulkBackend()
+        #expect(!liveBackend.isWiFiAwareSupported)
+        #expect(liveBackend.preferredTransportKind == .awdlBonjour)
+
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(backend: liveBackend, userDefaults: defaults),
+            loraBridgeService: LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults)
+        )
+        #expect(TriBandRadioSheetView.activeBandsSummary(for: coordinator) == "BLE · P2P Wi-Fi")
     }
 }
 

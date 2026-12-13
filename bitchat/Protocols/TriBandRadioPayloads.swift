@@ -180,8 +180,9 @@ struct WiFiBulkOfferPayload: Equatable, Sendable {
     static let maxServiceTokenBytes = 64
     static let transferKeyBytes = 32
     static let sha256Bytes = 32
-    /// P2P Wi-Fi bursts support up to 16 MiB (16x BLE's 1 MiB ceiling).
-    static let maxBulkPayloadBytes: UInt32 = 16 * 1024 * 1024
+    /// Maximum framed `BitchatFilePacket` size accepted over a P2P Wi-Fi burst,
+    /// aligned with `FileTransferLimits.maxFramedFileBytes` (1 MiB file payload + TLV metadata).
+    static let maxBulkPayloadBytes = UInt32(FileTransferLimits.maxFramedFileBytes)
     static let maxFilenameHintBytes = 128
 
     let version: UInt8
