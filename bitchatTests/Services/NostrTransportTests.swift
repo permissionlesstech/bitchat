@@ -7,6 +7,7 @@
 //
 
 import Combine
+import CryptoKit
 import Foundation
 import os
 import Testing
@@ -1401,6 +1402,185 @@ struct NostrTransportTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(probe.sentEvents.isEmpty)
         withExtendedLifetime(transport) {}
+    }
+
+    @Test("sendFavoriteNotificationConfirmed propagates relay OK result and fails closed on invalid inputs")
+    @MainActor
+    func sendFavoriteNotificationConfirmed_propagatesRelayOKAndFailsClosed() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let originalSender = try NostrIdentity.generate()
+        let swappedSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let peerID = PeerID(hexData: Data(repeating: 0xD3, count: 32))
+        var activeSender = originalSender
+        var relayAccepts = false
+        var acceptedEvents: [NostrEvent] = []
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { activeSender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    if relayAccepts {
+                        acceptedEvents.append(event)
+                    }
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // 1. Invalid override fails closed with false.
+        let invalidResult = await withCheckedContinuation { continuation in
+            transport.sendFavoriteNotificationConfirmed(
+                to: peerID,
+                isFavorite: false,
+                recipientNpubOverride: "not-an-npub"
+            ) { accepted in
+                continuation.resume(returning: accepted)
+            }
+        }
+        #expect(!invalidResult)
+
+        // 2. Relay rejection propagates false.
+        let rejectedResult = await withCheckedContinuation { continuation in
+            transport.sendFavoriteNotificationConfirmed(
+                to: peerID,
+                isFavorite: false,
+                recipientNpubOverride: recipient.npub,
+                expectedSenderPubkeyHex: originalSender.publicKeyHex
+            ) { accepted in
+                continuation.resume(returning: accepted)
+            }
+        }
+        #expect(!rejectedResult)
+        #expect(acceptedEvents.isEmpty)
+
+        // 3. Identity mismatch before signing fails closed with false.
+        relayAccepts = true
+        let mismatchResult = await withCheckedContinuation { continuation in
+            transport.sendFavoriteNotificationConfirmed(
+                to: peerID,
+                isFavorite: true,
+                recipientNpubOverride: recipient.npub,
+                expectedSenderPubkeyHex: originalSender.publicKeyHex
+            ) { accepted in
+                continuation.resume(returning: accepted)
+            }
+            activeSender = swappedSender
+        }
+        #expect(!mismatchResult)
+        #expect(acceptedEvents.isEmpty)
+
+        // 4. Matching identity + relay OK returns true and delivers payload.
+        let confirmedResult = await withCheckedContinuation { continuation in
+            transport.sendFavoriteNotificationConfirmed(
+                to: peerID,
+                isFavorite: true,
+                recipientNpubOverride: recipient.npub,
+                expectedSenderPubkeyHex: swappedSender.publicKeyHex
+            ) { accepted in
+                continuation.resume(returning: accepted)
+            }
+        }
+        #expect(confirmedResult)
+        #expect(acceptedEvents.count == 1)
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("sendFriendInviteAcceptance allocates an earlier HLC order key synchronously before an immediate unfavorite")
+    @MainActor
+    func sendFriendInviteAcceptance_allocatesOrderBeforeAsyncMainActorHop() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let senderNoise = Curve25519.KeyAgreement.PrivateKey()
+        let senderSigning = Curve25519.Signing.PrivateKey()
+        let recipientNoiseKey = Data((50..<82).map(UInt8.init))
+        let peerID = PeerID(hexData: recipientNoiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: recipientNoiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "InviteCreator"
+        )
+        let probe = NostrTransportProbe()
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [recipientNoiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == recipientNoiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        transport.senderPeerID = PeerID(publicKey: senderNoise.publicKey.rawRepresentation)
+
+        let router = MessageRouter(
+            transports: [transport],
+            controlClockKeychain: keychain
+        )
+        let signedInvite = try #require(FriendInvite.makeSigned(
+            nickname: "Acceptor",
+            noisePublicKey: senderNoise.publicKey.rawRepresentation,
+            signingPublicKey: senderSigning.publicKey.rawRepresentation,
+            nostrIdentity: sender
+        ))
+        let acceptancePayload = signedInvite.favoriteAcceptancePayload()
+
+        // Invoke `sendFriendInviteAcceptance` and immediately call synchronous
+        // `router.sendFavoriteNotification(to:isFavorite: false)` in the same
+        // MainActor turn before `sendFriendInviteAcceptance`'s inner Task runs.
+        transport.sendFriendInviteAcceptance(to: peerID, payload: acceptancePayload)
+        router.sendFavoriteNotification(to: peerID, isFavorite: false)
+
+        let bothSent = await TestHelpers.waitUntil(
+            { probe.sentEvents.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(bothSent)
+
+        var acceptancePM: PrivateMessagePacket?
+        var unfavoritePM: PrivateMessagePacket?
+        for event in probe.sentEvents {
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: recipient)
+            let pm = try decodePrivateMessage(from: decoded.payload)
+            if pm.content.hasPrefix("[FAVORITED]") {
+                acceptancePM = pm
+            } else if pm.content.hasPrefix("[UNFAVORITED]") {
+                unfavoritePM = pm
+            }
+        }
+        let acc = try #require(acceptancePM)
+        let unfav = try #require(unfavoritePM)
+        let accParsed = try #require(FavoriteControlID.parse(acc.messageID))
+        let unfavParsed = try #require(FavoriteControlID.parse(unfav.messageID))
+        #expect(accParsed.writerID == unfavParsed.writerID)
+        #expect(accParsed.order < unfavParsed.order)
+        withExtendedLifetime((transport, router)) {}
     }
 
     @Test("Account-identity DELIVERED and READ ACKs route on .nostrDM while derived geohash identities stay on .nostrGeo")

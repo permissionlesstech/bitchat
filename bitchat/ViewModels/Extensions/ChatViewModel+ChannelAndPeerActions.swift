@@ -381,12 +381,14 @@ extension ChatViewModel {
         return routes
     }
 
-    /// True when at least one verified 1:1 Nostr route exists OR the user belongs
+    /// True when at least one verified 1:1 Nostr route exists, a Nostr-addressed
+    /// favorite notification is still awaiting confirmed relay delivery (e.g.
+    /// draining `[UNFAVORITED]` after removing the last contact), OR the user belongs
     /// to an authorized multi-member group (locally created/participated, or created
     /// by a user-favorited / verified 1:1 Nostr contact). Unsolicited BLE `groupInvite`s
     /// from strangers never auto-activate Nostr/Tor on a mesh-only device.
     func shouldActivateHybridNostr(forRoutes routes: [PeerID: String]) -> Bool {
-        if !routes.isEmpty {
+        if !routes.isEmpty || messageRouter.hasPendingNostrFavoriteNotifications {
             return true
         }
         let myFingerprint = myNoiseFingerprint()

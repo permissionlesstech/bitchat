@@ -229,6 +229,11 @@ private extension ChatViewModelBootstrapper {
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
         }
+        viewModel.messageRouter.onPendingNostrFavoriteNotificationsChanged = { [weak viewModel] in
+            guard let viewModel, !viewModel.isPanicResetting else { return }
+            viewModel.syncDirectNostrRoutes()
+        }
+        viewModel.messageRouter.configureFavoriteControlClockKeychain(viewModel.keychain)
         // Offline → online DM handoff: flush retained outbox messages, retry
         // bridge courier drops, flush queued hybrid group Nostr deliveries,
         // flush queued GeoDMs, ensure the gift-wrap inbox subscription is

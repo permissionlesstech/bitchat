@@ -1672,10 +1672,10 @@ struct MessageRouterTests {
         #expect(ble.sentFavoriteNotifications.count == 1)
     }
 
-    private static func decodeFavoriteNotificationContent(
+    private static func decodeFavoriteNotificationPacket(
         from event: NostrEvent,
         recipient: NostrIdentity
-    ) throws -> String {
+    ) throws -> PrivateMessagePacket {
         let (content, _, _) = try NostrProtocol.decryptPrivateMessage(
             giftWrap: event,
             recipientIdentity: recipient
@@ -1686,8 +1686,14 @@ struct MessageRouterTests {
         let packet = try #require(BitchatPacket.from(packetData))
         let payload = try #require(NoisePayload.decode(packet.payload))
         #expect(payload.type == .privateMessage)
-        let privateMessage = try #require(PrivateMessagePacket.decode(from: payload.data))
-        return privateMessage.content
+        return try #require(PrivateMessagePacket.decode(from: payload.data))
+    }
+
+    private static func decodeFavoriteNotificationContent(
+        from event: NostrEvent,
+        recipient: NostrIdentity
+    ) throws -> String {
+        try decodeFavoriteNotificationPacket(from: event, recipient: recipient).content
     }
 
     @Test @MainActor
@@ -2213,6 +2219,726 @@ struct MessageRouterTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(sentEvents.isEmpty)
         withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_nilQueueTimeIdentityDropsFailClosedWhenIdentityAppears() async throws {
+        let restoredSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xC9, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var activeSender: NostrIdentity?
+        var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "LockedQueuePeer",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { activeSender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let router = MessageRouter(transports: [MockTransport(), nostr])
+        nostr.onRelayConnectivityChanged = { [weak router] connected in
+            if connected {
+                router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            }
+        }
+        defer { nostr.onRelayConnectivityChanged = nil }
+
+        // Queue while Nostr identity is unreadable (nil), then install a new persona.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+        favorites.removeAll()
+        activeSender = restoredSender
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+
+        relaySubject.send(true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(sentEvents.isEmpty)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_relayRejectRetainsSnapshottedNpubAndRetriesUntilConfirmed() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xCA, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "HalfDeadRelayPeer",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var relayAccepts = false
+        var publishAttempts = 0
+        var allDispatchedEvents: [NostrEvent] = []
+        var acceptedEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    publishAttempts += 1
+                    allDispatchedEvents.append(event)
+                    if relayAccepts {
+                        acceptedEvents.append(event)
+                    }
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let router = MessageRouter(transports: [MockTransport(), nostr])
+        #expect(nostr.hasConnectedDMRelay)
+
+        // First live Nostr attempt hits a rejecting/half-dead relay right before
+        // the one-sided favorite record is deleted from persistence.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        #expect(!nostr.canSendFavoriteNotification(to: fullPeerID))
+
+        let firstTried = await TestHelpers.waitUntil(
+            { publishAttempts == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstTried)
+        #expect(acceptedEvents.isEmpty)
+
+        // Relay recovers: periodic retryUnconfirmedNostrMessages() must retry
+        // using the retained npub snapshot and clear once NIP-01 OK succeeds.
+        relayAccepts = true
+        router.retryUnconfirmedNostrMessages()
+        let confirmed = await TestHelpers.waitUntil(
+            { acceptedEvents.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(confirmed)
+        #expect(publishAttempts == 2)
+        let firstPacket = try Self.decodeFavoriteNotificationPacket(from: allDispatchedEvents[0], recipient: recipient)
+        let secondPacket = try Self.decodeFavoriteNotificationPacket(from: acceptedEvents[0], recipient: recipient)
+        #expect(firstPacket.messageID == secondPacket.messageID)
+        #expect(secondPacket.content == "[UNFAVORITED]:\(sender.npub)")
+
+        // A new subsequent toggle mints a distinct messageID so recipient-side
+        // PM deduplication applies the newer state transition.
+        favorites[noiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "HalfDeadRelayPeer",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 3),
+            lastUpdated: Date(timeIntervalSince1970: 4)
+        )
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+        let refavorited = await TestHelpers.waitUntil(
+            { acceptedEvents.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(refavorited)
+        let thirdPacket = try Self.decodeFavoriteNotificationPacket(from: acceptedEvents[1], recipient: recipient)
+        #expect(thirdPacket.messageID != firstPacket.messageID)
+        #expect(thirdPacket.content == "[FAVORITED]:\(sender.npub)")
+
+        // Already confirmed: subsequent sweeps/reconnects must not re-send.
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        router.flushAllOutbox()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(publishAttempts == 3)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_staleUnconnectedBLEReachabilityStillDeliversOverNostrAfterRemoval() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xCB, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let notificationCenter = NotificationCenter()
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "RecentBLEGhost",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let ble = MockTransport()
+        // Simulate BLE's 60-second post-disconnect reachability retention window
+        // (reachable, NOT connected).
+        ble.reachablePeers.formUnion([fullPeerID, shortPeerID])
+        let router = MessageRouter(transports: [ble, nostr])
+        nostr.onRelayConnectivityChanged = { [weak router] connected in
+            if connected {
+                router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            }
+        }
+        defer { nostr.onRelayConnectivityChanged = nil }
+
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+
+        // Mesh gets one prompt attempt without repeating on offline flushes.
+        #expect(ble.sentFavoriteNotifications.count == 1)
+        let meshMessageID = try #require(ble.sentFavoriteNotificationMessageIDs.first?.messageID)
+        router.flushOutbox(for: shortPeerID)
+        #expect(ble.sentFavoriteNotifications.count == 1)
+
+        // Because BLE was not directly connected, the Nostr snapshot must stay
+        // queued so relay reconnect still delivers [UNFAVORITED] carrying the
+        // exact same control messageID as the prompt mesh attempt.
+        relaySubject.send(true)
+        let delivered = await TestHelpers.waitUntil(
+            { sentEvents.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(delivered)
+        let packet = try Self.decodeFavoriteNotificationPacket(from: sentEvents[0], recipient: recipient)
+        #expect(packet.messageID == meshMessageID)
+        #expect(packet.content == "[UNFAVORITED]:\(sender.npub)")
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_intermediateMeshToggleInvalidatesInFlightCoalescing() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xCE, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "CoalescePeer",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        var dispatched: [(event: NostrEvent, completion: @MainActor (Bool) -> Void)] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    dispatched.append((event, completion))
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let ble = MockTransport()
+        let router = MessageRouter(transports: [ble, nostr])
+
+        // 1. Start Nostr [FAVORITED] publish M1 whose relay OK is delayed in flight.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+        let firstDispatched = await TestHelpers.waitUntil(
+            { dispatched.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstDispatched)
+        let firstPacket = try Self.decodeFavoriteNotificationPacket(from: dispatched[0].event, recipient: recipient)
+        #expect(firstPacket.content == "[FAVORITED]:\(sender.npub)")
+
+        // 2. While M1's OK is still pending, an unconnected mesh route briefly
+        //    delivers [UNFAVORITED] (M2), then disappears before the user re-favorites.
+        ble.reachablePeers.insert(fullPeerID)
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        #expect(ble.sentFavoriteNotificationMessageIDs.count == 1)
+        let meshUnfavoriteID = try #require(ble.sentFavoriteNotificationMessageIDs.first?.messageID)
+        #expect(meshUnfavoriteID != firstPacket.messageID)
+
+        ble.reachablePeers.removeAll()
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: true)
+
+        // 3. Delayed OK for M1 arrives: it must NOT confirm or reuse M1 across the
+        //    intervening [UNFAVORITED], and must immediately publish a fresh M3.
+        dispatched[0].completion(true)
+        let secondDispatched = await TestHelpers.waitUntil(
+            { dispatched.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(secondDispatched)
+        let finalPacket = try Self.decodeFavoriteNotificationPacket(from: dispatched[1].event, recipient: recipient)
+        #expect(finalPacket.content == "[FAVORITED]:\(sender.npub)")
+        #expect(finalPacket.messageID != firstPacket.messageID)
+        #expect(finalPacket.messageID != meshUnfavoriteID)
+
+        dispatched[1].completion(true)
+        #expect(!router.hasPendingNostrFavoriteNotifications)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_backwardClockCorrectionMaintainsMonotonicControlOrdering() async throws {
+        let clock = MutableTestClock()
+        let peerID = PeerID(str: "00000000000000cf")
+        let sharedKeychain = MockKeychain()
+        let ble = MockTransport()
+        ble.connectedPeers.insert(peerID)
+        let router = MessageRouter(
+            transports: [ble],
+            now: { clock.now },
+            controlClockKeychain: sharedKeychain
+        )
+
+        router.sendFavoriteNotification(to: peerID, isFavorite: true)
+        // Simulate a 5-second backward NTP wall-clock correction between toggles.
+        clock.now = clock.now.addingTimeInterval(-5)
+        router.sendFavoriteNotification(to: peerID, isFavorite: false)
+
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 2)
+        let firstParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[0].messageID)
+        )
+        let secondParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[1].messageID)
+        )
+        #expect(firstParsed.writerID == secondParsed.writerID)
+        #expect(firstParsed.order < secondParsed.order)
+
+        // Simulate a sender app restart while the corrected clock is still 4s behind
+        // the original pre-correction timestamp and the same sender identity remains active.
+        clock.now = clock.now.addingTimeInterval(1)
+        let restartedRouter = MessageRouter(
+            transports: [ble],
+            now: { clock.now },
+            controlClockKeychain: sharedKeychain
+        )
+        restartedRouter.sendFavoriteNotification(to: peerID, isFavorite: true)
+
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 3)
+        let postRestartParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[2].messageID)
+        )
+        #expect(postRestartParsed.writerID == firstParsed.writerID)
+        #expect(secondParsed.order < postRestartParsed.order)
+
+        // Same-identity queue clearing (`clearPendingFavoriteNotifications()`, called
+        // by `reloadIdentityAfterRestore`) must NOT erase the persisted logical clock.
+        restartedRouter.clearPendingFavoriteNotifications()
+        restartedRouter.sendFavoriteNotification(to: peerID, isFavorite: false)
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 4)
+        let postSameIdentityClearParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[3].messageID)
+        )
+        #expect(postSameIdentityClearParsed.writerID == firstParsed.writerID)
+        #expect(postRestartParsed.order < postSameIdentityClearParsed.order)
+
+        // Panic wipe resets the persisted logical clock and rotates the writerID cleanly.
+        restartedRouter.wipeOutbox()
+        restartedRouter.sendFavoriteNotification(to: peerID, isFavorite: false)
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 5)
+        let postWipeParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[4].messageID)
+        )
+        #expect(postWipeParsed.writerID != firstParsed.writerID)
+        #expect(postWipeParsed.order < secondParsed.order)
+
+        // Queued offline control retains its original creation order even if a
+        // linked sibling's newer self-sync arrives before the queued toggle flushes,
+        // so it cannot promote itself past a sibling's superseding watermark.
+        ble.connectedPeers.removeAll()
+        ble.reachablePeers.removeAll()
+        let deviceAKeychain = MockKeychain()
+        let deviceBKeychain = MockKeychain()
+        clock.now = Date(timeIntervalSince1970: 1_750_000_100)
+        let offlineRouterA = MessageRouter(
+            transports: [ble],
+            now: { clock.now },
+            controlClockKeychain: deviceAKeychain
+        )
+        offlineRouterA.sendFavoriteNotification(to: peerID, isFavorite: true)
+        #expect(ble.sentFavoriteNotificationMessageIDs.count == 5)
+
+        let snapA = FavoriteControlID.live.exportCausalSnapshot(
+            keychain: deviceAKeychain,
+            senderNostrPubkeyHex: nil,
+            senderNoiseFingerprint: ble.noiseIdentityFingerprint()
+        )
+        FavoriteControlID.live.importCausalSnapshot(
+            snapA,
+            keychain: deviceBKeychain,
+            senderNostrPubkeyHex: nil,
+            senderNoiseFingerprint: ble.noiseIdentityFingerprint()
+        )
+        let siblingUnfavoriteID = FavoriteControlID.live.nextID(
+            at: clock.now.addingTimeInterval(10),
+            keychain: deviceBKeychain,
+            senderNostrPubkeyHex: nil,
+            senderNoiseFingerprint: ble.noiseIdentityFingerprint()
+        )
+        let siblingParsed = try #require(FavoriteControlID.parse(siblingUnfavoriteID))
+        let coveredA = try #require(siblingParsed.causalPeers.first)
+
+        // Sibling self-sync arrives on Device A while Device A's older [FAVORITED] is still queued.
+        FavoriteControlID.live.observeControlID(
+            siblingUnfavoriteID,
+            keychain: deviceAKeychain,
+            senderNostrPubkeyHex: nil,
+            senderNoiseFingerprint: ble.noiseIdentityFingerprint()
+        )
+
+        // Device A reconnects and flushes the queued [FAVORITED]: its creation order must
+        // stay <= `coveredA` rather than advancing past Device B's causal watermark.
+        ble.connectedPeers.insert(peerID)
+        offlineRouterA.flushOutbox(for: peerID)
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 6)
+        let flushedAParsed = try #require(
+            FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[5].messageID)
+        )
+        #expect(flushedAParsed.writerID == coveredA.writerID)
+        #expect(flushedAParsed.order == FavoriteControlID.OrderKey(millis: coveredA.millis, seq: coveredA.seq))
+
+        // If `keychain.save` silently fails while the logical clock remains ahead
+        // of corrected wall time, the generator must retain the emitted `(millis, seq)`
+        // in memory instead of re-emitting a duplicate `(T, 2)` under the same writerID.
+        let saveFailKeychain = MockKeychain()
+        clock.now = Date(timeIntervalSince1970: 1_750_000_500)
+        let saveFailRouter = MessageRouter(
+            transports: [ble],
+            now: { clock.now },
+            controlClockKeychain: saveFailKeychain
+        )
+        saveFailRouter.sendFavoriteNotification(to: peerID, isFavorite: true) // persists (T, 1)
+        clock.now = clock.now.addingTimeInterval(-30) // backward clock step while Keychain holds T
+        saveFailKeychain.simulatedGenericSaveFailure = true
+        saveFailRouter.sendFavoriteNotification(to: peerID, isFavorite: false) // emits (T, 2), save fails
+        saveFailRouter.sendFavoriteNotification(to: peerID, isFavorite: true)  // must emit (T, 3) > (T, 2)
+
+        try #require(ble.sentFavoriteNotificationMessageIDs.count == 9)
+        let sf1 = try #require(FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[6].messageID))
+        let sf2 = try #require(FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[7].messageID))
+        let sf3 = try #require(FavoriteControlID.parse(ble.sentFavoriteNotificationMessageIDs[8].messageID))
+        #expect(sf1.writerID == sf2.writerID)
+        #expect(sf2.writerID == sf3.writerID)
+        #expect(sf1.order < sf2.order)
+        #expect(sf2.order < sf3.order)
+    }
+
+    @Test @MainActor
+    func sendFavoriteNotification_inviteAcceptanceInvalidatesQueuedUnfavoriteAndClockCorrectionRefreshesRumorTimestamp() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xCD, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        let baseNow = Date()
+        let clock = MutableTestClock()
+        // Start +20 minutes fast (> 900s Nostr rumor skew window) while relays are offline.
+        clock.now = baseNow.addingTimeInterval(20 * 60)
+
+        var dispatchedEvents: [NostrEvent] = []
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "InvitePeer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: baseNow,
+            lastUpdated: baseNow
+        )
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { event in
+                    dispatchedEvents.append(event)
+                },
+                sendEventImmediately: { event, completion in
+                    dispatchedEvents.append(event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        let router = MessageRouter(
+            transports: [nostr],
+            now: { clock.now },
+            controlClockKeychain: keychain
+        )
+
+        // 1. Offline unfavorite queues an entry while clock is +20m fast.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        #expect(router.hasPendingNostrFavoriteNotifications)
+
+        // 2. Direct `sendFriendInviteAcceptance` while still offline must invalidate
+        //    the queued unfavorite and advance the shared control clock.
+        nostr.sendFriendInviteAcceptance(to: fullPeerID, payload: "[FAVORITED]:\(sender.npub)")
+        #expect(!router.hasPendingNostrFavoriteNotifications)
+        let acceptanceQueued = await TestHelpers.waitUntil(
+            { dispatchedEvents.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(acceptanceQueued)
+        let acceptancePacket = try Self.decodeFavoriteNotificationPacket(from: dispatchedEvents[0], recipient: recipient)
+        let acceptanceParsed = try #require(FavoriteControlID.parse(acceptancePacket.messageID))
+
+        // 3. Second offline unfavorite must NOT coalesce with the pre-acceptance unfavorite;
+        //    then sender's wall clock corrects backwards 20 minutes to `baseNow + 5s`
+        //    before relays reconnect.
+        router.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        #expect(router.hasPendingNostrFavoriteNotifications)
+        clock.now = baseNow.addingTimeInterval(5)
+
+        relaySubject.send(true)
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        let unfavoriteFlushed = await TestHelpers.waitUntil(
+            { dispatchedEvents.count == 2 && !router.hasPendingNostrFavoriteNotifications },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(unfavoriteFlushed)
+
+        let decryptedUnfav = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: dispatchedEvents[1],
+            recipientIdentity: recipient
+        )
+        // Rumor timestamp uses the corrected publication wall time, passing the 900s skew check!
+        #expect(NostrInboundPipeline.isPlausibleRumorTimestamp(
+            decryptedUnfav.timestamp,
+            now: baseNow.addingTimeInterval(5)
+        ))
+
+        let unfavPacket = try Self.decodeFavoriteNotificationPacket(from: dispatchedEvents[1], recipient: recipient)
+        let unfavParsed = try #require(FavoriteControlID.parse(unfavPacket.messageID))
+        #expect(unfavParsed.writerID == acceptanceParsed.writerID)
+        #expect(acceptanceParsed.order < unfavParsed.order)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
+    func shouldActivateHybridNostr_staysTrueWhileDrainingLastDeletedContactOfflineUntilRelayOK() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xCC, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let meshOnlyPeerID = PeerID(str: "00000000000000cc")
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+
+        var pendingCompletion: (@MainActor (Bool) -> Void)?
+        var publishedEvents: [NostrEvent] = []
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    publishedEvents.append(event)
+                    pendingCompletion = completion
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let suiteName = "router-drain-gate-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: defaults),
+            userDefaults: defaults,
+            nostrTransport: nostr,
+            nostrActivationAllowed: { true },
+            panicMediaWipe: {}
+        )
+
+        // Mesh-only offline favorite toggles without an npub must NEVER activate Nostr/Tor.
+        vm.messageRouter.sendFavoriteNotification(to: meshOnlyPeerID, isFavorite: true)
+        #expect(!vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(!vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+        vm.messageRouter.cancelPendingFavoriteNotification(for: meshOnlyPeerID)
+
+        // Seed the sole verified 1:1 Nostr contact route, then queue [UNFAVORITED]
+        // and delete the route while offline (leaving zero stored routes/favorites/groups).
+        vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: recipient.publicKeyHex,
+            nickname: "LastNostrContact"
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        vm.messageRouter.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        vm.nostrPeerRouteStore.removeRoute(forFingerprint: noiseKey.sha256Fingerprint())
+        vm.syncDirectNostrRoutes()
+
+        #expect(vm.computedDirectNostrRoutes().isEmpty)
+        #expect(vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        // Relays connect: drain gate stays active across an initial OK-false rejection
+        // and only drops to false once NIP-01 OK confirms delivery.
+        relaySubject.send(true)
+        let firstDispatched = await TestHelpers.waitUntil(
+            { pendingCompletion != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstDispatched)
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        let rejectFirst = pendingCompletion
+        pendingCompletion = nil
+        rejectFirst?(false)
+        #expect(vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        vm.messageRouter.retryUnconfirmedNostrMessages()
+        let secondDispatched = await TestHelpers.waitUntil(
+            { pendingCompletion != nil && publishedEvents.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(secondDispatched)
+
+        let acceptSecond = pendingCompletion
+        pendingCompletion = nil
+        acceptSecond?(true)
+        #expect(!vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(!vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+        let decoded = try Self.decodeFavoriteNotificationContent(from: publishedEvents[1], recipient: recipient)
+        #expect(decoded == "[UNFAVORITED]:\(sender.npub)")
+
+        // Linked multi-device drain gate: when `shouldPublishMultiDeviceSelfCopies`
+        // is active and the last contact is removed, the drain gate must stay open
+        // past the recipient event's `OK` until the sibling control self-sync is also
+        // confirmed by the relay.
+        nostr.shouldPublishMultiDeviceSelfCopies = { true }
+        vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: recipient.publicKeyHex,
+            nickname: "LastNostrContact"
+        )
+        vm.syncDirectNostrRoutes()
+        vm.messageRouter.sendFavoriteNotification(to: fullPeerID, isFavorite: false)
+        vm.nostrPeerRouteStore.removeRoute(forFingerprint: noiseKey.sha256Fingerprint())
+        vm.syncDirectNostrRoutes()
+        #expect(vm.computedDirectNostrRoutes().isEmpty)
+        #expect(vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        let recipientSendDispatched = await TestHelpers.waitUntil(
+            { pendingCompletion != nil && publishedEvents.count == 3 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(recipientSendDispatched)
+        let acceptRecipient = pendingCompletion
+        pendingCompletion = nil
+        acceptRecipient?(true)
+
+        // Recipient gift wrap is confirmed, but sibling self-sync has not received OK yet:
+        // drain gate MUST remain active so NostrRelayManager does not drop the self-sync.
+        #expect(vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
+
+        let selfSyncDispatched = await TestHelpers.waitUntil(
+            { pendingCompletion != nil && publishedEvents.count == 4 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(selfSyncDispatched)
+        let selfSyncContent = try Self.decodeFavoriteNotificationContent(from: publishedEvents[3], recipient: sender)
+        #expect(selfSyncContent == "[UNFAVORITED]")
+
+        let acceptSelfSync = pendingCompletion
+        pendingCompletion = nil
+        acceptSelfSync?(true)
+        #expect(!vm.messageRouter.hasPendingNostrFavoriteNotifications)
+        #expect(!vm.shouldActivateHybridNostr(forRoutes: vm.computedDirectNostrRoutes()))
     }
 
     @Test @MainActor

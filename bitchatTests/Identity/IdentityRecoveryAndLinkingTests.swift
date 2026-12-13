@@ -245,6 +245,89 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(!primaryService.hasLinkedDevices)
     }
 
+    @Test @MainActor func deviceLinkingTransfersCausalFavoriteControlWatermarkAcrossDistinctWriters() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let primaryKeychain = PreviewKeychainManager()
+        let secondaryKeychain = PreviewKeychainManager()
+        let primaryBridge = NostrIdentityBridge(keychain: primaryKeychain)
+        let secondaryBridge = NostrIdentityBridge(keychain: secondaryKeychain)
+        let primaryFavorites = FavoritesPersistenceService(keychain: primaryKeychain)
+        let secondaryFavorites = FavoritesPersistenceService(keychain: secondaryKeychain)
+
+        let payload = try makeTestPayload()
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: primaryKeychain,
+            idBridge: primaryBridge,
+            favorites: primaryFavorites
+        )
+        let nostrIdentity = try #require(try primaryBridge.getCurrentNostrIdentity())
+        let noisePub = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload.noiseStaticPrivateKey)
+            .publicKey.rawRepresentation
+
+        // Primary device (+30s fast) mints a pre-link favorite control ID.
+        let primaryFastID = FavoriteControlID.live.nextID(
+            at: baseDate.addingTimeInterval(30),
+            keychain: primaryKeychain,
+            senderNostrPubkeyHex: nostrIdentity.publicKeyHex,
+            senderNoiseFingerprint: noisePub.sha256Fingerprint()
+        )
+        let primaryParsed = try #require(FavoriteControlID.parse(primaryFastID))
+
+        let snap = try IdentityRecoveryKit.snapshotCurrentIdentity(
+            nickname: "jack",
+            keychain: primaryKeychain,
+            idBridge: primaryBridge,
+            favorites: primaryFavorites
+        )
+        let primaryLinking = DeviceLinkingService(keychain: primaryKeychain, now: { baseDate })
+        let secondaryLinking = DeviceLinkingService(keychain: secondaryKeychain, now: { baseDate })
+        let offer = try primaryLinking.createLinkOffer(
+            payload: snap,
+            sourceDeviceName: "Jack's Mac",
+            sourcePlatform: "macOS"
+        )
+        let (openedPayload, _) = try secondaryLinking.openLinkCode(
+            offer.codeURL.absoluteString,
+            pin: offer.pin
+        )
+        _ = try IdentityRecoveryKit.restore(
+            payload: openedPayload,
+            keychain: secondaryKeychain,
+            idBridge: secondaryBridge,
+            favorites: secondaryFavorites
+        )
+
+        // Post-restore identity reload calls `wipeOutbox(preservingImportedFavoriteControlClock: true)`
+        // after `IdentityRecoveryKit.restore` imported `favoriteControlCausalV1`: that reload must
+        // preserve the newly imported causal snapshot in Keychain.
+        let secondaryBLE = MockTransport()
+        secondaryBLE.noiseIdentityFingerprintOverride = noisePub.sha256Fingerprint()
+        let peerID = PeerID(str: "0011223344556677")
+        secondaryBLE.connectedPeers.insert(peerID)
+        let secondaryRouter = MessageRouter(
+            transports: [secondaryBLE],
+            now: { baseDate.addingTimeInterval(5) },
+            controlClockKeychain: secondaryKeychain
+        )
+        secondaryRouter.wipeOutbox(preservingImportedFavoriteControlClock: true)
+        secondaryRouter.sendFavoriteNotification(to: peerID, isFavorite: false)
+
+        // Secondary device at true time (+5s < +30s) gets its own distinct writerID
+        // AND embeds the primary device's causal watermark so pre-link controls from
+        // the primary device cannot overwrite post-link toggles from the secondary.
+        let secondaryTrueTimeID = try #require(secondaryBLE.sentFavoriteNotificationMessageIDs.first?.messageID)
+        let secondaryParsed = try #require(FavoriteControlID.parse(secondaryTrueTimeID))
+        #expect(secondaryParsed.writerID != primaryParsed.writerID)
+        #expect(secondaryParsed.causalPeers == [
+            FavoriteControlID.CausalPeerEntry(
+                writerID: primaryParsed.writerID,
+                millis: primaryParsed.order.millis,
+                seq: primaryParsed.order.seq
+            )
+        ])
+    }
+
     @Test @MainActor func removedLinkedDeviceIsNotSilentlyRelinkedBySelfCopy() throws {
         let keychain = PreviewKeychainManager()
         let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })

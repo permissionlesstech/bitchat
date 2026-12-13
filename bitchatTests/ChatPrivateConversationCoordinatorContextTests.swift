@@ -1907,6 +1907,350 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func favoriteNotifications_deduplicateAcrossBLEAndNostrAndDropStaleOutOfOrderReplays() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let sharedKeychain = MockKeychain()
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context, keychain: sharedKeychain)
+        let noiseKey = Data(repeating: 0xEF, count: 32)
+        let signingKey = Data(repeating: 0xDC, count: 32)
+        let peerID = PeerID(hexData: noiseKey)
+        let aliceIdentity = try NostrIdentity.generate()
+        let senderPubkey = aliceIdentity.publicKeyHex
+        context.displayNamesByPubkey[senderPubkey] = "alice"
+
+        let signedInvite = try #require(FriendInvite.makeSigned(
+            nickname: "alice",
+            noisePublicKey: noiseKey,
+            signingPublicKey: signingKey,
+            nostrIdentity: aliceIdentity
+        ))
+        let meshFavoritePayload = signedInvite.favoriteAcceptancePayload()
+
+        let senderKeychain = MockKeychain()
+        let generator = FavoriteControlID.Generator()
+        let toggle1ID = generator.nextID(at: baseDate.addingTimeInterval(100), keychain: senderKeychain)
+        let delayedOldBLEID = generator.nextID(at: baseDate.addingTimeInterval(110), keychain: senderKeychain)
+        let ghostNostrID = generator.nextID(at: baseDate.addingTimeInterval(120), keychain: senderKeychain)
+        let unseenOlderNostrID = generator.nextID(at: baseDate.addingTimeInterval(125), keychain: senderKeychain)
+        let toggle2UnfavoriteID = generator.nextID(at: baseDate.addingTimeInterval(130), keychain: senderKeychain)
+        let sameMillisFirstID = generator.nextID(at: baseDate.addingTimeInterval(240), keychain: senderKeychain)
+        let sameMillisSecondID = generator.nextID(at: baseDate.addingTimeInterval(240), keychain: senderKeychain)
+        // Sender's wall clock steps backwards 5 seconds (e.g. NTP correction from t=240s to t=235s):
+        // the Hybrid Logical Clock must still advance `(millis, seq)` strictly past `sameMillisSecondID`.
+        let clockStepBackUnfavoriteID = generator.nextID(at: baseDate.addingTimeInterval(235), keychain: senderKeychain)
+
+        // 1. Relayed BLE mesh delivers [FAVORITED] (toggle1, created at t=100s) whose
+        //    unauthenticated outer BitchatPacket.timestamp was inflated +60s to t=160s
+        //    by an intermediate mesh relay. The watermark must track the AEAD-authenticated
+        //    control ID (t=100s), NOT the mutable outer header (t=160s), so a genuine
+        //    [UNFAVORITED] created 30s later at t=130s still applies cleanly.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: toggle1ID,
+                sender: "alice",
+                content: meshFavoritePayload,
+                timestamp: baseDate.addingTimeInterval(160),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true])
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: toggle2UnfavoriteID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(130),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        // 2. Recipient reconnects to Nostr and receives the retained Nostr copy of
+        //    toggle1 — cross-transport messageID dedup drops it.
+        let duplicateNostrPayload = NoisePayload(
+            type: .privateMessage,
+            data: try #require(PrivateMessagePacket(
+                messageID: toggle1ID,
+                content: "[FAVORITED]:\(aliceIdentity.npub)"
+            ).encode())
+        )
+        coordinator.handlePrivateMessage(
+            duplicateNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(250)
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        // 3. An older BLE send created at t=110s whose encryption on `messageQueue`
+        //    was delayed until t=220s (> 130s) still carries creation order t=110s
+        //    inside its AEAD-authenticated FavoriteControlID and must be dropped.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: delayedOldBLEID,
+                sender: "alice",
+                content: meshFavoritePayload,
+                timestamp: baseDate.addingTimeInterval(220),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        // 4. Even if an earlier mesh attempt had been lost to a 60s BLE ghost (never
+        //    seen on BLE), its older Nostr FavoriteControlID (t=120s < 130s) cannot
+        //    overwrite the newer [UNFAVORITED] at t=130s.
+        let staleGhostNostrPayload = NoisePayload(
+            type: .privateMessage,
+            data: try #require(PrivateMessagePacket(
+                messageID: ghostNostrID,
+                content: "[FAVORITED]:\(aliceIdentity.npub)"
+            ).encode())
+        )
+        coordinator.handlePrivateMessage(
+            staleGhostNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(260)
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        // 5. Same-millisecond toggles arriving out of order use the monotonic `seq`
+        //    tie-breaker inside FavoriteControlID: applying `sameMillisSecondID` ([FAVORITED])
+        //    first rejects the older `sameMillisFirstID` ([UNFAVORITED]).
+        let newerSameMillisPayload = NoisePayload(
+            type: .privateMessage,
+            data: try #require(PrivateMessagePacket(
+                messageID: sameMillisSecondID,
+                content: "[FAVORITED]:\(aliceIdentity.npub)"
+            ).encode())
+        )
+        coordinator.handlePrivateMessage(
+            newerSameMillisPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(240)
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false, true])
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: sameMillisFirstID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(240),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false, true])
+
+        // 6. Toggle minted after a 5-second backward clock correction on the sender
+        //    (t=235s < 240s) still carries a strictly larger HLC OrderKey and applies cleanly.
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: clockStepBackUnfavoriteID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(235),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false, true, false])
+
+        // 7. If the sender's clock was >15m fast (+1h) and then corrected back to
+        //    current time, `Generator` retains `(futureMillis, seq)`. Applying the newer
+        //    `(futureMillis, 2)` ([UNFAVORITED]) first must preserve the exact HLC
+        //    watermark so a delayed `(futureMillis, 1)` ([FAVORITED]) is still dropped.
+        let fastClockDelayedFavoriteID = generator.nextID(at: baseDate.addingTimeInterval(3600), keychain: senderKeychain)
+        let postCorrectionUnfavoriteID = generator.nextID(at: baseDate.addingTimeInterval(250), keychain: senderKeychain)
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: postCorrectionUnfavoriteID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(250),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false, true, false, false])
+
+        coordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: fastClockDelayedFavoriteID,
+                sender: "alice",
+                content: meshFavoritePayload,
+                timestamp: baseDate.addingTimeInterval(255),
+                senderPeerID: peerID
+            )
+        )
+        #expect(context.peerFavoritedUsUpdates.map(\.favorited) == [true, false, true, false, false])
+
+        // 8. Recipient app relaunch before fetching an older Nostr fallback:
+        //    both `seenTags` (toggle1ID) and hashed peer tombstone watermarks
+        //    (even after `[UNFAVORITED]` removed the relationship) survive in
+        //    Keychain so unseen older Nostr gift wraps cannot restore `theyFavoritedUs`.
+        let relaunchedContext = MockChatPrivateConversationContext()
+        relaunchedContext.displayNamesByPubkey[senderPubkey] = "alice"
+        let relaunchedCoordinator = ChatPrivateConversationCoordinator(
+            context: relaunchedContext,
+            keychain: sharedKeychain
+        )
+
+        relaunchedCoordinator.handlePrivateMessage(
+            duplicateNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(270)
+        )
+        relaunchedCoordinator.handlePrivateMessage(
+            staleGhostNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(275)
+        )
+        let unseenOlderNostrPayload = NoisePayload(
+            type: .privateMessage,
+            data: try #require(PrivateMessagePacket(
+                messageID: unseenOlderNostrID,
+                content: "[FAVORITED]:\(aliceIdentity.npub)"
+            ).encode())
+        )
+        relaunchedCoordinator.handlePrivateMessage(
+            unseenOlderNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(280)
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.isEmpty)
+
+        // 9. Linked multi-device clock skew + causal reconciliation:
+        //    Linked Mac (`deviceAKeychain`, +30s fast at t=330s) and linked iPhone
+        //    (`deviceBKeychain`, true time at t=305s) share `aliceIdentity` and `noiseKey`.
+        //    (a) Even before Nostr self-sync arrives, Mac's +30s fast `[FAVORITED]`
+        //        must NOT block iPhone's genuinely later `[UNFAVORITED]` at t=305s,
+        //        while an older delayed control from Mac (t=320s < 330s) is still dropped.
+        let deviceAKeychain = MockKeychain()
+        let deviceBKeychain = MockKeychain()
+        let deviceAGen = FavoriteControlID.Generator()
+        let deviceBGen = FavoriteControlID.Generator()
+        let macOlderDelayedID = deviceAGen.nextID(
+            at: baseDate.addingTimeInterval(320),
+            keychain: deviceAKeychain,
+            senderNostrPubkeyHex: senderPubkey
+        )
+        let macFastFavoriteID = deviceAGen.nextID(
+            at: baseDate.addingTimeInterval(330),
+            keychain: deviceAKeychain,
+            senderNostrPubkeyHex: senderPubkey
+        )
+        let iphoneTrueTimeUnfavoriteID = deviceBGen.nextID(
+            at: baseDate.addingTimeInterval(305),
+            keychain: deviceBKeychain,
+            senderNostrPubkeyHex: senderPubkey
+        )
+
+        relaunchedCoordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: macFastFavoriteID,
+                sender: "alice",
+                content: meshFavoritePayload,
+                timestamp: baseDate.addingTimeInterval(330),
+                senderPeerID: peerID
+            )
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true])
+
+        relaunchedCoordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: iphoneTrueTimeUnfavoriteID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(305),
+                senderPeerID: peerID
+            )
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        relaunchedCoordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: macOlderDelayedID,
+                sender: "alice",
+                content: meshFavoritePayload,
+                timestamp: baseDate.addingTimeInterval(335),
+                senderPeerID: peerID
+            )
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true, false])
+
+        //    (b) Once linked iPhone observes Mac's control clock (via pairing/restore
+        //        snapshot or Nostr self-sync), iPhone's `[UNFAVORITED]` carries Mac's
+        //        causal watermark so even if iPhone's `[UNFAVORITED]` arrives BEFORE
+        //        Mac's delayed Nostr `[FAVORITED]`, Mac's superseded `[FAVORITED]` is dropped.
+        let macQueuedFastFavoriteID = deviceAGen.nextID(
+            at: baseDate.addingTimeInterval(360),
+            keychain: deviceAKeychain,
+            senderNostrPubkeyHex: senderPubkey
+        )
+        deviceBGen.observeControlID(
+            macQueuedFastFavoriteID,
+            keychain: deviceBKeychain,
+            senderNostrPubkeyHex: senderPubkey,
+            senderNoiseFingerprint: nil
+        )
+        let iphoneCausallyNewerUnfavoriteID = deviceBGen.nextID(
+            at: baseDate.addingTimeInterval(310),
+            keychain: deviceBKeychain,
+            senderNostrPubkeyHex: senderPubkey
+        )
+
+        relaunchedCoordinator.handlePrivateMessage(
+            makeIncomingMessage(
+                id: iphoneCausallyNewerUnfavoriteID,
+                sender: "alice",
+                content: "[UNFAVORITED]:\(aliceIdentity.npub)",
+                timestamp: baseDate.addingTimeInterval(310),
+                senderPeerID: peerID
+            )
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true, false, false])
+
+        let delayedMacNostrPayload = NoisePayload(
+            type: .privateMessage,
+            data: try #require(PrivateMessagePacket(
+                messageID: macQueuedFastFavoriteID,
+                content: "[FAVORITED]:\(aliceIdentity.npub)"
+            ).encode())
+        )
+        relaunchedCoordinator.handlePrivateMessage(
+            delayedMacNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(370)
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true, false, false])
+
+        // Panic wipe deletes the persisted recipient watermarks cleanly.
+        relaunchedCoordinator.resetForPanic()
+        relaunchedCoordinator.handlePrivateMessage(
+            unseenOlderNostrPayload,
+            senderPubkey: senderPubkey,
+            convKey: peerID,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: baseDate.addingTimeInterval(385)
+        )
+        #expect(relaunchedContext.peerFavoritedUsUpdates.map(\.favorited) == [true, false, false, true])
+    }
+
+    @Test @MainActor
     func sendPrivateMessage_routesViaMutualFavoriteNostrWhenPeerOffline() async {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)

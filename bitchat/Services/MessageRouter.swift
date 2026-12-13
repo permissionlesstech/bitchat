@@ -114,6 +114,13 @@ final class MessageRouter {
         get { routes.isNostrDeliveryAllowed }
         set { routes.isNostrDeliveryAllowed = newValue }
     }
+    var hasPendingNostrFavoriteNotifications: Bool {
+        favorites.hasPendingNostrNotifications
+    }
+    var onPendingNostrFavoriteNotificationsChanged: (@MainActor () -> Void)? {
+        get { favorites.onPendingNostrStateChanged }
+        set { favorites.onPendingNostrStateChanged = newValue }
+    }
 
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
@@ -135,16 +142,25 @@ final class MessageRouter {
         now: @escaping () -> Date = Date.init,
         courierDirectory: CourierDirectory? = nil,
         outboxStore: MessageOutboxStore? = nil,
+        controlClockKeychain: KeychainManagerProtocol? = nil,
         connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds
     ) {
         let routes = MessageRoutes(transports: transports)
         self.routes = routes
-        self.favorites = FavoriteNotificationQueue(routes: routes)
+        self.favorites = FavoriteNotificationQueue(
+            routes: routes,
+            now: now,
+            controlClockKeychain: controlClockKeychain
+        )
         self.now = now
         self.courierDirectory = courierDirectory ?? .favoritesBacked()
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
         self.outbox = PrivateMessageOutbox(outboxStore?.load() ?? [:])
+        self.favorites.onNostrRetryNeeded = { [weak self] in
+            guard let self, self.nostrTransport?.hasConnectedDMRelay == true else { return }
+            self.scheduleNostrRetryIfNeeded()
+        }
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
         }
@@ -483,8 +499,11 @@ final class MessageRouter {
         retryBridgeCourierDeposits()
     }
 
-    /// Panic wipe: forget queued mail on disk and in memory.
-    func wipeOutbox() {
+    /// Panic wipe or post-restore identity swap: forget queued mail on disk and
+    /// in memory. When `preservingImportedFavoriteControlClock` is true, any
+    /// causal favorite-control clock just imported into Keychain by
+    /// `IdentityRecoveryKit.restore` is kept while stale in-memory state clears.
+    func wipeOutbox(preservingImportedFavoriteControlClock: Bool = false) {
         nostrRetryTask?.cancel()
         nostrRetryTask = nil
         for attempt in attempts.values { attempt.failover?.cancel() }
@@ -495,7 +514,11 @@ final class MessageRouter {
             }
         }
         outbox = PrivateMessageOutbox()
-        favorites.removeAll()
+        if preservingImportedFavoriteControlClock {
+            favorites.resetForIdentityReload()
+        } else {
+            favorites.resetForPanic()
+        }
         outboxStore?.wipe()
     }
 
@@ -533,6 +556,10 @@ final class MessageRouter {
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         favorites.send(to: peerID, isFavorite: isFavorite)
+    }
+
+    func configureFavoriteControlClockKeychain(_ keychain: KeychainManagerProtocol) {
+        favorites.controlClockKeychain = keychain
     }
 
     private func canTransmit(
@@ -611,7 +638,7 @@ final class MessageRouter {
         guard isNostrDeliveryAllowed?() ?? true,
               let nostr = nostrTransport,
               nostr.hasConnectedDMRelay else { return }
-        if onRelayReconnect { favorites.flush() }
+        favorites.flush()
         let currentDate = now()
         var outboxChanged = false
         for (peerID, queue) in outbox.snapshot {
@@ -1004,6 +1031,7 @@ final class MessageRouter {
 
     /// Periodically clean up expired messages from all outboxes
     func cleanupExpiredMessages() {
+        favorites.removeExpired()
         let expired = outbox.removeExpired(at: now())
         finishDrops(expired)
         if !expired.isEmpty { persistOutbox() }

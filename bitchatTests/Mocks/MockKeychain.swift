@@ -20,6 +20,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedReadErrorKeys: Set<String>?
     private var _simulatedSaveError: KeychainSaveResult?
     private var _simulatedGenericReadError: KeychainReadResult?
+    private var _simulatedGenericSaveFailure = false
     private var _simulatedDeleteAllResult = true
     private var _simulatedIdentityDeleteFailure = false
     private var _deleteAllCallCount = 0
@@ -42,6 +43,10 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     var simulatedGenericReadError: KeychainReadResult? {
         get { lock.withLock { _simulatedGenericReadError } }
         set { lock.withLock { _simulatedGenericReadError = newValue } }
+    }
+    var simulatedGenericSaveFailure: Bool {
+        get { lock.withLock { _simulatedGenericSaveFailure } }
+        set { lock.withLock { _simulatedGenericSaveFailure = newValue } }
     }
     var simulatedDeleteAllResult: Bool {
         get { lock.withLock { _simulatedDeleteAllResult } }
@@ -147,6 +152,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func save(key: String, data: Data, service: String, accessible: CFString?) {
         lock.withLock {
+            guard !_simulatedGenericSaveFailure else { return }
             if serviceStorage[service] == nil {
                 serviceStorage[service] = [:]
             }

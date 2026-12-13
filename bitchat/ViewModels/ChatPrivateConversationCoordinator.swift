@@ -46,9 +46,253 @@ final class ChatPrivateConversationCoordinator {
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
+    private struct InboundFavoriteControlTracker {
+        static let keychainService = FavoriteControlID.Generator.keychainService
+        static let storageKey = "chat.bitchat.favorites.inboundControls.v1"
+        private static let capacity = 256
+        private static let maxWritersPerPeer = 8
 
-    init(context: any ChatPrivateConversationContext) {
+        private struct PersistedState: Codable {
+            struct WriterWatermark: Codable {
+                let writerID: String
+                let millis: UInt64
+                let seq: UInt64
+            }
+            struct PeerWatermarkEntry: Codable {
+                let peerTag: String
+                let writers: [WriterWatermark]
+            }
+            let recipientNoiseFingerprint: String
+            let seenTags: [String]
+            let peerWatermarks: [PeerWatermarkEntry]
+        }
+
+        private var loadedRecipientFingerprint: String?
+        private var hasLoadedFromKeychain = false
+        private var loadUnavailable = false
+        private var seenTags: [String] = []
+        private var seenTagSet: Set<String> = []
+        private var peerWatermarkOrder: [String] = []
+        private var writerWatermarksByPeerTag: [String: [PersistedState.WriterWatermark]] = [:]
+
+        static func peerWatermarkTag(myNoiseKey: Data, peerNoiseKey: Data) -> String {
+            var preimage = Data("bitchat.fav-watermark.v1:".utf8)
+            preimage.append(myNoiseKey)
+            preimage.append(0x3A)
+            preimage.append(peerNoiseKey)
+            return preimage.sha256Fingerprint()
+        }
+
+        static func controlDedupTag(myNoiseKey: Data, peerNoiseKey: Data, messageID: String) -> String {
+            var preimage = Data("bitchat.fav-dedup.v1:".utf8)
+            preimage.append(myNoiseKey)
+            preimage.append(0x3A)
+            preimage.append(peerNoiseKey)
+            preimage.append(0x3A)
+            preimage.append(Data(messageID.utf8))
+            return preimage.sha256Fingerprint()
+        }
+
+        mutating func ensureLoaded(recipientNoiseFingerprint: String, keychain: KeychainManagerProtocol?) {
+            if let loaded = loadedRecipientFingerprint, loaded != recipientNoiseFingerprint {
+                clearInMemory()
+                hasLoadedFromKeychain = false
+                loadUnavailable = false
+            }
+            loadedRecipientFingerprint = recipientNoiseFingerprint
+            guard !hasLoadedFromKeychain, let keychain else { return }
+
+            switch keychain.loadWithResult(key: Self.storageKey, service: Self.keychainService) {
+            case .success(let data):
+                let hadDeferredInMemoryMutations = !seenTags.isEmpty || !writerWatermarksByPeerTag.isEmpty
+                loadUnavailable = false
+                hasLoadedFromKeychain = true
+                guard let persisted = try? JSONDecoder().decode(PersistedState.self, from: data),
+                      persisted.recipientNoiseFingerprint == recipientNoiseFingerprint else {
+                    if hadDeferredInMemoryMutations {
+                        persistIfAvailable(recipientNoiseFingerprint: recipientNoiseFingerprint, keychain: keychain)
+                    }
+                    return
+                }
+                let deferredSeen = seenTags
+                let deferredPeerOrder = peerWatermarkOrder
+                let deferredWritersByPeer = writerWatermarksByPeerTag
+                clearInMemory()
+                loadedRecipientFingerprint = recipientNoiseFingerprint
+                hasLoadedFromKeychain = true
+                for tag in persisted.seenTags {
+                    insertSeenTag(tag)
+                }
+                for peerEntry in persisted.peerWatermarks {
+                    for writer in peerEntry.writers {
+                        _ = upsertWatermark(
+                            FavoriteControlID.OrderKey(millis: writer.millis, seq: writer.seq),
+                            writerID: writer.writerID,
+                            forPeerTag: peerEntry.peerTag
+                        )
+                    }
+                }
+                for tag in deferredSeen {
+                    insertSeenTag(tag)
+                }
+                for peerTag in deferredPeerOrder {
+                    if let writers = deferredWritersByPeer[peerTag] {
+                        for writer in writers {
+                            _ = upsertWatermark(
+                                FavoriteControlID.OrderKey(millis: writer.millis, seq: writer.seq),
+                                writerID: writer.writerID,
+                                forPeerTag: peerTag
+                            )
+                        }
+                    }
+                }
+                if hadDeferredInMemoryMutations {
+                    persistIfAvailable(recipientNoiseFingerprint: recipientNoiseFingerprint, keychain: keychain)
+                }
+            case .itemNotFound:
+                loadUnavailable = false
+                hasLoadedFromKeychain = true
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                loadUnavailable = true
+            }
+        }
+
+        func containsSeenTag(_ tag: String) -> Bool {
+            seenTagSet.contains(tag)
+        }
+
+        func watermark(forPeerTag peerTag: String, writerID: String) -> FavoriteControlID.OrderKey? {
+            guard let writers = writerWatermarksByPeerTag[peerTag],
+                  let match = writers.first(where: { $0.writerID == writerID }) else {
+                return nil
+            }
+            return FavoriteControlID.OrderKey(millis: match.millis, seq: match.seq)
+        }
+
+        mutating func recordAccepted(
+            dedupTag: String?,
+            peerTag: String,
+            parsedControl: FavoriteControlID.ParsedControl?,
+            recipientNoiseFingerprint: String,
+            keychain: KeychainManagerProtocol?
+        ) {
+            var didMutate = false
+            if let dedupTag, !seenTagSet.contains(dedupTag) {
+                insertSeenTag(dedupTag)
+                didMutate = true
+            }
+            if let parsedControl {
+                if upsertWatermark(parsedControl.order, writerID: parsedControl.writerID, forPeerTag: peerTag) {
+                    didMutate = true
+                }
+                for causal in parsedControl.causalPeers {
+                    let causalOrder = FavoriteControlID.OrderKey(millis: causal.millis, seq: causal.seq)
+                    if upsertWatermark(causalOrder, writerID: causal.writerID, forPeerTag: peerTag) {
+                        didMutate = true
+                    }
+                }
+            }
+            if didMutate {
+                persistIfAvailable(recipientNoiseFingerprint: recipientNoiseFingerprint, keychain: keychain)
+            }
+        }
+
+        mutating func resetForPanic(keychain: KeychainManagerProtocol?) {
+            clearInMemory()
+            loadedRecipientFingerprint = nil
+            hasLoadedFromKeychain = false
+            loadUnavailable = false
+            keychain?.delete(key: Self.storageKey, service: Self.keychainService)
+        }
+
+        private mutating func clearInMemory() {
+            seenTags.removeAll()
+            seenTagSet.removeAll()
+            peerWatermarkOrder.removeAll()
+            writerWatermarksByPeerTag.removeAll()
+        }
+
+        private mutating func insertSeenTag(_ tag: String) {
+            guard !seenTagSet.contains(tag) else { return }
+            if seenTags.count >= Self.capacity {
+                let evicted = seenTags.removeFirst()
+                seenTagSet.remove(evicted)
+            }
+            seenTags.append(tag)
+            seenTagSet.insert(tag)
+        }
+
+        @discardableResult
+        private mutating func upsertWatermark(
+            _ order: FavoriteControlID.OrderKey,
+            writerID: String,
+            forPeerTag peerTag: String
+        ) -> Bool {
+            guard FavoriteControlID.isValidWriterID(Substring(writerID)),
+                  order.millis > 0,
+                  order.seq > 0 else {
+                return false
+            }
+            if var writers = writerWatermarksByPeerTag[peerTag] {
+                if let idx = writers.firstIndex(where: { $0.writerID == writerID }) {
+                    let existing = FavoriteControlID.OrderKey(
+                        millis: writers[idx].millis,
+                        seq: writers[idx].seq
+                    )
+                    guard order > existing else { return false }
+                    writers.remove(at: idx)
+                    writers.append(.init(writerID: writerID, millis: order.millis, seq: order.seq))
+                } else {
+                    if writers.count >= Self.maxWritersPerPeer {
+                        writers.removeFirst()
+                    }
+                    writers.append(.init(writerID: writerID, millis: order.millis, seq: order.seq))
+                }
+                writerWatermarksByPeerTag[peerTag] = writers
+                if let peerIdx = peerWatermarkOrder.firstIndex(of: peerTag) {
+                    peerWatermarkOrder.remove(at: peerIdx)
+                }
+                peerWatermarkOrder.append(peerTag)
+                return true
+            }
+            if peerWatermarkOrder.count >= Self.capacity {
+                let evicted = peerWatermarkOrder.removeFirst()
+                writerWatermarksByPeerTag.removeValue(forKey: evicted)
+            }
+            peerWatermarkOrder.append(peerTag)
+            writerWatermarksByPeerTag[peerTag] = [
+                .init(writerID: writerID, millis: order.millis, seq: order.seq)
+            ]
+            return true
+        }
+
+        private func persistIfAvailable(recipientNoiseFingerprint: String, keychain: KeychainManagerProtocol?) {
+            guard let keychain, !loadUnavailable else { return }
+            let entries = peerWatermarkOrder.compactMap { peerTag -> PersistedState.PeerWatermarkEntry? in
+                guard let writers = writerWatermarksByPeerTag[peerTag], !writers.isEmpty else { return nil }
+                return PersistedState.PeerWatermarkEntry(peerTag: peerTag, writers: writers)
+            }
+            let state = PersistedState(
+                recipientNoiseFingerprint: recipientNoiseFingerprint,
+                seenTags: seenTags,
+                peerWatermarks: entries
+            )
+            if let encoded = try? JSONEncoder().encode(state) {
+                keychain.save(
+                    key: Self.storageKey,
+                    data: encoded,
+                    service: Self.keychainService,
+                    accessible: nil
+                )
+            }
+        }
+    }
+    private var inboundFavoriteControls = InboundFavoriteControlTracker()
+    private let keychain: KeychainManagerProtocol?
+
+    init(context: any ChatPrivateConversationContext, keychain: KeychainManagerProtocol? = nil) {
         self.context = context
+        self.keychain = keychain
     }
 
     deinit {
@@ -63,6 +307,7 @@ final class ChatPrivateConversationCoordinator {
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMs.removeAll()
+        inboundFavoriteControls.resetForPanic(keychain: keychain)
     }
 
     /// Returns `false` if the identity `recipientPubkeyHex` already handled
@@ -727,12 +972,31 @@ final class ChatPrivateConversationCoordinator {
         // emit a redundant kind-1059 DELIVERED ACK for favorite control frames.
         if !isGeohashDM,
            pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
+            let myNoise = context.myNoisePublicKey()
+            let resolvedPeerNoise = convKey.noiseKey
+                ?? context.noisePublicKey(for: convKey)
+                ?? context.favoriteNoiseKey(forNostrPubkey: senderPubkey)
+            if (pm.content == "[FAVORITED]" || pm.content == "[UNFAVORITED]"),
+               senderPubkey.lowercased() == id.publicKeyHex.lowercased(),
+               (resolvedPeerNoise == nil || resolvedPeerNoise == myNoise) {
+                let noiseFingerprint = myNoise.count == FavoritesPersistenceService.expectedNoiseKeyLength
+                    ? myNoise.sha256Fingerprint()
+                    : nil
+                FavoriteControlID.live.observeControlID(
+                    messageId,
+                    keychain: keychain,
+                    senderNostrPubkeyHex: id.publicKeyHex,
+                    senderNoiseFingerprint: noiseFingerprint
+                )
+                return
+            }
             handleFavoriteNotification(
                 pm.content,
                 from: convKey,
                 senderNickname: senderName,
                 senderNostrPubkeyHex: senderPubkey,
-                isGeohashDM: false
+                isGeohashDM: false,
+                messageID: messageId
             )
             return
         }
@@ -998,7 +1262,12 @@ final class ChatPrivateConversationCoordinator {
         }
 
         if message.content.hasPrefix("[FAVORITED]") || message.content.hasPrefix("[UNFAVORITED]") {
-            handleFavoriteNotification(message.content, from: senderPeerID, senderNickname: message.sender)
+            handleFavoriteNotification(
+                message.content,
+                from: senderPeerID,
+                senderNickname: message.sender,
+                messageID: message.id
+            )
             return
         }
 
@@ -1277,7 +1546,8 @@ final class ChatPrivateConversationCoordinator {
         from peerID: PeerID,
         senderNickname: String,
         senderNostrPubkeyHex: String? = nil,
-        isGeohashDM: Bool = false
+        isGeohashDM: Bool = false,
+        messageID: String? = nil
     ) {
         guard !isGeohashDM, let context else { return }
 
@@ -1311,6 +1581,7 @@ final class ChatPrivateConversationCoordinator {
 
         let myNoiseKey = context.myNoisePublicKey()
         var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        var pendingVerifiedInvite: FriendInvite?
         if resolvedNoiseKey == nil,
            isFavorite,
            let expectedHex = expectedSenderHex, !expectedHex.isEmpty,
@@ -1329,7 +1600,7 @@ final class ChatPrivateConversationCoordinator {
                 SecureLogger.warning("🚫 Rejecting invite acceptance claiming an npub already bound to another peer", category: .security)
                 return
             }
-            context.registerVerifiedFriendInviteIdentity(verifiedInvite)
+            pendingVerifiedInvite = verifiedInvite
             resolvedNoiseKey = verifiedInvite.noisePublicKey
             nostrPubkey = verifiedInvite.nostrNpub
         }
@@ -1345,6 +1616,58 @@ final class ChatPrivateConversationCoordinator {
         let stablePeerID = PeerID(hexData: finalNoiseKey)
         if context.isPeerBlocked(peerID) || context.isPeerBlocked(stablePeerID) {
             return
+        }
+
+        let recipientNoiseFingerprint = myNoiseKey.sha256Fingerprint()
+        inboundFavoriteControls.ensureLoaded(
+            recipientNoiseFingerprint: recipientNoiseFingerprint,
+            keychain: keychain
+        )
+        let peerWatermarkTag = InboundFavoriteControlTracker.peerWatermarkTag(
+            myNoiseKey: myNoiseKey,
+            peerNoiseKey: finalNoiseKey
+        )
+
+        let dedupTag: String?
+        if let trimmedID = messageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedID.isEmpty {
+            let tag = InboundFavoriteControlTracker.controlDedupTag(
+                myNoiseKey: myNoiseKey,
+                peerNoiseKey: finalNoiseKey,
+                messageID: trimmedID
+            )
+            if inboundFavoriteControls.containsSeenTag(tag) {
+                SecureLogger.debug(
+                    "🔁 Dropping duplicate favorite notification mid=\(trimmedID.prefix(8))… from \(peerID.id.prefix(8))…",
+                    category: .session
+                )
+                return
+            }
+            dedupTag = tag
+        } else {
+            dedupTag = nil
+        }
+
+        // Order strictly per writer stream (`fc1:<writerID>:<millis>:<seq>:<uuid>[:<causal>]`)
+        // so clock skew across linked Mac/iPhone installs never blocks a sibling
+        // device's newer toggle, while causal watermarks propagated across linked
+        // writers still reject superseded controls arriving out of order.
+        let parsedControl = messageID.flatMap(FavoriteControlID.parse)
+        if let parsed = parsedControl,
+           let lastOrder = inboundFavoriteControls.watermark(
+               forPeerTag: peerWatermarkTag,
+               writerID: parsed.writerID
+           ),
+           parsed.order <= lastOrder {
+            SecureLogger.debug(
+                "🕰️ Dropping stale out-of-order favorite notification (\(parsed.order.millis):\(parsed.order.seq) <= \(lastOrder.millis):\(lastOrder.seq)) from \(peerID.id.prefix(8))…",
+                category: .session
+            )
+            return
+        }
+
+        if let pendingVerifiedInvite {
+            context.registerVerifiedFriendInviteIdentity(pendingVerifiedInvite)
         }
 
         // Over BLE mesh (no NIP-17 sender authentication), never bind a bare
@@ -1383,6 +1706,14 @@ final class ChatPrivateConversationCoordinator {
             )
             nostrPubkey = nil
         }
+
+        inboundFavoriteControls.recordAccepted(
+            dedupTag: dedupTag,
+            peerTag: peerWatermarkTag,
+            parsedControl: parsedControl,
+            recipientNoiseFingerprint: recipientNoiseFingerprint,
+            keychain: keychain
+        )
 
         context.updatePeerFavoritedUs(
             noiseKey: finalNoiseKey,
