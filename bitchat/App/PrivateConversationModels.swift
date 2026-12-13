@@ -25,20 +25,32 @@ final class PrivateInboxModel {
     private(set) var landingRequestToken: UInt64 = 0
 
     @ObservationIgnored private let conversations: ConversationStore
+    @ObservationIgnored private let filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
+    @ObservationIgnored private let unreadPeerIDsSubject: CurrentValueSubject<Set<PeerID>, Never>
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
-    var unreadConversationsPublisher: AnyPublisher<Set<ConversationID>, Never> {
-        conversations.$unreadConversations.eraseToAnyPublisher()
+    var visibleUnreadPeerIDsPublisher: AnyPublisher<Set<PeerID>, Never> {
+        unreadPeerIDsSubject.eraseToAnyPublisher()
     }
 
-    init(conversations: ConversationStore) {
+    init(
+        conversations: ConversationStore,
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)? = nil,
+        invalidationPublishers: [AnyPublisher<Void, Never>] = []
+    ) {
         self.conversations = conversations
+        self.filterVisiblePeers = filterVisiblePeers
         self.selectedPeerID = conversations.selectedPrivatePeerID
-        self.unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        let initialUnread = Self.filterVisibleUnreadPeerIDs(
+            conversations.unreadDirectRoutingPeerIDs(),
+            filterVisiblePeers: filterVisiblePeers
+        )
+        self.unreadPeerIDs = initialUnread
+        self.unreadPeerIDsSubject = CurrentValueSubject(initialUnread)
         self.activeSessionUnreadAnchor = conversations.activeSessionUnreadAnchor
         self.landingRequestToken = conversations.privateLandingRequestToken
 
-        bind()
+        bind(invalidationPublishers: invalidationPublishers)
     }
 
     func unreadAnchorMessageID(for peerID: PeerID?) -> String? {
@@ -63,7 +75,7 @@ final class PrivateInboxModel {
         return conversations.conversationsByID[.directPeer(peerID)]?.messages ?? []
     }
 
-    private func bind() {
+    private func bind(invalidationPublishers: [AnyPublisher<Void, Never>]) {
         conversations.$selectedPrivatePeerID
             .dropFirst()
             .sink { [weak self] peerID in
@@ -93,6 +105,39 @@ final class PrivateInboxModel {
                 self?.apply(change)
             }
             .store(in: &cancellables)
+
+        conversations.$unreadConversations
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshUnreadPeerIDs()
+            }
+            .store(in: &cancellables)
+
+        if filterVisiblePeers != nil {
+            NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.refreshUnreadPeerIDs()
+                }
+                .store(in: &cancellables)
+
+            NotificationCenter.default.publisher(for: .favoriteStatusChanged)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.refreshUnreadPeerIDs()
+                }
+                .store(in: &cancellables)
+        }
+
+        for publisher in invalidationPublishers {
+            publisher
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    self?.refreshUnreadPeerIDs()
+                }
+                .store(in: &cancellables)
+        }
     }
 
     private func apply(_ change: ConversationChange) {
@@ -127,9 +172,21 @@ final class PrivateInboxModel {
     }
 
     private func refreshUnreadPeerIDs() {
-        let next = conversations.unreadDirectRoutingPeerIDs()
+        let next = Self.filterVisibleUnreadPeerIDs(
+            conversations.unreadDirectRoutingPeerIDs(),
+            filterVisiblePeers: filterVisiblePeers
+        )
         guard unreadPeerIDs != next else { return }
         unreadPeerIDs = next
+        unreadPeerIDsSubject.send(next)
+    }
+
+    private static func filterVisibleUnreadPeerIDs(
+        _ rawPeerIDs: Set<PeerID>,
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
+    ) -> Set<PeerID> {
+        guard let filterVisiblePeers, !rawPeerIDs.isEmpty else { return rawPeerIDs }
+        return filterVisiblePeers(rawPeerIDs)
     }
 
     private func isDirect(_ id: ConversationID) -> Bool {
@@ -579,8 +636,8 @@ final class PrivateConversationModel {
             case .offline: return .offline
             }
         }()
-        let hasFingerprint = chatViewModel.getFingerprint(for: headerPeerID) != nil
-            || chatViewModel.getFingerprint(for: peerID) != nil
+        let canBlock = chatViewModel.canModifyBlockState(for: headerPeerID)
+            || chatViewModel.canModifyBlockState(for: peerID)
         let hasDirect = !(conversations.conversationsByID[.directPeer(convPeerID)]?.messages.isEmpty ?? true)
 
         return ContactProfileSummary(
@@ -592,7 +649,7 @@ final class PrivateConversationModel {
             isBridgedPeer: false,
             nostrPubkeyHex: nil,
             canDirectMessage: true,
-            canBlock: hasFingerprint,
+            canBlock: canBlock,
             hasDirectConversation: hasDirect
         )
     }
@@ -640,7 +697,8 @@ final class PrivateConversationModel {
 
     func sharedGroups(for peerID: PeerID) -> [BitchatGroup] {
         _ = groupRevision
-        guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return [] }
+        guard let fingerprint = chatViewModel.getFingerprint(for: peerID)
+            ?? chatViewModel.resolveBlockTargetFingerprint(for: peerID) else { return [] }
         return chatViewModel.groupStore.groups.filter { group in
             group.members.contains(where: { $0.fingerprint == fingerprint })
         }

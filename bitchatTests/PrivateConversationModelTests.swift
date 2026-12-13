@@ -610,6 +610,243 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("Cold-launch offline contacts keep ContactDetailSheet canBlock and sharedGroups, and blocking hides unread tab badges until unblocked")
+    func offlineColdLaunchContactsKeepCanBlockAndBlockingHidesUnreadBadgesUntilUnblocked() async throws {
+        let suiteName = "priv-conv-block-unread-\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        storage.removePersistentDomain(forName: suiteName)
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let locationManager = LocationChannelManager(storage: storage)
+
+        var deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { true },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            clearDeliveredNotifications: { _ in },
+            activationAllowed: { true },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            configurePushExtensionSyncProviders: { _, _, _ in },
+            refreshPushRegistrationIfNeeded: {},
+            addCrewInviteFavorite: { _, _, _ in },
+            hasLinkedDevices: { false },
+            syncPendingCashuWithMints: {},
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in true }
+        )
+        deps.shouldRequestNotificationsAtStart = { false }
+        deps.registerNotificationCategories = {}
+        deps.requestNotificationAuthorization = {}
+
+        let keychain = MockKeychain()
+        let runtime = AppRuntime(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: storage
+        )
+
+        // 1. Cold-launch offline 64-hex and 16-hex contacts (absent from fingerprintCache and peerIndex,
+        // including an already-blocked offline contact) keep `canBlock == true` and resolve `sharedGroups`.
+        let offlineNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let offlineFullID = PeerID(hexData: offlineNoiseKey)
+        let offlineShortID = PeerID(publicKey: offlineNoiseKey)
+        let offlineFP = offlineNoiseKey.sha256Fingerprint()
+        let offlineNostr = try NostrIdentity.generate()
+
+        runtime.chatViewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: offlineFP,
+            noisePublicKey: offlineNoiseKey,
+            signingPublicKey: TestHelpers.generateRandomData(length: 32),
+            claimedNickname: "ColdOfflinePeer"
+        )
+        _ = runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: offlineNoiseKey,
+            nostrPubkey: offlineNostr.publicKeyHex,
+            nickname: "ColdOfflinePeer"
+        )
+
+        // Create a shared group containing this offline peer's fingerprint.
+        let myFP = runtime.chatViewModel.myNoiseFingerprint()
+        let sharedGroup = BitchatGroup(
+            groupID: Data(repeating: 0x71, count: 16),
+            name: "ColdGroup",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x01, count: 32), nickname: "Me"),
+                GroupMember(fingerprint: offlineFP, signingKey: Data(repeating: 0x02, count: 32), nickname: "ColdOfflinePeer")
+            ],
+            creatorFingerprint: myFP
+        )
+        _ = runtime.chatViewModel.groupStore.upsert(
+            sharedGroup,
+            key: Data(repeating: 0x99, count: BitchatGroup.keyLength)
+        )
+
+        // Block the peer and clear UnifiedPeerService caches by simulating cold-blocked state
+        // (updatePeers skips blocked routes before populating fingerprintCache / peerIndex).
+        runtime.chatViewModel.identityManager.setBlocked(offlineFP, isBlocked: true)
+        runtime.chatViewModel.unifiedPeerService.refreshPeers()
+        #expect(runtime.chatViewModel.getFingerprint(for: offlineFullID) == nil)
+        #expect(runtime.chatViewModel.getFingerprint(for: offlineShortID) == nil)
+
+        #expect(runtime.privateConversationModel.contactProfileSummary(for: offlineFullID, fallbackDisplayName: "ColdOfflinePeer").canBlock)
+        #expect(runtime.privateConversationModel.contactProfileSummary(for: offlineShortID, fallbackDisplayName: "ColdOfflinePeer").canBlock)
+        #expect(runtime.privateConversationModel.sharedGroups(for: offlineFullID).map(\.groupID) == [sharedGroup.groupID])
+        #expect(runtime.privateConversationModel.sharedGroups(for: offlineShortID).map(\.groupID) == [sharedGroup.groupID])
+
+        // Non-Noise GeoDM still has `canBlock == true` via geohash Nostr block path, while unknown short ID without identity cannot block.
+        let unknownShort = PeerID(str: "deadbeefcafebabe")
+        #expect(!runtime.privateConversationModel.contactProfileSummary(for: unknownShort, fallbackDisplayName: "Unknown").canBlock)
+
+        // 2. Unblocking restores unread badge; blocking (either by Nostr pubkey or Noise fingerprint) hides it from chrome.
+        runtime.chatViewModel.identityManager.setBlocked(offlineFP, isBlocked: false)
+        _ = runtime.conversations.append(
+            BitchatMessage(
+                id: "unread-block-dm-1",
+                sender: "ColdOfflinePeer",
+                content: "unread dm",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: offlineFullID
+            ),
+            to: .directPeer(offlineFullID)
+        )
+        runtime.conversations.markUnread(.directPeer(offlineFullID))
+
+        let initiallyUnread = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.contains(offlineFullID)
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+        }, timeout: TestConstants.settleTimeout)
+        #expect(initiallyUnread)
+
+        // Blocking the sender's Nostr pubkey from a feed hides the DM row and must clear the global unread badge.
+        runtime.chatViewModel.identityManager.setNostrBlocked(offlineNostr.publicKeyHex, isBlocked: true)
+        let clearedOnNostrBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.isEmpty
+                && !runtime.appChromeModel.hasUnreadPrivateMessages
+        }, timeout: TestConstants.settleTimeout)
+        #expect(clearedOnNostrBlock)
+        // Underlying ConversationStore unread state is preserved so unblocking restores it.
+        #expect(runtime.conversations.unreadConversations.contains(.directPeer(offlineFullID)))
+
+        runtime.chatViewModel.identityManager.setNostrBlocked(offlineNostr.publicKeyHex, isBlocked: false)
+        let restoredOnNostrUnblock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.contains(offlineFullID)
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+        }, timeout: TestConstants.settleTimeout)
+        #expect(restoredOnNostrUnblock)
+
+        // Fingerprint-only block also clears the unread badge and restores on unblock.
+        runtime.chatViewModel.identityManager.setBlocked(offlineFP, isBlocked: true)
+        let clearedOnFingerprintBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.isEmpty
+                && !runtime.appChromeModel.hasUnreadPrivateMessages
+        }, timeout: TestConstants.settleTimeout)
+        #expect(clearedOnFingerprintBlock)
+
+        runtime.chatViewModel.identityManager.setBlocked(offlineFP, isBlocked: false)
+        let restoredOnFingerprintUnblock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.contains(offlineFullID)
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+        }, timeout: TestConstants.settleTimeout)
+        #expect(restoredOnFingerprintUnblock)
+
+        // 3. Saved unread Noise DM whose only Nostr association is a verified shared-group
+        // binding (no favorite or saved direct route) keeps unread badge and inbox/recent
+        // row visibility strictly aligned across Nostr block and unblock.
+        runtime.conversations.markRead(.directPeer(offlineFullID))
+        let groupBoundNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let groupBoundSigningKey = TestHelpers.generateRandomData(length: 32)
+        let groupBoundFullID = PeerID(hexData: groupBoundNoiseKey)
+        let groupBoundFP = groupBoundNoiseKey.sha256Fingerprint()
+        let groupBoundNostr = try NostrIdentity.generate()
+
+        runtime.chatViewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: groupBoundFP,
+            noisePublicKey: groupBoundNoiseKey,
+            signingPublicKey: groupBoundSigningKey,
+            claimedNickname: "GroupOnlyPeer"
+        )
+        let bindingGroupID = Data(repeating: 0x72, count: 16)
+        let bindingGroup = BitchatGroup(
+            groupID: bindingGroupID,
+            name: "BindingGroup",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x01, count: 32), nickname: "Me"),
+                GroupMember(fingerprint: groupBoundFP, signingKey: groupBoundSigningKey, nickname: "GroupOnlyPeer")
+            ],
+            creatorFingerprint: myFP
+        )
+        #expect(runtime.chatViewModel.groupStore.upsert(
+            bindingGroup,
+            key: Data(repeating: 0x9A, count: BitchatGroup.keyLength)
+        ))
+        #expect(runtime.chatViewModel.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: bindingGroupID,
+            memberFingerprint: groupBoundFP,
+            signingKey: groupBoundSigningKey,
+            nostrPubkeyHex: groupBoundNostr.publicKeyHex
+        ))
+
+        _ = runtime.conversations.append(
+            BitchatMessage(
+                id: "group-bound-unread-dm-1",
+                sender: "GroupOnlyPeer",
+                content: "group-linked unread dm",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: groupBoundFullID
+            ),
+            to: .directPeer(groupBoundFullID)
+        )
+        runtime.conversations.markUnread(.directPeer(groupBoundFullID))
+
+        let groupBoundVisibleBeforeBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs == [groupBoundFullID]
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+                && runtime.peerListModel.inboxRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+                && runtime.peerListModel.recentChatRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundVisibleBeforeBlock)
+
+        runtime.chatViewModel.identityManager.setNostrBlocked(groupBoundNostr.publicKeyHex, isBlocked: true)
+        let groupBoundHiddenOnBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.isEmpty
+                && !runtime.appChromeModel.hasUnreadPrivateMessages
+                && !runtime.peerListModel.inboxRows.contains(where: { $0.peerID == groupBoundFullID || $0.pinKey == groupBoundFP })
+                && !runtime.peerListModel.recentChatRows.contains(where: { $0.peerID == groupBoundFullID })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundHiddenOnBlock)
+
+        runtime.chatViewModel.identityManager.setNostrBlocked(groupBoundNostr.publicKeyHex, isBlocked: false)
+        let groupBoundRestoredOnUnblock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs == [groupBoundFullID]
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+                && runtime.peerListModel.inboxRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+                && runtime.peerListModel.recentChatRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundRestoredOnUnblock)
+    }
+
     @Test("reloadIdentityAfterRestore detects Noise static and Ed25519 signing key changes even when Nostr identity is unchanged")
     func reloadIdentityAfterRestoreDetectsNoiseAndSigningKeyChanges() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
@@ -1199,4 +1436,5 @@ struct PrivateConversationModelTests {
             #expect(UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) == nil)
         }
     }
+
 }

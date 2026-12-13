@@ -60,6 +60,35 @@ extension ChatViewModel {
         peerIdentityCoordinator.isPeerBlocked(peerID)
     }
 
+    @MainActor
+    func canModifyBlockState(for peerID: PeerID) -> Bool {
+        unifiedPeerService.canModifyBlockState(for: peerID)
+    }
+
+    @MainActor
+    func resolveBlockTargetFingerprint(for peerID: PeerID) -> String? {
+        unifiedPeerService.resolveBlockTargetFingerprint(for: peerID)
+    }
+
+    /// Filters direct/group routing `PeerID`s down to conversations not hidden
+    /// from inbox and recent chat lists by a Noise fingerprint block or a Nostr
+    /// pubkey block. Shares `ContactBlockLookup` with `PeerListModel` so global
+    /// unread badges and visible inbox rows stay strictly aligned.
+    @MainActor
+    func filterVisibleDirectPeerIDs(_ peerIDs: Set<PeerID>) -> Set<PeerID> {
+        guard peerIDs.contains(where: { !$0.isGroup }) else { return peerIDs }
+        let blockLookup = ContactBlockLookup(
+            chatViewModel: self,
+            favorites: FavoritesPersistenceService.shared.favorites,
+            fingerprintForNoiseKey: { [unifiedPeerService] noiseKey in
+                unifiedPeerService.cachedFingerprint(forNoiseKey: noiseKey)
+            }
+        )
+        return peerIDs.filter { peerID in
+            peerID.isGroup || !blockLookup.isBlocked(peerID: peerID)
+        }
+    }
+
     // Helper method to update selectedPrivateChatPeer if fingerprint matches
     @MainActor
     func updatePrivateChatPeerIfNeeded() {
@@ -298,7 +327,8 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
     }
 
-    /// Returns a 1:1 Nostr route for `member` in `group` ONLY when:
+    /// Returns the cryptographically verified `(pubkeyHex, noisePublicKey)` pair
+    /// for `member` in `group` ONLY when:
     /// 1. `member` cryptographically proved ownership of `pubkeyHex` via a bidirectional
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
     ///    unverified third-party `GroupStatePayload.memberRouting` assertion), and
@@ -307,15 +337,13 @@ extension ChatViewModel {
     ///    group creator cannot pair a victim's Noise fingerprint with a fake signing key), and
     /// 3. `pubkeyHex` is not already bound to a different Noise static key in
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
-    func verifiedGroupMemberDirectNostrRoute(
+    func verifiedGroupMemberNostrBinding(
         for member: GroupMember,
         in group: BitchatGroup
     ) -> (pubkeyHex: String, noisePublicKey: Data)? {
         let myFingerprint = myNoiseFingerprint()
         guard member.fingerprint != myFingerprint,
-              !identityManager.isBlocked(fingerprint: member.fingerprint),
-              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
-              !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
             return nil
         }
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
@@ -333,6 +361,18 @@ extension ChatViewModel {
             return nil
         }
         return (pubkeyHex, identity.publicKey)
+    }
+
+    func verifiedGroupMemberDirectNostrRoute(
+        for member: GroupMember,
+        in group: BitchatGroup
+    ) -> (pubkeyHex: String, noisePublicKey: Data)? {
+        guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+              let verified = verifiedGroupMemberNostrBinding(for: member, in: group),
+              !identityManager.isNostrBlocked(pubkeyHexLowercased: verified.pubkeyHex) else {
+            return nil
+        }
+        return verified
     }
 
     /// Computes supplemental 1:1 Nostr DM routes from verified per-peer sources only.

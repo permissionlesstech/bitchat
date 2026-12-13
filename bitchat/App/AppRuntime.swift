@@ -140,7 +140,18 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
-        self.privateInboxModel = PrivateInboxModel(conversations: conversations)
+        let chatVMForInbox = self.chatViewModel
+        self.privateInboxModel = PrivateInboxModel(
+            conversations: conversations,
+            filterVisiblePeers: { [weak chatVMForInbox] peerIDs in
+                chatVMForInbox?.filterVisibleDirectPeerIDs(peerIDs) ?? peerIDs
+            },
+            invalidationPublishers: [
+                self.chatViewModel.nostrPeerRouteStore.$routes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                self.chatViewModel.groupStore.$groups.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated")).map { _ in () }.eraseToAnyPublisher()
+            ]
+        )
         self.locationChannelsModel = LocationChannelsModel(manager: locationManager)
         self.privateConversationModel = PrivateConversationModel(
             chatViewModel: self.chatViewModel,
