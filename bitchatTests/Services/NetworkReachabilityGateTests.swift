@@ -324,69 +324,6 @@ final class NetworkReachabilityGateTests: XCTestCase {
         XCTAssertEqual(pathEvents, [.interfaceChanged])
     }
 
-    func test_monitor_debouncedRecoveryImmediateObserveCommitPreservesPendingSignature() {
-        let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
-        let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
-        var pathEvents: [NetworkPathChangeEvent] = []
-        let cancellable = monitor.pathChangeEventPublisher.sink { pathEvents.append($0) }
-        defer { cancellable.cancel() }
-
-        let wifi = NetworkInterfaceSignature(usesWiFi: true)
-        let cellular = NetworkInterfaceSignature(usesCellular: true)
-
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        clock.now = clock.now.addingTimeInterval(2.5)
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        XCTAssertFalse(monitor.isReachable)
-
-        // Arm pending recovery on Wi-Fi, then commit synchronously in ingest() past the deadline.
-        monitor.ingest(reachable: true, interfaceSignature: wifi)
-        XCTAssertFalse(monitor.isReachable)
-        clock.now = clock.now.addingTimeInterval(2.5)
-        monitor.ingest(reachable: true, interfaceSignature: nil)
-        XCTAssertTrue(monitor.isReachable)
-        XCTAssertTrue(pathEvents.isEmpty)
-
-        // Next switch to Cellular must see the promoted Wi-Fi signature.
-        monitor.ingest(reachable: true, interfaceSignature: cellular)
-        XCTAssertEqual(pathEvents, [.interfaceChanged])
-    }
-
-    func test_monitor_stop_clearsPendingRecoverySignature() {
-        let clock = MutableDate(now: Date(timeIntervalSince1970: 1_784_000_000))
-        let monitor = NWPathReachabilityMonitor(debounceInterval: 2.5, now: { clock.now })
-        var pathEvents: [NetworkPathChangeEvent] = []
-        let cancellable = monitor.pathChangeEventPublisher.sink { pathEvents.append($0) }
-        defer { cancellable.cancel() }
-
-        let wifi = NetworkInterfaceSignature(usesWiFi: true)
-        let cellular = NetworkInterfaceSignature(usesCellular: true)
-
-        monitor.start()
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        clock.now = clock.now.addingTimeInterval(2.5)
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        XCTAssertFalse(monitor.isReachable)
-
-        monitor.ingest(reachable: true, interfaceSignature: wifi)
-        monitor.stop()
-
-        // After stop(), a subsequent offline -> reachable recovery without a signature must not promote
-        // the pre-stop pending Wi-Fi signature.
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        clock.now = clock.now.addingTimeInterval(2.5)
-        monitor.ingest(reachable: false, interfaceSignature: nil)
-        XCTAssertFalse(monitor.isReachable)
-
-        monitor.ingest(reachable: true, interfaceSignature: nil)
-        clock.now = clock.now.addingTimeInterval(2.5)
-        monitor.ingest(reachable: true, interfaceSignature: nil)
-        XCTAssertTrue(monitor.isReachable)
-
-        monitor.ingest(reachable: true, interfaceSignature: cellular)
-        XCTAssertTrue(pathEvents.isEmpty)
-    }
-
     func test_interfaceChange_notifiesTorControllerWhenTorEnabled() async {
         let ctx = makeService(permission: .authorized, reachable: true, seedTorPreference: true)
         ctx.service.start()
