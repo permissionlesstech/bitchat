@@ -91,6 +91,16 @@ protocol ChatPeerIdentityContext: AnyObject {
     func nostrRoute(forPeerID peerID: PeerID) -> NostrPeerRouteStore.Route?
     /// Persisted or cached 32-byte Noise static key for an offline 16-hex short peer ID, if unambiguous.
     func knownOfflineNoiseKey(forShortPeerID peerID: PeerID) -> Data?
+    /// Live or registry-backed 32-byte Noise static key for `peerID`, if known.
+    func noisePublicKey(for peerID: PeerID) -> Data?
+    /// Cached in-session 32-byte Noise static key for a 16-hex short peer ID, if recorded.
+    func cachedStableNoiseKey(forShortPeerID peerID: PeerID) -> Data?
+    /// Persisted 32-byte cryptographic identity Noise keys matching `peerID`'s 16-hex short prefix.
+    func cryptoIdentityNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data>
+    /// Favorited 32-byte Noise keys matching `peerID`'s 16-hex short prefix.
+    func favoriteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data>
+    /// Learned Nostr-route 32-byte Noise keys matching `peerID`'s 16-hex short prefix.
+    func nostrRouteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data>
     /// Noise static key bound to an account-DM `nostr_<16hex>` conversation, or `nil` for geohash DMs.
     func accountDMNoiseKey(for peerID: PeerID) -> Data?
     /// Verified 64-hex Nostr pubkey bound to `noiseKey` via a group member's `SignedNostrBinding`.
@@ -215,14 +225,41 @@ extension ChatViewModel: ChatPeerIdentityContext {
 
     func knownOfflineNoiseKey(forShortPeerID peerID: PeerID) -> Data? {
         guard peerID.prefix == .empty, peerID.isShort else { return nil }
-        if let cached = cachedStablePeerID(for: peerID),
-           (cached.prefix == .empty || cached.prefix == .noise),
-           cached.isNoiseKeyHex,
-           let noiseKey = cached.noiseKey,
-           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return noiseKey
+        if let cachedKey = cachedStableNoiseKey(forShortPeerID: peerID) {
+            return cachedKey
         }
         return resolveKnownNoiseKey(forShortPeerID: peerID)
+    }
+
+    func cachedStableNoiseKey(forShortPeerID peerID: PeerID) -> Data? {
+        guard peerID.prefix == .empty,
+              peerID.isShort,
+              let cached = cachedStablePeerID(for: peerID),
+              (cached.prefix == .empty || cached.prefix == .noise),
+              cached.isNoiseKeyHex,
+              let noiseKey = cached.noiseKey,
+              noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+            return nil
+        }
+        return noiseKey
+    }
+
+    func cryptoIdentityNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> {
+        guard peerID.prefix == .empty, peerID.isShort else { return [] }
+        var keys: Set<Data> = []
+        for identity in identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
+        where identity.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            keys.insert(identity.publicKey)
+        }
+        return keys
+    }
+
+    func favoriteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> {
+        FavoritesPersistenceService.shared.noisePublicKeys(matchingShortPeerID: peerID)
+    }
+
+    func nostrRouteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> {
+        nostrPeerRouteStore.noisePublicKeys(matchingShortPeerID: peerID)
     }
 
     func accountDMNoiseKey(for peerID: PeerID) -> Data? {
@@ -645,9 +682,27 @@ private extension ChatPeerIdentityCoordinator {
         return data
     }
 
-    func isMeshOrNoisePeerID(_ peerID: PeerID) -> Bool {
-        (peerID.prefix == .empty && (peerID.isShort || peerID.isNoiseKeyHex))
-            || (peerID.prefix == .noise && peerID.isNoiseKeyHex)
+    @MainActor
+    func persistedNoiseKeys(
+        matchingShortPeerID shortPeerID: PeerID,
+        using context: any ChatPeerIdentityContext
+    ) -> Set<Data> {
+        guard shortPeerID.prefix == .empty, shortPeerID.isShort else { return [] }
+        var keys = context.cryptoIdentityNoiseKeys(matchingShortPeerID: shortPeerID)
+        keys.formUnion(context.favoriteNoiseKeys(matchingShortPeerID: shortPeerID))
+        keys.formUnion(context.nostrRouteNoiseKeys(matchingShortPeerID: shortPeerID))
+        return keys
+    }
+
+    @MainActor
+    func hasShortPeerIDCollision(
+        for shortPeerID: PeerID,
+        excluding noiseKey: Data,
+        using context: any ChatPeerIdentityContext
+    ) -> Bool {
+        guard shortPeerID.prefix == .empty, shortPeerID.isShort else { return false }
+        return persistedNoiseKeys(matchingShortPeerID: shortPeerID, using: context)
+            .contains { $0 != noiseKey }
     }
 
     @MainActor
@@ -721,10 +776,120 @@ private extension ChatPeerIdentityCoordinator {
     }
 }
 
+extension ChatPeerIdentityCoordinator {
+    func isMeshOrNoisePeerID(_ peerID: PeerID) -> Bool {
+        (peerID.prefix == .empty && (peerID.isShort || peerID.isNoiseKeyHex))
+            || (peerID.prefix == .noise && peerID.isNoiseKeyHex)
+    }
+
+    @MainActor
+    func hasShortPeerIDCollision(for shortPeerID: PeerID, excluding noiseKey: Data) -> Bool {
+        guard let context else { return false }
+        return hasShortPeerIDCollision(for: shortPeerID, excluding: noiseKey, using: context)
+    }
+
+    /// Single-pass canonical storage key and collision-safe legacy alias keys
+    /// shared by Walkie-Talkie per-chat auto-listen policies, chat mutes, and
+    /// inbox conversation deletion.
+    @MainActor
+    func conversationPolicyKeys(for peerID: PeerID) -> (canonicalKey: String, legacyAliasKeys: [String]) {
+        guard isMeshOrNoisePeerID(peerID) else {
+            return (peerID.id, [])
+        }
+        guard let context else {
+            if peerID.isNoiseKeyHex, let directKey = validNoiseKey(peerID.noiseKey) {
+                let fp = directKey.sha256Fingerprint()
+                let fullHex = PeerID(hexData: directKey).id
+                var aliases: [String] = []
+                for candidate in [peerID.id, fullHex, "noise:\(fullHex)", PeerID(publicKey: directKey).id]
+                where !candidate.isEmpty && candidate != fp && !aliases.contains(candidate) {
+                    aliases.append(candidate)
+                }
+                return (fp, aliases)
+            }
+            return (peerID.id, [])
+        }
+
+        let liveFingerprint = peerID.isNoiseKeyHex ? nil : getFingerprint(for: peerID)
+        let resolvedNoiseKey: Data?
+        if peerID.isNoiseKeyHex, let directKey = validNoiseKey(peerID.noiseKey) {
+            resolvedNoiseKey = directKey
+        } else if let liveKey = validNoiseKey(context.noisePublicKey(for: peerID)) {
+            resolvedNoiseKey = liveKey
+        } else if peerID.prefix == .empty, peerID.isShort {
+            let candidateOfflineKey: Data?
+            if let cachedKey = validNoiseKey(context.cachedStableNoiseKey(forShortPeerID: peerID)) {
+                candidateOfflineKey = cachedKey
+            } else {
+                let offlineMatches = persistedNoiseKeys(matchingShortPeerID: peerID, using: context)
+                candidateOfflineKey = offlineMatches.count == 1 ? offlineMatches.first : nil
+            }
+            if let candidateOfflineKey,
+               liveFingerprint == nil || candidateOfflineKey.sha256Fingerprint() == liveFingerprint {
+                resolvedNoiseKey = candidateOfflineKey
+            } else {
+                resolvedNoiseKey = nil
+            }
+        } else {
+            resolvedNoiseKey = nil
+        }
+
+        let canonicalKey: String
+        if peerID.isNoiseKeyHex, let directKey = resolvedNoiseKey {
+            canonicalKey = directKey.sha256Fingerprint()
+        } else {
+            canonicalKey = resolvedNoiseKey?.sha256Fingerprint()
+                ?? liveFingerprint
+                ?? peerID.id
+        }
+
+        var legacyAliasKeys: [String] = []
+        func appendIfDistinct(_ candidate: String) {
+            guard !candidate.isEmpty,
+                  candidate != canonicalKey,
+                  !legacyAliasKeys.contains(candidate) else {
+                return
+            }
+            legacyAliasKeys.append(candidate)
+        }
+
+        if peerID.prefix == .empty, peerID.isShort {
+            let hasCollision: Bool
+            if let resolvedNoiseKey {
+                hasCollision = hasShortPeerIDCollision(for: peerID, excluding: resolvedNoiseKey, using: context)
+            } else {
+                hasCollision = persistedNoiseKeys(matchingShortPeerID: peerID, using: context).count > 1
+            }
+            if !hasCollision {
+                appendIfDistinct(peerID.id)
+            }
+        } else {
+            appendIfDistinct(peerID.id)
+        }
+
+        if let resolvedNoiseKey {
+            let fullHex = PeerID(hexData: resolvedNoiseKey).id
+            appendIfDistinct(fullHex)
+            appendIfDistinct("noise:\(fullHex)")
+            let shortID = PeerID(publicKey: resolvedNoiseKey)
+            if !hasShortPeerIDCollision(for: shortID, excluding: resolvedNoiseKey, using: context) {
+                appendIfDistinct(shortID.id)
+            }
+        }
+
+        return (canonicalKey, legacyAliasKeys)
+    }
+}
+
 /// Default for conforming test contexts that model chats as a dictionary;
 /// `ChatViewModel` overrides with a store-direct lookup.
 extension ChatPeerIdentityContext {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] {
         privateChats[peerID] ?? []
     }
+    func noisePublicKey(for peerID: PeerID) -> Data? { nil }
+    func cachedStableNoiseKey(forShortPeerID peerID: PeerID) -> Data? { nil }
+    func cryptoIdentityNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> { [] }
+    func favoriteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> { [] }
+    func nostrRouteNoiseKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> { [] }
 }

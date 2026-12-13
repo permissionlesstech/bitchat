@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 final class FavoritesPersistenceService: ObservableObject {
 
-    static let expectedNoiseKeyLength = 32
+    nonisolated static let expectedNoiseKeyLength = 32
     
     struct FavoriteRelationship: Codable {
         let peerNoisePublicKey: Data
@@ -70,6 +70,7 @@ final class FavoritesPersistenceService: ObservableObject {
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
     private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
+    private var noiseKeysByShortPeerID: [PeerID: Set<Data>] = [:]
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
     
@@ -184,6 +185,8 @@ final class FavoritesPersistenceService: ObservableObject {
         byFingerprint.reserveCapacity(favorites.count)
         var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
         byShortPeerID.reserveCapacity(favorites.count)
+        var keysByShortPeerID: [PeerID: Set<Data>] = [:]
+        keysByShortPeerID.reserveCapacity(favorites.count)
         // Sort deterministically so mutual favorites and newer updates win
         // consistently if two records ever share a Nostr key.
         let ordered = favorites.sorted { lhs, rhs in
@@ -199,7 +202,11 @@ final class FavoritesPersistenceService: ObservableObject {
             let fp = noiseKey.sha256Fingerprint()
             byFingerprint[fp] = (noiseKey, relationship)
             if fp.count >= 16 {
-                byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
+                let shortPeerID = PeerID(str: String(fp.prefix(16)))
+                byShortPeerID[shortPeerID] = relationship
+                if noiseKey.count == Self.expectedNoiseKeyLength {
+                    keysByShortPeerID[shortPeerID, default: []].insert(noiseKey)
+                }
             }
             guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
             index[storedKey] = noiseKey
@@ -214,6 +221,7 @@ final class FavoritesPersistenceService: ObservableObject {
         noiseKeyByNostrKey = index
         favoriteByFingerprint = byFingerprint
         favoriteByShortPeerID = byShortPeerID
+        noiseKeysByShortPeerID = keysByShortPeerID
     }
     
     /// Add or update a favorite
@@ -513,8 +521,14 @@ final class FavoritesPersistenceService: ObservableObject {
 
     /// O(1) lookup of favorite status by short peer ID (16-hex derived from Noise pubkey).
     func getFavoriteStatus(forPeerID peerID: PeerID) -> FavoriteRelationship? {
-        guard peerID.isShort else { return nil }
+        guard peerID.prefix == .empty, peerID.isShort else { return nil }
         return favoriteByShortPeerID[peerID]
+    }
+
+    /// O(1) collision-aware lookup of all favorited 32-byte Noise keys sharing `peerID`'s 16-hex short prefix.
+    func noisePublicKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> {
+        guard peerID.prefix == .empty, peerID.isShort else { return [] }
+        return noiseKeysByShortPeerID[peerID] ?? []
     }
     
     /// Clear all favorites - used for panic mode
