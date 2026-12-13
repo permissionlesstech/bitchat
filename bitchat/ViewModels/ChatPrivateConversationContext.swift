@@ -18,11 +18,11 @@ struct NostrInboundDMKey: Hashable {
 
 /// The narrow surface `ChatPrivateConversationCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPrivateConversationCoordinatorContextTests`) and makes
-/// its true dependencies explicit. The surface is intentionally large — it
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// async relay callbacks can never trap on owner teardown (see
+/// `ChatPrivateConversationCoordinatorContextTests`). The surface is intentionally large — it
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
@@ -97,6 +97,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func peerNickname(for peerID: PeerID) -> String?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool
     func isPeerBlocked(_ peerID: PeerID) -> Bool
     func noisePublicKey(for peerID: PeerID) -> Data?
     /// Resolves a short conversation ID when its live mesh identity is gone.
@@ -194,6 +195,7 @@ extension ChatPrivateConversationContext {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
     var usesConfirmedNostrPrivateSend: Bool { false }
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
@@ -241,6 +243,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         meshService.isPeerReachable(peerID)
+    }
+
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool {
+        meshService.confirmsPrivateSendImmediately(to: peerID)
     }
 
     func noisePublicKey(for peerID: PeerID) -> Data? {

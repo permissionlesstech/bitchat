@@ -149,6 +149,20 @@ final class CarrierRelayEngine {
         uplinkDepositTimes[depositor] = times
         if uplinkDepositTimes.count > config.maxTrackedEventIDs {
             uplinkDepositTimes = uplinkDepositTimes.filter { $0.value.contains { $0 >= cutoff } }
+            // Hard cap under rotating spoofed PeerIDs within the 60s window:
+            // evict the least-recently-active depositors so the dictionary cannot
+            // grow unboundedly or degrade into O(N^2) per-deposit filtering.
+            if uplinkDepositTimes.count > config.maxTrackedEventIDs {
+                let targetCount = max(1, config.maxTrackedEventIDs - config.maxTrackedEventIDs / 4)
+                let excess = uplinkDepositTimes.count - targetCount
+                let victims = uplinkDepositTimes
+                    .filter { $0.key != depositor }
+                    .sorted { ($0.value.last ?? cutoff) < ($1.value.last ?? cutoff) }
+                    .prefix(excess)
+                for (victim, _) in victims {
+                    uplinkDepositTimes.removeValue(forKey: victim)
+                }
+            }
         }
         return true
     }

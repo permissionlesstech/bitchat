@@ -13,6 +13,54 @@
 
 import SwiftUI
 
+/// Generation-guarded lifecycle state for `PlaceFeedView` image uploads so a
+/// cancelled preparation/upload task can never clear a newer upload's task or
+/// busy indicator.
+struct PlaceFeedMediaUploadState {
+    private var generation: UInt64 = 0
+    var isUploading = false
+    var error: String?
+    private(set) var task: Task<Void, Never>?
+
+    mutating func begin() -> UInt64 {
+        task?.cancel()
+        generation &+= 1
+        isUploading = true
+        error = nil
+        task = nil
+        return generation
+    }
+
+    mutating func attach(_ task: Task<Void, Never>, for activeGeneration: UInt64) {
+        guard generation == activeGeneration, isUploading else {
+            task.cancel()
+            return
+        }
+        self.task = task
+    }
+
+    mutating func cancelActive(clearError: Bool = false) {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        isUploading = false
+        if clearError {
+            error = nil
+        }
+    }
+
+    @discardableResult
+    mutating func finish(generation completedGeneration: UInt64, error: String? = nil) -> Bool {
+        guard generation == completedGeneration else { return false }
+        if let error {
+            self.error = error
+        }
+        isUploading = false
+        task = nil
+        return true
+    }
+}
+
 struct PlaceFeedView: View {
     let channel: GeohashChannel
     let senderNickname: String
@@ -42,9 +90,7 @@ struct PlaceFeedView: View {
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var showPhotoPicker = false
     @State private var pendingAttachments: [NostrProtocol.MediaAttachment] = []
-    @State private var isUploadingMedia = false
-    @State private var mediaUploadError: String?
-    @State private var mediaUploadTask: Task<Void, Never>?
+    @State private var mediaUpload = PlaceFeedMediaUploadState()
 
     init(
         channel: GeohashChannel,
@@ -100,8 +146,8 @@ struct PlaceFeedView: View {
                     bottomComposerHeight: $bottomComposerHeight,
                     showPhotoPicker: $showPhotoPicker,
                     pendingAttachments: $pendingAttachments,
-                    isUploadingMedia: $isUploadingMedia,
-                    mediaUploadError: $mediaUploadError,
+                    isUploadingMedia: $mediaUpload.isUploading,
+                    mediaUploadError: $mediaUpload.error,
                     draft: draft,
                     maxDraftLines: maxDraftLines
                 )
@@ -129,9 +175,7 @@ struct PlaceFeedView: View {
             resetPendingMediaUploads()
         }
         .onDisappear {
-            mediaUploadTask?.cancel()
-            mediaUploadTask = nil
-            isUploadingMedia = false
+            mediaUpload.cancelActive()
             releaseLiveManager()
         }
         .sheet(item: $selectedThreadRoot) { rootNote in
@@ -172,53 +216,57 @@ struct PlaceFeedView: View {
 
     #if os(iOS)
     private func uploadSelectedImage(_ image: UIImage) {
-        guard !isUploadingMedia else { return }
-        isUploadingMedia = true
-        mediaUploadError = nil
-        Task {
-            let jpeg = await Task.detached(priority: .userInitiated) {
+        guard !mediaUpload.isUploading else { return }
+        startMediaUpload(prepareData: {
+            await Task.detached(priority: .userInitiated) {
                 image.jpegData(compressionQuality: 0.9)
             }.value
-            if let jpeg {
-                uploadPreparedImageData(jpeg)
-            } else {
-                isUploadingMedia = false
-            }
-        }
+        })
     }
     #else
+    nonisolated private static let maxLocalImageFileBytes: Int64 = 16 * 1024 * 1024
+
     private func uploadSelectedImageURL(_ url: URL) {
-        guard !isUploadingMedia else { return }
-        isUploadingMedia = true
-        mediaUploadError = nil
-        Task {
-            let data = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: url)
+        guard !mediaUpload.isUploading else { return }
+        startMediaUpload(prepareData: {
+            await Task.detached(priority: .userInitiated) {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                      let fileSize = attrs[.size] as? NSNumber,
+                      fileSize.int64Value > 0,
+                      fileSize.int64Value <= Self.maxLocalImageFileBytes else {
+                    return nil
+                }
+                return try? Data(contentsOf: url)
             }.value
-            if let data {
-                uploadPreparedImageData(data)
-            } else {
-                isUploadingMedia = false
-            }
-        }
+        })
     }
     #endif
 
     private func resetPendingMediaUploads() {
-        mediaUploadTask?.cancel()
-        mediaUploadTask = nil
-        isUploadingMedia = false
-        mediaUploadError = nil
+        mediaUpload.cancelActive(clearError: true)
         pendingAttachments.removeAll()
     }
 
-    private func uploadPreparedImageData(_ rawData: Data) {
+    private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
         let targetIdentityMode = identityMode
         let usePublicHandle = targetIdentityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
         let targetGeohash = geohash
+        let uploadGeneration = mediaUpload.begin()
 
-        mediaUploadTask?.cancel()
-        mediaUploadTask = Task {
+        let task = Task {
+            let prepared = await prepareData()
+            guard !Task.isCancelled else {
+                await MainActor.run {
+                    _ = mediaUpload.finish(generation: uploadGeneration)
+                }
+                return
+            }
+            guard let rawData = prepared else {
+                await MainActor.run {
+                    _ = mediaUpload.finish(generation: uploadGeneration)
+                }
+                return
+            }
             do {
                 let identity: NostrIdentity
                 if usePublicHandle, let persistent = try NostrIdentityBridge.shared.getCurrentNostrIdentity() {
@@ -230,38 +278,38 @@ struct PlaceFeedView: View {
                     rawData: rawData,
                     senderIdentity: identity
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        _ = mediaUpload.finish(generation: uploadGeneration)
+                    }
+                    return
+                }
                 await MainActor.run {
                     guard self.geohash == targetGeohash,
                           self.identityMode == targetIdentityMode else {
-                        self.isUploadingMedia = false
-                        self.mediaUploadTask = nil
+                        _ = mediaUpload.finish(generation: uploadGeneration)
                         return
                     }
-                    if pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
+                    if mediaUpload.finish(generation: uploadGeneration),
+                       pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
                         pendingAttachments.append(attachment)
                     }
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
+                    _ = mediaUpload.finish(generation: uploadGeneration)
                 }
             } catch {
                 await MainActor.run {
                     guard self.geohash == targetGeohash else {
-                        isUploadingMedia = false
-                        mediaUploadTask = nil
+                        _ = mediaUpload.finish(generation: uploadGeneration)
                         return
                     }
-                    mediaUploadError = error.localizedDescription
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
+                    _ = mediaUpload.finish(generation: uploadGeneration, error: error.localizedDescription)
                 }
             }
         }
+        mediaUpload.attach(task, for: uploadGeneration)
     }
 
     private func reconcileManager() {
