@@ -372,14 +372,20 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// publishes a standard NIP-17 self-copy to our own pubkey so Mac ↔ iPhone
     /// timelines stay synchronized over Nostr.
     var shouldPublishMultiDeviceSelfCopies: (@MainActor () -> Bool)?
+    /// Notifies `FavoriteNotificationQueue` whenever a direct transport call
+    /// (such as `sendFriendInviteAcceptance`) allocates a newer control ID so
+    /// older queued controls for that peer are immediately invalidated.
+    var onDirectFavoriteControlAllocated: (@MainActor (PeerID, String) -> Void)?
     private let queue = DispatchQueue(label: "nostr.transport.state", attributes: .concurrent)
+    let keychain: KeychainManagerProtocol
 
     @MainActor
     init(
-        keychain _: KeychainManagerProtocol,
+        keychain: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
         dependencies: Dependencies? = nil
     ) {
+        self.keychain = keychain
         self.dependencies = dependencies ?? .live(idBridge: idBridge)
         
         setupObservers()
@@ -512,18 +518,29 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
     }
 
+    private static func prioritizedRecipientNpub(
+        favoriteNpub: String?,
+        isMutualFavorite: Bool,
+        additionalNpub: () -> String?
+    ) -> String? {
+        if isMutualFavorite, let favoriteNpub {
+            return favoriteNpub
+        }
+        // A one-sided favorite can receive relationship controls, but it
+        // cannot redirect an authorized DM away from its signed route.
+        return additionalNpub() ?? favoriteNpub
+    }
+
     private func cachedFavoriteNotificationNpub(for peerID: PeerID) -> String? {
         let short = peerID.toShort()
         return queue.sync {
             let favoriteNpub = favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
             let isMutualFavorite = reachablePeers.contains(peerID) || reachableShortPeers.contains(short)
-            if isMutualFavorite, let favoriteNpub {
-                return favoriteNpub
-            }
-            // Prefer verified supplemental routes over a one-sided favorite entry,
-            // matching `resolveRecipientNpub(for:)`.
-            let additionalNpub = additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
-            return additionalNpub ?? favoriteNpub
+            return Self.prioritizedRecipientNpub(
+                favoriteNpub: favoriteNpub,
+                isMutualFavorite: isMutualFavorite,
+                additionalNpub: { additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short] }
+            )
         }
     }
 
@@ -672,6 +689,17 @@ final class NostrTransport: Transport, @unchecked Sendable {
         )
     }
 
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, messageID: String) {
+        sendFavoriteNotificationConfirmed(
+            to: peerID,
+            isFavorite: isFavorite,
+            messageID: messageID,
+            recipientNpubOverride: nil,
+            expectedSenderPubkeyHex: nil,
+            completion: { _ in }
+        )
+    }
+
     /// Sends `[FAVORITED]` or `[UNFAVORITED]` over Nostr, using
     /// `recipientNpubOverride` when a queued offline toggle flushes after the
     /// peer's favorite or route entry was removed from persistence. When
@@ -683,6 +711,29 @@ final class NostrTransport: Transport, @unchecked Sendable {
         recipientNpubOverride: String?,
         expectedSenderPubkeyHex: String? = nil
     ) {
+        sendFavoriteNotificationConfirmed(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubOverride: recipientNpubOverride,
+            expectedSenderPubkeyHex: expectedSenderPubkeyHex,
+            completion: { _ in }
+        )
+    }
+
+    /// Sends `[FAVORITED]` or `[UNFAVORITED]` over Nostr and invokes
+    /// `completion(true)` only after at least one connected DM relay accepts
+    /// the gift wrap via NIP-01 `OK`. Callers retrying an unconfirmed toggle
+    /// pass the same `messageID` so recipient-side PM deduplication drops
+    /// delayed duplicate gift wraps across NIP-59 randomized timestamps.
+    func sendFavoriteNotificationConfirmed(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        messageID: String? = nil,
+        timestamp: Date = Date(),
+        recipientNpubOverride: String?,
+        expectedSenderPubkeyHex: String? = nil,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
         let generation = dependencies.ackPacer.currentGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
         // the favorite entry from persistence (e.g. unfavoriting a one-sided
@@ -692,6 +743,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         if let recipientNpubOverride {
             guard let normalized = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubOverride) else {
                 SecureLogger.error("NostrTransport: invalid favorite notification npub override", category: .nostr)
+                Task { @MainActor in completion(false) }
                 return
             }
             overrideNpub = normalized
@@ -699,24 +751,73 @@ final class NostrTransport: Transport, @unchecked Sendable {
             overrideNpub = nil
         }
         let expectedSenderHex = expectedSenderPubkeyHex?.lowercased()
+        let immediateSenderHex: String? = Thread.isMainThread
+            ? MainActor.assumeIsolated { (try? dependencies.currentIdentity())?.publicKeyHex }
+            : expectedSenderHex
+        let allocatedDirectly = (messageID == nil)
+        let resolvedMessageID = messageID ?? FavoriteControlID.live.nextID(
+            at: timestamp,
+            keychain: keychain,
+            senderNostrPubkeyHex: immediateSenderHex ?? expectedSenderHex,
+            senderNoiseFingerprint: nil
+        )
+        if allocatedDirectly {
+            notifyDirectFavoriteControlAllocated(peerID: peerID, controlID: resolvedMessageID)
+        }
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard dependencies.ackPacer.currentGeneration() == generation else { return }
+            guard let self else {
+                completion(false)
+                return
+            }
+            guard dependencies.ackPacer.currentGeneration() == generation else {
+                completion(false)
+                return
+            }
             guard let recipientNpub = overrideNpub ?? cachedNpub ?? resolveRecipientNpub(for: peerID),
                   let recipientHex = npubToHex(recipientNpub),
-                  let senderIdentity = try? dependencies.currentIdentity() else { return }
+                  let senderIdentity = try? dependencies.currentIdentity() else {
+                completion(false)
+                return
+            }
             if let expectedSenderHex,
                senderIdentity.publicKeyHex.lowercased() != expectedSenderHex {
                 SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
+                completion(false)
                 return
             }
             let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
-            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
+            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(
+                content: content,
+                messageID: resolvedMessageID,
+                recipientPeerID: peerID,
+                senderPeerID: senderPeerID,
+                timestamp: timestamp
+            ) else {
                 SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .nostr)
+                completion(false)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
+            sendWrappedMessageConfirmed(
+                content: embedded,
+                recipientHex: recipientHex,
+                senderIdentity: senderIdentity,
+                rumorCreatedAt: timestamp,
+                expectedGeneration: generation
+            ) { [weak self] accepted in
+                guard accepted, let self else {
+                    completion(false)
+                    return
+                }
+                self.sendMultiDeviceFavoriteControlSyncIfLinked(
+                    isFavorite: isFavorite,
+                    messageID: resolvedMessageID,
+                    senderIdentity: senderIdentity,
+                    rumorCreatedAt: timestamp,
+                    expectedGeneration: generation,
+                    confirmedCompletion: completion
+                )
+            }
         }
     }
 
@@ -725,6 +826,20 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// the acceptor over BLE can verify and store their identity.
     func sendFriendInviteAcceptance(to peerID: PeerID, payload: String) {
         let generation = dependencies.ackPacer.currentGeneration()
+        let acceptanceTimestamp = Date()
+        let immediateSenderHex: String? = Thread.isMainThread
+            ? MainActor.assumeIsolated { (try? dependencies.currentIdentity())?.publicKeyHex }
+            : nil
+        // Allocate the HLC order key synchronously at request time before hopping
+        // to MainActor so an immediate synchronous unfavorite cannot receive an
+        // earlier order key than this older invite acceptance.
+        let acceptanceID = FavoriteControlID.live.nextID(
+            at: acceptanceTimestamp,
+            keychain: keychain,
+            senderNostrPubkeyHex: immediateSenderHex,
+            senderNoiseFingerprint: nil
+        )
+        notifyDirectFavoriteControlAllocated(peerID: peerID, controlID: acceptanceID)
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
@@ -732,11 +847,30 @@ final class NostrTransport: Transport, @unchecked Sendable {
                   let recipientHex = npubToHex(recipientNpub),
                   let senderIdentity = try? dependencies.currentIdentity() else { return }
             SecureLogger.debug("NostrTransport: preparing signed invite acceptance to \(recipientNpub.prefix(16))…", category: .nostr)
-            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: payload, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
+            guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(
+                content: payload,
+                messageID: acceptanceID,
+                recipientPeerID: peerID,
+                senderPeerID: senderPeerID,
+                timestamp: acceptanceTimestamp
+            ) else {
                 SecureLogger.error("NostrTransport: failed to embed invite acceptance", category: .nostr)
                 return
             }
-            sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, expectedGeneration: generation)
+            sendWrappedMessage(
+                content: embedded,
+                recipientHex: recipientHex,
+                senderIdentity: senderIdentity,
+                rumorCreatedAt: acceptanceTimestamp,
+                expectedGeneration: generation
+            )
+            sendMultiDeviceFavoriteControlSyncIfLinked(
+                isFavorite: true,
+                messageID: acceptanceID,
+                senderIdentity: senderIdentity,
+                rumorCreatedAt: acceptanceTimestamp,
+                expectedGeneration: generation
+            )
         }
     }
 
@@ -1162,6 +1296,78 @@ extension NostrTransport {
         }
     }
 
+    private func notifyDirectFavoriteControlAllocated(peerID: PeerID, controlID: String) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                onDirectFavoriteControlAllocated?(peerID, controlID)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.onDirectFavoriteControlAllocated?(peerID, controlID)
+            }
+        }
+    }
+
+    @MainActor
+    private func sendMultiDeviceFavoriteControlSyncIfLinked(
+        isFavorite: Bool,
+        messageID: String,
+        senderIdentity: NostrIdentity,
+        rumorCreatedAt: Date,
+        expectedGeneration: UInt64,
+        confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        guard shouldPublishMultiDeviceSelfCopies?() == true else {
+            confirmedCompletion?(true)
+            return
+        }
+        let marker = isFavorite ? "[FAVORITED]" : "[UNFAVORITED]"
+        guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(
+            content: marker,
+            messageID: messageID,
+            recipientPeerID: senderPeerID,
+            senderPeerID: senderPeerID,
+            timestamp: rumorCreatedAt
+        ) else {
+            confirmedCompletion?(false)
+            return
+        }
+        let dependencies = self.dependencies
+        let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
+        let selfHex = senderIdentity.publicKeyHex
+        Task.detached(priority: .utility) {
+            guard let selfSync = try? NostrProtocol.createPrivateMessage(
+                content: embedded,
+                recipientPubkey: selfHex,
+                senderIdentity: senderIdentity,
+                peerWireMode: .bitchatNIP44v2,
+                rumorCreatedAt: rumorCreatedAt,
+                sharedKeyCacheGeneration: keyCacheGeneration
+            ) else {
+                if let confirmedCompletion {
+                    await MainActor.run { confirmedCompletion(false) }
+                }
+                return
+            }
+            await MainActor.run {
+                guard dependencies.ackPacer.currentGeneration() == expectedGeneration else {
+                    confirmedCompletion?(false)
+                    return
+                }
+                dependencies.registerPendingGiftWrap(selfSync.id)
+                if let confirmedCompletion {
+                    dependencies.dispatchEventImmediately(
+                        selfSync,
+                        isolationContext: .nostrDM,
+                        completion: confirmedCompletion
+                    )
+                } else {
+                    dependencies.dispatchEvent(selfSync, isolationContext: .nostrDM)
+                }
+            }
+        }
+    }
+
     @MainActor
     private func sendWrappedMessageConfirmed(
         content: String,
@@ -1237,13 +1443,15 @@ extension NostrTransport {
         let favorite = peerID.noiseKey.flatMap(dependencies.favoriteStatusForNoiseKey)
             ?? (peerID.prefix == .empty && peerID.isShort ? dependencies.favoriteStatusForPeerID(peerID) : nil)
         let favoriteNpub = FavoritesPersistenceService.normalizeNostrNpub(favorite?.peerNostrPublicKey)
-        if favorite?.isMutual == true, let favoriteNpub { return favoriteNpub }
         let short = peerID.toShort()
-        let additionalNpub = queue.sync {
-            additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
-        }
-        // A one-sided favorite can receive relationship controls, but it
-        // cannot redirect an authorized DM away from its signed route.
-        return additionalNpub ?? favoriteNpub
+        return Self.prioritizedRecipientNpub(
+            favoriteNpub: favoriteNpub,
+            isMutualFavorite: favorite?.isMutual == true,
+            additionalNpub: {
+                queue.sync {
+                    additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
+                }
+            }
+        )
     }
 }

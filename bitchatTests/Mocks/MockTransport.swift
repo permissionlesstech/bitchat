@@ -36,6 +36,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     private(set) var sentReadReceipts: [(receipt: ReadReceipt, peerID: PeerID)] = []
     private(set) var sentDeliveryAcks: [(messageID: String, peerID: PeerID)] = []
     private(set) var sentFavoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
+    private(set) var sentFavoriteNotificationMessageIDs: [(peerID: PeerID, isFavorite: Bool, messageID: String)] = []
     private(set) var sentBroadcastFiles: [(packet: BitchatFilePacket, transferID: String)] = []
     private(set) var sentPrivateFiles: [(packet: BitchatFilePacket, peerID: PeerID, transferID: String)] = []
     private(set) var sentPrivateFileLegacyAllowances: [Bool] = []
@@ -68,6 +69,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     var securePeers: Set<PeerID>?
     var peerNicknames: [PeerID: String] = [:]
     var peerFingerprints: [PeerID: String] = [:]
+    var noiseIdentityFingerprintOverride: String?
     var peerNoiseStates: [PeerID: LazyHandshakeState] = [:]
     var privateMediaPolicies: [PeerID: PrivateMediaSendPolicy] = [:]
     var privateMediaReceiptSessionGenerations: [PeerID: UUID] = [:]
@@ -156,7 +158,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     }
 
     func noiseIdentityFingerprint() -> String {
-        mockNoiseService.getIdentityFingerprint()
+        noiseIdentityFingerprintOverride ?? mockNoiseService.getIdentityFingerprint()
     }
 
     func noiseStaticPublicKeyData() -> Data {
@@ -200,6 +202,11 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
         sentFavoriteNotifications.append((peerID, isFavorite))
+    }
+
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, messageID: String) {
+        sentFavoriteNotifications.append((peerID, isFavorite))
+        sentFavoriteNotificationMessageIDs.append((peerID, isFavorite, messageID))
     }
 
     func sendBroadcastAnnounce() {

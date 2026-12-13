@@ -227,7 +227,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     lazy var deliveryCoordinator = ChatDeliveryCoordinator(context: self)
     lazy var composerCoordinator = ChatComposerCoordinator(context: self)
     lazy var publicConversationCoordinator = ChatPublicConversationCoordinator(context: self)
-    lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
+    lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self, keychain: keychain)
     lazy var nostrCoordinator = ChatNostrCoordinator(context: self)
     lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(

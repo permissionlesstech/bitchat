@@ -55,6 +55,10 @@ struct IdentityBackupPayload: Codable, Sendable {
     /// devices and restored backups share identical one-time prekeys instead of
     /// overwriting each other's bundles on peers. Nil on older v1 backups.
     let prekeysV1: Data?
+    /// Optional serialized `[FavoriteControlID.CausalPeerEntry]` snapshot so a
+    /// newly linked or restored sibling installation causally supersedes any
+    /// favorite controls already emitted by the source installation.
+    let favoriteControlCausalV1: Data?
 
     init(
         version: Int = currentVersion,
@@ -66,7 +70,8 @@ struct IdentityBackupPayload: Codable, Sendable {
         nostrDeviceSeed: Data? = nil,
         favorites: [FavoritesPersistenceService.FavoriteRelationship] = [],
         groups: [BackedUpGroup] = [],
-        prekeysV1: Data? = nil
+        prekeysV1: Data? = nil,
+        favoriteControlCausalV1: Data? = nil
     ) {
         self.version = version
         self.createdAt = createdAt
@@ -78,6 +83,7 @@ struct IdentityBackupPayload: Codable, Sendable {
         self.favorites = favorites
         self.groups = groups
         self.prekeysV1 = prekeysV1
+        self.favoriteControlCausalV1 = favoriteControlCausalV1
     }
 }
 
@@ -245,6 +251,13 @@ enum IdentityRecoveryKit {
         }
 
         let prekeysV1 = LocalPrekeyStore(keychain: keychain).exportSerialized(mintIfNeeded: true)
+        let noiseFingerprint = (try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: noiseKey))?
+            .publicKey.rawRepresentation.sha256Fingerprint()
+        let favoriteControlCausalV1 = FavoriteControlID.live.exportCausalSnapshot(
+            keychain: keychain,
+            senderNostrPubkeyHex: nostrIdentity.publicKeyHex,
+            senderNoiseFingerprint: noiseFingerprint
+        )
 
         return IdentityBackupPayload(
             nickname: nickname,
@@ -254,7 +267,8 @@ enum IdentityRecoveryKit {
             nostrDeviceSeed: idBridge.exportDeviceSeedIfPresent(),
             favorites: Array(favorites.favorites.values),
             groups: backedUpGroups,
-            prekeysV1: prekeysV1
+            prekeysV1: prekeysV1,
+            favoriteControlCausalV1: favoriteControlCausalV1
         )
     }
 
@@ -348,12 +362,25 @@ enum IdentityRecoveryKit {
         if isReplacingDifferentIdentity {
             favorites.clearAllFavorites()
             groupStore?.wipe()
+            FavoriteControlID.live.reset(keychain: keychain)
+            keychain.delete(
+                key: "chat.bitchat.favorites.inboundControls.v1",
+                service: FavoriteControlID.Generator.keychainService
+            )
             _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.linkedDevicesKey)
             _ = keychain.deleteIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey)
             if providedFavorites == nil {
                 DeviceLinkingService.shared.resetForPanic()
             }
         }
+        let restoredNoiseFingerprint = (try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload.noiseStaticPrivateKey))?
+            .publicKey.rawRepresentation.sha256Fingerprint()
+        FavoriteControlID.live.importCausalSnapshot(
+            payload.favoriteControlCausalV1,
+            keychain: keychain,
+            senderNostrPubkeyHex: nostrIdentity.publicKeyHex,
+            senderNoiseFingerprint: restoredNoiseFingerprint
+        )
 
         for fav in payload.favorites {
             if fav.isFavorite && fav.theyFavoritedUs {
@@ -403,6 +430,10 @@ enum IdentityRecoveryKit {
         }
         if let prekeysData = payload.prekeysV1,
            !LocalPrekeyStore.isValidSerialized(prekeysData) {
+            throw IdentityRecoveryError.corruptedKeyMaterial
+        }
+        if let controlCausalData = payload.favoriteControlCausalV1,
+           !FavoriteControlID.isValidCausalSnapshot(controlCausalData) {
             throw IdentityRecoveryError.corruptedKeyMaterial
         }
     }

@@ -135,6 +135,15 @@ final class DeviceLinkingService: ObservableObject {
         // never clobber each other's gossiped PrekeyBundles on peers.
         let resolvedPrekeys = payload.prekeysV1
             ?? LocalPrekeyStore(keychain: keychain, now: now).exportSerialized(mintIfNeeded: true)
+        let sourceNostrHex = (try? NostrIdentity(privateKeyData: payload.nostrPrivateKey))?.publicKeyHex
+        let sourceNoiseFingerprint = (try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload.noiseStaticPrivateKey))?
+            .publicKey.rawRepresentation.sha256Fingerprint()
+        let resolvedControlCausal = payload.favoriteControlCausalV1
+            ?? FavoriteControlID.live.exportCausalSnapshot(
+                keychain: keychain,
+                senderNostrPubkeyHex: sourceNostrHex,
+                senderNoiseFingerprint: sourceNoiseFingerprint
+            )
         let syncedPayload = IdentityBackupPayload(
             version: payload.version,
             createdAt: payload.createdAt,
@@ -145,7 +154,8 @@ final class DeviceLinkingService: ObservableObject {
             nostrDeviceSeed: payload.nostrDeviceSeed,
             favorites: payload.favorites,
             groups: payload.groups,
-            prekeysV1: resolvedPrekeys
+            prekeysV1: resolvedPrekeys,
+            favoriteControlCausalV1: resolvedControlCausal
         )
 
         // Generate a high-entropy (120-bit) pairing secret + 16-byte random salt
@@ -296,7 +306,8 @@ final class DeviceLinkingService: ObservableObject {
             nostrDeviceSeed: envelope.payload.nostrDeviceSeed,
             favorites: envelope.payload.favorites,
             groups: envelope.payload.groups,
-            prekeysV1: resolvedPrekeys
+            prekeysV1: resolvedPrekeys,
+            favoriteControlCausalV1: envelope.payload.favoriteControlCausalV1
         )
         try IdentityRecoveryKit.validateKeyMaterial(resolvedPayload)
 

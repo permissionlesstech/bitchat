@@ -401,7 +401,7 @@ final class PrivateConversationModel {
             }
         } ?? false
         if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
-            chatViewModel.messageRouter.wipeOutbox()
+            chatViewModel.messageRouter.wipeOutbox(preservingImportedFavoriteControlClock: true)
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()

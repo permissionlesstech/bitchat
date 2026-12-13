@@ -706,6 +706,16 @@ extension BLEService {
     }
     
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
+        let senderNostrHex = (try? idBridge.getCurrentNostrIdentity())?.publicKeyHex
+        let controlID = FavoriteControlID.live.nextID(
+            keychain: keychain,
+            senderNostrPubkeyHex: senderNostrHex,
+            senderNoiseFingerprint: noiseIdentityFingerprint()
+        )
+        sendFavoriteNotification(to: peerID, isFavorite: isFavorite, messageID: controlID)
+    }
+
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, messageID: String) {
         SecureLogger.debug("🔔 sendFavoriteNotification peer=\(peerID.id.prefix(8))… isFavorite=\(isFavorite)", category: .ble)
         
         // Include a cryptographically bound Nostr identity bundle on [FAVORITED]
@@ -731,7 +741,7 @@ extension BLEService {
         }
         
         SecureLogger.debug("📤 Sending favorite notification to \(peerID.id.prefix(8))… isFavorite=\(isFavorite) includesNostrIdentity=\(includesNostrIdentity)", category: .ble)
-        sendPrivateMessage(content, to: peerID, messageID: UUID().uuidString)
+        sendPrivateMessage(content, to: peerID, messageID: messageID)
     }
     
     func sendBroadcastAnnounce() {

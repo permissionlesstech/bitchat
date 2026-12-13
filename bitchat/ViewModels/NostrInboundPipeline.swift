@@ -761,13 +761,31 @@ final class NostrInboundPipeline: @unchecked Sendable {
                 if let geohash {
                     context.registerGeoDMGeohash(geohash, for: convKey)
                 }
+                context.registerNostrKeyMapping(senderPubkey, for: convKey)
+            } else if senderPubkey.lowercased() == recipientIdentity.publicKeyHex.lowercased() {
+                if payload.type == .privateMessage,
+                   let pm = PrivateMessagePacket.decode(from: payload.data),
+                   (pm.content == "[FAVORITED]" || pm.content == "[UNFAVORITED]") {
+                    _ = self.linkingService?.recordImplicitLinkedDeviceIfNeeded()
+                    context.noteAuthenticatedSiblingSelfCopyReceived()
+                    context.handlePrivateMessage(
+                        payload,
+                        senderPubkey: senderPubkey,
+                        convKey: PeerID(nostr_: senderPubkey),
+                        id: recipientIdentity,
+                        messageTimestamp: messageTimestamp,
+                        isGeohashDM: false,
+                        giftWrapID: giftWrap.id
+                    )
+                }
+                return
             } else {
                 guard !context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased()) else { return }
                 let mode: NostrPeerWireMode = decrypted.format == .nip44v2 ? .bitchatNIP44v2 : .bitchatLegacyV2
                 self.peerInteropStore.recordMode(mode, forPubkeyHex: senderPubkey)
                 convKey = context.accountDMConversationKey(for: senderPubkey)
+                context.registerNostrKeyMapping(senderPubkey, for: convKey)
             }
-            context.registerNostrKeyMapping(senderPubkey, for: convKey)
 
             switch payload.type {
             case .privateMessage:

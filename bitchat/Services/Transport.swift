@@ -215,6 +215,7 @@ protocol Transport: AnyObject {
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String)
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID)
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool)
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, messageID: String)
     func sendBroadcastAnnounce()
     func sendDeliveryAck(for messageID: String, to peerID: PeerID)
     /// Capabilities the peer advertised in its last verified announce;
@@ -297,6 +298,10 @@ extension Transport {
 
     func sendMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date) {
         sendMessage(content, mentions: mentions)
+    }
+
+    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool, messageID _: String) {
+        sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
     }
 }
 
