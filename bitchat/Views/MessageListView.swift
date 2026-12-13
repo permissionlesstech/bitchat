@@ -280,8 +280,7 @@ private struct MessageListContentView: View {
         let windowedSlice = messages.suffix(renderedWindowCount)
 
         let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
-            message.content.hasNonWhitespaceContent
-                && !reactionSummary.consumedControlMessageIDs.contains(message.id)
+            MessageListScrollPolicy.rendersRow(message, consumedControlMessageIDs: reactionSummary.consumedControlMessageIDs)
         }
         let groupPositions = MessageGroupingPolicy.positions(
             for: filteredMessages,
@@ -1350,24 +1349,18 @@ private extension MessageListContentView {
             MessageListScrollPolicy.appended(
                 since: $0,
                 in: messages,
-                consumedControlMessageIDs: consumedControlMessageIDs
+                consumedControlMessageIDs: consumedControlMessageIDs,
+                isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
             )
         } ?? MessageListScrollPolicy.Appended()
         let currentWindowCount = liveWindowCount(privatePeer)
-        let newestIsOwn = MessageListScrollPolicy.newestRenderedMessage(
-            in: messages,
-            consumedControlMessageIDs: consumedControlMessageIDs
-        ).map { conversationUIModel.isSentByCurrentUser($0) } ?? false
-        let hasNewOwnMessage = newestIsOwn && appended.rendered > 0
         if scenePhase != .active {
             didReceiveTimelineChangeWhileInactive = true
         }
         let reaction = MessageListScrollPolicy.reaction(
             mark: mark,
             messages: messages,
-            newestIsOwn: newestIsOwn,
-            appendedCount: appended.total,
-            renderedAppendedCount: appended.rendered,
+            appended: appended,
             windowCount: currentWindowCount,
             isAtBottom: isAtBottom
         )
@@ -1379,7 +1372,7 @@ private extension MessageListContentView {
 
         // Sending a new message in this DM means the user has caught up;
         // clear the session unread divider and jump immediately to the bottom.
-        if hasNewOwnMessage {
+        if appended.newestIsOwn {
             onClearUnreadAnchor?(privatePeer)
         }
 
@@ -1408,7 +1401,7 @@ private extension MessageListContentView {
             // Ensure we consider ourselves at bottom for subsequent messages
             isAtBottom = true
             unseenCount = 0
-            if hasNewOwnMessage {
+            if appended.newestIsOwn {
                 scrollToBottom(on: proxy, privatePeer: privatePeer)
             } else {
                 followToBottom(privatePeer: privatePeer, proxy: proxy)
