@@ -241,8 +241,8 @@ struct MessageRouterTests {
         #expect(transport.sentPrivateMessages.allSatisfy { $0.peerID == securePeer })
     }
 
-    @Test @MainActor
-    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake() async {
+    @Test(arguments: [true, false]) @MainActor
+    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake(stillConnected: Bool) async {
         let peerID = PeerID(str: "0000000000000021")
         let transport = MockTransport()
         transport.connectedPeers.insert(peerID)
@@ -254,11 +254,17 @@ struct MessageRouterTests {
 
         // The session disappears before a normal outbox flush. That send is
         // now owned by BLE's pending-handshake queue, so it clears the
-        // router's secure-auth retry marker.
+        // router's secure-auth retry marker. It may still be reachable
+        // through a mesh hop even when the direct link has dropped.
         transport.securePeers = []
+        if !stillConnected {
+            transport.connectedPeers.remove(peerID)
+            transport.reachablePeers.insert(peerID)
+        }
         router.flushOutbox(for: peerID)
         #expect(transport.sentPrivateMessages.count == 2)
 
+        transport.connectedPeers.insert(peerID)
         transport.securePeers = [peerID]
         router.retrySecurePrivateMessagesAfterAuthentication(for: [peerID])
         #expect(transport.sentPrivateMessages.count == 2)
@@ -396,6 +402,32 @@ struct MessageRouterTests {
         transport.reachablePeers.insert(peerID)
         router.flushOutbox(for: peerID)
         #expect(transport.sentPrivateMessages.map(\.messageID) == ["m11-fresh"])
+    }
+
+    @Test @MainActor
+    func cleanupExpiredMessages_preservesRetryStartedByDropCallback() {
+        let peer = PeerID(str: "000000000000000b")
+        let transport = MockTransport()
+        let clock = MutableTestClock()
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+        for id in ["first", "second"] {
+            router.sendPrivate("Old", to: peer, recipientNickname: "Peer", messageID: id)
+        }
+        clock.now = clock.now.addingTimeInterval(PrivateMessageRetention.lifetime + 1)
+        transport.connectedPeers = [peer]
+        transport.securePeers = [peer]
+        var dropped: [String] = []
+        router.onMessageDropped = { [weak router] id, recipient in
+            dropped.append(id)
+            if id == "first" {
+                router?.sendPrivate("Retry", to: recipient, recipientNickname: "Peer", messageID: "second")
+            }
+        }
+
+        router.cleanupExpiredMessages()
+        #expect(dropped == ["first"])
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [peer])
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["second", "second"])
     }
 
     @Test @MainActor

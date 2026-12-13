@@ -27,6 +27,10 @@ struct LocalizationLetterCaseTests {
     /// not give. Remove it from this set when that is done.
     private static let pendingLocales: Set<String> = ["de"]
 
+    /// Values that are literal command syntax, not prose. `/group create` is
+    /// matched case-sensitively, so its hint stays lower-case in translations.
+    private static let literalSyntaxKeys: Set<String> = ["content.input.group_placeholder"]
+
     /// Names that stay lower-case at the start of a sentence.
     private static let lowerCaseStarts = [
         "bitchat", "ios", "macos", "iphone", "ipad", "cashua", "cashub",
@@ -61,7 +65,7 @@ struct LocalizationLetterCaseTests {
             let strings = try #require(root["strings"] as? [String: Any])
             #expect(!strings.isEmpty)
 
-            for (key, rawEntry) in strings.sorted(by: { $0.key < $1.key }) {
+            for (key, rawEntry) in strings.sorted(by: { $0.key < $1.key }) where !Self.literalSyntaxKeys.contains(key) {
                 guard let localizations = (rawEntry as? [String: Any])?["localizations"] as? [String: Any] else { continue }
                 let values = localizations.compactMapValues { localization in
                     ((localization as? [String: Any])?["stringUnit"] as? [String: Any])?["value"] as? String
