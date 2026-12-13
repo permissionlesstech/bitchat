@@ -241,6 +241,93 @@ extension ContentComposerView {
         }
         return nil
     }
+
+    @MainActor
+    static func activeLockedStopOwner(
+        in voiceRecordingVM: VoiceRecordingViewModel
+    ) -> AnyHashable? {
+        guard voiceRecordingVM.state.isActive,
+              voiceRecordingVM.isLockedRecording,
+              voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) else {
+            return nil
+        }
+        return WalkieTalkieOwner.pad
+    }
+
+    @MainActor
+    static func isMicButtonShowingActiveRecording(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        micOwnerID: UUID,
+        currentTarget: VoiceNoteTarget
+    ) -> Bool {
+        guard voiceRecordingVM.state.isActive else { return false }
+        if voiceRecordingVM.isOwned(by: micOwnerID) {
+            return true
+        }
+        return isSameTargetLockedPadHold(in: voiceRecordingVM, currentTarget: currentTarget)
+    }
+
+    @MainActor
+    static func handleMicTapEnded(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        micOwnerID: UUID,
+        currentTarget: VoiceNoteTarget,
+        shouldCancel: Bool,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if voiceRecordingVM.isOwned(by: micOwnerID) {
+            if shouldCancel {
+                voiceRecordingVM.cancel(owner: micOwnerID)
+            } else {
+                voiceRecordingVM.finish(owner: micOwnerID, completion: completion)
+            }
+        } else if isSameTargetLockedPadHold(in: voiceRecordingVM, currentTarget: currentTarget) {
+            if shouldCancel {
+                voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
+            } else {
+                voiceRecordingVM.stopLockedRecording(
+                    owner: WalkieTalkieOwner.pad,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    @MainActor
+    static func handleMicAccessibilityAction(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        micOwnerID: UUID,
+        canSendVoice: Bool,
+        currentTarget: VoiceNoteTarget,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        if voiceRecordingVM.isOwned(by: micOwnerID) {
+            voiceRecordingVM.finish(owner: micOwnerID, completion: completion)
+        } else if isSameTargetLockedPadHold(in: voiceRecordingVM, currentTarget: currentTarget) {
+            voiceRecordingVM.stopLockedRecording(
+                owner: WalkieTalkieOwner.pad,
+                completion: completion
+            )
+        } else if voiceRecordingVM.state == .idle {
+            voiceRecordingVM.start(
+                shouldShow: canSendVoice,
+                target: currentTarget,
+                owner: micOwnerID
+            )
+        }
+    }
+
+    @MainActor
+    private static func isSameTargetLockedPadHold(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget
+    ) -> Bool {
+        let matchesTarget = voiceRecordingVM.capturedTarget == nil
+            || voiceRecordingVM.capturedTarget == currentTarget
+        return matchesTarget
+            && voiceRecordingVM.isLockedRecording
+            && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+    }
 }
 
 @available(iOS 18.0, macOS 15.0, *)
@@ -543,6 +630,7 @@ private extension ContentComposerView {
                 }
             }
             Spacer(minLength: 4)
+            let stopOwner = Self.activeLockedStopOwner(in: voiceRecordingVM)
             let cancelOwner = Self.activeCancelOwner(in: voiceRecordingVM, micOwnerID: micOwnerID)
             if !isSlideCanceling && voiceRecordingVM.isOwned(by: micOwnerID) {
                 Text(
@@ -558,6 +646,20 @@ private extension ContentComposerView {
                 .bitchatFont(size: 11)
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
+            }
+            if let stopOwner {
+                Button(action: {
+                    voiceRecordingVM.stopLockedRecording(
+                        owner: stopOwner,
+                        completion: conversationUIModel.sendVoiceNote(at:target:)
+                    )
+                }) {
+                    Label(Strings.sendMessage, systemImage: "arrow.up.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.bitchatSystem(size: 18))
+                        .foregroundColor(tint)
+                }
+                .buttonStyle(.plain)
             }
             if let cancelOwner {
                 Button(action: { voiceRecordingVM.cancel(owner: cancelOwner) }) {
@@ -648,11 +750,19 @@ private extension ContentComposerView {
         return conversationUIModel.activeLiveVoiceTalker
     }
 
+    var isMicShowingActiveRecording: Bool {
+        Self.isMicButtonShowingActiveRecording(
+            in: voiceRecordingVM,
+            micOwnerID: micOwnerID,
+            currentTarget: currentVoiceNoteTarget
+        )
+    }
+
     /// Recording > floor-busy > default accent. Whether the hold streams
     /// live or records a classic note is signaled by the recording HUD's
     /// LIVE treatment, not the idle button color.
     var micColor: Color {
-        if voiceRecordingVM.state.isActive { return .red }
+        if isMicShowingActiveRecording { return .red }
         if busyTalker != nil { return Color.red.opacity(0.6) }
         return composerAccentColor
     }
@@ -669,13 +779,13 @@ private extension ContentComposerView {
             Image(systemName: "mic.circle.fill")
                 .font(.bitchatSystem(size: 24))
                 .foregroundColor(isSlideCanceling ? .orange : micColor)
-                .scaleEffect(voiceRecordingVM.state.isActive ? 1.15 : 1.0)
+                .scaleEffect(isMicShowingActiveRecording ? 1.15 : 1.0)
                 .offset(x: micDragOffsetX)
-                .animation(.easeOut(duration: 0.12), value: voiceRecordingVM.state.isActive)
-                .modifier(PulsingOpacityModifier(active: busyTalker != nil && !voiceRecordingVM.state.isActive))
+                .animation(.easeOut(duration: 0.12), value: isMicShowingActiveRecording)
+                .modifier(PulsingOpacityModifier(active: busyTalker != nil && !isMicShowingActiveRecording))
                 .modifier(ComposerActionFrame())
 
-            if isLiveVoiceReadyNow && !voiceRecordingVM.state.isActive {
+            if isLiveVoiceReadyNow && !isMicShowingActiveRecording {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
@@ -726,14 +836,13 @@ private extension ContentComposerView {
                             pressStartedHold = false
                             isSlideCanceling = false
                             micDragOffsetX = 0
-                            if cancelNow {
-                                voiceRecordingVM.cancel(owner: micOwnerID)
-                            } else {
-                                voiceRecordingVM.finish(
-                                    owner: micOwnerID,
-                                    completion: conversationUIModel.sendVoiceNote(at:target:)
-                                )
-                            }
+                            Self.handleMicTapEnded(
+                                in: voiceRecordingVM,
+                                micOwnerID: micOwnerID,
+                                currentTarget: currentVoiceNoteTarget,
+                                shouldCancel: cancelNow,
+                                completion: conversationUIModel.sendVoiceNote(at:target:)
+                            )
                         }
                 )
         )
@@ -760,7 +869,7 @@ private extension ContentComposerView {
         }
         .accessibilityLabel(Strings.recordVoice)
         .accessibilityValue(
-            voiceRecordingVM.state.isActive
+            isMicShowingActiveRecording
             ? Strings.recording
             : busyTalker.map {
                 String(format: Strings.someoneSpeakingFormat, locale: .current, $0)
@@ -771,18 +880,13 @@ private extension ContentComposerView {
         // Press-and-hold drag gestures can't be activated by VoiceOver;
         // give it a start/stop toggle as the default action.
         .accessibilityAction {
-            if voiceRecordingVM.state.isActive {
-                voiceRecordingVM.finish(
-                    owner: micOwnerID,
-                    completion: conversationUIModel.sendVoiceNote(at:target:)
-                )
-            } else {
-                voiceRecordingVM.start(
-                    shouldShow: conversationUIModel.canSendVoiceInCurrentContext,
-                    target: currentVoiceNoteTarget,
-                    owner: micOwnerID
-                )
-            }
+            Self.handleMicAccessibilityAction(
+                in: voiceRecordingVM,
+                micOwnerID: micOwnerID,
+                canSendVoice: conversationUIModel.canSendVoiceInCurrentContext,
+                currentTarget: currentVoiceNoteTarget,
+                completion: conversationUIModel.sendVoiceNote(at:target:)
+            )
         }
     }
 

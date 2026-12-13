@@ -26,11 +26,20 @@ struct WalkiePadGestureTracker: Equatable, Sendable {
     private(set) var pressStartedHold = false
     private(set) var pressFinishedNormally = false
     private(set) var lockedDuringCurrentPress = false
+    private(set) var hasEvaluatedCurrentTouch = false
 
     mutating func beginHold() {
+        hasEvaluatedCurrentTouch = true
         pressStartedHold = true
         pressFinishedNormally = false
         lockedDuringCurrentPress = false
+    }
+
+    mutating func evaluateTouchStart(canStartHold: Bool) -> Bool {
+        hasEvaluatedCurrentTouch = true
+        guard canStartHold else { return false }
+        beginHold()
+        return true
     }
 
     mutating func markLockedDuringHold() {
@@ -42,6 +51,7 @@ struct WalkiePadGestureTracker: Equatable, Sendable {
     /// release concludes the same drag that just locked recording so the caller
     /// keeps the locked recording active instead of immediately stopping it.
     mutating func endNormally() -> Bool {
+        hasEvaluatedCurrentTouch = false
         pressFinishedNormally = true
         pressStartedHold = false
         if lockedDuringCurrentPress {
@@ -57,6 +67,7 @@ struct WalkiePadGestureTracker: Equatable, Sendable {
     ) -> CancellationAction {
         guard !isPressed else { return .none }
         defer {
+            hasEvaluatedCurrentTouch = false
             pressFinishedNormally = false
             lockedDuringCurrentPress = false
         }
@@ -68,6 +79,7 @@ struct WalkiePadGestureTracker: Equatable, Sendable {
     }
 
     mutating func reset() {
+        hasEvaluatedCurrentTouch = false
         pressStartedHold = false
         pressFinishedNormally = false
         lockedDuringCurrentPress = false
@@ -122,12 +134,27 @@ struct WalkieTalkieSheetView: View {
     }
 
     @MainActor
-    static func secondaryControl(for voiceRecordingVM: VoiceRecordingViewModel) -> WalkiePadSecondaryControl {
-        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+    private static func matchesActiveTarget(
+        _ voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget?
+    ) -> Bool {
+        guard let currentTarget, let captured = voiceRecordingVM.capturedTarget else {
+            return true
+        }
+        return captured == currentTarget
+    }
+
+    @MainActor
+    static func secondaryControl(
+        for voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget? = nil
+    ) -> WalkiePadSecondaryControl {
+        let matchesTarget = matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget)
+        if matchesTarget && voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
             return .lockedCancel
         }
         if voiceRecordingVM.state.isActive {
-            return voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+            return (matchesTarget && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad))
                 ? .activeGestureHint
                 : .foreignActiveHidden
         }
@@ -135,6 +162,180 @@ struct WalkieTalkieSheetView: View {
             return .briefHint(hint)
         }
         return .idleHint
+    }
+
+    @MainActor
+    static func canSwitchChannel(
+        for voiceRecordingVM: VoiceRecordingViewModel,
+        allowsChannelSwitching: Bool
+    ) -> Bool {
+        allowsChannelSwitching && voiceRecordingVM.state == .idle && voiceRecordingVM.holdOwner == nil
+    }
+
+    @MainActor
+    static func isLockedPadHoldInTarget(
+        for voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget
+    ) -> Bool {
+        voiceRecordingVM.isLockedRecording
+            && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+            && matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget)
+    }
+
+    @MainActor
+    static func isPadShowingActiveTransmission(
+        for voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget
+    ) -> Bool {
+        guard voiceRecordingVM.state.isActive,
+              matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
+            return false
+        }
+        return voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+            || voiceRecordingVM.isOwned(by: ContentView.SystemPTTOwner.channel)
+    }
+
+    @MainActor
+    static func handlePadDragChanged(
+        translation: CGSize,
+        layoutDirection: LayoutDirection,
+        canTalk: Bool,
+        currentTarget: VoiceNoteTarget,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        tracker: inout WalkiePadGestureTracker,
+        activePadHoldGeneration: inout UInt64?,
+        padDragOffset: inout CGSize,
+        isSlideCanceling: inout Bool,
+        isApproachingLock: inout Bool
+    ) {
+        guard canTalk else { return }
+        if isLockedPadHoldInTarget(for: voiceRecordingVM, currentTarget: currentTarget) {
+            return
+        }
+        if !tracker.hasEvaluatedCurrentTouch {
+            let canStart = voiceRecordingVM.state == .idle && voiceRecordingVM.holdOwner == nil
+            if tracker.evaluateTouchStart(canStartHold: canStart) {
+                voiceRecordingVM.start(
+                    shouldShow: true,
+                    target: currentTarget,
+                    owner: WalkieTalkieOwner.pad
+                )
+                activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                    ? voiceRecordingVM.holdGeneration
+                    : nil
+            }
+        }
+        let ownsThisPress = tracker.pressStartedHold
+            || (activePadHoldGeneration != nil && voiceRecordingVM.holdGeneration == activePadHoldGeneration)
+        if ownsThisPress,
+           voiceRecordingVM.state.isActive,
+           voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad),
+           matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) {
+            padDragOffset = translation
+            let cancelHit = VoiceSlideCancelGesture.shouldCancel(
+                translationWidth: translation.width,
+                threshold: VoiceSlideCancelGesture.walkieCancelThreshold,
+                layoutDirection: layoutDirection
+            )
+            if cancelHit != isSlideCanceling {
+                isSlideCanceling = cancelHit
+                WalkieFeedback.detent()
+            }
+            let lockHit = !cancelHit && translation.height <= -64
+            if lockHit != isApproachingLock {
+                isApproachingLock = lockHit
+                if lockHit {
+                    tracker.markLockedDuringHold()
+                    voiceRecordingVM.lockRecording(owner: WalkieTalkieOwner.pad)
+                    padDragOffset = .zero
+                    isApproachingLock = false
+                    isSlideCanceling = false
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func handlePadDragEnded(
+        canTalk: Bool,
+        currentTarget: VoiceNoteTarget,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        tracker: inout WalkiePadGestureTracker,
+        activePadHoldGeneration: inout UInt64?,
+        padDragOffset: inout CGSize,
+        isSlideCanceling: inout Bool,
+        isApproachingLock: inout Bool,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        guard canTalk else { return }
+        let startedByThisPress = tracker.pressStartedHold
+        let expectedGeneration = activePadHoldGeneration
+        activePadHoldGeneration = nil
+        if tracker.endNormally() {
+            return
+        }
+        if isLockedPadHoldInTarget(for: voiceRecordingVM, currentTarget: currentTarget) {
+            voiceRecordingVM.stopLockedRecording(
+                owner: WalkieTalkieOwner.pad,
+                completion: completion
+            )
+            return
+        }
+        let shouldCancel = isSlideCanceling
+        isSlideCanceling = false
+        isApproachingLock = false
+        padDragOffset = .zero
+        let ownsUnlockedHold = startedByThisPress
+            || (expectedGeneration != nil && voiceRecordingVM.holdGeneration == expectedGeneration)
+        guard ownsUnlockedHold,
+              matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
+            return
+        }
+        if shouldCancel {
+            voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
+        } else {
+            voiceRecordingVM.finish(
+                owner: WalkieTalkieOwner.pad,
+                completion: completion
+            )
+        }
+    }
+
+    @MainActor
+    static func handlePadAccessibilityAction(
+        canTalk: Bool,
+        currentTarget: VoiceNoteTarget,
+        voiceRecordingVM: VoiceRecordingViewModel,
+        activePadHoldGeneration: inout UInt64?,
+        completion: ((URL, VoiceNoteTarget?) -> Void)?
+    ) {
+        guard canTalk else { return }
+        if voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+            guard matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
+                return
+            }
+            activePadHoldGeneration = nil
+            if voiceRecordingVM.isLockedRecording {
+                voiceRecordingVM.stopLockedRecording(
+                    owner: WalkieTalkieOwner.pad,
+                    completion: completion
+                )
+            } else {
+                voiceRecordingVM.finish(
+                    owner: WalkieTalkieOwner.pad,
+                    completion: completion
+                )
+            }
+        } else if voiceRecordingVM.state == .idle {
+            voiceRecordingVM.start(
+                shouldShow: true,
+                target: currentTarget,
+                owner: WalkieTalkieOwner.pad
+            )
+            activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                ? voiceRecordingVM.holdGeneration
+                : nil
+        }
     }
 
     /// Whether the user can switch channels from inside the Walkie-Talkie deck.
@@ -544,6 +745,7 @@ struct WalkieTalkieSheetView: View {
                     .clipShape(Capsule())
                 }
                 .menuStyle(.borderlessButton)
+                .disabled(!Self.canSwitchChannel(for: voiceRecordingVM, allowsChannelSwitching: allowsChannelSwitching))
                 .accessibilityLabel(
                     String(
                         localized: "walkie.accessibility.channel_picker",
@@ -772,15 +974,29 @@ struct WalkieTalkieSheetView: View {
 
     // MARK: - Center Push-to-Talk Pad
 
+    private var isPadActiveInCurrentChannel: Bool {
+        Self.isPadShowingActiveTransmission(
+            for: voiceRecordingVM,
+            currentTarget: currentTarget
+        )
+    }
+
+    private var isLockedPadInCurrentChannel: Bool {
+        Self.isLockedPadHoldInTarget(
+            for: voiceRecordingVM,
+            currentTarget: currentTarget
+        )
+    }
+
     private var padFillColor: Color {
         if isSlideCanceling { return .orange }
-        if voiceRecordingVM.state.isActive { return .red }
+        if isPadActiveInCurrentChannel { return .red }
         if activeTalker != nil { return Color.red.opacity(0.7) }
         return isLiveReady ? palette.accent : palette.secondary.opacity(0.85)
     }
 
     private var padForegroundColor: Color {
-        if isSlideCanceling || voiceRecordingVM.state.isActive || activeTalker != nil {
+        if isSlideCanceling || isPadActiveInCurrentChannel || activeTalker != nil {
             return .white
         }
         return palette.accentForeground
@@ -788,13 +1004,18 @@ struct WalkieTalkieSheetView: View {
 
     private var pttCenterPad: some View {
         let canTalk = conversationUIModel.canSendVoiceInCurrentContext && availability != .unsupported
+        let isPadActive = isPadActiveInCurrentChannel
+        let isForeignHoldActive = voiceRecordingVM.holdOwner != nil
+            && !(voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                 && Self.matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget))
         return VStack(spacing: 12) {
             ZStack {
                 // Voice-reactive outer halo ring isolated in its own view so
                 // 60Hz `audioLevel` metering only redraws the halo circle.
                 PTTAudioHaloView(
                     voiceRecordingVM: voiceRecordingVM,
-                    fillColor: padFillColor
+                    fillColor: padFillColor,
+                    isShowingActiveTransmission: isPadActive
                 )
 
                 // Secondary crisp guide ring
@@ -812,16 +1033,16 @@ struct WalkieTalkieSheetView: View {
                         )
                     )
                     .frame(width: 168, height: 168)
-                    .shadow(color: padFillColor.opacity(0.35), radius: voiceRecordingVM.state.isActive ? 18 : 10, y: 4)
-                    .scaleEffect(voiceRecordingVM.state.isActive ? 0.96 : 1.0)
-                    .animation(.spring(response: 0.22, dampingFraction: 0.72), value: voiceRecordingVM.state.isActive)
+                    .shadow(color: padFillColor.opacity(0.35), radius: isPadActive ? 18 : 10, y: 4)
+                    .scaleEffect(isPadActive ? 0.96 : 1.0)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isPadActive)
 
                 VStack(spacing: 8) {
                     Image(systemName: padCenterIcon)
                         .font(.system(size: 40, weight: .semibold))
                         .foregroundColor(padForegroundColor)
 
-                    if voiceRecordingVM.state.isActive {
+                    if isPadActive {
                         if isSlideCanceling {
                             Text(
                                 String(
@@ -840,7 +1061,7 @@ struct WalkieTalkieSheetView: View {
                                     .monospacedDigit()
                             }
                             Text(
-                                voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                                isLockedPadInCurrentChannel
                                 ? String(localized: "walkie.pad.tap_to_send", defaultValue: "Tap to send", comment: "Prompt on the locked walkie-talkie button")
                                 : (voiceRecordingVM.isLiveStreaming
                                     ? String(localized: "walkie.pad.on_air", defaultValue: "LIVE · ON AIR", comment: "Status shown on the walkie-talkie pad while transmitting live")
@@ -869,7 +1090,7 @@ struct WalkieTalkieSheetView: View {
                 ),
                 y: max(-24, min(0, padDragOffset.height * 0.25))
             )
-            .opacity(canTalk ? 1.0 : 0.45)
+            .opacity((canTalk && !isForeignHoldActive) ? 1.0 : 0.45)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -877,71 +1098,31 @@ struct WalkieTalkieSheetView: View {
                         pressed = true
                     }
                     .onChanged { value in
-                        guard canTalk else { return }
-                        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
-                            return
-                        }
-                        if !padGestureTracker.pressStartedHold && voiceRecordingVM.state == .idle {
-                            padGestureTracker.beginHold()
-                            voiceRecordingVM.start(
-                                shouldShow: true,
-                                target: currentTarget,
-                                owner: WalkieTalkieOwner.pad
-                            )
-                            activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
-                                ? voiceRecordingVM.holdGeneration
-                                : nil
-                        }
-                        if voiceRecordingVM.state.isActive && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
-                            padDragOffset = value.translation
-                            let cancelHit = VoiceSlideCancelGesture.shouldCancel(
-                                translationWidth: value.translation.width,
-                                threshold: VoiceSlideCancelGesture.walkieCancelThreshold,
-                                layoutDirection: layoutDirection
-                            )
-                            if cancelHit != isSlideCanceling {
-                                isSlideCanceling = cancelHit
-                                WalkieFeedback.detent()
-                            }
-                            let lockHit = !cancelHit && value.translation.height <= -64
-                            if lockHit != isApproachingLock {
-                                isApproachingLock = lockHit
-                                if lockHit {
-                                    padGestureTracker.markLockedDuringHold()
-                                    voiceRecordingVM.lockRecording(owner: WalkieTalkieOwner.pad)
-                                    padDragOffset = .zero
-                                    isApproachingLock = false
-                                    isSlideCanceling = false
-                                }
-                            }
-                        }
+                        Self.handlePadDragChanged(
+                            translation: value.translation,
+                            layoutDirection: layoutDirection,
+                            canTalk: canTalk,
+                            currentTarget: currentTarget,
+                            voiceRecordingVM: voiceRecordingVM,
+                            tracker: &padGestureTracker,
+                            activePadHoldGeneration: &activePadHoldGeneration,
+                            padDragOffset: &padDragOffset,
+                            isSlideCanceling: &isSlideCanceling,
+                            isApproachingLock: &isApproachingLock
+                        )
                     }
                     .onEnded { _ in
-                        guard canTalk else { return }
-                        activePadHoldGeneration = nil
-                        if padGestureTracker.endNormally() {
-                            return
-                        }
-                        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
-                            // Tapping the locked pad stops and sends.
-                            voiceRecordingVM.stopLockedRecording(
-                                owner: WalkieTalkieOwner.pad,
-                                completion: conversationUIModel.sendVoiceNote(at:target:)
-                            )
-                            return
-                        }
-                        let shouldCancel = isSlideCanceling
-                        isSlideCanceling = false
-                        isApproachingLock = false
-                        padDragOffset = .zero
-                        if shouldCancel {
-                            voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
-                        } else {
-                            voiceRecordingVM.finish(
-                                owner: WalkieTalkieOwner.pad,
-                                completion: conversationUIModel.sendVoiceNote(at:target:)
-                            )
-                        }
+                        Self.handlePadDragEnded(
+                            canTalk: canTalk,
+                            currentTarget: currentTarget,
+                            voiceRecordingVM: voiceRecordingVM,
+                            tracker: &padGestureTracker,
+                            activePadHoldGeneration: &activePadHoldGeneration,
+                            padDragOffset: &padDragOffset,
+                            isSlideCanceling: &isSlideCanceling,
+                            isApproachingLock: &isApproachingLock,
+                            completion: conversationUIModel.sendVoiceNote(at:target:)
+                        )
                     }
             )
             .onChange(of: isPadPressed) { _, pressed in
@@ -950,7 +1131,7 @@ struct WalkieTalkieSheetView: View {
                 // firing `DragGesture.onEnded`. Cancel unlocked holds cleanly.
                 let action = padGestureTracker.handleGestureStateChanged(
                     isPressed: pressed,
-                    isLockedRecording: voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                    isLockedRecording: isLockedPadInCurrentChannel
                 )
                 if action == .cancelActiveHold {
                     activePadHoldGeneration = nil
@@ -967,34 +1148,17 @@ struct WalkieTalkieSheetView: View {
             )
             .accessibilityAddTraits(.isButton)
             .accessibilityAction {
-                guard canTalk else { return }
-                if voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
-                    activePadHoldGeneration = nil
-                    if voiceRecordingVM.isLockedRecording {
-                        voiceRecordingVM.stopLockedRecording(
-                            owner: WalkieTalkieOwner.pad,
-                            completion: conversationUIModel.sendVoiceNote(at:target:)
-                        )
-                    } else {
-                        voiceRecordingVM.finish(
-                            owner: WalkieTalkieOwner.pad,
-                            completion: conversationUIModel.sendVoiceNote(at:target:)
-                        )
-                    }
-                } else if voiceRecordingVM.state == .idle {
-                    voiceRecordingVM.start(
-                        shouldShow: true,
-                        target: currentTarget,
-                        owner: WalkieTalkieOwner.pad
-                    )
-                    activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
-                        ? voiceRecordingVM.holdGeneration
-                        : nil
-                }
+                Self.handlePadAccessibilityAction(
+                    canTalk: canTalk,
+                    currentTarget: currentTarget,
+                    voiceRecordingVM: voiceRecordingVM,
+                    activePadHoldGeneration: &activePadHoldGeneration,
+                    completion: conversationUIModel.sendVoiceNote(at:target:)
+                )
             }
 
             // Secondary gesture hint / locked-mode cancel action
-            switch Self.secondaryControl(for: voiceRecordingVM) {
+            switch Self.secondaryControl(for: voiceRecordingVM, currentTarget: currentTarget) {
             case .lockedCancel:
                 Button(role: .destructive) {
                     voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
@@ -1048,10 +1212,10 @@ struct WalkieTalkieSheetView: View {
 
     private var padCenterIcon: String {
         if isSlideCanceling { return "trash.fill" }
-        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+        if isLockedPadInCurrentChannel {
             return "lock.fill"
         }
-        if voiceRecordingVM.state.isActive {
+        if isPadActiveInCurrentChannel {
             return voiceRecordingVM.isLiveStreaming ? "dot.radiowaves.left.and.right" : "waveform"
         }
         return "mic.fill"
@@ -1193,19 +1357,20 @@ struct WalkieTalkieSheetView: View {
 private struct PTTAudioHaloView: View {
     var voiceRecordingVM: VoiceRecordingViewModel
     let fillColor: Color
+    let isShowingActiveTransmission: Bool
 
     private var outerHaloScale: CGFloat {
-        guard voiceRecordingVM.state.isActive else { return 1.0 }
+        guard isShowingActiveTransmission else { return 1.0 }
         return 1.08 + CGFloat(voiceRecordingVM.audioLevel) * 0.28
     }
 
     var body: some View {
         Circle()
-            .fill(fillColor.opacity(voiceRecordingVM.state.isActive ? 0.22 : 0.08))
+            .fill(fillColor.opacity(isShowingActiveTransmission ? 0.22 : 0.08))
             .frame(width: 196, height: 196)
             .scaleEffect(outerHaloScale)
             .animation(.easeOut(duration: 0.08), value: voiceRecordingVM.audioLevel)
-            .animation(.easeOut(duration: 0.16), value: voiceRecordingVM.state.isActive)
+            .animation(.easeOut(duration: 0.16), value: isShowingActiveTransmission)
     }
 }
 
