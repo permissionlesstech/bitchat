@@ -490,8 +490,7 @@ struct TriBandRadioSheetView: View {
 
                     // Airtime duty-cycle meter + bridged counts
                     VStack(alignment: .leading, spacing: 4) {
-                        let used = lora.recentFramesInLastMinute
-                        let limit = lora.regionPreset.maxFramesPerMinute
+                        let airtime = lora.airtimeBudgetSnapshot
                         HStack {
                             Text(verbatim: String(
                                 format: String(
@@ -500,8 +499,8 @@ struct TriBandRadioSheetView: View {
                                     comment: "LoRa rolling 60-second duty-cycle airtime usage: 1=used frames, 2=max frames"
                                 ),
                                 locale: .current,
-                                used,
-                                limit
+                                airtime.usedFrames,
+                                airtime.maxFrames
                             ))
                                 .bitchatFont(size: 11)
                                 .foregroundColor(palette.secondary)
@@ -521,7 +520,7 @@ struct TriBandRadioSheetView: View {
                                 .bitchatFont(size: 11, weight: .medium)
                                 .foregroundColor(palette.secondary)
                         }
-                        ProgressView(value: lora.airtimeUtilizationFraction)
+                        ProgressView(value: airtime.utilizationFraction)
                             .tint(.orange)
                     }
 
