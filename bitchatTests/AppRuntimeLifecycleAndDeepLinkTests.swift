@@ -75,6 +75,11 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torAwaitReady: { _ in true }
         )
         deps.torIsReady = { torIsReady }
+        deps.torIsReadyOrStarting = { torIsReady }
+        deps.setTorAppForeground = { _ in }
+        deps.connectNostrRelays = {}
+        deps.recoverFailedNostrRelays = {}
+        deps.isNostrDMRelayConnected = { false }
         deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
@@ -1299,6 +1304,218 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(!runtime.chatViewModel.isNostrActivationAllowed())
             allowNostr.withLock { $0 = true }
             #expect(runtime.chatViewModel.isNostrActivationAllowed())
+        }
+    }
+
+    @Test("handleMacDidBecomeActiveNotification recovers disconnected DM relays and wakes dormant Tor before flushing")
+    func macActivationRecoversDisconnectedRelaysAndDormantTor() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            // 1. Direct Nostr mode (Tor disabled): refocusing after resignActive recovers and connects DM relays.
+            let directSuite = "runtime-mac-direct-recover-\(UUID().uuidString)"
+            let directDefaults = UserDefaults(suiteName: directSuite)!
+            defer { directDefaults.removePersistentDomain(forName: directSuite) }
+
+            let recoverCalls = Box<Int>(0)
+            let connectCalls = Box<Int>(0)
+            var directDeps = makeDeps(
+                locationManager: LocationChannelManager(storage: directDefaults),
+                torEnforced: false,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            )
+            directDeps.isNostrDMRelayConnected = { false }
+            directDeps.recoverFailedNostrRelays = { recoverCalls.withLock { $0 += 1 } }
+            directDeps.connectNostrRelays = { connectCalls.withLock { $0 += 1 } }
+
+            let directRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: directDeps,
+                transport: MockTransport(),
+                userDefaults: directDefaults
+            )
+            directRuntime.chatViewModel.setAppActive(false)
+            directRuntime.handleMacDidBecomeActiveNotification()
+
+            #expect(directRuntime.chatViewModel.isAppActive)
+            #expect(recoverCalls.withLock { $0 } == 1)
+            #expect(connectCalls.withLock { $0 } == 1)
+
+            // 2. Tor mode with dormant Tor (!torIsReadyOrStarting): refocusing wakes Tor, rebuilds session, and resets Nostr connections.
+            let torSuite = "runtime-mac-tor-recover-\(UUID().uuidString)"
+            let torDefaults = UserDefaults(suiteName: torSuite)!
+            defer { torDefaults.removePersistentDomain(forName: torSuite) }
+
+            let torEvents = Box<[String]>([])
+            var torDeps = makeDeps(
+                locationManager: LocationChannelManager(storage: torDefaults),
+                torEnforced: true,
+                userTorEnabled: true,
+                torAutoStartAllowed: true,
+                torIsReady: false
+            )
+            torDeps.torIsReadyOrStarting = { false }
+            torDeps.torEnsureRunningOnForeground = { torEvents.withLock { $0.append("torEnsureRunning") } }
+            torDeps.rebuildTorURLSession = { torEvents.withLock { $0.append("rebuildSession") } }
+            torDeps.torAwaitReady = { _ in
+                torEvents.withLock { $0.append("torAwaitReady") }
+                return true
+            }
+            torDeps.resetAllNostrConnections = { torEvents.withLock { $0.append("resetConnections") } }
+
+            let torRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: torDeps,
+                transport: MockTransport(),
+                userDefaults: torDefaults
+            )
+            torRuntime.chatViewModel.setAppActive(false)
+            torRuntime.handleMacDidBecomeActiveNotification()
+
+            let reconnected = await TestHelpers.waitUntil(
+                { torEvents.withLock { $0 }.contains("resetConnections") },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(reconnected)
+            #expect(torEvents.withLock { $0 } == [
+                "rebuildSession",
+                "torEnsureRunning",
+                "torAwaitReady",
+                "resetConnections"
+            ])
+        }
+    }
+
+    @Test("macOS focus and activation reopen flush queued favorite signals, BLE-failover DMs, and bridge courier deposits")
+    func macActivationAndReopenFlushFavoritesFailoverDMsAndBridgeDeposits() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-mac-full-flush-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let senderIdentity = try NostrIdentity.generate()
+            let favPeerIdentity = try NostrIdentity.generate()
+            let favNoiseKey = Data(repeating: 0x71, count: 32)
+            let favPeerID = PeerID(hexData: favNoiseKey)
+            let favRelationship = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favPeerIdentity.npub,
+                peerNickname: "FavAlice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+
+            let favoriteEvents = Box<Int>(0)
+            let confirmedDMSends = Box<Int>(0)
+            let dmNostrTransport = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [favNoiseKey: favRelationship] },
+                    favoriteStatusForNoiseKey: { key in key == favNoiseKey ? favRelationship : nil },
+                    favoriteStatusForPeerID: { id in
+                        (id == favPeerID || id == favPeerID.toShort()) ? favRelationship : nil
+                    },
+                    currentIdentity: { senderIdentity },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in
+                        favoriteEvents.withLock { $0 += 1 }
+                    },
+                    sendEventImmediately: { _, completion in
+                        confirmedDMSends.withLock { $0 += 1 }
+                        completion(true)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+
+            let allowFlag = Box<Bool>(false)
+            let activationSubject = CurrentValueSubject<Bool, Never>(false)
+            var deps = makeDeps(
+                locationManager: LocationChannelManager(storage: defaults),
+                torEnforced: false,
+                userTorEnabled: false,
+                torAutoStartAllowed: false
+            )
+            deps.activationAllowed = { allowFlag.withLock { $0 } }
+            deps.activationAllowedPublisher = { activationSubject.eraseToAnyPublisher() }
+            deps.isNostrDMRelayConnected = { true }
+
+            let ble = MockTransport()
+            let offlineBridgeKey = Data(repeating: 0x82, count: 32)
+            let offlineBridgePeer = PeerID(hexData: offlineBridgeKey)
+            ble.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: offlineBridgePeer,
+                    nickname: "OfflineBob",
+                    isConnected: false,
+                    noisePublicKey: offlineBridgeKey,
+                    lastSeen: Date(),
+                    isVerified: true
+                )
+            ])
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                transport: ble,
+                nostrTransport: dmNostrTransport,
+                userDefaults: defaults
+            )
+            await Task.yield()
+
+            let bridgeDeposits = Box<Int>(0)
+            runtime.chatViewModel.messageRouter.bridgeCourierDeposit = { _, _, _, completion in
+                guard allowFlag.withLock({ $0 }) else {
+                    completion(false)
+                    return
+                }
+                bridgeDeposits.withLock { $0 += 1 }
+                completion(true)
+            }
+
+            // 1. Queue a favorite notification and a bridge-eligible offline DM while Nostr activation is off.
+            runtime.chatViewModel.messageRouter.sendFavoriteNotification(to: favPeerID, isFavorite: true)
+            runtime.chatViewModel.messageRouter.sendPrivate(
+                "for focus bridge drop",
+                to: offlineBridgePeer,
+                recipientNickname: "OfflineBob",
+                messageID: "focus-bridge-dm-1"
+            )
+            #expect(favoriteEvents.withLock { $0 } == 0)
+            #expect(bridgeDeposits.withLock { $0 } == 0)
+            #expect(confirmedDMSends.withLock { $0 } == 0)
+
+            // 2. Reopen activation without firing publisher yet, then focus on macOS: favorite toggle & bridge deposit flush.
+            allowFlag.withLock { $0 = true }
+            runtime.handleMacDidBecomeActiveNotification()
+            let focusFlushed = await TestHelpers.waitUntil(
+                { favoriteEvents.withLock { $0 } == 1 && bridgeDeposits.withLock { $0 } == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(focusFlushed)
+
+            // 3. Reopening activation via `activationAllowedPublisher` while DM relays are already connected also flushes router queues without needing window refocus.
+            allowFlag.withLock { $0 = false }
+            activationSubject.send(false)
+            await Task.yield()
+            runtime.chatViewModel.messageRouter.sendFavoriteNotification(to: favPeerID, isFavorite: false)
+            #expect(favoriteEvents.withLock { $0 } == 1)
+
+            allowFlag.withLock { $0 = true }
+            activationSubject.send(true)
+            let publisherFlushed = await TestHelpers.waitUntil(
+                { favoriteEvents.withLock { $0 } == 2 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(publisherFlushed)
         }
     }
     #endif

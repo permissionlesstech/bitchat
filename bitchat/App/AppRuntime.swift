@@ -314,7 +314,7 @@ final class AppRuntime {
 
     #if os(macOS)
     func handleMacDidBecomeActiveNotification() {
-        chatViewModel.setAppActive(true)
+        restoreForegroundFromBackground(includeActiveNotifications: false)
         if chatViewModel.networkActivationAllowed {
             chatViewModel.pruneAllExpiredPrivateMessages()
         }
@@ -705,6 +705,11 @@ private extension AppRuntime {
                 // whose subscribe() was dropped while offline or before default
                 // relays were permitted.
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
+                self.flushPendingNostrDeliveries()
+                if self.chatViewModel.isAppActive,
+                   let selectedPeer = self.chatViewModel.selectedPrivateChatPeer {
+                    self.chatViewModel.markPrivateMessagesAsRead(from: selectedPeer)
+                }
             }
             .store(in: &cancellables)
 
@@ -857,9 +862,11 @@ private extension AppRuntime {
     func flushPendingNostrDeliveries() {
         // Group and GeoDM coordinators prune expired offline entries and retry
         // mesh deliveries before checking `isNostrDMRelayConnected()`, while
-        // `retryUnconfirmedNostrMessages()` checks `isNostrDeliveryAllowed`.
+        // `retryUnconfirmedNostrMessages(onRelayReconnect: true)` and
+        // `retryBridgeCourierDeposits()` check `isNostrDeliveryAllowed`.
         guard chatViewModel.networkActivationAllowed else { return }
-        chatViewModel.messageRouter.retryUnconfirmedNostrMessages()
+        chatViewModel.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        chatViewModel.messageRouter.retryBridgeCourierDeposits()
         chatViewModel.groupCoordinator.flushPendingNostrDeliveries()
         chatViewModel.privateConversationCoordinator.flushPendingGeohashDMs()
     }
