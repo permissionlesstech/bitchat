@@ -120,6 +120,27 @@ final class NostrIdentityBridge: @unchecked Sendable {
         return deviceSeedReplacementGeneration
     }
 
+    struct ReplacementGenerationSnapshot: Sendable, Equatable {
+        let primary: UInt64
+        let deviceSeed: UInt64
+    }
+
+    func captureReplacementGenerations() -> ReplacementGenerationSnapshot {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return ReplacementGenerationSnapshot(
+            primary: primaryIdentityReplacementGeneration,
+            deviceSeed: deviceSeedReplacementGeneration
+        )
+    }
+
+    func restoreReplacementGenerations(_ snapshot: ReplacementGenerationSnapshot) {
+        cacheLock.lock()
+        primaryIdentityReplacementGeneration = snapshot.primary
+        deviceSeedReplacementGeneration = snapshot.deviceSeed
+        cacheLock.unlock()
+    }
+
     /// Reads the persisted Nostr identity if one already exists in memory or
     /// Keychain, without generating or saving a new identity on `.itemNotFound`.
     func existingNostrIdentityIfPresent() -> NostrIdentity? {

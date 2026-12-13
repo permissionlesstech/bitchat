@@ -349,7 +349,7 @@ final class BridgeService: ObservableObject {
     /// subscription bound to the previous seed, and re-opens rendezvous under
     /// the new identity/seed when `isEnabled` is true (preserving the user's
     /// enabled toggle).
-    func resetSessionForIdentityChange() {
+    func resetSessionForIdentityChange(preserveTimelineReconciliationState: Bool = false) {
         if activeCell != nil || !subscribedCells.isEmpty {
             closeSubscription?()
         }
@@ -368,12 +368,14 @@ final class BridgeService: ObservableObject {
         participants.removeAll(keepingCapacity: false)
         bridgedPeerCount = 0
         bridgedParticipants = []
-        injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
-        observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
-        injectedRadioAliases.removeAll(keepingCapacity: false)
-        injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
-        injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+        if !preserveTimelineReconciliationState {
+            injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+            observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+            injectedRadioAliases.removeAll(keepingCapacity: false)
+            injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
+            injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+        }
         if isEnabled {
             refreshRendezvous()
         }

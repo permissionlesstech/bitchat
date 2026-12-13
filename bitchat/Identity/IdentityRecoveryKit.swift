@@ -278,6 +278,7 @@ enum IdentityRecoveryKit {
         let previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
         let previousNostrIdentity = idBridge.existingNostrIdentityIfPresent()
         let previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
+        let previousReplacementGenerations = idBridge.captureReplacementGenerations()
         let previousPrekeys = keychain.getIdentityKey(forKey: LocalPrekeyStore.keychainKey)
         let isReplacingDifferentIdentity =
             (previousNoiseKey != nil && previousNoiseKey != payload.noiseStaticPrivateKey)
@@ -300,6 +301,7 @@ enum IdentityRecoveryKit {
             } else {
                 idBridge.clearAllAssociations()
             }
+            idBridge.restoreReplacementGenerations(previousReplacementGenerations)
             if let previousPrekeys {
                 _ = keychain.saveIdentityKey(previousPrekeys, forKey: LocalPrekeyStore.keychainKey)
             } else {

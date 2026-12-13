@@ -232,6 +232,8 @@ final class PrivateConversationModel {
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var lastObservedPrimaryReplacementGeneration: UInt64
     @ObservationIgnored private var lastObservedSeedReplacementGeneration: UInt64
+    @ObservationIgnored private var lastObservedPrimaryPublicKeyHex: String?
+    @ObservationIgnored private var lastObservedDeviceSeed: Data?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -268,6 +270,8 @@ final class PrivateConversationModel {
         self.geohashPresenceService = geohashPresenceService ?? .shared
         self.lastObservedPrimaryReplacementGeneration = resolvedIdentityBridge.currentPrimaryIdentityReplacementGeneration
         self.lastObservedSeedReplacementGeneration = resolvedIdentityBridge.currentDeviceSeedReplacementGeneration
+        self.lastObservedPrimaryPublicKeyHex = resolvedIdentityBridge.existingNostrIdentityIfPresent()?.publicKeyHex.lowercased()
+        self.lastObservedDeviceSeed = resolvedIdentityBridge.exportDeviceSeedIfPresent()
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
@@ -410,10 +414,37 @@ final class PrivateConversationModel {
         } ?? false
         let primaryReplacementGeneration = nostrIdentityBridge.currentPrimaryIdentityReplacementGeneration
         let seedReplacementGeneration = nostrIdentityBridge.currentDeviceSeedReplacementGeneration
-        let bridgeReplacedPrimaryIdentity = primaryReplacementGeneration != lastObservedPrimaryReplacementGeneration
-        let bridgeReplacedDeviceSeed = seedReplacementGeneration != lastObservedSeedReplacementGeneration
+        let currentPrimaryKeyHex = currentNostrIdentity?.publicKeyHex.lowercased()
+        let currentDeviceSeed = nostrIdentityBridge.exportDeviceSeedIfPresent()
+        let generationReplacedPrimary = primaryReplacementGeneration != lastObservedPrimaryReplacementGeneration
+        let generationReplacedSeed = seedReplacementGeneration != lastObservedSeedReplacementGeneration
+        let bridgeReplacedPrimaryIdentity: Bool
+        if generationReplacedPrimary,
+           let lastObservedPrimaryPublicKeyHex,
+           let currentPrimaryKeyHex {
+            bridgeReplacedPrimaryIdentity = lastObservedPrimaryPublicKeyHex != currentPrimaryKeyHex
+        } else {
+            bridgeReplacedPrimaryIdentity = generationReplacedPrimary
+        }
+        let bridgeReplacedDeviceSeed: Bool
+        if generationReplacedSeed,
+           let lastObservedDeviceSeed {
+            bridgeReplacedDeviceSeed = lastObservedDeviceSeed != currentDeviceSeed
+        } else {
+            bridgeReplacedDeviceSeed = generationReplacedSeed
+        }
         lastObservedPrimaryReplacementGeneration = primaryReplacementGeneration
         lastObservedSeedReplacementGeneration = seedReplacementGeneration
+        if let currentPrimaryKeyHex {
+            lastObservedPrimaryPublicKeyHex = currentPrimaryKeyHex
+        } else if generationReplacedPrimary {
+            lastObservedPrimaryPublicKeyHex = nil
+        }
+        if let currentDeviceSeed {
+            lastObservedDeviceSeed = currentDeviceSeed
+        } else if generationReplacedSeed {
+            lastObservedDeviceSeed = nil
+        }
 
         let primaryIdentityChanged = nostrIdentityChanged || bridgeReplacedPrimaryIdentity || hasNoiseOrSigningKeyChange()
         if primaryIdentityChanged {
@@ -445,7 +476,9 @@ final class PrivateConversationModel {
             settingsRevision &+= 1
         }
         if primaryIdentityChanged || bridgeReplacedDeviceSeed {
-            BridgeService.shared.resetSessionForIdentityChange()
+            BridgeService.shared.resetSessionForIdentityChange(
+                preserveTimelineReconciliationState: !primaryIdentityChanged
+            )
             geohashPresenceService.resetForIdentityChange()
             if !primaryIdentityChanged {
                 nostrRelayManager.resetDerivedGeohashStateForSeedChange()
@@ -455,9 +488,9 @@ final class PrivateConversationModel {
                 }
                 chatViewModel.clearGeoDeliveryAcksForPanic()
             }
-            HomeFeedManager.shared.resetForPanic()
-            LocationNotesPool.shared.resetForPanic()
             LocationNotesDependencies.clearCachedIdentitiesForPanic()
+            LocationNotesPool.shared.resetForIdentityChange()
+            HomeFeedManager.shared.resetForIdentityChange()
             chatViewModel.participantTracker.clear()
             chatViewModel.locationPresenceStore.clearGeoNicknames()
             chatViewModel.locationPresenceStore.clearTeleportedGeo()

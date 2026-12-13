@@ -774,4 +774,347 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             }
         }
     }
+
+    @Test("Rolled-back restore after Nostr import failure does not poison replacement generations or wipe state on subsequent same-identity reload")
+    func rolledBackRestoreDoesNotWipeStateOnSubsequentSameIdentityReload() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+                BridgeService.shared.resetForPanic()
+                GatewayService.shared.resetForPanic()
+                HomeFeedManager.shared.resetForPanic()
+                LocationNotesPool.shared.resetForPanic()
+                LocationNotesDependencies.clearCachedIdentitiesForPanic()
+            }
+
+            let baseKeychain = PreviewKeychainManager()
+            let keychain = PrekeySaveFailingKeychain(wrapped: baseKeychain)
+            let noiseA = Curve25519.KeyAgreement.PrivateKey()
+            let signA = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(noiseA.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signA.rawRepresentation, forKey: "ed25519SigningKey")
+
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            let seedA = Data(repeating: 0x31, count: 32)
+            let seedB = Data(repeating: 0x32, count: 32)
+
+            // Initialize PrivateConversationModel BEFORE importing identityA (exercises the
+            // nil-initial-observation path where generation rollback is required).
+            let suite = "restore-rollback-gen-\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suite))
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let conversations = ConversationStore()
+            let transport = MockTransport()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let favorites = FavoritesPersistenceService(keychain: keychain)
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                favoritesService: favorites,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            _ = try idBridge.importNostrIdentity(identityA, deviceSeed: seedA)
+            let generationsBeforeRollback = idBridge.captureReplacementGenerations()
+
+            // Seed Persona A DM outbox message.
+            let peer = PeerID(str: "1122334455667788")
+            vm.messageRouter.sendPrivate("persona-a-must-survive", to: peer, recipientNickname: "Alice", messageID: "msg-rollback-safe")
+
+            // Attempt restoring Persona B with a simulated Keychain write failure on prekeys
+            // (after NostrIdentityBridge already imported Persona B), triggering rollback to A.
+            let personaBPayload = IdentityBackupPayload(
+                nickname: "personaB",
+                noiseStaticPrivateKey: Curve25519.KeyAgreement.PrivateKey().rawRepresentation,
+                ed25519SigningPrivateKey: Curve25519.Signing.PrivateKey().rawRepresentation,
+                nostrPrivateKey: identityB.privateKey,
+                nostrDeviceSeed: seedB,
+                favorites: [],
+                groups: []
+            )
+            keychain.failNextPrekeySave = true
+            #expect(throws: IdentityRecoveryError.persistenceFailed) {
+                _ = try IdentityRecoveryKit.restore(
+                    payload: personaBPayload,
+                    keychain: keychain,
+                    idBridge: idBridge,
+                    favorites: favorites,
+                    groupStore: vm.groupStore
+                )
+            }
+            #expect(idBridge.captureReplacementGenerations() == generationsBeforeRollback)
+            #expect(idBridge.existingNostrIdentityIfPresent()?.publicKeyHex == identityA.publicKeyHex)
+
+            // Subsequent valid same-identity restore of Persona A must NOT wipe Persona A's outbox.
+            let validSameIdentityPayload = IdentityBackupPayload(
+                nickname: "personaA",
+                noiseStaticPrivateKey: noiseA.rawRepresentation,
+                ed25519SigningPrivateKey: signA.rawRepresentation,
+                nostrPrivateKey: identityA.privateKey,
+                nostrDeviceSeed: seedA,
+                favorites: [],
+                groups: []
+            )
+            let previous = try IdentityRecoveryKit.restore(
+                payload: validSameIdentityPayload,
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previous)
+
+            transport.connectedPeers.insert(peer)
+            vm.messageRouter.flushOutbox(for: peer)
+            #expect(transport.sentPrivateMessages.count == 1)
+        }
+    }
+
+    @Test("Active HomeFeedManager and pooled LocationNotesManager wipe pre-restore notes and resume subscriptions under the restored identity")
+    func activeFeedsResumeSubscriptionsAfterIdentityChangeReset() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            var currentPublicIdentity = try NostrIdentity.generate()
+            var currentDerivedIdentity = try NostrIdentity.generate()
+            let replacementPublicIdentity = try NostrIdentity.generate()
+            let replacementDerivedIdentity = try NostrIdentity.generate()
+            let followedAuthor = try NostrIdentity.generate()
+
+            var placeSubscribeIDs: [String] = []
+            var placeHandlers: [String: (NostrEvent) -> Void] = [:]
+            let pool = LocationNotesPool { geohash in
+                let deps = LocationNotesDependencies(
+                    relayLookup: { _, _ in ["wss://relay.place.example"] },
+                    subscribe: { _, id, _, handler, onEOSE in
+                        placeSubscribeIDs.append(id)
+                        placeHandlers[id] = handler
+                        onEOSE?()
+                    },
+                    unsubscribe: { id in
+                        placeHandlers.removeValue(forKey: id)
+                    },
+                    sendEvent: { _, _ in },
+                    deriveIdentity: { _ in currentDerivedIdentity },
+                    now: Date.init,
+                    anyRelayConnected: { _ in true },
+                    publicIdentity: { currentPublicIdentity }
+                )
+                return LocationNotesManager(geohash: geohash, dependencies: deps)
+            }
+
+            // Simulate a visible PlaceFeedView holding an acquired pooled manager.
+            let openPlaceManager = pool.acquire("u4pruy")
+            defer { pool.release(openPlaceManager) }
+            #expect(placeSubscribeIDs.count == 1)
+            let initialPlaceSubID = try #require(placeSubscribeIDs.last)
+            let preRestorePlaceNote = try NostrEvent(
+                pubkey: currentDerivedIdentity.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [["g", "u4pruy"]],
+                content: "pre-restore-place-note"
+            ).sign(with: currentDerivedIdentity.schnorrSigningKey())
+            placeHandlers[initialPlaceSubID]?(preRestorePlaceNote)
+            #expect(openPlaceManager.notes.count == 1)
+            let initialSuffix = openPlaceManager.ownIdentitySuffix
+
+            var followingSubscribeFilters: [NostrFilter] = []
+            var followingHandlers: [String: (NostrEvent) -> Void] = [:]
+            let homeFeed = HomeFeedManager(
+                dependencies: HomeFeedDependencies(
+                    acquirePlaceManager: { pool.acquire($0) },
+                    releasePlaceManager: { pool.release($0) },
+                    subscribeDefaultRelays: { filter, id, handler, onEOSE in
+                        followingSubscribeFilters.append(filter)
+                        followingHandlers[id] = handler
+                        onEOSE?()
+                    },
+                    unsubscribe: { id in
+                        followingHandlers.removeValue(forKey: id)
+                    },
+                    sendDefaultRelays: { _ in },
+                    publicIdentity: { currentPublicIdentity },
+                    ensureProfiles: { _ in },
+                    isNetworkActivationAllowed: { true },
+                    now: Date.init,
+                    isPublicHandleEnabled: { true }
+                )
+            )
+            homeFeed.activate(
+                bookmarks: ["u4pruy"],
+                followedPubkeys: [followedAuthor.publicKeyHex]
+            )
+            defer { homeFeed.resetForPanic() }
+
+            let preRestoreFollowNote = try NostrEvent(
+                pubkey: followedAuthor.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [],
+                content: "pre-restore-follow-note"
+            ).sign(with: followedAuthor.schnorrSigningKey())
+            for handler in followingHandlers.values {
+                handler(preRestoreFollowNote)
+            }
+            #expect(!homeFeed.items.isEmpty)
+            let subCountBeforeReset = followingSubscribeFilters.count
+
+            // Rotate identities and invoke the identity-change resets (PlaceFeedView and HomeFeedView remain mounted).
+            currentPublicIdentity = replacementPublicIdentity
+            currentDerivedIdentity = replacementDerivedIdentity
+            pool.resetForIdentityChange()
+            homeFeed.resetForIdentityChange()
+
+            // Pre-restore items/notes are cleared, the retained openPlaceManager updated its ownIdentitySuffix
+            // and re-subscribed in place, and HomeFeedManager remained active and re-subscribed with the new own pubkey.
+            #expect(openPlaceManager.notes.isEmpty)
+            #expect(openPlaceManager.ownIdentitySuffix != initialSuffix)
+            #expect(openPlaceManager.ownIdentitySuffix == String(replacementDerivedIdentity.publicKeyHex.lowercased().suffix(4)))
+            #expect(placeSubscribeIDs.count == 2)
+            #expect(homeFeed.items.isEmpty)
+            #expect(followingSubscribeFilters.count == subCountBeforeReset + 1)
+            #expect(followingSubscribeFilters.last?.authors?.contains(replacementPublicIdentity.publicKeyHex.lowercased()) == true)
+
+            // Post-restore events stream directly into the already-mounted managers without re-appearing views.
+            let postRestorePlaceSubID = try #require(placeSubscribeIDs.last)
+            let postRestorePlaceNote = try NostrEvent(
+                pubkey: replacementDerivedIdentity.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [["g", "u4pruy"]],
+                content: "post-restore-place-note"
+            ).sign(with: replacementDerivedIdentity.schnorrSigningKey())
+            placeHandlers[postRestorePlaceSubID]?(postRestorePlaceNote)
+            #expect(openPlaceManager.notes.map(\.content) == ["post-restore-place-note"])
+        }
+    }
+
+    @Test("BridgeService preserves radio-wins reconciliation aliases across seed-only rotation and clears them on full persona replacement")
+    func bridgeServicePreservesRadioAliasesOnSeedOnlyRotationAndClearsOnFullReplacement() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suite = "restore-bridge-alias-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defaults.removePersistentDomain(forName: suite)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let bridge = BridgeService(defaults: defaults)
+            bridge.locationCell = { "u4pruy" }
+            bridge.relaysConnected = { true }
+            bridge.openSubscription = { _ in }
+            bridge.closeSubscription = {}
+            var injectedIDs: [String] = []
+            var removedIDs: [String] = []
+            bridge.injectInbound = { msg in
+                injectedIDs.append(msg.messageID)
+            }
+            bridge.removeInjectedInbound = { id in
+                removedIDs.append(id)
+            }
+            bridge.setEnabled(true)
+
+            // 1. Seed-only rotation (`preserveTimelineReconciliationState: true`) retains radio alias so
+            // a later authenticated BLE packet still retracts the bridge-injected row from `#mesh`.
+            let senderHex = "0011223344556677"
+            let ts1: UInt64 = 1_750_000_000_000
+            let content1 = "bridge-first-retained-across-seed-sync"
+            let radioID1 = MeshMessageIdentity.stableID(senderIDHex: senderHex, timestampMs: ts1, content: content1)
+            let event1 = try NostrProtocol.createBridgeMeshEvent(
+                content: content1,
+                cell: "u4pruy",
+                senderIdentity: NostrIdentity.generate(),
+                nickname: "Neighbor",
+                meshSenderID: senderHex,
+                meshTimestampMs: ts1
+            )
+            bridge.handleRendezvousEvent(event1)
+            #expect(injectedIDs == [event1.id])
+
+            bridge.resetSessionForIdentityChange(preserveTimelineReconciliationState: true)
+            bridge.handleAuthenticatedRadioMessage(messageID: radioID1)
+            #expect(removedIDs == [event1.id])
+
+            // 2. Full persona replacement (`preserveTimelineReconciliationState: false`) clears radio aliases.
+            removedIDs.removeAll()
+            let ts2: UInt64 = 1_750_000_001_000
+            let content2 = "bridge-first-wiped-on-full-restore"
+            let radioID2 = MeshMessageIdentity.stableID(senderIDHex: senderHex, timestampMs: ts2, content: content2)
+            let event2 = try NostrProtocol.createBridgeMeshEvent(
+                content: content2,
+                cell: "u4pruy",
+                senderIdentity: NostrIdentity.generate(),
+                nickname: "Neighbor",
+                meshSenderID: senderHex,
+                meshTimestampMs: ts2
+            )
+            bridge.handleRendezvousEvent(event2)
+            bridge.resetSessionForIdentityChange(preserveTimelineReconciliationState: false)
+            bridge.handleAuthenticatedRadioMessage(messageID: radioID2)
+            #expect(removedIDs.isEmpty)
+        }
+    }
+}
+
+private final class PrekeySaveFailingKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let wrapped: KeychainManagerProtocol
+    private let lock = NSLock()
+    private var _failNextPrekeySave = false
+
+    var failNextPrekeySave: Bool {
+        get { lock.withLock { _failNextPrekeySave } }
+        set { lock.withLock { _failNextPrekeySave = newValue } }
+    }
+
+    init(wrapped: KeychainManagerProtocol) {
+        self.wrapped = wrapped
+    }
+
+    private func consumePrekeyFailure(forKey key: String) -> Bool {
+        lock.withLock {
+            guard _failNextPrekeySave, key == LocalPrekeyStore.keychainKey else { return false }
+            _failNextPrekeySave = false
+            return true
+        }
+    }
+
+    func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
+        if consumePrekeyFailure(forKey: key) { return false }
+        return wrapped.saveIdentityKey(keyData, forKey: key)
+    }
+
+    func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
+        if consumePrekeyFailure(forKey: key) { return .accessDenied }
+        return wrapped.saveIdentityKeyWithResult(keyData, forKey: key)
+    }
+
+    func getIdentityKey(forKey key: String) -> Data? { wrapped.getIdentityKey(forKey: key) }
+    func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult { wrapped.getIdentityKeyWithResult(forKey: key) }
+    func deleteIdentityKey(forKey key: String) -> Bool { wrapped.deleteIdentityKey(forKey: key) }
+    func deleteAllKeychainData() -> Bool { wrapped.deleteAllKeychainData() }
+    func secureClear(_ data: inout Data) { wrapped.secureClear(&data) }
+    func verifyIdentityKeyExists() -> Bool { wrapped.verifyIdentityKeyExists() }
+    func save(key: String, data: Data, service: String, accessible: CFString?) {
+        wrapped.save(key: key, data: data, service: service, accessible: accessible)
+    }
+    func load(key: String, service: String) -> Data? { wrapped.load(key: key, service: service) }
+    func loadWithResult(key: String, service: String) -> KeychainReadResult {
+        wrapped.loadWithResult(key: key, service: service)
+    }
+    func delete(key: String, service: String) { wrapped.delete(key: key, service: service) }
+    func deleteAll(service: String) { wrapped.deleteAll(service: service) }
 }
