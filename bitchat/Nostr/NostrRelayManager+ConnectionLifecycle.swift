@@ -249,10 +249,16 @@ extension NostrRelayManager {
         if isPermanentlyFailed(poolKey) {
             return
         }
-        if let index = relayIndexByKey[poolKey],
-           relayStates[index].reconnectAttempts >= maxReconnectAttempts {
-            relayStates[index].reconnectAttempts = 0
-            relayStates[index].lastError = nil
+        if let index = relayIndexByKey[poolKey] {
+            if let nextReconnectTime = relayStates[index].nextReconnectTime,
+               dependencies.now() < nextReconnectTime {
+                return
+            }
+            relayStates[index].nextReconnectTime = nil
+            if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
+                relayStates[index].reconnectAttempts = 0
+                relayStates[index].lastError = nil
+            }
         }
 
         if shouldWaitForTorBeforeConnecting {
@@ -840,13 +846,18 @@ extension NostrRelayManager {
         )
 
         let gen = connectionGeneration
+        let expectedAttempt = relayStates[index].reconnectAttempts
         dependencies.scheduleAfter(backoffInterval) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 guard gen == self.connectionGeneration else { return }
-                if self.relayIndexByKey[poolKey] != nil {
-                    self.connectToRelayPool(poolKey)
+                guard let currentIndex = self.relayIndexByKey[poolKey],
+                      self.relayStates[currentIndex].nextReconnectTime == nextReconnectTime,
+                      self.relayStates[currentIndex].reconnectAttempts == expectedAttempt else {
+                    return
                 }
+                self.relayStates[currentIndex].nextReconnectTime = nil
+                self.connectToRelayPool(poolKey)
             }
         }
     }
@@ -912,8 +923,9 @@ extension NostrRelayManager {
     }
 
     private func scheduleStandingPoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+        let scheduledReconnectTime = dependencies.now().addingTimeInterval(delay)
         if let index = relayIndexByKey[poolKey] {
-            relayStates[index].nextReconnectTime = dependencies.now().addingTimeInterval(delay)
+            relayStates[index].nextReconnectTime = scheduledReconnectTime
         }
         let gen = connectionGeneration
         dependencies.scheduleAfter(delay) { [weak self] in
@@ -924,6 +936,7 @@ extension NostrRelayManager {
                       self.isStandingDefaultPool(poolKey),
                       self.allowDefaultRelays,
                       let index = self.relayIndexByKey[poolKey],
+                      self.relayStates[index].nextReconnectTime == scheduledReconnectTime,
                       !self.relayStates[index].isConnected,
                       self.connections[poolKey] == nil else { return }
                 self.relayStates[index].reconnectAttempts = 0
