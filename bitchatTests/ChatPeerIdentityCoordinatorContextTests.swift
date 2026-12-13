@@ -691,7 +691,15 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.favoriteRelationshipsByPeerID[shortPeerID] = context.favoriteRelationshipsByNoiseKey[noiseKey]
         context.nostrKeyMapping[nostrDMKey] = nostrIdentity.publicKeyHex
 
+        // A mapped `nostr_` thread that is not an account DM (no recorded wire
+        // mode, for example a `/msg` thread to a location identity) never folds.
+        #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        // An account DM bound to another Noise key is not this contact's alias.
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = Data((136..<168).map(UInt8.init))
+        #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+
         // Bound account DM resolves for 64-hex stable, 16-hex short, and `noise:`-prefixed peer IDs.
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
         let noisePrefixedPeerID = PeerID(str: "noise:\(stablePeerID.id)")
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nostrDMKey)
         #expect(coordinator.accountNostrPeerID(for: shortPeerID) == nostrDMKey)
@@ -702,7 +710,6 @@ struct ChatPeerIdentityCoordinatorContextTests {
 
         // Opening a bound account-DM `nostr_<16hex>` redirects to the canonical Noise-key conversation,
         // while a location GeoDM (`accountDMNoiseKey == nil`) stays on its GeoDM peer ID.
-        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
         coordinator.startPrivateChat(with: nostrDMKey)
         #expect(context.begunChatSessions.last == stablePeerID)
         #expect(context.consolidatedPeers.last == stablePeerID)

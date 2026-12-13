@@ -318,12 +318,24 @@ final class ChatPeerIdentityCoordinator {
     /// Returns the authenticated account-DM `nostr_<16hex>` alias bound to a
     /// mesh short ID or stable Noise-key peer ID, or `nil` for location GeoDMs,
     /// groups, or colliding Nostr key prefixes.
+    ///
+    /// Opening a chat folds this alias into the contact for good, so it uses
+    /// the same rule as `consolidateAccountConversationAliases`: the thread
+    /// must be an account DM (mapped key, recorded wire mode, no geohash) bound
+    /// to this contact's Noise key. A `/msg` thread to a location identity has
+    /// no recorded mode and stays on its own.
     @MainActor
     func accountNostrPeerID(for peerID: PeerID) -> PeerID? {
-        guard isMeshOrNoisePeerID(peerID) else {
+        guard let context, isMeshOrNoisePeerID(peerID) else {
             return nil
         }
-        return resolvePeerAliases(for: peerID).nostrPeerID
+        let aliases = resolvePeerAliases(for: peerID)
+        guard let nostrPeerID = aliases.nostrPeerID,
+              let noiseKey = aliases.noiseKey,
+              context.accountDMNoiseKey(for: nostrPeerID) == noiseKey else {
+            return nil
+        }
+        return nostrPeerID
     }
 
     @MainActor

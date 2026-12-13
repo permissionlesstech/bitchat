@@ -772,6 +772,8 @@ struct PeerListModelTests {
                 FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: inviteKey)
             }
 
+            // An inbound account DM records its wire mode, as the inbound pipeline does.
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: inviteNostr.publicKeyHex)
             viewModel.registerNostrKeyMapping(inviteNostr.publicKeyHex, for: inviteNostrDM)
             _ = viewModel.conversations.append(
                 BitchatMessage(

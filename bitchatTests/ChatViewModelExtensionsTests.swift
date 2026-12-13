@@ -932,6 +932,29 @@ struct ChatViewModelGeoDMTests {
         #expect(!viewModel.messages.contains(where: { $0.sender == "system" }))
     }
 
+    /// A `/msg` to a location identity keeps its own thread, even when a
+    /// contact's bound Nostr key is the same pubkey: opening the contact
+    /// does not fold the location thread into it.
+    @Test @MainActor
+    func startPrivateChat_keepsMsgLocationThreadOutOfContactWithSameKey() throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let remoteHex = try NostrIdentity.generate().publicKeyHex.lowercased()
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let contactPeerID = PeerID(hexData: noiseKey)
+        try #require(viewModel.nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: remoteHex, nickname: "bob"))
+
+        viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruy")))
+        viewModel.geoNicknames = [remoteHex: "bob"]
+        let thread = try #require(viewModel.getPeerIDForNickname("bob"))
+        viewModel.sendGeohashDM("hi", to: thread)
+        try #require(viewModel.privateMessages(for: thread).map(\.content) == ["hi"])
+
+        viewModel.startPrivateChat(with: contactPeerID)
+
+        #expect(viewModel.privateMessages(for: thread).map(\.content) == ["hi"])
+        #expect(!viewModel.privateMessages(for: contactPeerID).contains { $0.content == "hi" })
+    }
+
     @Test @MainActor
     func handlePrivateMessage_geohashViewingConversationRecordsReadReceipt() async throws {
         let (viewModel, _) = makeTestableViewModel()
