@@ -1589,17 +1589,17 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(connected)
 
-        NostrRelayManager.registerPendingGiftWrap(id: successID)
+        context.manager.registerPendingGiftWrap(id: successID)
         try context.sessionFactory.latestConnection(for: relayURL)?.emitOK(eventID: successID, success: true, reason: "ok")
         let successCleared = await waitUntil {
-            !NostrRelayManager.pendingGiftWrapIDs.contains(successID)
+            !context.manager.pendingGiftWrapIDs.contains(successID)
         }
         XCTAssertTrue(successCleared)
 
-        NostrRelayManager.registerPendingGiftWrap(id: failureID)
+        context.manager.registerPendingGiftWrap(id: failureID)
         try context.sessionFactory.latestConnection(for: relayURL)?.emitOK(eventID: failureID, success: false, reason: "rejected")
         let failureCleared = await waitUntil {
-            !NostrRelayManager.pendingGiftWrapIDs.contains(failureID)
+            !context.manager.pendingGiftWrapIDs.contains(failureID)
         }
         XCTAssertTrue(failureCleared)
     }
@@ -1617,22 +1617,21 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(connected)
 
         let stuckID = "gift-wrap-stuck-\(UUID().uuidString)"
-        NostrRelayManager.registerPendingGiftWrap(id: stuckID)
+        context.manager.registerPendingGiftWrap(id: stuckID)
 
-        let baselineOrderCount = NostrRelayManager.pendingGiftWrapOrder.count
         for index in 0..<25 {
             let ackedID = "gift-wrap-acked-\(index)-\(UUID().uuidString)"
-            NostrRelayManager.registerPendingGiftWrap(id: ackedID)
+            context.manager.registerPendingGiftWrap(id: ackedID)
             try context.sessionFactory.latestConnection(for: relayURL)?.emitOK(eventID: ackedID, success: true, reason: "ok")
             let cleared = await waitUntil {
-                !NostrRelayManager.pendingGiftWrapIDs.contains(ackedID)
+                !context.manager.pendingGiftWrapIDs.contains(ackedID)
             }
             XCTAssertTrue(cleared)
         }
 
-        XCTAssertTrue(NostrRelayManager.pendingGiftWrapIDs.contains(stuckID))
-        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, baselineOrderCount)
-        XCTAssertEqual(NostrRelayManager.pendingGiftWrapOrder.count, NostrRelayManager.pendingGiftWrapIDs.count)
+        XCTAssertTrue(context.manager.pendingGiftWrapIDs.contains(stuckID))
+        XCTAssertEqual(context.manager.pendingGiftWrapOrder, [stuckID])
+        XCTAssertEqual(context.manager.pendingGiftWrapOrder.count, context.manager.pendingGiftWrapIDs.count)
 
         context.manager.disconnect()
     }
@@ -2388,6 +2387,31 @@ final class NostrRelayManagerTests: XCTestCase {
 
         XCTAssertTrue(context.sessionFactory.requestedURLs.isEmpty)
         XCTAssertEqual(eoseCount, 0)
+    }
+
+    func test_resetForPanicWipe_onIsolatedManager_doesNotClearOtherManagerPendingGiftWraps() {
+        let contextA = makeContext(permission: .denied)
+        let contextB = makeContext(permission: .denied)
+        let pendingA = "isolated-gift-wrap-a-\(UUID().uuidString)"
+        let pendingB = "isolated-gift-wrap-b-\(UUID().uuidString)"
+        let pendingShared = "isolated-gift-wrap-shared-\(UUID().uuidString)"
+
+        contextA.manager.registerPendingGiftWrap(id: pendingA)
+        contextB.manager.registerPendingGiftWrap(id: pendingB)
+        NostrRelayManager.shared.registerPendingGiftWrap(id: pendingShared)
+        defer { _ = NostrRelayManager.shared.removePendingGiftWrap(id: pendingShared) }
+
+        contextB.manager.resetForPanicWipe()
+
+        XCTAssertFalse(contextB.manager.pendingGiftWrapIDs.contains(pendingB))
+        XCTAssertTrue(
+            contextA.manager.pendingGiftWrapIDs.contains(pendingA),
+            "Resetting an isolated test NostrRelayManager must not wipe another manager's pending gift-wrap IDs"
+        )
+        XCTAssertTrue(
+            NostrRelayManager.shared.pendingGiftWrapIDs.contains(pendingShared),
+            "Resetting an isolated test NostrRelayManager must not wipe NostrRelayManager.shared pending gift-wrap IDs"
+        )
     }
 
     func test_torReady_promotesParkedEOSECallbackWithoutPrematureTorUnblock() async throws {
@@ -4264,296 +4288,6 @@ private final class MutableBool: @unchecked Sendable {
 
     init(value: Bool) {
         self._value = value
-    }
-}
-
-private final class MockTorWaiter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var completions: [@MainActor @Sendable (Bool) -> Void] = []
-    private var _awaitCallCount = 0
-    private var _isReady: Bool
-
-    var awaitCallCount: Int {
-        lock.withLock { _awaitCallCount }
-    }
-
-    var isReady: Bool {
-        get { lock.withLock { _isReady } }
-        set { lock.withLock { _isReady = newValue } }
-    }
-
-    init(isReady: Bool) {
-        self._isReady = isReady
-    }
-
-    func await(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        lock.withLock {
-            _awaitCallCount += 1
-            completions.append(completion)
-        }
-    }
-
-    @MainActor
-    func resolve(_ ready: Bool) {
-        let pending: [@MainActor @Sendable (Bool) -> Void] = lock.withLock {
-            _isReady = ready
-            let copy = completions
-            completions.removeAll()
-            return copy
-        }
-        pending.forEach { $0(ready) }
-    }
-}
-
-private final class MockRelayScheduler: @unchecked Sendable {
-    struct ScheduledAction: Sendable {
-        let delay: TimeInterval
-        let action: @Sendable () -> Void
-    }
-
-    private let lock = NSLock()
-    private var _scheduled: [ScheduledAction] = []
-
-    var scheduled: [ScheduledAction] {
-        lock.withLock { _scheduled }
-    }
-
-    func schedule(delay: TimeInterval, action: @escaping @Sendable () -> Void) {
-        lock.withLock {
-            _scheduled.append(ScheduledAction(delay: delay, action: action))
-        }
-    }
-
-    func runNext() {
-        let next: ScheduledAction? = lock.withLock {
-            guard !_scheduled.isEmpty else { return nil }
-            return _scheduled.removeFirst()
-        }
-        next?.action()
-    }
-
-    func runFirst(matchingDelay delay: TimeInterval) {
-        let next: ScheduledAction? = lock.withLock {
-            guard let index = _scheduled.firstIndex(where: { $0.delay == delay }) else { return nil }
-            return _scheduled.remove(at: index)
-        }
-        next?.action()
-    }
-}
-
-private final class MockRelaySessionFactory: NostrRelaySessionProtocol, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _requestedURLs: [String] = []
-    private var _connectionsByURL: [String: [MockRelayConnection]] = [:]
-    var pingErrorByURL: [String: Error?] = [:]
-    var sendErrorByURL: [String: Error?] = [:]
-    var deferPingCompletionsByURL: Set<String> = []
-    var deferKeepalivePings = false
-    var allowsDuplicatePongCallbacks = false
-
-    var requestedURLs: [String] {
-        lock.withLock { _requestedURLs }
-    }
-
-    var connectionsByURL: [String: [MockRelayConnection]] {
-        lock.withLock { _connectionsByURL }
-    }
-
-    var allConnections: [MockRelayConnection] {
-        lock.withLock { _connectionsByURL.values.flatMap { $0 } }
-    }
-
-    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
-        lock.withLock {
-            _requestedURLs.append(url.absoluteString)
-            let connection = MockRelayConnection(
-                url: url.absoluteString,
-                pingError: pingErrorByURL[url.absoluteString] ?? nil,
-                sendError: sendErrorByURL[url.absoluteString] ?? nil
-            )
-            connection.deferPingCompletions = deferPingCompletionsByURL.contains(url.absoluteString)
-            connection.deferAfterFirstPing = deferKeepalivePings
-            connection.allowsDuplicatePongCallbacks = allowsDuplicatePongCallbacks
-            _connectionsByURL[url.absoluteString, default: []].append(connection)
-            return connection
-        }
-    }
-
-    func latestConnection(for url: String) -> MockRelayConnection? {
-        lock.withLock { _connectionsByURL[url]?.last }
-    }
-}
-
-private final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
-    private let lock = NSLock()
-    private let pingError: Error?
-    private let sendError: Error?
-    private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
-    private var _cancelCallCount = 0
-    var cancelCallCount: Int { lock.withLock { _cancelCallCount } }
-    private var _sentMessages: [URLSessionWebSocketTask.Message] = []
-    var sentMessages: [URLSessionWebSocketTask.Message] { lock.withLock { _sentMessages } }
-
-    var sentStrings: [String] {
-        sentMessages.compactMap {
-            switch $0 {
-            case .string(let string): string
-            case .data(let data): String(data: data, encoding: .utf8)
-            @unknown default: nil
-            }
-        }
-    }
-
-    init(url _: String, pingError: Error? = nil, sendError: Error? = nil) {
-        self.pingError = pingError
-        self.sendError = sendError
-    }
-
-    func resume() {}
-
-    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        lock.withLock { _cancelCallCount += 1 }
-    }
-
-    private var _deferSendCompletions = false
-    var deferSendCompletions: Bool {
-        get { lock.withLock { _deferSendCompletions } }
-        set { lock.withLock { _deferSendCompletions = newValue } }
-    }
-    private var deferredSendCompletions: [@Sendable (Error?) -> Void] = []
-
-    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
-        let immediateError: (shouldCall: Bool, error: Error?) = lock.withLock {
-            _sentMessages.append(message)
-            if _deferSendCompletions {
-                deferredSendCompletions.append(completionHandler)
-                return (false, nil)
-            }
-            return (true, sendError)
-        }
-        if immediateError.shouldCall {
-            completionHandler(immediateError.error)
-        }
-    }
-
-    func flushDeferredSendCompletions() {
-        let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
-            let copy = deferredSendCompletions
-            deferredSendCompletions = []
-            return (copy, sendError)
-        }
-        pending.forEach { $0(error) }
-    }
-
-    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
-        let immediate: Result<URLSessionWebSocketTask.Message, Error>? = lock.withLock {
-            if !pendingResults.isEmpty {
-                return pendingResults.removeFirst()
-            }
-            receiveHandler = completionHandler
-            return nil
-        }
-        if let immediate {
-            completionHandler(immediate)
-        }
-    }
-
-    private var _deferPingCompletions = false
-    var deferPingCompletions: Bool {
-        get { lock.withLock { _deferPingCompletions } }
-        set { lock.withLock { _deferPingCompletions = newValue } }
-    }
-    private var _deferAfterFirstPing = false
-    var deferAfterFirstPing: Bool {
-        get { lock.withLock { _deferAfterFirstPing } }
-        set { lock.withLock { _deferAfterFirstPing = newValue } }
-    }
-    private var _allowsDuplicatePongCallbacks = false
-    var allowsDuplicatePongCallbacks: Bool {
-        get { lock.withLock { _allowsDuplicatePongCallbacks } }
-        set { lock.withLock { _allowsDuplicatePongCallbacks = newValue } }
-    }
-    private var _pingCount = 0
-    private var _pendingPingHandlers: [@Sendable (Error?) -> Void] = []
-    var pendingPingHandlers: [@Sendable (Error?) -> Void] {
-        lock.withLock { _pendingPingHandlers }
-    }
-
-    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
-        let wrappedHandler = lock.withLock { _allowsDuplicatePongCallbacks }
-            ? pongReceiveHandler
-            : URLSessionWebSocketTaskAdapter.makeOneShotPingHandler(pongReceiveHandler)
-        let shouldCallImmediately = lock.withLock { () -> Bool in
-            _pingCount += 1
-            if _deferPingCompletions || (_deferAfterFirstPing && _pingCount > 1) {
-                _pendingPingHandlers.append(wrappedHandler)
-                return false
-            }
-            return true
-        }
-        if shouldCallImmediately {
-            wrappedHandler(pingError)
-        }
-    }
-
-    func popPendingPingHandler() -> (@Sendable (Error?) -> Void)? {
-        lock.withLock {
-            guard !_pendingPingHandlers.isEmpty else { return nil }
-            return _pendingPingHandlers.removeFirst()
-        }
-    }
-
-    func fail(error: Error) {
-        let handler = lock.withLock { () -> (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? in
-            let current = receiveHandler
-            receiveHandler = nil
-            return current
-        }
-        handler?(.failure(error))
-    }
-
-    func emitEventMessage(subscriptionID: String, event: NostrEvent) throws {
-        let eventData = try JSONEncoder().encode(event)
-        let eventJSONObject = try JSONSerialization.jsonObject(with: eventData)
-        let payload: [Any] = ["EVENT", subscriptionID, eventJSONObject]
-        try emit(jsonObject: payload)
-    }
-
-    func emitEOSE(subscriptionID: String) throws {
-        try emit(jsonObject: ["EOSE", subscriptionID])
-    }
-
-    func emitOK(eventID: String, success: Bool, reason: String) throws {
-        try emit(jsonObject: ["OK", eventID, success, reason])
-    }
-
-    func emitNotice(message: String) throws {
-        try emit(jsonObject: ["NOTICE", message])
-    }
-
-    func emitRawString(_ string: String) throws {
-        deliver(.success(.string(string)))
-    }
-
-    private func emit(jsonObject: Any) throws {
-        let data = try JSONSerialization.data(withJSONObject: jsonObject)
-        deliver(.success(.data(data)))
-    }
-
-    // Frames emitted before the manager re-arms `receive` are queued so
-    // back-to-back emissions model a socket with several buffered frames.
-    private var pendingResults: [Result<URLSessionWebSocketTask.Message, Error>] = []
-
-    private func deliver(_ result: Result<URLSessionWebSocketTask.Message, Error>) {
-        let handler = lock.withLock { () -> (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? in
-            if let current = receiveHandler {
-                receiveHandler = nil
-                return current
-            }
-            pendingResults.append(result)
-            return nil
-        }
-        handler?(result)
     }
 }
 

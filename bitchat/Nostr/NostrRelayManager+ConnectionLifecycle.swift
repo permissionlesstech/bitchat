@@ -649,10 +649,10 @@ extension NostrRelayManager {
         case .ok(let eventId, let success, let reason):
             resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
             if success {
-                _ = Self.removePendingGiftWrap(id: eventId)
+                _ = removePendingGiftWrap(id: eventId)
                 SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
             } else {
-                let isGiftWrap = Self.removePendingGiftWrap(id: eventId)
+                let isGiftWrap = removePendingGiftWrap(id: eventId)
                 if isGiftWrap {
                     SecureLogger.warning("📮 Rejected id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey) reason=\(reason)", category: .nostr)
                 } else {

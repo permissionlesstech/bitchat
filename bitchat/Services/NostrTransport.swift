@@ -100,7 +100,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 favoriteStatusForNoiseKey: { FavoritesPersistenceService.shared.getFavoriteStatus(for: $0) },
                 favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
                 currentIdentity: { try idBridge.getCurrentNostrIdentity() },
-                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                registerPendingGiftWrap: { NostrRelayManager.shared.registerPendingGiftWrap(id: $0) },
                 sendEvent: { NostrRelayManager.shared.sendEvent($0, isolationContext: .nostrDM) },
                 sendEventImmediately: { event, completion in
                     NostrRelayManager.shared.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
