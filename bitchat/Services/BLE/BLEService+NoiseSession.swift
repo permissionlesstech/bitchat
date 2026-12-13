@@ -533,9 +533,14 @@ extension BLEService {
                let presence = noiseService.rotatingPresence(
                    binding: binding, remoteStatic: publicKey, signingKey: state.signingPublicKey, at: now
                ) {
-                if privateMediaSessions.installPresence(presence, for: normalizedPeerID, generation: generation) {
+                let result = privateMediaSessions.installPresence(
+                    presence, for: normalizedPeerID, generation: generation
+                )
+                if case .installed(let shouldSendHint) = result {
                     logPresence(epoch: presence.epoch, outcome: "binding-accepted")
-                    sendRotatingPresence(presence, to: normalizedPeerID, generation: generation)
+                    if shouldSendHint {
+                        sendRotatingPresence(presence, to: normalizedPeerID, generation: generation)
+                    }
                 }
             } else {
                 logPresence(epoch: nil, outcome: "binding-rejected")

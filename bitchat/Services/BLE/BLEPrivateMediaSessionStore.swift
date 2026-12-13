@@ -181,24 +181,31 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
 
     // MARK: Ephemeral direct presence (shares the exact proof lifecycle)
 
+    enum PresenceInstallation: Equatable {
+        case ignored
+        case installed(shouldSendHint: Bool)
+    }
+
     /// Install the peer's signed alias independently of our own radio admission.
     /// Duplicate echoes never reset observation or trigger an immediate retry.
-    func installPresence(_ offer: RotatingPresence, for peer: PeerID, generation: UUID) -> Bool {
+    func installPresence(
+        _ offer: RotatingPresence, for peer: PeerID, generation: UUID
+    ) -> PresenceInstallation {
         lock.withLock {
             guard var state = peers[peer], state.sessionGeneration == generation,
-                  state.authenticatedState?.sessionGeneration == generation else { return false }
+                  state.authenticatedState?.sessionGeneration == generation else { return .ignored }
             let epoch = UInt32(offer.outgoing.timestamp / 3_600_000)
             if let previous = state.presence {
-                guard previous.epoch <= offer.epoch else { return false }
+                guard previous.epoch <= offer.epoch else { return .ignored }
                 if previous.epoch == offer.epoch,
-                   previous.outgoing.timestamp / 3_600_000 >= UInt64(epoch) { return false }
+                   previous.outgoing.timestamp / 3_600_000 >= UInt64(epoch) { return .ignored }
             }
             if state.presence?.epoch != offer.epoch { state.observedPresence = false }
             state.presence = offer
             // A fast peer may roll over before us. Updating its binding must
             // neither suppress our next offer nor resend our old alias.
             peers[peer] = state
-            return state.sentEpoch.map { epoch > $0 } ?? true
+            return .installed(shouldSendHint: state.sentEpoch.map { epoch > $0 } ?? true)
         }
     }
 

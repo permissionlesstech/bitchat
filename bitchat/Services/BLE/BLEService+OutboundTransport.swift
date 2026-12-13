@@ -570,7 +570,8 @@ extension BLEService {
                 return true
             case .central(let id):
                 guard let central = store.subscribedCentrals.first(where: { $0.identifier.uuidString == id }),
-                      let characteristic, pendingNotifications.isEmpty,
+                      let characteristic,
+                      !pendingNotifications.hasPendingNotification(for: { $0.identifier.uuidString == id }),
                       data.count <= central.maximumUpdateValueLength else { return false }
                 return peripheralManager?.updateValue(
                     data, for: characteristic, onSubscribedCentrals: [central]

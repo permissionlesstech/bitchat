@@ -22,6 +22,14 @@ struct BLEOutboundNotificationBuffer<Target> {
         head >= notifications.count
     }
 
+    /// A queued broadcast must precede the next notification to every central.
+    func hasPendingNotification(for matches: (Target) -> Bool) -> Bool {
+        notifications[head...].contains { notification in
+            guard let targets = notification.targets else { return true }
+            return targets.contains(where: matches)
+        }
+    }
+
     private mutating func compactIfNeeded() {
         guard head > 0 else { return }
         if head >= notifications.count {

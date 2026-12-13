@@ -4,6 +4,26 @@ import Testing
 
 struct BLEOutboundNotificationBufferTests {
     @Test
+    func pendingNotificationsRespectTargetsAndSkipDrainedEntries() {
+        var buffer = BLEOutboundNotificationBuffer<String>()
+        #expect(!buffer.hasPendingNotification { $0 == "Alpha" })
+
+        _ = buffer.enqueue(data: Data([1]), targets: ["Alpha"], capCount: 4)
+        #expect(buffer.hasPendingNotification { $0 == "Alpha" })
+        #expect(!buffer.hasPendingNotification { $0 == "Bravo" })
+
+        _ = buffer.enqueue(data: Data([2]), targets: nil, capCount: 4)
+        _ = buffer.enqueue(data: Data([3]), targets: ["Bravo", "Charlie"], capCount: 4)
+        #expect(buffer.hasPendingNotification { $0 == "Delta" })
+
+        // Stop before compaction so both consumed entries remain in storage.
+        let sent = buffer.drain { $0.targets != ["Bravo", "Charlie"] }
+        #expect(sent == 2)
+        #expect(!buffer.hasPendingNotification { $0 == "Alpha" })
+        #expect(buffer.hasPendingNotification { $0 == "Charlie" })
+    }
+
+    @Test
     func repeatedPauseAndUnsubscribeOnlyDiscardTheDepartingCentralsBacklog() {
         var buffer = BLEOutboundNotificationBuffer<String>()
         let frames = (0..<80).map { Data([UInt8($0)]) }

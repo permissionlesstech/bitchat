@@ -68,8 +68,11 @@ struct BLERotatingPresenceSenderTests {
             }
         }
 
-        func receiveBinding(link: BLEIngressLinkID? = .central("direct")) throws {
-            let binding = try #require(receiver.noiseService.localRotationBinding(at: date))
+        func receiveBinding(
+            link: BLEIngressLinkID? = .central("direct"), peerClockOffset: TimeInterval = 0
+        ) throws {
+            let remoteDate = date.addingTimeInterval(peerClockOffset)
+            let binding = try #require(receiver.noiseService.localRotationBinding(at: remoteDate))
             let content = AuthenticatedPeerStatePacket(
                 capabilities: .privateMedia,
                 signingPublicKey: receiver.noiseService.getSigningPublicKeyData(),
@@ -251,6 +254,28 @@ struct BLERotatingPresenceSenderTests {
             MessageType.noiseEncrypted.rawValue, MessageType.announceV2.rawValue,
             MessageType.noiseEncrypted.rawValue, MessageType.announceV2.rawValue
         ])
+    }
+
+    @Test func fastPeerRolloverLogsTheNewBindingWithoutRepeatingOurHint() throws {
+        let f = try Fixture()
+        var accepted: [UInt32] = []
+        f.sender.onEngine {
+            f.sender._test_presenceOutcome = { epoch, outcome in
+                if outcome == "binding-accepted", let epoch { accepted.append(epoch) }
+            }
+        }
+
+        try f.receiveBinding()
+        try f.receiveBinding(peerClockOffset: 3600)
+        try f.receiveBinding(peerClockOffset: 3600)
+        #expect(accepted == [100, 101])
+        let hintType = MessageType.announceV2.rawValue
+        #expect(f.radio.attempts.filter { $0.packet.type == hintType }.count == 1)
+
+        f.refresh(after: 3600)
+        f.refresh(after: 3600)
+        let hints = f.radio.attempts.filter { $0.packet.type == hintType }
+        #expect(hints.map { $0.packet.timestamp / 3_600_000 } == [100, 101])
     }
 
     @Test func rejectedFramesRetryWithoutLeakingBindingsToRoutedFallback() throws {
