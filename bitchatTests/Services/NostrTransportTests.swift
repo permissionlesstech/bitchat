@@ -744,6 +744,176 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("AckPacer.awaitIdle drains real-cadence paced DELIVERED burst onto connected .nostrDM pool before silent-push disconnect")
+    @MainActor
+    func ackPacerAwaitIdleDrainsPacedBurstBeforeSilentPushDisconnect() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(accountIdentity)
+        let peerIdentity = try NostrIdentity.generate()
+        let peerNoiseKey = Data((10..<42).map(UInt8.init))
+        let favoritePeerID = PeerID(hexData: peerNoiseKey)
+        let favoriteRel = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: peerIdentity.npub,
+            peerNickname: "Peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+
+        let registry = AccountDMRelaySessionRegistry()
+        let relayManager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { registry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    registry.session(for: context)
+                }
+            )
+        )
+
+        relayManager.connect()
+        let standingConnected = await TestHelpers.waitUntil(
+            {
+                relayManager.isDMRelayConnected
+                    && NostrRelayManager.builtInRelays.allSatisfy {
+                        registry.connection(context: .nostrDM, url: $0) != nil
+                    }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(standingConnected)
+
+        // Use real async timer pacing (30ms interval so multi-ACK bursts queue asynchronously
+        // instead of executing inline via `{ _, action in action() }`, while keeping real wall-clock
+        // `awaitIdle(timeout:)` deadlines intact) and resolve identity via `idBridge`.
+        let pacer = NostrTransport.AckPacer(interval: 0.03)
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [peerNoiseKey: favoriteRel] },
+                favoriteStatusForNoiseKey: { $0 == peerNoiseKey ? favoriteRel : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + min(delay, 0.03), execute: action)
+                },
+                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                ackPacer: pacer,
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    relayManager.sendEvent(event, isolationContext: ctx)
+                },
+                sendEventWithCompletionIsolated: { event, ctx, completion in
+                    relayManager.sendEvent(event, isolationContext: ctx, completion: completion)
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                },
+                geohashForIdentity: { id in
+                    relayManager.geohash(forDerivedPubkeyHex: id.publicKeyHex)
+                }
+            )
+        )
+
+        // Enqueue a late burst of 5 DELIVERED ACKs right before silent-push teardown:
+        let expectedIDs = (0..<5).map { "wake-burst-\($0)" }
+        for mid in expectedIDs {
+            transport.sendDeliveryAck(for: mid, to: favoritePeerID)
+        }
+
+        // Drain pending ACKs + detached NIP-17 crypto tasks + socket writes BEFORE disconnecting `.nostrDM`:
+        let drained = await pacer.awaitIdle(timeout: TestConstants.settleTimeout)
+        #expect(drained)
+
+        // Verify wrapToken stays alive until deferred WebSocket write completions actually fire:
+        registry.setDeferSendCompletions(true, for: .nostrDM)
+        transport.sendDeliveryAck(for: "wake-deferred-write", to: favoritePeerID)
+        let writeStartedOnAllRelays = await TestHelpers.waitUntil(
+            { registry.pendingSendCompletionCount(for: .nostrDM) == NostrRelayManager.builtInRelays.count },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(writeStartedOnAllRelays)
+        // Gift-wrap crypto and relayManager.sendEvent have run, but socket write callbacks are still in flight:
+        #expect(await pacer.awaitIdle(timeout: 0) == false)
+        let deferredDrainTask = Task {
+            await pacer.awaitIdle(timeout: TestConstants.settleTimeout)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        registry.completePendingSends(for: .nostrDM)
+        #expect(await deferredDrainTask.value)
+        registry.setDeferSendCompletions(false, for: .nostrDM)
+
+        relayManager.disconnect()
+
+        let expectedRelay = try #require(NostrRelayManager.builtInRelays.first)
+        let dmConn = try #require(registry.connection(context: .nostrDM, url: expectedRelay))
+        #expect(relayManager.debugPendingMessageQueueCount == 0)
+        #expect(registry.requestedContexts == [.nostrDM])
+
+        let sentMessageIDs = try Set(dmConn.sentEvents().map { event -> String in
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: peerIdentity)
+            #expect(decoded.payload.type == .delivered)
+            return try #require(String(data: decoded.payload.data, encoding: .utf8))
+        })
+        #expect(sentMessageIDs == Set(expectedIDs + ["wake-deferred-write"]))
+
+        // Bounded timeout returns false when queued ACKs exceed budget, task cancellation resumes waiters
+        // promptly without waiting for timeout, and panic reset unblocks remaining waiters immediately:
+        let slowPacer = NostrTransport.AckPacer(interval: TestConstants.unlosableInterval)
+        slowPacer.enqueue {}
+        slowPacer.enqueue {}
+        let timedOut = await slowPacer.awaitIdle(timeout: 0.03)
+        #expect(!timedOut)
+
+        let cancelledStarted = OSAllocatedUnfairLock(initialState: false)
+        let cancellableWait = Task { () -> Bool in
+            cancelledStarted.withLock { $0 = true }
+            return await slowPacer.awaitIdle(timeout: TestConstants.unlosableInterval)
+        }
+        let didStartWait = await TestHelpers.waitUntil(
+            { cancelledStarted.withLock { $0 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(didStartWait)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let cancelStart = ContinuousClock.now
+        cancellableWait.cancel()
+        let cancelledOutcome = await cancellableWait.value
+        #expect(!cancelledOutcome)
+        #expect(cancelStart.duration(to: ContinuousClock.now) < .seconds(TestConstants.minimumSettleTimeout))
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.02) {
+            slowPacer.resetForPanic()
+        }
+        let unblockedOnPanic = await slowPacer.awaitIdle(timeout: TestConstants.settleTimeout)
+        #expect(unblockedOnPanic)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Ack pacer drops the oldest DELIVERED ack at the cap and keeps READ receipts")
     func ackPacerEvictsDeliveredAcksBeforeReadReceipts() {
         let order = ackSendOrder { enqueue in
@@ -1843,11 +2013,27 @@ private final class AccountDMRelaySessionRegistry: @unchecked Sendable {
             sessions[context]?.latestConnection(for: url)
         }
     }
+
+    func setDeferSendCompletions(_ deferCompletions: Bool, for context: TorURLSession.IsolationContext) {
+        let session = lock.withLock { sessions[context] }
+        session?.setDeferSendCompletions(deferCompletions)
+    }
+
+    func pendingSendCompletionCount(for context: TorURLSession.IsolationContext) -> Int {
+        let session = lock.withLock { sessions[context] }
+        return session?.pendingSendCompletionCount() ?? 0
+    }
+
+    func completePendingSends(for context: TorURLSession.IsolationContext) {
+        let session = lock.withLock { sessions[context] }
+        session?.completePendingSends()
+    }
 }
 
 private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let completePingImmediately: Bool
+    private var deferSendCompletions = false
     private var connectionsByURL: [String: [AccountDMRelayMockConnection]] = [:]
 
     init(completePingImmediately: Bool) {
@@ -1856,7 +2042,10 @@ private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unche
 
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
         lock.withLock {
-            let conn = AccountDMRelayMockConnection(completePingImmediately: completePingImmediately)
+            let conn = AccountDMRelayMockConnection(
+                completePingImmediately: completePingImmediately,
+                deferSendCompletions: deferSendCompletions
+            )
             connectionsByURL[url.absoluteString, default: []].append(conn)
             return conn
         }
@@ -1865,15 +2054,40 @@ private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unche
     func latestConnection(for url: String) -> AccountDMRelayMockConnection? {
         lock.withLock { connectionsByURL[url]?.last }
     }
+
+    func setDeferSendCompletions(_ deferCompletions: Bool) {
+        let allConnections = lock.withLock { () -> [AccountDMRelayMockConnection] in
+            deferSendCompletions = deferCompletions
+            return connectionsByURL.values.flatMap { $0 }
+        }
+        for conn in allConnections {
+            conn.setDeferSendCompletions(deferCompletions)
+        }
+    }
+
+    func pendingSendCompletionCount() -> Int {
+        let allConnections = lock.withLock { connectionsByURL.values.flatMap { $0 } }
+        return allConnections.reduce(0) { $0 + $1.pendingSendCompletionCount }
+    }
+
+    func completePendingSends() {
+        let allConnections = lock.withLock { connectionsByURL.values.flatMap { $0 } }
+        for conn in allConnections {
+            conn.completePendingSends()
+        }
+    }
 }
 
 private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let completePingImmediately: Bool
+    private var deferSendCompletions: Bool
     private var sentStrings: [String] = []
+    private var pendingSendHandlers: [@Sendable (Error?) -> Void] = []
 
-    init(completePingImmediately: Bool) {
+    init(completePingImmediately: Bool, deferSendCompletions: Bool = false) {
         self.completePingImmediately = completePingImmediately
+        self.deferSendCompletions = deferSendCompletions
     }
 
     func resume() {}
@@ -1881,13 +2095,49 @@ private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, 
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         _ = closeCode
         _ = reason
+        let handlers = lock.withLock { () -> [@Sendable (Error?) -> Void] in
+            let pending = pendingSendHandlers
+            pendingSendHandlers.removeAll()
+            return pending
+        }
+        for handler in handlers {
+            handler(URLError(.cancelled))
+        }
     }
 
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
-        if case .string(let text) = message {
-            lock.withLock { sentStrings.append(text) }
+        let shouldDefer = lock.withLock { () -> Bool in
+            if case .string(let text) = message {
+                sentStrings.append(text)
+            }
+            if deferSendCompletions {
+                pendingSendHandlers.append(completionHandler)
+                return true
+            }
+            return false
         }
-        completionHandler(nil)
+        if !shouldDefer {
+            completionHandler(nil)
+        }
+    }
+
+    var pendingSendCompletionCount: Int {
+        lock.withLock { pendingSendHandlers.count }
+    }
+
+    func setDeferSendCompletions(_ deferCompletions: Bool) {
+        lock.withLock { deferSendCompletions = deferCompletions }
+    }
+
+    func completePendingSends(error: Error? = nil) {
+        let handlers = lock.withLock { () -> [@Sendable (Error?) -> Void] in
+            let pending = pendingSendHandlers
+            pendingSendHandlers.removeAll()
+            return pending
+        }
+        for handler in handlers {
+            handler(error)
+        }
     }
 
     func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {

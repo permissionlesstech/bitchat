@@ -452,6 +452,9 @@ final class AppRuntime {
         }
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
+        if !Task.isCancelled {
+            await dependencies.drainPendingNostrAcks(dependencies.pushWakeupAckDrainTimeoutSeconds)
+        }
         chatViewModel.flushPersistedPrivateHistorySynchronously()
         guard !Task.isCancelled else { return nil }
         let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }

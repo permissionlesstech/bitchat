@@ -2,6 +2,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Combine
+import os
 import Tor
 
 // Minimal Nostr transport conforming to Transport for offline sending
@@ -19,6 +20,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// stay queued until a relay actually accepts the event.
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
         private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
+        private let customSendEventWithCompletionIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor @Sendable () -> Void) -> Void)?
         private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
         let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
@@ -45,6 +47,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             ackPacer: AckPacer? = nil,
             peerInteropStore: NostrPeerInteropStore = .shared,
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
+            sendEventWithCompletionIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor @Sendable () -> Void) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
         ) {
@@ -60,6 +63,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 completion(true)
             }
             self.customSendEventIsolated = sendEventIsolated
+            self.customSendEventWithCompletionIsolated = sendEventWithCompletionIsolated
             self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
             self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
@@ -71,11 +75,23 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
-        func dispatchEvent(_ event: NostrEvent, isolationContext: TorURLSession.IsolationContext) {
-            if let customSendEventIsolated {
+        func dispatchEvent(
+            _ event: NostrEvent,
+            isolationContext: TorURLSession.IsolationContext,
+            completion: (@MainActor @Sendable () -> Void)? = nil
+        ) {
+            if let customSendEventWithCompletionIsolated {
+                if let completion {
+                    customSendEventWithCompletionIsolated(event, isolationContext, completion)
+                } else {
+                    customSendEventWithCompletionIsolated(event, isolationContext) {}
+                }
+            } else if let customSendEventIsolated {
                 customSendEventIsolated(event, isolationContext)
+                completion?()
             } else {
                 sendEvent(event)
+                completion?()
             }
         }
 
@@ -112,6 +128,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 ackPacer: NostrTransport.sharedAckPacer,
                 sendEventIsolated: { event, context in
                     NostrRelayManager.shared.sendEvent(event, isolationContext: context)
+                },
+                sendEventWithCompletionIsolated: { event, context, completion in
+                    NostrRelayManager.shared.sendEvent(event, isolationContext: context, completion: completion)
                 },
                 sendEventImmediatelyIsolated: { event, context, completion in
                     NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
@@ -242,8 +261,30 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Lane of acks sent from the account identity over direct routes.
         static let directLane = "direct"
 
+        final class DispatchCompletionToken: @unchecked Sendable {
+            private let lock = NSLock()
+            private var onComplete: (@Sendable () -> Void)?
+
+            init(onComplete: @escaping @Sendable () -> Void) {
+                self.onComplete = onComplete
+            }
+
+            func complete() {
+                let action: (@Sendable () -> Void)? = lock.withLock {
+                    let pending = onComplete
+                    onComplete = nil
+                    return pending
+                }
+                action?()
+            }
+
+            deinit {
+                complete()
+            }
+        }
+
         private struct PendingAck {
-            let send: () -> Void
+            let send: (DispatchCompletionToken) -> Void
             let evictable: Bool
         }
 
@@ -258,13 +299,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var lanes: [String: Lane] = [:]
+        private var inFlightTokens: Set<UUID> = []
+        private var idleWaiters: [UUID: @Sendable (Bool) -> Void] = [:]
         private var generation: UInt64 = 0
-        private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
+        private let interval: TimeInterval
         private let scheduleAfter: Scheduler
 
-        init(scheduleAfter: @escaping Scheduler = { delay, action in
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: action)
-        }) {
+        init(
+            interval: TimeInterval = TransportConfig.nostrReadAckInterval,
+            scheduleAfter: @escaping Scheduler = { delay, action in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: action)
+            }
+        ) {
+            self.interval = interval
             self.scheduleAfter = scheduleAfter
         }
 
@@ -272,6 +319,17 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// none queued, a new evictable ack is dropped, and READs wait up to a
         /// higher limit.
         func enqueue(lane laneKey: String = directLane, evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
+            enqueueTracked(lane: laneKey, evictable: evictable) { token in
+                send()
+                token.complete()
+            }
+        }
+
+        func enqueueTracked(
+            lane laneKey: String = directLane,
+            evictable: Bool = true,
+            _ send: @escaping @Sendable (DispatchCompletionToken) -> Void
+        ) {
             queue.async {
                 var lane = self.lanes[laneKey] ?? Lane()
                 let waiting = lane.pending.count - lane.pendingHead
@@ -290,6 +348,126 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
         }
 
+        /// Tracks an asynchronous crypto/relay dispatch handed off from a popped
+        /// ACK so `awaitIdle(timeout:)` waits until the gift-wrap is actually
+        /// written to the relay pool before background teardown disconnects.
+        func trackAsyncDispatch() -> DispatchCompletionToken {
+            let tokenID = UUID()
+            let capturedGeneration = queue.sync { () -> UInt64 in
+                self.inFlightTokens.insert(tokenID)
+                return self.generation
+            }
+            return DispatchCompletionToken { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    if self.generation == capturedGeneration {
+                        self.inFlightTokens.remove(tokenID)
+                        self.notifyIdleWaitersIfDrained()
+                    }
+                }
+            }
+        }
+
+        /// Suspends until all queued ACKs across all lanes have popped and their
+        /// detached gift-wrap dispatches have finished writing to connected relay
+        /// sockets, or `timeout` elapses or the calling task is cancelled.
+        /// Returns `true` when fully drained.
+        @discardableResult
+        func awaitIdle(timeout: TimeInterval) async -> Bool {
+            if Task.isCancelled {
+                return queue.sync { isDrainedLocked }
+            }
+            guard timeout > 0 else {
+                return queue.sync { isDrainedLocked }
+            }
+            let waiterID = UUID()
+            enum WaiterState {
+                case pending
+                case active(CheckedContinuation<Bool, Never>)
+                case cancelledBeforeContinuation
+                case resumed
+            }
+            let state = OSAllocatedUnfairLock(initialState: WaiterState.pending)
+            let finish: @Sendable (Bool) -> Void = { result in
+                let continuation: CheckedContinuation<Bool, Never>? = state.withLock { current in
+                    switch current {
+                    case .active(let cont):
+                        current = .resumed
+                        return cont
+                    case .pending:
+                        current = .cancelledBeforeContinuation
+                        return nil
+                    case .cancelledBeforeContinuation, .resumed:
+                        return nil
+                    }
+                }
+                continuation?.resume(returning: result)
+            }
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let shouldEnqueue: Bool = state.withLock { current in
+                        switch current {
+                        case .pending:
+                            current = .active(continuation)
+                            return true
+                        case .cancelledBeforeContinuation, .active, .resumed:
+                            current = .resumed
+                            return false
+                        }
+                    }
+                    guard shouldEnqueue else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    self.queue.async { [weak self] in
+                        guard let self else {
+                            finish(true)
+                            return
+                        }
+                        if self.isDrainedLocked {
+                            finish(true)
+                            return
+                        }
+                        let alreadyResumed = state.withLock {
+                            if case .resumed = $0 { return true }
+                            return false
+                        }
+                        guard !alreadyResumed else { return }
+                        self.idleWaiters[waiterID] = finish
+                        self.scheduleAfter(timeout) { [weak self] in
+                            guard let self else {
+                                finish(false)
+                                return
+                            }
+                            self.queue.async {
+                                _ = self.idleWaiters.removeValue(forKey: waiterID)
+                                finish(false)
+                            }
+                        }
+                    }
+                }
+            } onCancel: {
+                finish(false)
+                self.queue.async { [weak self] in
+                    _ = self?.idleWaiters.removeValue(forKey: waiterID)
+                }
+            }
+        }
+
+        private var isDrainedLocked: Bool {
+            inFlightTokens.isEmpty && lanes.values.allSatisfy { $0.pendingHead >= $0.pending.count }
+        }
+
+        private func notifyIdleWaitersIfDrained() {
+            guard isDrainedLocked, !idleWaiters.isEmpty else { return }
+            let waiters = Array(idleWaiters.values)
+            idleWaiters.removeAll(keepingCapacity: false)
+            for resume in waiters {
+                resume(true)
+            }
+        }
+
         /// Returns the current panic-wipe generation so in-flight `@MainActor`
         /// ACK tasks can reject stale pre-panic work before signing/publishing.
         func currentGeneration() -> UInt64 {
@@ -303,6 +481,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             queue.sync {
                 self.generation &+= 1
                 self.lanes.removeAll(keepingCapacity: false)
+                self.inFlightTokens.removeAll(keepingCapacity: false)
+                self.notifyIdleWaitersIfDrained()
             }
         }
 
@@ -321,6 +501,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             guard var lane = lanes[laneKey], !lane.isSending else { return }
             guard lane.pendingHead < lane.pending.count else {
                 lanes.removeValue(forKey: laneKey)
+                notifyIdleWaitersIfDrained()
                 return
             }
             lane.isSending = true
@@ -329,7 +510,16 @@ final class NostrTransport: Transport, @unchecked Sendable {
             lane.pendingHead += 1
             Self.compactIfNeeded(&lane)
             lanes[laneKey] = lane
-            send()
+            let tokenID = UUID()
+            inFlightTokens.insert(tokenID)
+            let token = DispatchCompletionToken { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    self.inFlightTokens.remove(tokenID)
+                    self.notifyIdleWaitersIfDrained()
+                }
+            }
+            send(token)
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
@@ -651,8 +841,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue(lane: ack.paceLane, evictable: ack.isEvictable) {
-            self.sendAckItem(ack, generation: generation)
+        dependencies.ackPacer.enqueueTracked(lane: ack.paceLane, evictable: ack.isEvictable) { token in
+            self.sendAckItem(ack, generation: generation, completionToken: token)
         }
     }
 
@@ -1042,6 +1232,7 @@ extension NostrTransport {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let dependencies = self.dependencies
+        let wrapToken = dependencies.ackPacer.trackAsyncDispatch()
         Task.detached(priority: .userInitiated) {
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
@@ -1055,20 +1246,27 @@ extension NostrTransport {
                 if let confirmedCompletion {
                     await MainActor.run { confirmedCompletion(false) }
                 }
+                wrapToken.complete()
                 return
             }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == generation else {
                     confirmedCompletion?(false)
+                    wrapToken.complete()
                     return
                 }
                 if registerPending {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
                 if let confirmedCompletion {
-                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext, completion: confirmedCompletion)
+                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext) { accepted in
+                        confirmedCompletion(accepted)
+                        wrapToken.complete()
+                    }
                 } else {
-                    dependencies.dispatchEvent(event, isolationContext: isolationContext)
+                    dependencies.dispatchEvent(event, isolationContext: isolationContext) {
+                        wrapToken.complete()
+                    }
                 }
             }
         }
@@ -1187,8 +1385,13 @@ extension NostrTransport {
 
 
     /// Sends a single ack item (invoked by the pacer, one per interval)
-    private func sendAckItem(_ item: QueuedAck, generation: UInt64) {
+    private func sendAckItem(
+        _ item: QueuedAck,
+        generation: UInt64,
+        completionToken: AckPacer.DispatchCompletionToken? = nil
+    ) {
         Task { @MainActor in
+            defer { completionToken?.complete() }
             // Reject ACKs that were already handed off to MainActor before a
             // panic wipe so they cannot sign or publish with pre-panic keys.
             guard dependencies.ackPacer.currentGeneration() == generation else { return }
