@@ -11,6 +11,14 @@ import Foundation
 import BitFoundation
 @testable import bitchat
 
+extension MessageRouter {
+    /// Wait for the router's write and any follow-up writes caused by a
+    /// synchronous handoff/receipt before simulating process death.
+    func waitForOutboxWrites() async {
+        #expect(await TestHelpers.waitUntil { !self.hasPendingOutboxWrites })
+    }
+}
+
 struct MessageRouterTests {
 
     @Test @MainActor
@@ -889,6 +897,7 @@ struct MessageRouterTests {
             outboxStore: MessageOutboxStore(keychain: keychain, fileURL: fileURL)
         )
         router.sendPrivate("Survive", to: peerID, recipientNickname: "Peer", messageID: "p1")
+        await router.waitForOutboxWrites()
         #expect(transport.sentPrivateMessages.isEmpty)
 
         // "App restart": a fresh router over the same store, peer now around.
@@ -899,6 +908,7 @@ struct MessageRouterTests {
             outboxStore: MessageOutboxStore(keychain: keychain, fileURL: fileURL)
         )
         router2.flushOutbox(for: peerID)
+        await router2.waitForOutboxWrites()
         #expect(transport2.sentPrivateMessages.map(\.messageID) == ["p1"])
     }
 
@@ -917,6 +927,7 @@ struct MessageRouterTests {
         )
         router.sendPrivate("Once", to: peerID, recipientNickname: "Peer", messageID: "p2")
         router.markDelivered("p2")
+        await router.waitForOutboxWrites()
 
         let transport2 = MockTransport()
         transport2.reachablePeers.insert(peerID)
@@ -945,10 +956,12 @@ struct MessageRouterTests {
         router.sendPrivate("For other peer", to: otherPeer, recipientNickname: "Two", messageID: "shared-id")
 
         #expect(router.markDelivered("shared-id", for: [acknowledgedPeer]))
+        await router.waitForOutboxWrites()
         transport.reachablePeers.formUnion([acknowledgedPeer, otherPeer])
         router.flushOutbox(for: acknowledgedPeer)
         router.flushOutbox(for: otherPeer)
 
+        await router.waitForOutboxWrites()
         #expect(transport.sentPrivateMessages.map(\.peerID) == [otherPeer])
         let persisted = MessageOutboxStore(keychain: keychain, fileURL: fileURL).load()
         #expect(persisted[acknowledgedPeer] == nil)
@@ -993,11 +1006,13 @@ struct MessageRouterTests {
             "shared-locked-id",
             from: [acknowledgedPeer]
         )
+        await router.waitForOutboxWrites()
         protectedDataUnavailable = false
         restoredStore.retryDeferredLoad()
         await Task.yield()
         await Task.yield()
 
+        await router.waitForOutboxWrites()
         #expect(transport.sentPrivateMessages.map(\.peerID) == [otherPeer])
         let persisted = MessageOutboxStore(keychain: keychain, fileURL: fileURL).load()
         #expect(persisted[acknowledgedPeer] == nil)
@@ -1034,6 +1049,7 @@ struct MessageRouterTests {
         let transport = MockTransport()
         let router = MessageRouter(transports: [transport], outboxStore: restoredStore)
         router.sendPrivate("During wake", to: peerID, recipientNickname: "Peer", messageID: "wake")
+        await router.waitForOutboxWrites()
 
         transport.reachablePeers.insert(peerID)
         protectedDataUnavailable = false
@@ -1043,6 +1059,7 @@ struct MessageRouterTests {
         await Task.yield()
         await Task.yield()
 
+        await router.waitForOutboxWrites()
         #expect(Set(transport.sentPrivateMessages.map(\.messageID)) == ["durable", "wake"])
     }
 
@@ -1079,6 +1096,7 @@ struct MessageRouterTests {
         // The router's locked cold-load view is empty, but the ack still has
         // to suppress the durable message hidden on disk.
         router.markDelivered("acked-while-locked")
+        await router.waitForOutboxWrites()
         protectedDataUnavailable = false
         restoredStore.retryDeferredLoad()
         await Task.yield()
@@ -1121,8 +1139,7 @@ struct MessageRouterTests {
         protectedDataUnavailable = false
         restoredStore.retryDeferredLoad() // captures recovery and queues MainActor merge
         router.markDelivered("recovery-gap-ack") // runs before that queued Task
-        await Task.yield()
-        await Task.yield()
+        await router.waitForOutboxWrites()
 
         #expect(transport.sentPrivateMessages.isEmpty)
         #expect(MessageOutboxStore(keychain: keychain, fileURL: fileURL).load().isEmpty)
@@ -1160,13 +1177,16 @@ struct MessageRouterTests {
         protectedDataUnavailable = false
         restoredStore.retryDeferredLoad() // queues merge of the durable message
         router.sendPrivate("During gap", to: peerID, recipientNickname: "Peer", messageID: "recovery-gap-new")
+        router.sendPrivate("During write", to: peerID, recipientNickname: "Peer", messageID: "recovery-gap-next")
         transport.reachablePeers.insert(peerID)
         await Task.yield()
         await Task.yield()
 
-        #expect(Set(transport.sentPrivateMessages.map(\.messageID)) == ["recovery-gap-durable", "recovery-gap-new"])
+        await router.waitForOutboxWrites()
+        let ordered = ["recovery-gap-durable", "recovery-gap-new", "recovery-gap-next"]
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ordered)
         let relaunched = MessageOutboxStore(keychain: keychain, fileURL: fileURL).load()
-        #expect(Set(relaunched[peerID]?.map(\.messageID) ?? []) == ["recovery-gap-durable", "recovery-gap-new"])
+        #expect(relaunched[peerID]?.map(\.messageID) == ordered)
     }
 
     @Test @MainActor
@@ -1198,6 +1218,7 @@ struct MessageRouterTests {
         let transport = MockTransport()
         let router = MessageRouter(transports: [transport], outboxStore: restoredStore)
         router.sendPrivate("Known wake", to: peerID, recipientNickname: "Peer", messageID: "recovery-gap-known")
+        await router.waitForOutboxWrites()
 
         protectedDataUnavailable = false
         restoredStore.retryDeferredLoad() // captures unseen durable + known wake
@@ -1210,8 +1231,7 @@ struct MessageRouterTests {
         transport.securePeers = [peerID]
         router.flushOutbox(for: peerID)
         router.markDelivered("recovery-gap-known")
-        await Task.yield()
-        await Task.yield()
+        await router.waitForOutboxWrites()
 
         let sentIDs = transport.sentPrivateMessages.map(\.messageID)
         #expect(sentIDs.filter { $0 == "recovery-gap-known" }.count == 1)
@@ -1262,6 +1282,7 @@ struct MessageRouterTests {
             messageID: "recovery-write-failure-known"
         )
 
+        await router.waitForOutboxWrites()
         // The first post-unlock save reads durable D and knows router state W,
         // but its D+W write fails. A later retry must retain the original
         // unseen-D classification instead of mistaking the cached union for
@@ -1274,6 +1295,7 @@ struct MessageRouterTests {
             recipientNickname: "Peer",
             messageID: "recovery-write-failure-known"
         )
+        await router.waitForOutboxWrites()
         failWrites = false
         #expect(injectedFailureCount == 1)
 
@@ -1282,6 +1304,7 @@ struct MessageRouterTests {
         transport.securePeers = [peerID]
         router.flushOutbox(for: peerID)
         router.markDelivered("recovery-write-failure-known") // removes W before queued callback
+        await router.waitForOutboxWrites()
 
         // The gap save may remove W, but it must leave unseen D durable until
         // MessageRouter receives the pending recovery callback.
@@ -1297,7 +1320,7 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
-    func duplicateAckSkipsOutboxDiskWriteWhenLoaded() {
+    func duplicateAckSkipsOutboxDiskWriteWhenLoaded() async {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("router-skip-noop-ack-\(UUID().uuidString).sealed")
         defer { try? FileManager.default.removeItem(at: fileURL) }
@@ -1318,17 +1341,20 @@ struct MessageRouterTests {
 
         router.sendPrivate("keep-a", to: peerA, recipientNickname: "A", messageID: "keep-a")
         router.sendPrivate("keep-b", to: peerB, recipientNickname: "B", messageID: "keep-b")
+        await router.waitForOutboxWrites()
         let writesAfterEnqueue = writeCount
         #expect(writesAfterEnqueue == 2)
 
         // Duplicate / unknown acks when the durable baseline is loaded must not rewrite disk.
         router.markDelivered("already-gone")
         router.markDelivered("already-gone", from: [peerA])
+        await router.waitForOutboxWrites()
         #expect(writeCount == writesAfterEnqueue)
 
         // flushAllOutbox across multiple reachable peers persists once, not once per peer.
         transport.reachablePeers.formUnion([peerA, peerB])
         router.flushAllOutbox()
+        await router.waitForOutboxWrites()
         #expect(writeCount == writesAfterEnqueue + 1)
     }
 
@@ -1374,6 +1400,7 @@ struct MessageRouterTests {
             messageID: "unseen-recovery-ack-known"
         )
 
+        await router.waitForOutboxWrites()
         // Trigger post-unlock read with failing disk write so the store enters
         // `unseenRecoveryPendingPersistence == true`.
         protectedDataUnavailable = false
@@ -1384,6 +1411,7 @@ struct MessageRouterTests {
             recipientNickname: "Peer",
             messageID: "unseen-recovery-ack-known"
         )
+        await router.waitForOutboxWrites()
         #expect(restoredStore.hasDeferredDiskState)
 
         // Ack the unseen durable message while `cleared == false`: the router
@@ -1393,6 +1421,7 @@ struct MessageRouterTests {
 
         transport.connectedPeers.insert(peerID)
         transport.securePeers = [peerID]
+        await router.waitForOutboxWrites()
         restoredStore.retryDeferredLoad()
         await Task.yield()
         await Task.yield()
@@ -2319,6 +2348,7 @@ struct MessageRouterTests {
         router.onMessageDropped = { id, _ in dropped.append(id) }
         let messageID = "mesh-nostr-mesh"
         router.sendPrivate("Hello", to: stableID, recipientNickname: "Peer", messageID: messageID)
+        await router.waitForOutboxWrites()
         #expect(mesh.sentPrivateMessages.map(\.messageID) == [messageID])
 
         // Relay churn alone must leave the live mesh send its ACK window.
@@ -2344,9 +2374,11 @@ struct MessageRouterTests {
             router.flushOutbox(for: shortID)
             router.failOverOutbox(for: [shortID, stableID], excluding: mesh)
         }
+        await router.waitForOutboxWrites()
         #expect(store.load()[stableID]?.first?.sendAttempts == 2)
         #expect(dropped.isEmpty)
         accept?(true)
+        await router.waitForOutboxWrites()
 
         let reopened = MessageOutboxStore(keychain: keychain, fileURL: fileURL)
         let restarted = MessageRouter(transports: [nostr, mesh], outboxStore: reopened)
@@ -2363,13 +2395,14 @@ struct MessageRouterTests {
             restarted.flushOutbox(for: shortID)
             #expect(mesh.sentPrivateMessages.map(\.messageID) == [messageID, messageID])
             restarted.markDelivered(messageID, from: [shortID, stableID])
+            await restarted.waitForOutboxWrites()
             #expect(reopened.load()[stableID] == nil)
         }
         #expect(events.count == 1)
     }
 
     @Test @MainActor
-    func retiringAcceptedRelayCopyPreservesSentStatus() {
+    func retiringAcceptedRelayCopyPreservesSentStatus() async {
         let clock = MutableTestClock()
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: fileURL) }
@@ -2383,6 +2416,7 @@ struct MessageRouterTests {
         router.onMessageDropped = { id, _ in failures.append(id) }
         clock.now = clock.now.addingTimeInterval(25 * 3600)
         router.cleanupExpiredMessages()
+        await router.waitForOutboxWrites()
         #expect(store.load()[peer] == nil)
         #expect(failures.isEmpty)
     }
@@ -2472,6 +2506,7 @@ struct MessageRouterTests {
         currentNpub = rotatedRecipient.npub
         router.flushOutbox(for: stableID)
         try #require(await TestHelpers.waitUntil({ events.count == 1 }, timeout: TestConstants.settleTimeout))
+        await router.waitForOutboxWrites()
         #expect(store.load()[shortID]?.first?.acceptedNostrRecipientNpub == rotatedRecipient.npub)
     }
 

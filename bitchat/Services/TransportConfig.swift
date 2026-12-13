@@ -9,6 +9,10 @@ enum TransportConfig {
     static let bleMaxInFlightAssemblies: Int = 128          // Cap concurrent fragment assemblies
     static let bleHighDegreeThreshold: Int = 6              // For adaptive TTL/probabilistic relays
     static let bleMaxConcurrentTransfers: Int = 2           // Limit simultaneous large media sends
+    // Pending packets retain entire files. Budget payload bytes independently
+    // from the request count so both large photos and tiny replays are bounded.
+    static let bleMaxPendingTransfers = 32
+    static let bleMaxPendingTransferBytes = 4 * 1024 * 1024
     // Clock skew tolerated on received packet timestamps. Live packets must
     // sit within ± this of local time; sync replies may be arbitrarily old
     // but never further ahead than this, and the gossip store applies the

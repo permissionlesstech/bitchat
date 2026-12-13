@@ -53,6 +53,8 @@ struct BLEOutboundFragmentTransferScheduler {
         /// can transmit later. They are therefore start-or-reject, never
         /// admitted to `pendingTransfers`.
         case rejectedStrict(request: BLEOutboundFragmentTransferRequest, transferId: String?)
+        /// A replay has no UI placeholder. Only report explicit transfer IDs.
+        case queueFull(transferId: String?)
         /// The same file is already being (or waiting to be) fragmented out
         /// to an audience covering this request; sending it again would just
         /// double the airtime (field-verified: one 41KB voice file went out
@@ -135,17 +137,21 @@ struct BLEOutboundFragmentTransferScheduler {
             return .droppedDuplicate(request: request, activeTransferId: coveringId)
         }
 
-        guard activeTransfers.count < maxConcurrentTransfers else {
+        let full = activeTransfers.count >= maxConcurrentTransfers
+        if full || activeTransfers[transferId] != nil {
             if request.requireDirectPeerLink {
                 return .rejectedStrict(request: request, transferId: transferId)
             }
-            pendingTransfers.append(request)
-            return .queued(request: request, transferId: transferId, position: .back)
-        }
-
-        guard activeTransfers[transferId] == nil else {
-            if request.requireDirectPeerLink {
-                return .rejectedStrict(request: request, transferId: transferId)
+            // Sum the small bounded queue rather than maintaining a second
+            // ledger across cancellation, duplicate removal, requeue and wipe.
+            guard pendingTransfers.count < TransportConfig.bleMaxPendingTransfers,
+                  request.packet.payload.count <= TransportConfig.bleMaxPendingTransferBytes
+                    - pendingTransfers.reduce(0, { $0 + $1.packet.payload.count }) else {
+                return .queueFull(transferId: request.transferId)
+            }
+            if full {
+                pendingTransfers.append(request)
+                return .queued(request: request, transferId: transferId, position: .back)
             }
             pendingTransfers.insert(request, at: 0)
             return .queued(request: request, transferId: transferId, position: .front)

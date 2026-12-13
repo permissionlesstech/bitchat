@@ -1,6 +1,7 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -59,7 +60,7 @@ struct MessageOutboxPageTests {
         #expect(!FileManager.default.fileExists(atPath: staged.path))
     }
 
-    @Test
+    @Test @MainActor
     func crossesInlineBoundaryInBothDirectionsAndWipesPages() throws {
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let keychain = MockKeychain()
@@ -240,7 +241,75 @@ struct MessageOutboxPageTests {
     }
 
     @Test @MainActor
-    func offlineBacklogReusesUnchangedPages() {
+    func firstHandoffWaitsForDiskAndRespectsReceiptsAndReplacements() async throws {
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let keychain = MockKeychain()
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        let store = MessageOutboxStore(keychain: keychain, fileURL: file, writeData: { data, url, options in
+            #expect(!Thread.isMainThread)
+            let first = entered.withLock { flag in
+                defer { flag = true }
+                return !flag
+            }
+            if first {
+                #expect(resume.wait(timeout: .now() + TestConstants.settleTimeout) == .success)
+            }
+            try data.write(to: url, options: options)
+        })
+        let mesh = MockTransport()
+        mesh.connectedPeers = [peer]
+        mesh.securePeers = [peer]
+        let router = MessageRouter(transports: [mesh], outboxStore: store)
+        var persistedAtHandoff: [String] = []
+        mesh.onSendPrivateMessage = { [weak router, peer, file] id in
+            let persisted = MessageOutboxStore(keychain: keychain, fileURL: file).load()
+            if let item = persisted[peer]?.first(where: { $0.messageID == id }) {
+                persistedAtHandoff.append(item.content)
+            }
+            router?.markDelivered(id, from: [peer])
+        }
+        router.sendPrivate("cancelled", to: peer, recipientNickname: "Peer", messageID: "a")
+        try #require(await TestHelpers.waitUntil { entered.withLock { $0 } })
+        // A stalled disk must not block the UI or let a competing flush
+        // hand a message to the radio before its encrypted snapshot lands.
+        router.markDelivered("a", from: [peer])
+        router.sendPrivate("old", to: peer, recipientNickname: "Peer", messageID: "b")
+        router.sendPrivate("first", to: peer, recipientNickname: "Peer", messageID: "c")
+        router.sendPrivate("replacement", to: peer, recipientNickname: "Peer", messageID: "b")
+        router.flushOutbox(for: peer)
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [peer])
+        #expect(mesh.sentPrivateMessages.isEmpty)
+        resume.signal()
+        await router.waitForOutboxWrites()
+        #expect(mesh.sentPrivateMessages.map(\.content) == ["first", "replacement"])
+        #expect(persistedAtHandoff == ["first", "replacement"])
+        #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load().isEmpty)
+    }
+
+    @Test @MainActor
+    func panicCancelsPendingWritesAndStaleHandoffsBeforeIDReuse() async {
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let keychain = MockKeychain()
+        let mesh = MockTransport()
+        mesh.connectedPeers = [peer]
+        mesh.securePeers = [peer]
+        let store = MessageOutboxStore(keychain: keychain, fileURL: file)
+        let router = MessageRouter(transports: [mesh], outboxStore: store)
+        router.sendPrivate("writing", to: peer, recipientNickname: "Peer", messageID: "a")
+        router.sendPrivate("queued", to: peer, recipientNickname: "Peer", messageID: "b")
+        router.wipeOutbox()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        router.sendPrivate("new", to: peer, recipientNickname: "Peer", messageID: "a")
+        await router.waitForOutboxWrites()
+        #expect(mesh.sentPrivateMessages.map(\.content) == ["new"])
+        #expect(MessageOutboxStore(keychain: keychain, fileURL: file).load()[peer]?.map(\.content) == ["new"])
+    }
+
+    @Test @MainActor
+    func offlineBacklogReusesUnchangedPages() async {
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let keychain = MockKeychain()
         var totalBytes = 0
@@ -258,6 +327,7 @@ struct MessageOutboxPageTests {
             router.sendPrivate(String(repeating: "m", count: 100), to: peers[i % 4],
                                recipientNickname: "Peer", messageID: String(format: "%08d", i))
         }
+        await router.waitForOutboxWrites()
         // Full snapshots previously wrote 17,769,274 bytes for this fixture.
         print("Offline outbox bytes written for 400 messages: \(totalBytes) in \(writes) writes")
         #expect(writes <= 450)

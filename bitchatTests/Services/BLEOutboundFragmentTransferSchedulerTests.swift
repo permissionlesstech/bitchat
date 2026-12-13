@@ -5,6 +5,57 @@ import Testing
 
 struct BLEOutboundFragmentTransferSchedulerTests {
     @Test
+    func queueCountLimitAppliesToBothPositionsAndReleasesOnStart() {
+        var scheduler = BLEOutboundFragmentTransferScheduler()
+        func request(_ id: String) -> BLEOutboundFragmentTransferRequest {
+            makeRequest(type: MessageType.noiseEncrypted.rawValue, transferId: id)
+        }
+        _ = scheduler.submit(request("active"), maxConcurrentTransfers: 1)
+        for index in 0..<TransportConfig.bleMaxPendingTransfers {
+            _ = scheduler.submit(request("pending-\(index)"), maxConcurrentTransfers: 1)
+        }
+        for (id, slots) in [("overflow", 1), ("active", 2)] {
+            guard case let .queueFull(rejected) = scheduler.submit(request(id), maxConcurrentTransfers: slots) else {
+                Issue.record("Full queue must reject a newcomer at either end")
+                return
+            }
+            #expect(rejected == id)
+        }
+        #expect(scheduler.pendingCount == TransportConfig.bleMaxPendingTransfers)
+        _ = scheduler.cancelTransfer("active")
+        let next = scheduler.reservePendingStarts(maxConcurrentTransfers: 1)
+        guard case .start(_, "pending-0") = next.first,
+              case .queued = scheduler.submit(request("retry"), maxConcurrentTransfers: 1) else {
+            Issue.record("An overflow must preserve the head and allow a later retry")
+            return
+        }
+    }
+
+    @Test
+    func queueByteBudgetIncludesReplaysAndResetsOnCancellationAndWipe() {
+        var scheduler = BLEOutboundFragmentTransferScheduler()
+        let size = TransportConfig.bleMaxPendingTransferBytes / 8
+        let type = MessageType.fileTransfer.rawValue
+        let packet = String(repeating: "a", count: size)
+        for index in 0..<8 {
+            let request = makeRequest(type: type, transferId: "file-\(index)", payload: packet)
+            _ = scheduler.submit(request, maxConcurrentTransfers: 0)
+        }
+        #expect(scheduler.pendingCount == 8)
+        let replay = makeRequest(type: type, transferId: nil, payload: "b")
+        guard case .queueFull(nil) = scheduler.submit(replay, maxConcurrentTransfers: 0) else {
+            Issue.record("A replay over the byte limit must not create UI feedback")
+            return
+        }
+        _ = scheduler.cancelTransfer("file-4")
+        _ = scheduler.submit(replay, maxConcurrentTransfers: 0)
+        #expect(scheduler.pendingCount == 8)
+        _ = scheduler.removeAll()
+        _ = scheduler.submit(replay, maxConcurrentTransfers: 0)
+        #expect(scheduler.pendingCount == 1)
+    }
+
+    @Test
     func submitStartsPublicMessageWithoutTransferReservation() {
         var scheduler = BLEOutboundFragmentTransferScheduler()
         let request = makeRequest(type: MessageType.message.rawValue, transferId: nil)

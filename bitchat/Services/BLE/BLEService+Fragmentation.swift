@@ -74,6 +74,19 @@ extension BLEService {
             }
             return false
 
+        case let .queueFull(transferId):
+            if let transferId {
+                TransferProgressManager.shared.rejectBeforeStart(
+                    id: transferId,
+                    reason: String(
+                        localized: "content.delivery.reason.private_media_admission_full",
+                        defaultValue: "Too many media transfers are waiting; try again shortly",
+                        comment: "Failure reason when too many media transfers are awaiting admission"
+                    )
+                )
+            }
+            return false
+
         case let .rejectedStrict(_, transferId):
             SecureLogger.debug(
                 "🚫 Strict directed fragment transfer \(transferId?.prefix(8) ?? "?")… rejected while scheduler busy",
@@ -257,6 +270,14 @@ extension BLEService {
             engineScheduler.schedule(after: delay, execute: workItem)
         }
 
+        // Register local public media only after admission. Otherwise a
+        // rejected or cancelled waiting photo could still leave via gossip.
+        if request.transferId != nil,
+           request.packet.type == MessageType.fileTransfer.rawValue,
+           BLEPacketFreshnessPolicy.isBroadcastRecipient(request.packet.recipientID) {
+            markSelfBroadcastProcessed(request.packet)
+            gossipSyncManager?.onPublicPacketSeen(request.packet)
+        }
         scheduleNext(at: 0, delay: 0)
         return true
     }

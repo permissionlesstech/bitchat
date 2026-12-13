@@ -90,10 +90,8 @@ extension BLEService {
                 logLabel: "file broadcast packet"
             ) else { return }
 
-            self.markSelfBroadcastProcessed(packet)
             SecureLogger.debug("📁 Broadcasting file transfer payload bytes=\(payload.count)", category: .ble)
             self.broadcastPacket(packet, transferId: transferId)
-            self.gossipSyncManager?.onPublicPacketSeen(packet)
         }
     }
 

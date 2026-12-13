@@ -243,7 +243,7 @@ struct MessageOutboxStoreTests {
         #expect(relaunched[otherPeer]?.map(\.messageID) == ["shared-id"])
     }
 
-    @Test func wipeRemovesFileAndKey() {
+    @Test @MainActor func wipeRemovesFileAndKey() {
         let fileURL = makeTempURL()
         let keychain = MockKeychain()
         let store = MessageOutboxStore(keychain: keychain, fileURL: fileURL)

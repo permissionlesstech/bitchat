@@ -12,7 +12,7 @@ struct BridgeAcceptanceTests {
     )
 
     @Test
-    func confirmedBridgeDropSurvivesRestartAndRetryExpiry() {
+    func confirmedBridgeDropSurvivesRestartAndRetryExpiry() async {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         let keychain = MockKeychain()
@@ -38,6 +38,7 @@ struct BridgeAcceptanceTests {
             let router = makeRouter()
             router.sendPrivate("hello", to: peer, recipientNickname: "Peer", messageID: "one")
             router.retryBridgeCourierDeposits()
+            await router.waitForOutboxWrites()
         }
         let restarted = makeRouter()
         restarted.retryBridgeCourierDeposits()
@@ -45,6 +46,7 @@ struct BridgeAcceptanceTests {
         #expect(accepted == ["one"])
         date = date.addingTimeInterval(25 * 3600)
         restarted.cleanupExpiredMessages()
+        await restarted.waitForOutboxWrites()
         #expect(failures.isEmpty)
         #expect(MessageOutboxStore(keychain: keychain, fileURL: url).load().isEmpty)
     }

@@ -78,6 +78,7 @@ struct BLEReceiptRoutingTests {
         let outgoing = try #require(alice.privateMessages(for: destination).first { $0.content == body })
         let id = outgoing.id
         #expect(outgoing.deliveryStatus == .sending)
+        await alice.messageRouter.waitForOutboxWrites()
         #expect(diskOutbox().load()[destination]?.map(\.messageID) == [id])
         for _ in 0..<30 {
             if receipts.contains(id, read: false, from: recipient.myPeerID) { break }
@@ -88,6 +89,7 @@ struct BLEReceiptRoutingTests {
             Issue.record("The recipient's delivery receipt did not update the sender's conversation")
             return
         }
+        await alice.messageRouter.waitForOutboxWrites()
         #expect(diskOutbox().load().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
 
@@ -105,6 +107,7 @@ struct BLEReceiptRoutingTests {
             }
             let queued = Set(expected.keys).subtracting([id])
             try #require(queued.count == burst.count)
+            await alice.messageRouter.waitForOutboxWrites()
             for _ in 0..<4 { await advance() }
             #expect(mesh.deliveredFrameCount(ofType: .noiseEncrypted) - baseline >= burst.count)
             let retained = diskOutbox().load().values.flatMap { $0.map(\.messageID) }
@@ -121,6 +124,7 @@ struct BLEReceiptRoutingTests {
                 await advance()
             }
             try #require(!sender.isPeerConnected(destination))
+            await alice.messageRouter.waitForOutboxWrites()
             try #require(diskOutbox().load().isEmpty)
             for messageID in queued {
                 #expect(receipts.contains(messageID, read: false, from: recipient.myPeerID))
