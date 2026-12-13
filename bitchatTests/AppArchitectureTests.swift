@@ -2024,31 +2024,31 @@ struct AppArchitectureTests {
         )
         #expect(runtime.chatViewModel.networkActivationAllowed)
 
+        await runtime.chatViewModel.deduplicationService.waitForNostrEventPreload()
         // 1. User backgrounds app -> Tor goes dormant and relays disconnect.
         runtime.handleScenePhaseChange(.background)
         #expect(foregroundEvents == [false])
         #expect(dormantCount == 1)
         #expect(disconnectCount == 1)
 
-        // 2. Silent push arrives while backgrounded -> Tor wakes on demand, rebuilds session,
-        //    connects relays, then restores dormancy on exit.
+        // 2. Silent push connects without replacing the session Tor just made ready.
         let outcome = await runtime.handleSilentPushWakeup(userInfo: [:])
         #expect(outcome == .noData)
         #expect(foregroundEvents == [false, true, false])
         #expect(ensureForegroundCount == 1)
-        #expect(rebuildCount == 1)
-        #expect(connectCount == 0)
-        #expect(resetCount == 1)
+        #expect(rebuildCount == 0)
+        #expect(connectCount == 1)
+        #expect(resetCount == 0)
         #expect(disconnectCount == 2)
         #expect(dormantCount == 2)
 
         // 3. User returns to foreground -> Tor wakes again, rebuilds session, and resets Nostr.
         runtime.handleScenePhaseChange(.active)
-        await waitUntil { resetCount == 2 }
-        #expect(resetCount == 2)
+        await waitUntil { resetCount == 1 }
+        #expect(resetCount == 1)
         #expect(foregroundEvents == [false, true, false, true])
         #expect(ensureForegroundCount == 2)
-        #expect(rebuildCount == 2)
+        #expect(rebuildCount == 1)
     }
 
     @Test("AppRuntime inactive wakes keep live sessions and background-to-active transition avoids double session rebuild and flushes deferred geo prefetch")
@@ -2121,6 +2121,7 @@ struct AppArchitectureTests {
         )
         #expect(prefetchCount == 0)
 
+        await runtime.chatViewModel.deduplicationService.waitForNostrEventPreload()
         // Start a cold background wake and pause it inside `torAwaitReady`.
         let wakeTask = Task { @MainActor in
             await runtime.handleSilentPushWakeup(userInfo: [:])
