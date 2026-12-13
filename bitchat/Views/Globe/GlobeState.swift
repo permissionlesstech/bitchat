@@ -118,7 +118,7 @@ struct GlobeMotionGovernor {
     }
 
     mutating func recordFrame(millis: Double) {
-        guard isSessionActive, millis.isFinite else { return }
+        guard isSessionActive else { return }
         let frameMillis = min(max(millis, 1), Self.maxSampledFrameMillis)
         windowMillis += frameMillis
         windowCount += 1
@@ -180,6 +180,7 @@ final class GlobeCameraState: ObservableObject {
         self.zoom = zoom.isFinite && zoom > 0 ? zoom : GlobeMath.minZoom
     }
 
+    /// Rejects non-finite values, so callers need no finite checks of their own.
     fileprivate func update(lat: Double, lon: Double, zoom newZoom: Double? = nil) {
         let nextZoom = newZoom ?? zoom
         guard lat.isFinite, lon.isFinite, nextZoom.isFinite, nextZoom > 0 else { return }
@@ -272,22 +273,20 @@ final class GlobeState: ObservableObject {
     /// - Parameter startZoomedOut: begin from a far, offset view and fly into the
     ///   target once the viewport is laid out.
     init(targetLat: Double, targetLon: Double, initialPrecision: Int, startZoomedOut: Bool) {
-        let safeLat = targetLat.isFinite ? min(max(targetLat, -90), 90) : 0
-        let safeLon = targetLon.isFinite ? GlobeMath.normalizeLon(targetLon) : 0
         let precision = min(max(initialPrecision, 1), GlobeMath.maxPrecision)
-        let initialLat = startZoomedOut ? safeLat * 0.4 : safeLat
-        let initialLon = startZoomedOut ? GlobeMath.normalizeLon(safeLon - 70) : safeLon
+        let initialLat = startZoomedOut ? targetLat * 0.4 : targetLat
+        let initialLon = startZoomedOut ? GlobeMath.normalizeLon(targetLon - 70) : targetLon
         self.camera = GlobeCameraState(centerLat: initialLat, centerLon: initialLon, zoom: GlobeMath.minZoom)
         self.precision = precision
         if startZoomedOut {
-            introTarget = (safeLat, safeLon, precision)
+            introTarget = (targetLat, targetLon, precision)
         }
     }
 
     var globeRadius: Double { baseRadius * camera.zoom }
 
     func setViewport(baseRadius: Double, screenMin: Double, animateIntro: Bool = true) {
-        guard baseRadius.isFinite, screenMin.isFinite, baseRadius > 0, screenMin > 0 else { return }
+        guard baseRadius > 0, screenMin > 0 else { return }
         let firstLayout = self.baseRadius <= 0
         if self.baseRadius != baseRadius {
             objectWillChange.send()
@@ -330,13 +329,12 @@ final class GlobeState: ObservableObject {
     /// Direct rotation from drag gestures. Deltas are in screen points.
     func rotateBy(dx: Double, dy: Double) {
         let r = globeRadius
-        guard r.isFinite, r > 0, dx.isFinite, dy.isFinite else { return }
+        guard r > 0 else { return }
         let degPerPoint = 180 / (Double.pi * r)
         let nextLon = GlobeMath.normalizeLon(camera.centerLon - dx * degPerPoint)
         // A view already past the drag limit (a polar target) may move toward the
         // equator but not further out, and never snaps back to the limit.
         let nextLat = clampedLat(camera.centerLat + dy * degPerPoint, reaching: camera.centerLat)
-        guard nextLat.isFinite, nextLon.isFinite else { return }
         camera.update(lat: nextLat, lon: nextLon)
         syncSelection()
     }
@@ -351,7 +349,6 @@ final class GlobeState: ObservableObject {
 
     /// Inertial spin after a fling. Velocities are in points/second.
     func fling(vx: Double, vy: Double) {
-        guard vx.isFinite, vy.isFinite else { return }
         var initialVx = min(max(vx, -Constants.maxFlingPerSecond), Constants.maxFlingPerSecond)
         var initialVy = min(max(vy, -Constants.maxFlingPerSecond), Constants.maxFlingPerSecond)
         if abs(initialVx) < Constants.minFlingPerSecond { initialVx = 0 }
@@ -373,16 +370,12 @@ final class GlobeState: ObservableObject {
 
     /// Animate the view to a lat/lon, optionally to a zoom and precision.
     func animateTo(lat: Double, lon: Double, zoom targetZoom: Double? = nil, precision targetPrecision: Int? = nil, duration: CFTimeInterval = 0.55) {
-        guard lat.isFinite, lon.isFinite, targetZoom?.isFinite ?? true, duration.isFinite, duration > 0 else { return }
-        let normalizedLon = GlobeMath.normalizeLon(lon)
-        let dLon = GlobeMath.normalizeLon(normalizedLon - camera.centerLon)
-        guard normalizedLon.isFinite, dLon.isFinite else { return }
         let endZoom = min(max(targetZoom ?? camera.zoom, GlobeMath.minZoom), GlobeMath.maxZoom)
         start(.tween(Tween(
             startLat: camera.centerLat,
             startLon: camera.centerLon,
-            endLat: min(max(lat, -90), 90),
-            dLon: dLon,
+            endLat: lat,
+            dLon: GlobeMath.normalizeLon(lon - camera.centerLon),
             startZoom: camera.zoom,
             endZoom: endZoom,
             targetPrecision: targetPrecision,
@@ -425,7 +418,6 @@ final class GlobeState: ObservableObject {
 
     /// One display frame. Internal so tests can drive animations deterministically.
     func tick(_ timestamp: CFTimeInterval) {
-        guard timestamp.isFinite else { return }
         let previous = lastTick
         lastTick = timestamp
         let dt = previous.map { min(max(timestamp - $0, 0), Constants.maxFrameDelta) } ?? 0
@@ -434,7 +426,8 @@ final class GlobeState: ObservableObject {
         case .tween(var tween):
             let startTime = tween.startTime ?? timestamp
             tween.startTime = startTime
-            let progress = min(max((timestamp - startTime) / tween.duration, 0), 1)
+            // A zero or negative duration jumps to the target on its first frame.
+            let progress = tween.duration > 0 ? min(max((timestamp - startTime) / tween.duration, 0), 1) : 1
             applyTween(tween, t: GlobeEasing.fastOutSlowIn(progress))
             if progress >= 1 {
                 finishMotion()
@@ -507,13 +500,8 @@ final class GlobeState: ObservableObject {
 
     /// Clamps to the drag limit, widened (up to that pole) on `reach`'s side only.
     private func clampedLat(_ lat: Double, reaching reach: Double) -> Double {
-        let safeReach = reach.isFinite ? reach : 0
-        let lower = max(min(-Constants.maxDragLat, safeReach), -90)
-        let upper = min(max(Constants.maxDragLat, safeReach), 90)
-        guard lat.isFinite else {
-            let fallback = camera.centerLat.isFinite ? camera.centerLat : 0
-            return min(max(fallback, lower), upper)
-        }
+        let lower = max(min(-Constants.maxDragLat, reach), -90)
+        let upper = min(max(Constants.maxDragLat, reach), 90)
         return min(max(lat, lower), upper)
     }
 
