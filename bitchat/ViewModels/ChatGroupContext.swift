@@ -4,9 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatGroupCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. Group chats are keyed like direct chats
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap. Group chats are keyed like direct chats
 /// (virtual "group_" peer IDs), so the conversation intents below reuse the
 /// private-chat store operations.
 @MainActor

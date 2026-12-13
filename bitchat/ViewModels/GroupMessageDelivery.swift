@@ -24,7 +24,7 @@ final class GroupMessageDelivery {
     private var cachedSignedNostrBinding: (signingKey: Data, nostrPubkeyHex: String, binding: GroupCrypto.SignedNostrBinding)?
 
     init(
-        context: any ChatGroupContext,
+        context: (any ChatGroupContext)?,
         scheduleRetry: @escaping ChatGroupCoordinator.RetryScheduler,
         requestFlush: @escaping @MainActor (Date) -> Void
     ) {

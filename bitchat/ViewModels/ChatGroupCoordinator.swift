@@ -17,7 +17,7 @@ final class ChatGroupCoordinator {
     nonisolated static let bufferedMessageTTLSeconds: TimeInterval = 60
     typealias RetryScheduler = (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Task<Void, Never>
 
-    private unowned let context: any ChatGroupContext
+    private weak var context: (any ChatGroupContext)?
     private let now: () -> Date
     private let scheduleRetry: RetryScheduler
     private let keyDelivery: GroupKeyDelivery
@@ -74,6 +74,9 @@ final class ChatGroupCoordinator {
             return .error(message: String(localized: "system.group.name_too_long", comment: "Error when a group name exceeds the length cap"))
         }
 
+        guard let context else {
+            return .error(message: String(localized: "system.group.identity_unavailable", comment: "Error when the local identity is not ready for group operations"))
+        }
         let myFingerprint = context.myNoiseFingerprint()
         let mySigningKey = context.mySigningPublicKey()
         guard !myFingerprint.isEmpty, mySigningKey.count == 32 else {
@@ -103,7 +106,7 @@ final class ChatGroupCoordinator {
         guard !nickname.isEmpty else {
             return .error(message: String(localized: "system.group.usage_invite", comment: "Usage hint for /group invite"))
         }
-        guard let group = selectedGroup() else {
+        guard let context, let group = selectedGroup() else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
         guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
@@ -121,7 +124,7 @@ final class ChatGroupCoordinator {
             into: group,
             displayName: nickname,
             memberNickname: context.peerNickname(for: peerID) ?? nickname,
-            meshPeerResolver: { _ in self.context.isPeerConnected(peerID) ? peerID : nil }
+            meshPeerResolver: { _ in context.isPeerConnected(peerID) ? peerID : nil }
         )
     }
 
@@ -133,7 +136,7 @@ final class ChatGroupCoordinator {
         guard !nickname.isEmpty else {
             return .error(message: String(localized: "system.group.usage_remove", comment: "Usage hint for /group remove"))
         }
-        guard let group = selectedGroup() else {
+        guard let context, let group = selectedGroup() else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
         guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
@@ -157,6 +160,9 @@ final class ChatGroupCoordinator {
     }
 
     func listGroups() -> CommandResult {
+        guard let context else {
+            return .success(message: String(localized: "system.group.none", comment: "System message when the user is in no groups"))
+        }
         let groups = context.groupStore.groups
         guard !groups.isEmpty else {
             return .success(message: String(localized: "system.group.none", comment: "System message when the user is in no groups"))
@@ -203,6 +209,7 @@ final class ChatGroupCoordinator {
     /// local favorites or our own Nostr identity, then flushes any queued
     /// group deliveries that just became Nostr-routable.
     func refreshMemberNostrRoutingFromFavorites() {
+        guard let context else { return }
         var anyUpdated = false
         for group in context.groupStore.groups {
             var updates: [String: String] = [:]
@@ -230,7 +237,7 @@ final class ChatGroupCoordinator {
     /// The create sheet closes on success, so a failed invite is shown in the new group chat.
     func createGroup(named rawName: String, initialMemberPeerIDs: [PeerID]) -> CommandResult {
         let createResult = createGroup(named: rawName)
-        guard case .success = createResult, let group = selectedGroup() else {
+        guard case .success = createResult, let context, let group = selectedGroup() else {
             return createResult
         }
         for peerID in initialMemberPeerIDs {
@@ -242,7 +249,7 @@ final class ChatGroupCoordinator {
     }
 
     func inviteMember(peerID: PeerID, into groupPeerID: PeerID) -> CommandResult {
-        guard let group = context.groupStore.group(for: groupPeerID) else {
+        guard let context, let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
         guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
@@ -254,12 +261,12 @@ final class ChatGroupCoordinator {
             into: group,
             displayName: displayName,
             memberNickname: displayName,
-            meshPeerResolver: { fingerprint in self.context.connectedPeerID(forFingerprint: fingerprint) }
+            meshPeerResolver: { fingerprint in context.connectedPeerID(forFingerprint: fingerprint) }
         )
     }
 
     func removeMember(fingerprint: String, from groupPeerID: PeerID) -> CommandResult {
-        guard let group = context.groupStore.group(for: groupPeerID) else {
+        guard let context, let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
         guard group.isAdmin(fingerprint: context.myNoiseFingerprint()) else {
@@ -273,7 +280,8 @@ final class ChatGroupCoordinator {
 
     /// Promotes a roster member to co-admin and distributes a newly signed state update.
     func promoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
-        guard let group = context.groupStore.group(for: groupPeerID),
+        guard let context,
+              let group = context.groupStore.group(for: groupPeerID),
               group.isAdmin(fingerprint: context.myNoiseFingerprint()),
               group.isMember(fingerprint: fingerprint),
               !group.isAdmin(fingerprint: fingerprint) else {
@@ -292,7 +300,8 @@ final class ChatGroupCoordinator {
 
     /// Demotes a co-admin (cannot demote the founder) and distributes an epoch rotation.
     func demoteCoAdmin(fingerprint: String, in groupPeerID: PeerID) -> Bool {
-        guard let group = context.groupStore.group(for: groupPeerID),
+        guard let context,
+              let group = context.groupStore.group(for: groupPeerID),
               group.isAdmin(fingerprint: context.myNoiseFingerprint()),
               fingerprint != group.creatorFingerprint,
               group.adminFingerprints.contains(fingerprint) else {
@@ -309,7 +318,7 @@ final class ChatGroupCoordinator {
     }
 
     func leaveGroup(peerID groupPeerID: PeerID) -> CommandResult {
-        guard let group = context.groupStore.group(for: groupPeerID) else {
+        guard let context, let group = context.groupStore.group(for: groupPeerID) else {
             return .error(message: String(localized: "system.group.not_in_group", comment: "Error when a group command requires an open group chat"))
         }
         return performLeaveGroup(group, closeChatAlways: false)
@@ -322,7 +331,7 @@ final class ChatGroupCoordinator {
         memberNickname: String,
         meshPeerResolver: (String) -> PeerID?
     ) -> CommandResult {
-        guard let identity = context.cryptoIdentity(for: peerID) else {
+        guard let context, let identity = context.cryptoIdentity(for: peerID) else {
             return .error(message: String(
                 format: String(localized: "system.group.peer_identity_unknown", comment: "Error when the invitee's verified identity is unavailable; placeholder is the nickname"),
                 locale: .current,
@@ -384,6 +393,9 @@ final class ChatGroupCoordinator {
     }
 
     private func removeResolvedMember(_ member: GroupMember, from group: BitchatGroup) -> CommandResult {
+        guard let context else {
+            return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
+        }
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
@@ -418,6 +430,7 @@ final class ChatGroupCoordinator {
         throughRemovalEpoch removalEpoch: UInt32? = nil,
         closeChatAlways: Bool = false
     ) {
+        guard let context else { return }
         // Close the chat window first so any confirmation message doesn't
         // resurrect the conversation we're about to remove.
         if closeChatAlways || context.selectedPrivateChatPeer == group.peerID {
@@ -451,7 +464,8 @@ final class ChatGroupCoordinator {
     /// owed to that member, and requests key sync if that peer is an admin for a
     /// group where we hold buffered newer-epoch messages.
     func replayPendingGroupKeyUpdates(forFingerprint fingerprint: String, peerID: PeerID) {
-        guard !fingerprint.isEmpty,
+        guard let context,
+              !fingerprint.isEmpty,
               !context.isFingerprintBlocked(fingerprint) else {
             return
         }
@@ -495,14 +509,16 @@ final class ChatGroupCoordinator {
     }
 
     private func handleGroupStatePayload(from peerID: PeerID, payload: Data, isInvite: Bool) {
+        guard let context else { return }
         let store = context.groupStore
         guard store.hasCompleteRosterState else {
             let generation = wipeGeneration
-            Task { @MainActor [weak self, weak context] in
-                guard await store.waitForInboundState(), let self, let context, self.wipeGeneration == generation else { return }
-                withExtendedLifetime(context) {
-                    self.handleGroupStatePayload(from: peerID, payload: payload, isInvite: isInvite)
-                }
+            Task { @MainActor [weak self] in
+                guard await store.waitForInboundState(),
+                      let self,
+                      self.context != nil,
+                      self.wipeGeneration == generation else { return }
+                self.handleGroupStatePayload(from: peerID, payload: payload, isInvite: isInvite)
             }
             return
         }
@@ -525,6 +541,7 @@ private extension ChatGroupCoordinator {
         preserving existing: [GroupMember] = [],
         forGroupID groupID: Data? = nil
     ) -> [GroupMember] {
+        guard let context else { return members }
         let myFingerprint = context.myNoiseFingerprint()
         let existingPubkeys = Dictionary(
             existing.compactMap { member -> (String, String)? in
@@ -550,11 +567,12 @@ private extension ChatGroupCoordinator {
     }
 
     func selectedGroup() -> BitchatGroup? {
-        guard let selected = context.selectedPrivateChatPeer, selected.isGroup else { return nil }
+        guard let context, let selected = context.selectedPrivateChatPeer, selected.isGroup else { return nil }
         return context.groupStore.group(for: selected)
     }
 
     func applyGroupState(from peerID: PeerID, payload: Data, isInvite: Bool) {
+        guard let context else { return }
         guard let state = GroupStatePayload.decode(payload) else {
             SecureLogger.warning("Malformed group state payload from \(peerID.id.prefix(8))…", category: .security)
             return

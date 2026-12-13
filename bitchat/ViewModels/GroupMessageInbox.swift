@@ -21,7 +21,7 @@ final class GroupMessageInbox {
     private var isDrainingBufferedMessages = false
 
     init(
-        context: any ChatGroupContext,
+        context: (any ChatGroupContext)?,
         now: @escaping () -> Date,
         onRouteLearned: @escaping @MainActor () -> Void
     ) {
