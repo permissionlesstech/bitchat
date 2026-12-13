@@ -224,13 +224,8 @@ final class AppChromeModel {
     }
 
     private func bind(privateInboxModel: PrivateInboxModel) {
-        privateInboxModel.unreadConversationsPublisher
-            .map { ids in
-                ids.contains { id in
-                    if case .direct = id { return true }
-                    return false
-                }
-            }
+        privateInboxModel.visibleUnreadPeerIDsPublisher
+            .map { !$0.isEmpty }
             .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)

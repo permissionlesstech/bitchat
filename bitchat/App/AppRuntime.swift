@@ -140,7 +140,17 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
-        self.privateInboxModel = PrivateInboxModel(conversations: conversations)
+        let chatVMForInbox = self.chatViewModel
+        self.privateInboxModel = PrivateInboxModel(
+            conversations: conversations,
+            isPeerHidden: { [weak chatVMForInbox] peerID in
+                chatVMForInbox?.isDirectConversationBlocked(peerID) ?? false
+            },
+            invalidationPublishers: [
+                self.chatViewModel.nostrPeerRouteStore.$routes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                self.chatViewModel.groupStore.$groups.dropFirst().map { _ in () }.eraseToAnyPublisher()
+            ]
+        )
         self.locationChannelsModel = LocationChannelsModel(manager: locationManager)
         self.privateConversationModel = PrivateConversationModel(
             chatViewModel: self.chatViewModel,

@@ -568,10 +568,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     }
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
+        var didBlockChange = false
         queue.sync(flags: .barrier) {
+            let wasBlocked = self.cache.socialIdentities[identity.fingerprint]?.isBlocked ?? false
             guard self.cache.socialIdentities[identity.fingerprint] != identity || self.pendingSave else { return }
             self.cache.socialIdentities[identity.fingerprint] = identity
+            didBlockChange = wasBlocked != identity.isBlocked
             self.saveIdentityCache()
+        }
+        if didBlockChange {
+            Self.postBlockedUsersDidChange()
         }
     }
     
@@ -585,16 +591,21 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
         SecureLogger.info("User \(isBlocked ? "blocked" : "unblocked"): \(fingerprint)", category: .security)
-        
+
+        var didBlockChange = false
         queue.sync(flags: .barrier) {
             var changed = false
             if var identity = self.cache.socialIdentities[fingerprint] {
+                let wasBlocked = identity.isBlocked
                 let nextFavorite = isBlocked ? false : identity.isFavorite
                 if identity.isBlocked != isBlocked || identity.isFavorite != nextFavorite {
                     identity.isBlocked = isBlocked
                     identity.isFavorite = nextFavorite
                     self.cache.socialIdentities[fingerprint] = identity
                     changed = true
+                    if wasBlocked != isBlocked {
+                        didBlockChange = true
+                    }
                 }
             } else {
                 // Create new social identity for this fingerprint
@@ -609,6 +620,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 )
                 self.cache.socialIdentities[fingerprint] = newIdentity
                 changed = true
+                if isBlocked {
+                    didBlockChange = true
+                }
             }
 
             if !isBlocked {
@@ -630,7 +644,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                         let stillInPrimary = remainingPrimary?.contains(associatedHex) ?? false
                         let stillInAdditional = remainingAdditional?.contains(where: { $0.contains(associatedHex) }) ?? false
                         if !stillInPrimary && !stillInAdditional {
-                            self.cache.blockedNostrPubkeys.remove(associatedHex)
+                            if self.cache.blockedNostrPubkeys.remove(associatedHex) != nil {
+                                didBlockChange = true
+                            }
                         }
                     }
                     changed = true
@@ -640,11 +656,24 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             guard changed || self.pendingSave else { return }
             self.saveIdentityCache()
         }
+        if didBlockChange {
+            Self.postBlockedUsersDidChange()
+        }
     }
 
     // MARK: - Geohash (Nostr) Blocking
 
     static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
+
+    private static func postBlockedUsersDidChange() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+            }
+        }
+    }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -690,9 +719,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.saveIdentityCache()
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
 
@@ -732,9 +759,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.saveIdentityCache()
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
     
