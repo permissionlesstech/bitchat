@@ -83,6 +83,14 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// (false in Stealth Mode, when local history is disabled, or in
     /// `.ephemeral` `duration == 0` conversations).
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool
+    /// Currently pinned iOS Lock-Screen / Dynamic Island Push-to-Talk target, if any.
+    var pinnedSystemPTTTarget: VoiceNoteTarget? { get }
+    /// Publishes whenever the pinned Lock-Screen PTT channel changes or activates.
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? { get }
+    /// Reports the active remote speaker nickname for the pinned Lock-Screen PTT channel.
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?)
+    /// Leaves any active Lock-Screen PTT channel (for example during panic wipe).
+    func leaveSystemPTTChannel()
 }
 
 extension ChatLiveVoiceContext {
@@ -94,6 +102,10 @@ extension ChatLiveVoiceContext {
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool { false }
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool { false }
+    var pinnedSystemPTTTarget: VoiceNoteTarget? { nil }
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? { nil }
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?) {}
+    func leaveSystemPTTChannel() {}
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
@@ -233,6 +245,30 @@ extension ChatViewModel: ChatLiveVoiceContext {
 
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? {
         conversations.directPeerID(forMessageID: messageID)
+    }
+
+    var pinnedSystemPTTTarget: VoiceNoteTarget? {
+        #if os(iOS)
+        SystemPTTChannelManager.shared.activeChannel?.target
+        #else
+        nil
+        #endif
+    }
+
+    var systemPTTTargetChanges: AnyPublisher<Void, Never>? {
+        #if os(iOS)
+        ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: .shared)
+        #else
+        nil
+        #endif
+    }
+
+    func reportSystemPTTRemoteSpeaker(_ nickname: String?) {
+        SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
+    }
+
+    func leaveSystemPTTChannel() {
+        SystemPTTChannelManager.shared.leaveCurrentChannel()
     }
 
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool {
@@ -420,9 +456,8 @@ final class ChatLiveVoiceCoordinator {
     private let fileStore: BLEIncomingFileStore
     private let blossomMediaService: BlossomMediaService
     private let idleTimeoutSeconds: TimeInterval
-    private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
-    private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
     private var systemPTTObservationCancellables: Set<AnyCancellable> = []
+    private var isSystemPTTRefreshScheduled = false
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
     private let quotaFence = QuotaFence()
@@ -462,40 +497,16 @@ final class ChatLiveVoiceCoordinator {
         blossomMediaService: BlossomMediaService? = nil,
         sweepsOnInit: Bool = true,
         asyncStartupSweep: Bool = false,
-        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
-        pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
-        reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
-        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil
+        idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds
     ) {
         self.context = context
         self.fileStore = fileStore
         self.blossomMediaService = blossomMediaService ?? .shared
         self.idleTimeoutSeconds = idleTimeoutSeconds
-        self.pinnedSystemPTTTargetProvider = pinnedSystemPTTTarget ?? {
-            #if os(iOS)
-            SystemPTTChannelManager.shared.activeChannel?.target
-            #else
-            nil
-            #endif
-        }
-        self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
-            SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
-        }
-        let resolvedTargetChanges: AnyPublisher<Void, Never>?
-        if let systemPTTTargetChanges {
-            resolvedTargetChanges = systemPTTTargetChanges
-        } else {
-            #if os(iOS)
-            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil)
-                ? Self.systemPTTTargetChanges(for: .shared)
-                : nil
-            #else
-            resolvedTargetChanges = nil
-            #endif
-        }
-        resolvedTargetChanges?
-            .sink { [weak self] in
-                self?.refreshSystemPTTRemoteSpeaker()
+        context.systemPTTTargetChanges?
+            .sink { [weak self, weak context] in
+                guard let self, let context else { return }
+                self.scheduleSystemPTTRemoteSpeakerRefresh(using: context)
             }
             .store(in: &systemPTTObservationCancellables)
         // Orphaned partial captures from a previous session (live-only bursts
@@ -621,8 +632,17 @@ final class ChatLiveVoiceCoordinator {
         }
         pendingRemoteUpgradeTasks.removeAll(keepingCapacity: false)
         quotaFence.invalidate()
-        for assembly in Array(assemblies.values) {
-            cancelAssembly(assembly)
+        let activeAssemblies = Array(assemblies.values)
+        assemblies.removeAll(keepingCapacity: false)
+        updatePublicTalkerIndicator()
+        context.leaveSystemPTTChannel()
+        // Invalidate again after `leaveSystemPTTChannel()` so any `@Published`
+        // `willSet` emission from clearing `activeChannel` during panic wipe
+        // cannot fire a post-wipe speaker refresh.
+        panicGeneration &+= 1
+        isSystemPTTRefreshScheduled = false
+        for assembly in activeAssemblies {
+            cancelAssembly(assembly, updateIndicators: false)
         }
         for player in drainingPlayers.values {
             player.stop()
@@ -634,8 +654,6 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        SystemPTTChannelManager.shared.leaveCurrentChannel()
-        updatePublicTalkerIndicator()
     }
 
     /// Called for every inbound private or group message: when it is the
@@ -1000,29 +1018,60 @@ final class ChatLiveVoiceCoordinator {
         return assembly
     }
 
-    /// Keeps the floor-courtesy and live-talker indicators pointing at whoever
-    /// is currently talking live in the public mesh channel, a DM, or a group.
+    /// Keeps the floor-courtesy, in-app live-talker, and Lock-Screen PTT speaker
+    /// indicators aligned on the same deterministic `(firstPacketAt, messageID)` order.
     private func updatePublicTalkerIndicator() {
-        let publicTalker = assemblies.values.first { $0.scope == .publicMesh }?.nickname
-        context.setActivePublicVoiceTalker(publicTalker)
-
         let selected = context.selectedPrivateChatPeer
-        let matchingDirect = assemblies.values.first { assembly in
+        let pinnedTarget = context.pinnedSystemPTTTarget
+
+        var earliestPublic: Assembly?
+        var earliestSelectedDirect: Assembly?
+        var earliestAnyDirect: Assembly?
+        var earliestPinned: Assembly?
+
+        for assembly in assemblies.values {
             switch assembly.scope {
-            case .directMessage:
-                return selected != nil && selected?.toShort() == assembly.peerID.toShort()
-            case .group(let groupPeerID):
-                return selected == groupPeerID
             case .publicMesh:
-                return false
+                if let current = earliestPublic {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestPublic = assembly
+                    }
+                } else {
+                    earliestPublic = assembly
+                }
+            case .directMessage, .group:
+                if let current = earliestAnyDirect {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestAnyDirect = assembly
+                    }
+                } else {
+                    earliestAnyDirect = assembly
+                }
+                if let selected, Self.matchesPinnedTarget(assembly, target: .privateChat(selected)) {
+                    if let current = earliestSelectedDirect {
+                        if Self.precedesInTalkerOrder(assembly, current) {
+                            earliestSelectedDirect = assembly
+                        }
+                    } else {
+                        earliestSelectedDirect = assembly
+                    }
+                }
             }
-        } ?? assemblies.values.first {
-            switch $0.scope {
-            case .directMessage, .group: return true
-            case .publicMesh: return false
+
+            if let pinnedTarget, Self.matchesPinnedTarget(assembly, target: pinnedTarget) {
+                if let current = earliestPinned {
+                    if Self.precedesInTalkerOrder(assembly, current) {
+                        earliestPinned = assembly
+                    }
+                } else {
+                    earliestPinned = assembly
+                }
             }
         }
 
+        context.setActivePublicVoiceTalker(earliestPublic?.nickname)
+
+        let matchingDirect = earliestSelectedDirect ?? earliestAnyDirect
         let directTalker: LiveVoiceTalker? = matchingDirect.map { assembly in
             switch assembly.scope {
             case .group(let groupPeerID):
@@ -1032,7 +1081,7 @@ final class ChatLiveVoiceCoordinator {
             }
         }
         context.setActiveDirectVoiceTalker(directTalker)
-        refreshSystemPTTRemoteSpeaker()
+        context.reportSystemPTTRemoteSpeaker(earliestPinned?.nickname)
     }
 
     #if os(iOS)
@@ -1045,31 +1094,65 @@ final class ChatLiveVoiceCoordinator {
                 .map { _ in () },
             manager.$status
                 .dropFirst()
-                .compactMap { status -> Void? in
-                    guard case .active = status else { return nil }
-                    return ()
+                .filter {
+                    if case .active = $0 { return true }
+                    return false
                 }
+                .map { _ in () }
         )
-        // `@Published` emits in `willSet` before `activeChannel` and `requestJoinChannel`
-        // finish updating on the current turn; hop once on main so `SystemPTTChannelManager`
-        // reads the new `activeChannel.channelUUID`.
-        .receive(on: DispatchQueue.main)
         .eraseToAnyPublisher()
     }
     #endif
 
-    /// Recomputes and reports the remote speaker strictly for the pinned Lock-Screen
-    /// / Dynamic Island PTT channel (`activeChannel?.target`).
-    private func refreshSystemPTTRemoteSpeaker() {
-        systemPTTSpeakerReporter(pinnedSpeakerNickname())
+    /// Coalesces `@Published` `willSet` emissions onto the next main-actor turn so
+    /// `activeChannel` and `status` mutations settle once before reading the target.
+    private func scheduleSystemPTTRemoteSpeakerRefresh(using context: any ChatLiveVoiceContext) {
+        guard !isSystemPTTRefreshScheduled else { return }
+        isSystemPTTRefreshScheduled = true
+        let generation = panicGeneration
+        DispatchQueue.main.async { [weak self, weak context] in
+            guard let self,
+                  let context,
+                  self.panicGeneration == generation,
+                  self.isSystemPTTRefreshScheduled else { return }
+            self.isSystemPTTRefreshScheduled = false
+            self.refreshSystemPTTRemoteSpeaker(using: context)
+        }
     }
 
-    private func pinnedSpeakerNickname() -> String? {
-        guard let pinnedTarget = pinnedSystemPTTTargetProvider() else { return nil }
-        return assemblies.values
-            .filter { Self.matchesPinnedTarget($0, target: pinnedTarget) }
-            .min { ($0.firstPacketAt, $0.messageID) < ($1.firstPacketAt, $1.messageID) }?
-            .nickname
+    /// Recomputes and reports the remote speaker strictly for the pinned Lock-Screen
+    /// / Dynamic Island PTT channel (`activeChannel?.target`).
+    private func refreshSystemPTTRemoteSpeaker(using context: any ChatLiveVoiceContext) {
+        guard let pinnedTarget = context.pinnedSystemPTTTarget else {
+            context.reportSystemPTTRemoteSpeaker(nil)
+            return
+        }
+        var earliestPinned: Assembly?
+        for assembly in assemblies.values where Self.matchesPinnedTarget(assembly, target: pinnedTarget) {
+            if let current = earliestPinned {
+                if Self.precedesInTalkerOrder(assembly, current) {
+                    earliestPinned = assembly
+                }
+            } else {
+                earliestPinned = assembly
+            }
+        }
+        context.reportSystemPTTRemoteSpeaker(earliestPinned?.nickname)
+    }
+
+    private static func precedesInTalkerOrder(_ lhs: Assembly, _ rhs: Assembly) -> Bool {
+        (lhs.firstPacketAt, lhs.messageID) < (rhs.firstPacketAt, rhs.messageID)
+    }
+
+    private static func isDirectVoicePeerID(_ peerID: PeerID) -> Bool {
+        switch peerID.prefix {
+        case .empty:
+            return peerID.isShort || peerID.isNoiseKeyHex
+        case .noise:
+            return peerID.isNoiseKeyHex
+        default:
+            return false
+        }
     }
 
     private static func matchesPinnedTarget(_ assembly: Assembly, target: VoiceNoteTarget) -> Bool {
@@ -1079,8 +1162,8 @@ final class ChatLiveVoiceCoordinator {
         case (.privateChat(let targetPeerID), .group(let groupPeerID)):
             return targetPeerID == groupPeerID
         case (.privateChat(let targetPeerID), .directMessage):
-            guard !targetPeerID.isEmpty,
-                  targetPeerID.prefix == .empty || targetPeerID.prefix == .noise else {
+            guard Self.isDirectVoicePeerID(targetPeerID),
+                  Self.isDirectVoicePeerID(assembly.peerID) else {
                 return false
             }
             return targetPeerID.toShort() == assembly.peerID.toShort()
@@ -1302,7 +1385,7 @@ final class ChatLiveVoiceCoordinator {
         }
     }
 
-    private func cancelAssembly(_ assembly: Assembly) {
+    private func cancelAssembly(_ assembly: Assembly, updateIndicators: Bool = true) {
         assembly.idleTask?.cancel()
         assembly.idleTask = nil
         assembly.gapRedrain?.cancel()
@@ -1310,7 +1393,9 @@ final class ChatLiveVoiceCoordinator {
         assembly.fileWriter?.closeSynchronously()
         assembly.fileWriter = nil
         assemblies.removeValue(forKey: assembly.key)
-        updatePublicTalkerIndicator()
+        if updateIndicators {
+            updatePublicTalkerIndicator()
+        }
         removeBubble(of: assembly)
         WaveformCache.shared.purge(url: assembly.fileURL)
         try? fileManager.removeItem(at: assembly.fileURL)
