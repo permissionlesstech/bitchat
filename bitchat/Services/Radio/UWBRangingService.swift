@@ -299,12 +299,14 @@ final class UWBRangingService: ObservableObject {
     static let shared = UWBRangingService()
 
     static let maxActiveSessions = 6
+    static let defaultTokenExchangeTimeoutSeconds: TimeInterval = 8.0
+    static let defaultPostConfirmSessionGraceSeconds: TimeInterval = 5.0
 
     private struct PeerSessionMeta {
         var purpose: UWBRangingPurpose
         let localTokenData: Data
+        var localNonce: Data?
         var remoteTokenData: Data?
-        var remoteNonce: Data?
         let startedAt: Date
     }
 
@@ -327,8 +329,13 @@ final class UWBRangingService: ObservableObject {
     private let backend: any UWBSessionBackend
     private let now: () -> Date
     private let userDefaults: UserDefaults
+    private let tokenExchangeTimeoutSeconds: TimeInterval
+    private let postConfirmSessionGraceSeconds: TimeInterval
     private var sessions: [PeerID: PeerSessionMeta] = [:]
     private var verificationProgress: VerificationProgress?
+    private var tokenExchangeTimeoutTask: Task<Void, Never>?
+    private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
+    private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
 
@@ -358,7 +365,9 @@ final class UWBRangingService: ObservableObject {
     init(
         backend: (any UWBSessionBackend)? = nil,
         now: @escaping () -> Date = Date.init,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        tokenExchangeTimeoutSeconds: TimeInterval = UWBRangingService.defaultTokenExchangeTimeoutSeconds,
+        postConfirmSessionGraceSeconds: TimeInterval = UWBRangingService.defaultPostConfirmSessionGraceSeconds
     ) {
         if let backend {
             self.backend = backend
@@ -371,7 +380,16 @@ final class UWBRangingService: ObservableObject {
         }
         self.now = now
         self.userDefaults = userDefaults
+        self.tokenExchangeTimeoutSeconds = tokenExchangeTimeoutSeconds
+        self.postConfirmSessionGraceSeconds = postConfirmSessionGraceSeconds
         self.isEnabled = TriBandRadioSettings.isUWBEnabled(in: userDefaults)
+    }
+
+    deinit {
+        tokenExchangeTimeoutTask?.cancel()
+        for task in postConfirmCleanupTasks.values {
+            task.cancel()
+        }
     }
 
     // MARK: - Controls
@@ -485,12 +503,40 @@ final class UWBRangingService: ObservableObject {
             remoteTokenData: nil,
             closeSampleTimestamps: []
         )
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
+        if case .awaitingToken(shortPeer) = verificationState {
+            let timeoutNs = UInt64(max(0.02, tokenExchangeTimeoutSeconds) * 1_000_000_000)
+            tokenExchangeTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled,
+                      let self,
+                      case .awaitingToken(shortPeer) = self.verificationState else {
+                    return
+                }
+                if let timedOutNonce = self.sessions[shortPeer]?.localNonce {
+                    self.recordRetiredNonce(timedOutNonce, for: shortPeer)
+                }
+                let notify = PrivacyModeSettings.currentMode(in: self.userDefaults) != .stealth
+                self.stopSession(for: shortPeer, notifyPeer: notify)
+                self.verificationState = .failed(reason: String(
+                    localized: "verification.uwb.error.token_timeout",
+                    defaultValue: "Peer did not respond to Ultra Wideband verification (UWB may be off on their device).",
+                    comment: "Error message when a peer does not respond to a UWB verification token exchange before timeout"
+                ))
+            }
+        }
         return true
     }
 
     func cancelProximityVerification() {
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
         if let peerID = verificationProgress?.peerID {
+            if let cancelledNonce = sessions[peerID]?.localNonce {
+                recordRetiredNonce(cancelledNonce, for: peerID)
+            }
             stopSession(for: peerID, notifyPeer: true)
         }
         verificationProgress = nil
@@ -505,19 +551,29 @@ final class UWBRangingService: ObservableObject {
               confirmedSASCode == expectedSAS else {
             return nil
         }
-        stopSession(for: peerID, notifyPeer: true)
+        let shortPeer = peerID.toShort()
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
+        activeSamples.removeValue(forKey: shortPeer)
         verificationProgress = nil
         verificationState = .idle
+        // Keep the underlying NISession alive briefly so a slower peer phone
+        // (e.g. still at 2/3 sub-35 cm readings) continues receiving U1/U2
+        // ranging responses to reach 3/3 before bounded teardown.
+        schedulePostConfirmSessionCleanup(for: shortPeer)
         return (peerID, fingerprint)
     }
 
     func stopSession(for peerID: PeerID, notifyPeer: Bool = true) {
         let shortPeer = peerID.toShort()
+        postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
         let existed = sessions.removeValue(forKey: shortPeer) != nil
         backend.invalidateSession(for: shortPeer)
         activeSessionPeers.remove(shortPeer)
         activeSamples.removeValue(forKey: shortPeer)
         if verificationProgress?.peerID == shortPeer {
+            tokenExchangeTimeoutTask?.cancel()
+            tokenExchangeTimeoutTask = nil
             verificationProgress = nil
             if case .readyToConfirm = verificationState {
                 // Keep ready state until UI dismisses or consumes it.
@@ -536,6 +592,12 @@ final class UWBRangingService: ObservableObject {
     }
 
     func stopAllSessions(notifyPeers: Bool) {
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
+        for task in postConfirmCleanupTasks.values {
+            task.cancel()
+        }
+        postConfirmCleanupTasks.removeAll()
         let peers = Array(sessions.keys)
         for peer in peers {
             stopSession(for: peer, notifyPeer: notifyPeers)
@@ -563,17 +625,49 @@ final class UWBRangingService: ObservableObject {
         }
 
         if payload.purpose == .stop {
+            let wasAwaitingToken = (verificationState == .awaitingToken(peerID: shortPeer))
             stopSession(for: shortPeer, notifyPeer: false)
+            if wasAwaitingToken {
+                verificationState = .failed(reason: String(
+                    localized: "verification.uwb.error.peer_unavailable",
+                    defaultValue: "Peer declined or does not have Ultra Wideband enabled.",
+                    comment: "Error message when the remote peer declines or has UWB disabled during proximity verification"
+                ))
+            }
             return
         }
 
-        guard shouldAdvertiseCapability else { return }
+        guard shouldAdvertiseCapability else {
+            // In Everyday Mode, reply `.stop` so an initiator does not wait out
+            // the token-exchange timeout when UWB is off or unsupported here.
+            // Stay silent in Stealth Mode so UWB handshakes cannot probe state.
+            if payload.purpose == .proximityVerify,
+               PrivacyModeSettings.currentMode(in: userDefaults) != .stealth,
+               let stopPayload = UWBHandshakePayload(
+                   purpose: .stop,
+                   discoveryTokenData: Data(),
+                   timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+               ) {
+                sendHandshakePayload?(stopPayload.encode(), shortPeer)
+            }
+            return
+        }
 
         if payload.purpose == .proximityVerify {
             guard payload.challengeNonce != nil else {
                 SecureLogger.warning("UWB: dropped proximityVerify handshake missing challenge nonce from \(shortPeer.id.prefix(8))…", category: .security)
                 return
             }
+        }
+
+        // Reciprocal replies echo `inReplyToNonce`: accept only if that exact
+        // local initiation is still live and awaiting/matching this peer. A
+        // delayed reply arriving after timeout or cancellation must never reopen
+        // a brand-new responder session or overwrite a terminal failure state.
+        if let replyTo = payload.inReplyToNonce {
+            let matchesLiveSession = sessions[shortPeer]?.localNonce == replyTo
+                && !(retiredAttemptNonces[shortPeer]?.contains(replyTo) ?? false)
+            guard matchesLiveSession else { return }
         }
 
         if var existing = sessions[shortPeer] {
@@ -587,7 +681,6 @@ final class UWBRangingService: ObservableObject {
                     return
                 }
                 existing.remoteTokenData = payload.discoveryTokenData
-                existing.remoteNonce = payload.challengeNonce
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
 
@@ -598,6 +691,8 @@ final class UWBRangingService: ObservableObject {
                     progress.remoteNonce = remoteNonce
                     progress.remoteTokenData = payload.discoveryTokenData
                     verificationProgress = progress
+                    tokenExchangeTimeoutTask?.cancel()
+                    tokenExchangeTimeoutTask = nil
                     if case .awaitingToken(shortPeer) = verificationState {
                         verificationState = .ranging(
                             peerID: shortPeer,
@@ -611,14 +706,14 @@ final class UWBRangingService: ObservableObject {
             }
 
             // Subcase B: Session already had a peer token (e.g. Crew Radar was active,
-            // and the peer replaced its NISession to start Point-to-Verify). If the
-            // incoming token, purpose, or verification nonce changed, update our state,
-            // run with their new token, and reciprocate our existing local token once
-            // so their replacement session can converge.
-            let changed = existing.remoteTokenData != payload.discoveryTokenData
+            // and the peer replaced its NISession to start Point-to-Verify). Only
+            // reciprocate when the peer's discovery token or purpose actually changed
+            // (a fresh NISession or mode upgrade), never on a reciprocal reply or
+            // nonce-only update for the same token — preventing unbounded nonce ping-pong.
+            guard payload.inReplyToNonce == nil else { return }
+            let tokenOrPurposeChanged = existing.remoteTokenData != payload.discoveryTokenData
                 || existing.purpose != payload.purpose
-                || (payload.purpose == .proximityVerify && existing.remoteNonce != payload.challengeNonce)
-            guard changed else { return }
+            guard tokenOrPurposeChanged else { return }
 
             var replyNonce: Data?
             var nextProgress: VerificationProgress?
@@ -651,9 +746,10 @@ final class UWBRangingService: ObservableObject {
                 return
             }
 
+            postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
             existing.purpose = payload.purpose
+            existing.localNonce = replyNonce
             existing.remoteTokenData = payload.discoveryTokenData
-            existing.remoteNonce = payload.challengeNonce
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -674,6 +770,7 @@ final class UWBRangingService: ObservableObject {
                 purpose: payload.purpose,
                 discoveryTokenData: existing.localTokenData,
                 challengeNonce: replyNonce,
+                inReplyToNonce: payload.challengeNonce,
                 groupID: payload.groupID,
                 timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
             ) {
@@ -705,7 +802,8 @@ final class UWBRangingService: ObservableObject {
             for: shortPeer,
             purpose: payload.purpose,
             groupID: payload.groupID,
-            challengeNonce: responderNonce
+            challengeNonce: responderNonce,
+            inReplyToNonce: payload.challengeNonce
         ) else {
             return
         }
@@ -717,7 +815,6 @@ final class UWBRangingService: ObservableObject {
             return
         }
         meta.remoteTokenData = payload.discoveryTokenData
-        meta.remoteNonce = payload.challengeNonce
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -749,6 +846,7 @@ final class UWBRangingService: ObservableObject {
     // MARK: - Panic Wipe
 
     func resetForPanic() {
+        retiredAttemptNonces.removeAll()
         stopAllSessions(notifyPeers: false)
         TriBandRadioSettings.resetForPanic(in: userDefaults)
         isEnabled = false
@@ -757,12 +855,40 @@ final class UWBRangingService: ObservableObject {
 
     // MARK: - Internal Session Orchestration
 
+    private func recordRetiredNonce(_ nonce: Data, for peerID: PeerID) {
+        var set = retiredAttemptNonces[peerID, default: []]
+        if set.count >= 16 {
+            set.removeAll()
+        }
+        set.insert(nonce)
+        retiredAttemptNonces[peerID] = set
+    }
+
+    private func schedulePostConfirmSessionCleanup(for shortPeer: PeerID) {
+        postConfirmCleanupTasks.removeValue(forKey: shortPeer)?.cancel()
+        guard sessions[shortPeer]?.purpose == .proximityVerify else { return }
+        let graceNs = UInt64(max(0.02, postConfirmSessionGraceSeconds) * 1_000_000_000)
+        postConfirmCleanupTasks[shortPeer] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: graceNs)
+            guard !Task.isCancelled, let self else { return }
+            self.postConfirmCleanupTasks.removeValue(forKey: shortPeer)
+            guard self.sessions[shortPeer]?.purpose == .proximityVerify,
+                  self.verificationProgress?.peerID != shortPeer else {
+                return
+            }
+            let notify = PrivacyModeSettings.currentMode(in: self.userDefaults) != .stealth
+            self.stopSession(for: shortPeer, notifyPeer: notify)
+        }
+    }
+
     private func prepareSession(
         for peerID: PeerID,
         purpose: UWBRangingPurpose,
         groupID: Data?,
-        challengeNonce: Data?
+        challengeNonce: Data?,
+        inReplyToNonce: Data? = nil
     ) -> (localToken: Data, handshakeData: Data)? {
+        postConfirmCleanupTasks.removeValue(forKey: peerID)?.cancel()
         // Bound concurrent UWB sessions to preserve battery and U1/U2 slots.
         if sessions[peerID] == nil, sessions.count >= Self.maxActiveSessions {
             if let oldest = sessions.min(by: { $0.value.startedAt < $1.value.startedAt })?.key {
@@ -787,6 +913,7 @@ final class UWBRangingService: ObservableObject {
             purpose: purpose,
             discoveryTokenData: localToken,
             challengeNonce: challengeNonce,
+            inReplyToNonce: inReplyToNonce,
             groupID: groupID,
             timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
         ) else {
@@ -797,8 +924,8 @@ final class UWBRangingService: ObservableObject {
         sessions[peerID] = PeerSessionMeta(
             purpose: purpose,
             localTokenData: localToken,
+            localNonce: challengeNonce,
             remoteTokenData: nil,
-            remoteNonce: nil,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)
@@ -810,7 +937,11 @@ final class UWBRangingService: ObservableObject {
         distanceMeters: Float?,
         direction: UWBDirectionVector?
     ) {
-        guard let meta = sessions[peerID], let distance = distanceMeters, distance.isFinite, distance >= 0 else {
+        guard postConfirmCleanupTasks[peerID] == nil,
+              let meta = sessions[peerID],
+              let distance = distanceMeters,
+              distance.isFinite,
+              distance >= 0 else {
             return
         }
         let timestamp = now()
