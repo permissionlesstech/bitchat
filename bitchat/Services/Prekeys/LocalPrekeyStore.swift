@@ -201,6 +201,44 @@ final class LocalPrekeyStore {
         }
     }
 
+    /// Reloads the persisted `prekeysV1` snapshot from Keychain after a
+    /// same-identity backup restore or device link. Returns `true` when the
+    /// active in-memory prekey snapshot changed so callers can republish the
+    /// updated bundle, while leaving the active cache untouched if Keychain is
+    /// transiently locked or unreadable.
+    @discardableResult
+    func reloadFromKeychain() -> Bool {
+        queue.sync {
+            switch keychain.getIdentityKeyWithResult(forKey: Self.keychainKey) {
+            case .success(let data):
+                guard let persisted = Self.decodeValidated(data) else {
+                    return false
+                }
+                let maxRecordID = persisted.records.map(\.id).max()
+                let minNextID = maxRecordID.map { $0 &+ 1 } ?? 0
+                let normalizedNextID = max(persisted.nextID, minNextID)
+                let changed = !loaded
+                    || records != persisted.records
+                    || nextID != normalizedNextID
+                    || generatedAt != persisted.generatedAt
+                records = persisted.records
+                nextID = normalizedNextID
+                generatedAt = persisted.generatedAt
+                loaded = true
+                return changed
+            case .itemNotFound:
+                let changed = loaded && (!records.isEmpty || nextID != 0 || generatedAt != 0)
+                records.removeAll()
+                nextID = 0
+                generatedAt = 0
+                loaded = false
+                return changed
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                return false
+            }
+        }
+    }
+
     /// Wipes any pre-restore device-local `prekeysV1` keys and mints a fresh
     /// batch under a strictly monotonic `generatedAt` stamp when restoring an
     /// older backup that did not include `prekeysV1`.

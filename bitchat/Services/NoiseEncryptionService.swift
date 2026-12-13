@@ -555,6 +555,13 @@ final class NoiseEncryptionService: @unchecked Sendable {
         localPrekeys.replenishIfNeeded()
     }
 
+    /// Refreshes the in-memory `LocalPrekeyStore` cache from Keychain after a
+    /// same-identity restore or re-link without disturbing established Noise sessions.
+    @discardableResult
+    func reloadPrekeysFromKeychain() -> Bool {
+        localPrekeys.reloadFromKeychain()
+    }
+
     /// Clear persistent identity (for panic mode)
     func clearPersistentIdentity() {
         // Clear from keychain

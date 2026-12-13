@@ -391,4 +391,130 @@ struct BLEReloadShortCircuitAndLinkResetTests {
             #expect(!modelSource.contains("import CryptoKit"))
         }
     }
+
+    @Test("Same-key reload refreshes restored prekeys, decrypts mail sealed to imported prekeys without overwriting Keychain, and force-republishes the updated bundle while preserving Noise sessions")
+    func sameKeyReloadRefreshesRestoredPrekeysAndRepublishesBundleWhilePreservingNoiseSession() throws {
+        let mesh = SimulatedMesh()
+        let alice = mesh.addNode(nickname: "Alice").service
+        let bob = mesh.addNode(nickname: "Bob").service
+        mesh.connect(0, 1)
+        mesh.announceAll()
+
+        alice.triggerHandshake(with: bob.myPeerID)
+        mesh.settleUntil {
+            alice.canDeliverSecurely(to: bob.myPeerID)
+                && bob.canDeliverSecurely(to: alice.myPeerID)
+        }
+        #expect(alice.canDeliverSecurely(to: bob.myPeerID))
+
+        // Warm Alice's in-memory LocalPrekeyStore cache and stamp `lastPrekeyBundleSentAt` so unforced broadcasts would be throttled.
+        let initialBundle = try #require(alice.onEngine { alice.noiseService.currentPrekeyBundle() })
+        let initialPrekeyPubs = Set(initialBundle.prekeys.map(\.publicKey))
+        alice.onEngine {
+            alice.lastPrekeyBundleSentAt = Date()
+        }
+
+        // Simulate a same-identity backup restore or device link replacing `prekeysV1` in Keychain while static + signing keys stay unchanged.
+        let donorKeychain = MockKeychain()
+        let donorStore = LocalPrekeyStore(
+            keychain: donorKeychain,
+            now: { Date().addingTimeInterval(5) }
+        )
+        let donorSerialized = try #require(donorStore.exportSerialized(mintIfNeeded: true))
+        let targetStore = LocalPrekeyStore(keychain: alice.keychain)
+        #expect(targetStore.importSerialized(donorSerialized))
+        let importedPrekeys = donorStore.currentBundlePrekeys().prekeys
+        let importedFirst = try #require(importedPrekeys.first)
+        #expect(!initialPrekeyPubs.contains(importedFirst.publicKey))
+
+        // Before `reloadIdentityFromKeychain()`, Alice's live `noiseService` still caches the pre-restore prekey set.
+        let bundleCountBeforeReload = mesh.emittedPackets(from: 0).filter { $0.type == MessageType.prekeyBundle.rawValue }.count
+
+        alice.reloadIdentityFromKeychain()
+        mesh.pump()
+
+        // 1. Established Noise session with Bob is preserved untouched.
+        #expect(alice.canDeliverSecurely(to: bob.myPeerID))
+
+        // 2. Updated prekey bundle was force-republished despite the prior rebroadcast throttle.
+        let emittedBundlesAfter = mesh.emittedPackets(from: 0).filter { $0.type == MessageType.prekeyBundle.rawValue }
+        #expect(emittedBundlesAfter.count == bundleCountBeforeReload + 1)
+        let latestBundlePacket = try #require(emittedBundlesAfter.last)
+        let publishedBundle = try #require(PrekeyBundle.decode(latestBundlePacket.payload))
+        #expect(Set(publishedBundle.prekeys.map(\.publicKey)) == Set(importedPrekeys.map(\.publicKey)))
+
+        // 3. Mail sealed to the newly imported prekey opens cleanly and consuming it persists the imported set (not the stale pre-restore cache).
+        let carolNoise = NoiseEncryptionService(keychain: MockKeychain())
+        let secret = Data("restored-prekey-mail".utf8)
+        let sealed = try carolNoise.sealPrekeyPayload(secret, recipientPrekey: importedFirst)
+        let openedResult: Result<(payload: Data, senderStaticKey: Data, consumedPrekey: Bool), Error> = alice.onEngine {
+            Result { try alice.noiseService.openPrekeyPayload(sealed, prekeyID: importedFirst.id) }
+        }
+        let opened = try openedResult.get()
+        #expect(opened.payload == secret)
+        #expect(opened.consumedPrekey)
+
+        let reloadedVerifier = LocalPrekeyStore(keychain: alice.keychain)
+        let remainingPubs = Set(reloadedVerifier.currentBundlePrekeys().prekeys.map(\.publicKey))
+        #expect(!remainingPubs.contains(importedFirst.publicKey))
+        #expect(remainingPubs.isSubset(of: Set(importedPrekeys.map(\.publicKey))))
+    }
+
+    @Test("Key rotation preserves active central subscriptions when peripheral characteristic is published while clearing old bindings and delivering the forced rotation announce")
+    func keyRotationPreservesActiveCentralSubscriptionsAndDeliversForcedRotationAnnounce() throws {
+        #expect(
+            BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+                hasPublishedCharacteristic: true,
+                isPanicSuspended: false
+            )
+        )
+        #expect(
+            !BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+                hasPublishedCharacteristic: false,
+                isPanicSuspended: false
+            )
+        )
+        #expect(
+            !BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+                hasPublishedCharacteristic: true,
+                isPanicSuspended: true
+            )
+        )
+
+        let mesh = SimulatedMesh()
+        let alice = mesh.addNode(nickname: "Alice").service
+        let bob = mesh.addNode(nickname: "Bob").service
+        mesh.connect(0, 1)
+        mesh.announceAll()
+
+        let oldAlicePeerID = alice.myPeerID
+        let centralLinkFromBob = mesh.linkUUID(from: 1, at: 0)
+        #expect(alice._test_centralBinding(centralLinkFromBob) == bob.myPeerID)
+        #expect(bob._test_knownPeerIDs().contains(oldAlicePeerID))
+
+        // Publish Alice's peripheral characteristic on `bleQueue` before rotating keys.
+        let publishedCharacteristic = CBMutableCharacteristic(
+            type: BLEService.characteristicUUID,
+            properties: BLEService.peripheralCharacteristicProperties,
+            value: nil,
+            permissions: BLEService.peripheralCharacteristicPermissions
+        )
+        alice.bleQueue.sync {
+            alice.characteristic = publishedCharacteristic
+        }
+
+        let newStatic = Curve25519.KeyAgreement.PrivateKey()
+        let newAlicePeerID = PeerID(publicKey: newStatic.publicKey.rawRepresentation)
+        _ = alice.keychain.saveIdentityKey(newStatic.rawRepresentation, forKey: "noiseStaticKey")
+
+        alice.reloadIdentityFromKeychain()
+        mesh.pump()
+
+        // Alice cleared her pre-rotation identity binding for the central link while keeping her characteristic published,
+        // and Bob immediately received Alice's forced rotation announce under her new PeerID without writing first.
+        #expect(alice.myPeerID == newAlicePeerID)
+        #expect(alice._test_centralBinding(centralLinkFromBob) == nil)
+        #expect(alice.bleQueue.sync { alice.characteristic === publishedCharacteristic })
+        #expect(bob._test_knownPeerIDs().contains(newAlicePeerID))
+    }
 }

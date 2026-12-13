@@ -434,4 +434,11 @@ extension BLEService {
             shouldAnnounceToSubscribedCentrals: subscribedCentralCount > 0
         )
     }
+
+    static func shouldPreserveSubscribedCentralsOnIdentityReload(
+        hasPublishedCharacteristic: Bool,
+        isPanicSuspended: Bool
+    ) -> Bool {
+        hasPublishedCharacteristic && !isPanicSuspended
+    }
 }

@@ -646,7 +646,8 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// state when the cryptographic persona actually changes.
     func reloadIdentityFromKeychain() {
         let reloadResult: (
-            didReload: Bool,
+            didReloadIdentity: Bool,
+            didReloadPrekeys: Bool,
             transfers: [(id: String, workItems: [DispatchWorkItem])],
             pingTimeouts: [DispatchWorkItem]
         ) = onEngine {
@@ -656,9 +657,13 @@ final class BLEService: NSObject, @unchecked Sendable {
                     "BLEService: Keychain unavailable during identity reload; preserving active BLE identity",
                     category: .security
                 )
-                return (false, [], [])
+                return (false, false, [], [])
             case .unchanged:
-                return (false, [], [])
+                let prekeysChanged = noiseService.reloadPrekeysFromKeychain()
+                if prekeysChanged {
+                    lastPrekeyBundleSentAt = nil
+                }
+                return (false, prekeysChanged, [], [])
             case .changed, .missingInKeychain:
                 break
             }
@@ -696,9 +701,25 @@ final class BLEService: NSObject, @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
-            return (true, transfers, pingTimeouts)
+            return (true, false, transfers, pingTimeouts)
         }
-        guard reloadResult.didReload else { return }
+        guard reloadResult.didReloadIdentity else {
+            if reloadResult.didReloadPrekeys {
+                if !isPanicSuspended {
+                    sendPrekeyBundle(force: true)
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        BridgeCourierService.shared.refresh()
+                    }
+                } else {
+                    Task { @MainActor in
+                        BridgeCourierService.shared.refresh()
+                    }
+                }
+            }
+            return
+        }
 
         for entry in reloadResult.transfers {
             entry.workItems.forEach { $0.cancel() }
@@ -713,7 +734,16 @@ final class BLEService: NSObject, @unchecked Sendable {
             for state in linkStateStore.peripheralStates {
                 centralManager?.cancelPeripheralConnection(state.peripheral)
             }
-            linkStateStore.clearAll()
+            // Central-role peripheral connections were cancelled above, while
+            // remote centrals subscribed to our still-published characteristic
+            // stay physically subscribed across key rotation and must remain
+            // reachable for the forced rotation announce and subsequent traffic.
+            linkStateStore.resetForIdentityRotation(
+                preservingSubscribedCentrals: BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+                    hasPublishedCharacteristic: characteristic != nil,
+                    isPanicSuspended: isPanicSuspended
+                )
+            )
             radio.reset()
             subscriptionAnnounceLimiter.removeAll()
             if !isPanicSuspended {
