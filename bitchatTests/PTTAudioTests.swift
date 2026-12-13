@@ -180,7 +180,7 @@ struct PTTAudioTests {
     }
 
     #if os(iOS)
-    private final class RecordingPTTFileManager: FileManager, @unchecked Sendable {
+    private final class RecordingPTTFileManager: FileManager {
         private let lock = NSLock()
         private var attributesByPath: [String: [FileAttributeKey: Any]] = [:]
 

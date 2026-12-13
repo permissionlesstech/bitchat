@@ -57,10 +57,6 @@ final class LocationChannelsModel {
         bind()
     }
 
-    var currentBuildingGeohash: String? {
-        availableChannels.first(where: { $0.level == .building })?.geohash
-    }
-
     func isBookmarked(_ geohash: String) -> Bool {
         // The manager is not tracked; reading the mirror refreshes the view.
         _ = bookmarks
@@ -73,12 +69,6 @@ final class LocationChannelsModel {
 
     func refreshChannels() {
         manager.refreshChannels()
-    }
-
-    func enableAndRefresh() {
-        // `enableLocationChannels()` already requests a one-shot location when
-        // authorized; only call `refreshChannels()` if not already triggered.
-        manager.enableLocationChannels()
     }
 
     func beginLiveRefresh(owner: String = "default") {
