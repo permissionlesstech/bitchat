@@ -1286,8 +1286,6 @@ private final class MinimalGeohashContext: ChatNostrContext {
     func clearGeoNicknames() {}
     func visibleGeohashPeople() -> [GeoPerson] { [] }
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool { false }
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {}
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
     func notifyGeohashActivity(geohash: String, bodyPreview: String) {}
 }

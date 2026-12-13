@@ -384,10 +384,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
         messageRouter.markDelivered(messageID, for: peerIDs)
     }
 
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
-    }
-
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         makeGeohashNostrTransport().sendPrivateMessageGeohash(
             content: content,
