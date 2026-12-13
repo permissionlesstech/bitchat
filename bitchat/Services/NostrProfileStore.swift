@@ -62,14 +62,22 @@ struct NostrProfileStoreDependencies {
         },
         now: Date.init,
         // Kind-0 lookups run in the `.nostrFeed` context (the relay manager
-        // resolves it from the filter), so the retry logic follows that pool.
+        // resolves it from the filter). A lookup had a socket only when that
+        // pool was connected.
         isAnyDefaultRelayConnected: {
             NostrRelayManager.shared.isFeedRelayConnected
         },
+        // The feed pool opens on demand, so a pending lookup must also wake
+        // when the DM pool connects (the network gate or the relay policy
+        // opened): the new request then opens the feed pool. Only changes
+        // count, not the current value, so a connected DM pool cannot make a
+        // failing lookup retry in a loop.
         defaultRelayConnectedUpdates: {
-            NostrRelayManager.shared.$isFeedRelayConnected
-                .removeDuplicates()
-                .eraseToAnyPublisher()
+            Publishers.Merge(
+                NostrRelayManager.shared.$isDMRelayConnected.removeDuplicates().dropFirst(),
+                NostrRelayManager.shared.$isFeedRelayConnected.removeDuplicates().dropFirst()
+            )
+            .eraseToAnyPublisher()
         }
     )
 }
@@ -308,8 +316,10 @@ final class NostrProfileStore {
     private func flushPendingRetries() {
         connectivityCancellable?.cancel()
         connectivityCancellable = nil
-        guard !pendingRetryPubkeys.isEmpty,
-              dependencies.isAnyDefaultRelayConnected() else { return }
+        // Both callers saw connectivity just before. Do not ask again whether
+        // the lookup pool is connected: it opens on demand, so the new request
+        // is what connects it.
+        guard !pendingRetryPubkeys.isEmpty else { return }
         let retryList = Array(pendingRetryPubkeys)
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
         // Chunk retries in batches of 64 so pending sets > 64 are never dropped.

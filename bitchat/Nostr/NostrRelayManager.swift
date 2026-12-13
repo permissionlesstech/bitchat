@@ -445,6 +445,18 @@ final class NostrRelayManager: ObservableObject {
         key.context == .nostrDM && defaultRelaySet.contains(key.url)
     }
 
+    /// Pools that must come back by themselves after the failure cooldown:
+    /// the standing DM pools, and a default-relay `.nostrFeed` pool that a
+    /// registered subscription still targets (the Home Feed follow request).
+    /// An idle feed pool is not reopened.
+    func recoversAfterFailureCooldown(_ key: RelayPoolKey) -> Bool {
+        if isStandingDefaultPool(key) { return true }
+        guard key.context == .nostrFeed, defaultRelaySet.contains(key.url) else { return false }
+        return subscriptionRequestState.values.contains {
+            $0.isolationContext == .nostrFeed && $0.relayURLs.contains(key.url)
+        }
+    }
+
     func resolveIsolationContext(
         explicit: TorURLSession.IsolationContext?,
         forEvent event: NostrEvent
