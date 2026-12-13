@@ -17,6 +17,11 @@ import Combine
 import CryptoKit
 import Foundation
 import Security
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 @MainActor
 final class GroupStore: ObservableObject {
@@ -101,6 +106,17 @@ final class GroupStore: ObservableObject {
     /// Start of every per-group key name; see `keychainKey(for:)`.
     private nonisolated static let groupKeyPrefix = "groupKey-"
 
+    nonisolated static var keyScrubRecoveryNotifications: [Notification.Name] {
+        var names: [Notification.Name] = [EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification]
+        #if os(iOS)
+        names.append(UIApplication.willEnterForegroundNotification)
+        names.append(UIApplication.didBecomeActiveNotification)
+        #elseif os(macOS)
+        names.append(NSApplication.didBecomeActiveNotification)
+        #endif
+        return names
+    }
+
     /// All groups this device is a member of, in creation/join order.
     @Published private(set) var groups: [BitchatGroup] = []
 
@@ -111,7 +127,7 @@ final class GroupStore: ObservableObject {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
     /// True when a RAM-only key scrub failed (keychain locked or blocked).
     /// See `retryKeyScrubIfPending()`.
     private var keyScrubPending = false
@@ -187,13 +203,15 @@ final class GroupStore: ObservableObject {
                     self?.handlePrivacyModeChanged()
                 }
             }
-            protectedDataObserver = notificationCenter.addObserver(
-                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.retryKeyScrubIfPending()
+            keyScrubRecoveryObservers = Self.keyScrubRecoveryNotifications.map { name in
+                notificationCenter.addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.retryKeyScrubIfPending()
+                    }
                 }
             }
         }
@@ -220,8 +238,8 @@ final class GroupStore: ObservableObject {
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
         }
-        if let protectedDataObserver {
-            notificationCenter.removeObserver(protectedDataObserver)
+        for observer in keyScrubRecoveryObservers {
+            notificationCenter.removeObserver(observer)
         }
     }
 
@@ -446,7 +464,9 @@ final class GroupStore: ObservableObject {
             return false
         }
         if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
-            guard keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
+            retryKeyScrubIfPending(repersistEverydayState: false)
+            guard !keyScrubPending,
+                  keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
                 SecureLogger.error("Failed to store group key in keychain", category: .security)
                 return false
             }
@@ -767,14 +787,20 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: fileURL)
                 }
             }
+        } else if keyScrubPending {
+            retryKeyScrubIfPending()
         } else if !groups.isEmpty || !removedMemberships.isEmpty {
             // Re-entering persistent Everyday Mode: seal current in-memory groups.
-            for group in groups {
-                if let key = keyCache[group.groupID] {
-                    _ = keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID))
-                }
-            }
+            saveCachedGroupKeys()
             persist()
+        }
+    }
+
+    private func saveCachedGroupKeys() {
+        for group in groups {
+            if let key = keyCache[group.groupID] {
+                _ = keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID))
+            }
         }
     }
 
@@ -787,12 +813,20 @@ final class GroupStore: ObservableObject {
         keyScrubPending = !(storeKeyDeleted && groupKeysDeleted)
     }
 
-    /// Runs on every save and when protected data becomes available. Only in
-    /// RAM-only mode: in Everyday Mode the keys of live groups are saved again.
-    private func retryKeyScrubIfPending() {
-        guard keyScrubPending,
-              !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+    /// Finishes a failed RAM-only key scrub once the keychain unlocks. If the
+    /// store has returned to Everyday Mode, live in-memory group keys are
+    /// re-saved after the stale pre-Stealth keys are deleted.
+    private func retryKeyScrubIfPending(repersistEverydayState: Bool = true) {
+        guard keyScrubPending else { return }
+        cachedEncryptionKey = nil
         scrubDurableKeys()
+        guard !keyScrubPending else { return }
+        if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            saveCachedGroupKeys()
+            if repersistEverydayState, !groups.isEmpty || !removedMemberships.isEmpty {
+                persist()
+            }
+        }
     }
 
     private func reconcileVerifiedBindings(for group: inout BitchatGroup) {
@@ -865,12 +899,16 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
-        retryKeyScrubIfPending()
+        retryKeyScrubIfPending(repersistEverydayState: false)
         guard let fileURL = fileStore.fileURL else { return }
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
                 Self.secureDeleteFile(at: fileURL)
             }
+            return
+        }
+        guard !keyScrubPending else {
+            SecureLogger.warning("⚠️ Skipping group store save while pending RAM-only key scrub has not completed", category: .security)
             return
         }
         if isInitialLoadPending {
