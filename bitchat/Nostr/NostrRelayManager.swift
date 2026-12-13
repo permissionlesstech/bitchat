@@ -750,13 +750,22 @@ final class NostrRelayManager: ObservableObject {
 
     /// Clears derived per-geohash identity mappings and drops queued outbound
     /// geohash/bridge sends bound to the previous device seed, while keeping
-    /// primary account `.nostrDM` sends and unchanged-primary-signed `.publicHandle`
-    /// place sends intact.
-    func resetDerivedGeohashStateForSeedChange(retainedPrimaryPublicKeyHex: String? = nil) {
+    /// primary account `.nostrDM` sends, unchanged-primary-signed `.publicHandle`
+    /// place sends, and third-party mesh peer uplinks accepted by `GatewayService`.
+    func resetDerivedGeohashStateForSeedChange(
+        retainedPrimaryPublicKeyHex: String? = nil,
+        isPreservedPeerCarriedEventID: (String) -> Bool = { _ in false }
+    ) {
         let retainedPrimaryHex = retainedPrimaryPublicKeyHex?.lowercased()
+        func shouldPreserveInDynamicGeohash(_ event: NostrEvent) -> Bool {
+            if let retainedPrimaryHex, event.pubkey.lowercased() == retainedPrimaryHex {
+                return true
+            }
+            return isPreservedPeerCarriedEventID(event.id)
+        }
+
         for index in messageQueue.indices {
-            if let retainedPrimaryHex,
-               messageQueue[index].event.pubkey.lowercased() == retainedPrimaryHex {
+            if shouldPreserveInDynamicGeohash(messageQueue[index].event) {
                 continue
             }
             messageQueue[index].pendingPools = messageQueue[index].pendingPools.filter {
@@ -767,8 +776,7 @@ final class NostrRelayManager: ObservableObject {
 
         var failedConfirmedCompletions: [(Bool) -> Void] = []
         for (eventID, var state) in Array(confirmedSends) {
-            if let retainedPrimaryHex,
-               state.event.pubkey.lowercased() == retainedPrimaryHex {
+            if shouldPreserveInDynamicGeohash(state.event) {
                 continue
             }
             state.awaitingConnectPools = state.awaitingConnectPools.filter { !$0.context.isDynamicGeohash }

@@ -1144,13 +1144,31 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             )
             #expect(recoveredFromNoRelays)
 
-            // 3. Seed-only reset preserves queued primary-signed `.publicHandle` posts on `.nostrGeo(...)`
-            // while dropping retired-seed `.placePersona` `.nostrGeo(...)` posts.
+            // 3. Seed-only reset preserves queued primary-signed `.publicHandle` posts AND third-party
+            // mesh peer uplinks accepted by `GatewayService` on `.nostrGeo(...)`, while dropping retired-seed
+            // `.placePersona` `.nostrGeo(...)` posts (and pruning retired-seed `GatewayService.heldOwnUplinks`).
             let torReady = FlagBox(false)
             let relayManager = makeIsolatedRelayManager(torIsReady: torReady)
             defer { relayManager.resetForPanicWipe() }
 
+            let gatewaySuite = "restore-gateway-peer-uplink-\(UUID().uuidString)"
+            let gatewayDefaults = try #require(UserDefaults(suiteName: gatewaySuite))
+            gatewayDefaults.removePersistentDomain(forName: gatewaySuite)
+            defer { gatewayDefaults.removePersistentDomain(forName: gatewaySuite) }
+            let gateway = GatewayService(defaults: gatewayDefaults)
+            gateway.setEnabled(true)
+            gateway.relaysConnected = { true }
+            gateway.publishToRelays = { event, geo in
+                relayManager.sendEvent(
+                    event,
+                    to: ["wss://relay.damus.io"],
+                    isolationContext: .nostrGeo(geo),
+                    queueIfDisconnected: true
+                )
+            }
+
             let derivedSeedIdentity = try NostrIdentity.generate()
+            let neighborIdentity = try NostrIdentity.generate()
             let publicHandleGeoPost = try NostrEvent(
                 pubkey: primaryIdentity.publicKeyHex,
                 createdAt: Date(),
@@ -1165,6 +1183,18 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
                 tags: [["g", "u4pruy"]],
                 content: "retired-seed-place-post"
             ).sign(with: derivedSeedIdentity.schnorrSigningKey())
+            let neighborCarriedEvent = try NostrEvent(
+                pubkey: neighborIdentity.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [["g", "u4pruy"]],
+                content: "peer-carried-gateway-uplink"
+            ).sign(with: neighborIdentity.schnorrSigningKey())
+            let neighborCarrier = try #require(
+                NostrCarrierPacket(direction: .toGateway, geohash: "u4pruy", event: neighborCarriedEvent)
+            )
+            gateway.handleMeshCarrier(neighborCarrier.encode()!, from: PeerID(str: "1234567890abcdef"), directedToUs: true)
+            #expect(gateway.hasPublishedPeerCarriedUplink(eventID: neighborCarriedEvent.id))
 
             relayManager.sendEvent(
                 publicHandleGeoPost,
@@ -1178,12 +1208,38 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
                 isolationContext: .nostrGeo("u4pruy"),
                 queueIfDisconnected: true
             )
-            #expect(relayManager.messageQueue.count == 2)
+            #expect(relayManager.messageQueue.count == 3)
 
             relayManager.resetDerivedGeohashStateForSeedChange(
-                retainedPrimaryPublicKeyHex: primaryIdentity.publicKeyHex
+                retainedPrimaryPublicKeyHex: primaryIdentity.publicKeyHex,
+                isPreservedPeerCarriedEventID: { gateway.hasPublishedPeerCarriedUplink(eventID: $0) }
             )
-            #expect(relayManager.messageQueue.map(\.event.id) == [publicHandleGeoPost.id])
+            #expect(
+                Set(relayManager.messageQueue.map(\.event.id))
+                    == Set([publicHandleGeoPost.id, neighborCarriedEvent.id])
+            )
+
+            // 4. BridgeService notifies `onActiveCellChanged(nil)` when an identity reset clears an active
+            // rendezvous cell and no replacement cell is currently available.
+            let bridgeSuite = "restore-bridge-nil-cell-\(UUID().uuidString)"
+            let bridgeDefaults = try #require(UserDefaults(suiteName: bridgeSuite))
+            bridgeDefaults.removePersistentDomain(forName: bridgeSuite)
+            defer { bridgeDefaults.removePersistentDomain(forName: bridgeSuite) }
+            let bridge = BridgeService(defaults: bridgeDefaults)
+            var currentCell: String? = "u4pruy"
+            var observedCells: [String?] = []
+            bridge.locationCell = { currentCell }
+            bridge.relaysConnected = { true }
+            bridge.openSubscription = { _ in }
+            bridge.closeSubscription = {}
+            bridge.onActiveCellChanged = { observedCells.append($0) }
+            bridge.setEnabled(true)
+            #expect(observedCells == ["u4pruy"])
+
+            currentCell = nil
+            bridge.resetSessionForIdentityChange(preserveTimelineReconciliationState: true)
+            #expect(bridge.activeCell == nil)
+            #expect(observedCells == ["u4pruy", nil])
         }
     }
 }

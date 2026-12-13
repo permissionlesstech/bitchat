@@ -481,13 +481,21 @@ final class PrivateConversationModel {
             )
             geohashPresenceService.resetForIdentityChange()
             if !primaryIdentityChanged {
-                nostrRelayManager.resetDerivedGeohashStateForSeedChange(
+                GatewayService.shared.pruneRetiredSeedOwnUplinks(
                     retainedPrimaryPublicKeyHex: currentPrimaryKeyHex
+                )
+                let isPreservedPeerUplink: (String) -> Bool = {
+                    GatewayService.shared.hasPublishedPeerCarriedUplink(eventID: $0)
+                }
+                nostrRelayManager.resetDerivedGeohashStateForSeedChange(
+                    retainedPrimaryPublicKeyHex: currentPrimaryKeyHex,
+                    isPreservedPeerCarriedEventID: isPreservedPeerUplink
                 )
                 if let vmRelayManager = chatViewModel.nostrRelayManager,
                    vmRelayManager !== nostrRelayManager {
                     vmRelayManager.resetDerivedGeohashStateForSeedChange(
-                        retainedPrimaryPublicKeyHex: currentPrimaryKeyHex
+                        retainedPrimaryPublicKeyHex: currentPrimaryKeyHex,
+                        isPreservedPeerCarriedEventID: isPreservedPeerUplink
                     )
                 }
                 chatViewModel.clearGeoDeliveryAcksForPanic()

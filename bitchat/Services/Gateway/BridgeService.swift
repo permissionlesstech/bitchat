@@ -350,7 +350,8 @@ final class BridgeService: ObservableObject {
     /// the new identity/seed when `isEnabled` is true (preserving the user's
     /// enabled toggle).
     func resetSessionForIdentityChange(preserveTimelineReconciliationState: Bool = false) {
-        if activeCell != nil || !subscribedCells.isEmpty {
+        let hadActiveCell = activeCell != nil
+        if hadActiveCell || !subscribedCells.isEmpty {
             closeSubscription?()
         }
         activeCell = nil
@@ -378,6 +379,11 @@ final class BridgeService: ObservableObject {
         }
         if isEnabled {
             refreshRendezvous()
+            if hadActiveCell, activeCell == nil {
+                onActiveCellChanged?(nil)
+            }
+        } else if hadActiveCell {
+            onActiveCellChanged?(nil)
         }
     }
 
