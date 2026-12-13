@@ -43,6 +43,7 @@ final class ChatPrivateConversationCoordinator {
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
+    private var geoDMWipeGeneration: UInt64 = 0
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
@@ -57,12 +58,44 @@ final class ChatPrivateConversationCoordinator {
 
     func resetForPanic() {
         wipeGeneration &+= 1
+        geoDMWipeGeneration &+= 1
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
         pendingGeohashDMs.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMs.removeAll()
+    }
+
+    /// Cancels queued and in-flight geohash DMs bound to a retired device seed
+    /// and clears derived-pubkey inbound dedup slots while preserving account
+    /// DM dedup entries for `preservingAccountPubkeyHex`.
+    func resetGeohashStateForSeedChange(preservingAccountPubkeyHex: String? = nil) {
+        geoDMWipeGeneration &+= 1
+        geoDMRetryTask?.cancel()
+        geoDMRetryTask = nil
+        let failedReason = String(
+            localized: "content.delivery.reason.not_delivered",
+            comment: "Failure reason shown when the router gave up delivering a message"
+        )
+        let queuedItems = pendingGeohashDMs
+        pendingGeohashDMs.removeAll()
+        inFlightGeoDMIDs.removeAll()
+        if let context {
+            for item in queuedItems {
+                context.setPrivateDeliveryStatus(
+                    .failed(reason: failedReason),
+                    forMessageID: item.messageID,
+                    peerID: item.peerID
+                )
+            }
+        }
+        let preserved = preservingAccountPubkeyHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        for key in Array(seenInboundGeoDMs.allValues.keys) where key.recipientPubkeyHex != preserved {
+            seenInboundGeoDMs.remove(key)
+        }
     }
 
     /// Returns `false` if the identity `recipientPubkeyHex` already handled
@@ -534,6 +567,7 @@ final class ChatPrivateConversationCoordinator {
 
         guard context.isNostrRelayConnected else { return }
         let generation = wipeGeneration
+        let geoGeneration = geoDMWipeGeneration
 
         for item in pendingGeohashDMs {
             guard inFlightGeoDMIDs.insert(item.messageID).inserted else { continue }
@@ -558,7 +592,10 @@ final class ChatPrivateConversationCoordinator {
                 from: identity,
                 messageID: item.messageID
             ) { [weak self] accepted in
-                guard let self, let context = self.context, self.wipeGeneration == generation else { return }
+                guard let self,
+                      let context = self.context,
+                      self.wipeGeneration == generation,
+                      self.geoDMWipeGeneration == geoGeneration else { return }
                 self.inFlightGeoDMIDs.remove(item.messageID)
                 if accepted {
                     self.pendingGeohashDMs.removeAll { $0.messageID == item.messageID }
@@ -584,9 +621,13 @@ final class ChatPrivateConversationCoordinator {
     private func scheduleGeoDMRetryIfNeeded(delaySeconds: TimeInterval = 15) {
         guard geoDMRetryTask == nil, !pendingGeohashDMs.isEmpty else { return }
         let generation = wipeGeneration
+        let geoGeneration = geoDMWipeGeneration
         geoDMRetryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  self.wipeGeneration == generation,
+                  self.geoDMWipeGeneration == geoGeneration else { return }
             self.geoDMRetryTask = nil
             self.flushPendingGeohashDMs()
         }

@@ -403,9 +403,49 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         set { locationPresenceStore.setCurrentGeohash(newValue) }
     }
     var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
+    var lastObservedDeviceSeedState: NostrIdentityBridge.PersistedDeviceSeedState = .absent
 
     func invalidateCachedGeohashIdentity() {
         cachedGeohashIdentity = nil
+        reconcileGeohashStateWithPersistedDeviceSeed()
+    }
+
+    private func reconcileGeohashStateWithPersistedDeviceSeed() {
+        let currentSeedState = idBridge.persistedDeviceSeedState()
+        guard currentSeedState != .unavailable else { return }
+
+        let effectivePreviousState: NostrIdentityBridge.PersistedDeviceSeedState
+        if case .present = lastObservedDeviceSeedState {
+            effectivePreviousState = lastObservedDeviceSeedState
+        } else if let materialized = idBridge.lastMaterializedDeviceSeedSnapshot() {
+            effectivePreviousState = .present(materialized)
+        } else {
+            effectivePreviousState = lastObservedDeviceSeedState
+        }
+
+        let didRotateOrClearExistingSeed: Bool
+        switch (effectivePreviousState, currentSeedState) {
+        case (.present(let previousSeed), .present(let currentSeed)):
+            didRotateOrClearExistingSeed = previousSeed != currentSeed
+        case (.present, .absent):
+            didRotateOrClearExistingSeed = true
+        default:
+            didRotateOrClearExistingSeed = false
+        }
+
+        lastObservedDeviceSeedState = currentSeedState
+        if case .present(let currentSeed) = currentSeedState {
+            idBridge.recordMaterializedDeviceSeed(currentSeed)
+        } else {
+            idBridge.recordMaterializedDeviceSeed(nil)
+        }
+
+        guard didRotateOrClearExistingSeed else { return }
+        let preservedAccountHex = idBridge.currentPersistedNostrPublicKeyHex()
+        NostrTransport.sharedAckPacer.resetGeohashAcks(preservingAccountPubkeyHex: preservedAccountHex)
+        geohashNostrTransportStorage?.resetGeohashAcks(preservingAccountPubkeyHex: preservedAccountHex)
+        privateConversationCoordinator.resetGeohashStateForSeedChange(preservingAccountPubkeyHex: preservedAccountHex)
+        clearDerivedGeoDeliveryAcks(preservingAccountPubkeyHex: preservedAccountHex)
     }
     var geoNicknames: [String: String] {
         get { locationPresenceStore.geoNicknames }
@@ -648,6 +688,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
         pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
+    }
+
+    @MainActor
+    func clearDerivedGeoDeliveryAcks(preservingAccountPubkeyHex: String?) {
+        let preserved = preservingAccountPubkeyHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        sentGeoDeliveryAcks = sentGeoDeliveryAcks.filter { $0.recipientPubkeyHex == preserved }
     }
 
     @MainActor
@@ -1064,6 +1112,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.notificationService = notificationService
         self.idBridge = idBridge
+        let initialSeedState = idBridge.persistedDeviceSeedState()
+        self.lastObservedDeviceSeedState = initialSeedState
+        if case .present(let initialSeed) = initialSeedState {
+            idBridge.recordMaterializedDeviceSeed(initialSeed)
+        }
         self.identityManager = identityManager
         self.conversations = conversations
         self.peerIdentityStore = peerIdentityStore

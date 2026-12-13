@@ -180,11 +180,23 @@ final class NostrIdentityBridge: @unchecked Sendable {
 
     // MARK: - Per-Geohash Identities (Location Channels)
 
+    enum PersistedDeviceSeedState: Equatable, Sendable {
+        case present(Data)
+        case absent
+        case unavailable
+    }
+
+    // Tracks the most recent 32-byte device seed materialized by this bridge so
+    // seed rotations are still detected even if `deriveIdentity(forGeohash:)`
+    // lazily created a seed directly on `NostrIdentityBridge` before restore.
+    private var lastMaterializedDeviceSeed: Data?
+
     /// Returns a stable device seed used to derive unlinkable per-geohash identities,
     /// along with whether the seed is durably backed by Keychain and safe to cache.
     private func getOrCreateDeviceSeed() throws -> (seed: Data, durable: Bool, generation: UInt64) {
         cacheLock.lock()
         if let cached = deviceSeedCache {
+            lastMaterializedDeviceSeed = cached
             let generation = cacheGeneration
             cacheLock.unlock()
             return (cached, true, generation)
@@ -196,6 +208,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
 
         cacheLock.lock()
         if let cached = deviceSeedCache {
+            lastMaterializedDeviceSeed = cached
             let generation = cacheGeneration
             cacheLock.unlock()
             return (cached, true, generation)
@@ -209,6 +222,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
             let currentGen = cacheGeneration
             if currentGen == generation {
                 deviceSeedCache = existing
+                lastMaterializedDeviceSeed = existing
             }
             cacheLock.unlock()
             return (existing, currentGen == generation, generation)
@@ -240,6 +254,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
             let currentGen = cacheGeneration
             if currentGen == generation {
                 deviceSeedCache = seed
+                lastMaterializedDeviceSeed = seed
                 persisted = true
             } else {
                 persisted = false
@@ -315,5 +330,50 @@ final class NostrIdentityBridge: @unchecked Sendable {
         storeDerivedInCache(identity)
 
         return identity
+    }
+
+    func persistedDeviceSeedState() -> PersistedDeviceSeedState {
+        cacheLock.lock()
+        if let cached = deviceSeedCache {
+            cacheLock.unlock()
+            return .present(cached)
+        }
+        cacheLock.unlock()
+
+        switch keychain.loadWithResult(key: deviceSeedKey, service: keychainService) {
+        case .success(let data) where data.count == 32:
+            return .present(data)
+        case .success, .itemNotFound:
+            return .absent
+        case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
+            return .unavailable
+        }
+    }
+
+    func lastMaterializedDeviceSeedSnapshot() -> Data? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return lastMaterializedDeviceSeed
+    }
+
+    func recordMaterializedDeviceSeed(_ seed: Data?) {
+        cacheLock.lock()
+        lastMaterializedDeviceSeed = seed
+        cacheLock.unlock()
+    }
+
+    func currentPersistedNostrPublicKeyHex() -> String? {
+        cacheLock.lock()
+        if let cached = currentIdentityCache {
+            cacheLock.unlock()
+            return cached.publicKeyHex.lowercased()
+        }
+        cacheLock.unlock()
+
+        if case .success(let data) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+           let identity = try? JSONDecoder().decode(NostrIdentity.self, from: data) {
+            return identity.publicKeyHex.lowercased()
+        }
+        return nil
     }
 }
