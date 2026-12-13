@@ -51,4 +51,4 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
   - Priority 2 (Normal): Compact public `message` and `boardPost` (`<= 768 B`).
   - Explicitly blocks `voiceFrame`, `fileTransfer`, `fragment`, `requestSync`, `announce`, `prekeyBundle`, and `nostrCarrier` from choking LoRa airtime.
   - Rolling 60-second frame budget (`LongFast: 6/min`, `MediumFast: 14/min`, `ShortFast: 24/min`) and 512-entry packet-ID deduplication prevent both ISM band saturation and BLE↔LoRa echo loops.
-- **Privacy & Safety**: Dedicated `CBCentralManager` isolated from `BLEService`; disconnected, drained, and wiped synchronously on panic wipe.
+- **Privacy & Safety**: Dedicated `CBCentralManager` isolated from `BLEService`; hard-disabled in Stealth Mode (disconnecting any paired radio and withdrawing `.loraBridge` from BLE announces), cleared across identity backup restores, and disconnected, drained, and wiped synchronously on panic wipe.

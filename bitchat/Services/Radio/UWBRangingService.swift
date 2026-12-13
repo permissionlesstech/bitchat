@@ -746,7 +746,13 @@ final class UWBRangingService: ObservableObject {
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Tears down active UWB ranging and verification sessions bound to a
+    /// replaced local identity without altering the user's UWB preference.
+    func resetForIdentityChange() {
+        stopAllSessions(notifyPeers: false)
+    }
 
     func resetForPanic() {
         stopAllSessions(notifyPeers: false)
