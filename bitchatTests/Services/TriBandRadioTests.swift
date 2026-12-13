@@ -472,6 +472,15 @@ struct TriBandWireProtocolTests {
         #expect(reassembler.activeCount == 0)
     }
 
+    @Test func meshtasticBluetoothUUIDsMatchClientAPI() {
+        // The mock radio skips GATT discovery. Keep these expectations independent of the bridge.
+        // https://meshtastic.org/docs/development/device/client-api/#bluetooth-meshbluetoothservice
+        #expect(LoRaHardwareUUIDs.meshtasticService.uppercased() == "6BA1B218-15A8-461F-9FA8-5DCAE273EAFD")
+        #expect(LoRaHardwareUUIDs.meshtasticToRadio.uppercased() == "F75C76D2-129E-4DAD-A1DD-7866124401E7")
+        #expect(LoRaHardwareUUIDs.meshtasticFromRadio.uppercased() == "2C55E69E-4993-11ED-B878-0242AC120002")
+        #expect(LoRaHardwareUUIDs.meshtasticFromNum.uppercased() == "ED9DA18C-A800-4F66-A670-AA7547E34453")
+    }
+
     @Test func kissAndMeshtasticFramingRoundTrip() throws {
         let rawWithSpecials = Data([0x42, 0x43, KISSFrameCodec.fend, 0x01, KISSFrameCodec.fesc, 0xFF])
         let kissWire = KISSFrameCodec.encode(rawWithSpecials)
