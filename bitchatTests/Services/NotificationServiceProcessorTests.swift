@@ -2591,6 +2591,32 @@ struct NotificationServiceProcessorTests {
         output.count = compressedSize
         return output
     }
+
+    private struct ContiguousOnlyBytes: ContiguousBytes {
+        let storage: [UInt8]
+
+        func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+            try storage.withUnsafeBytes(body)
+        }
+    }
+
+    @Test func lowercaseHexEncodesContiguousBuffersSlicesAndSHA256Digests() {
+        #expect(NotificationServiceProcessor.lowercaseHex(ContiguousOnlyBytes(storage: [])) == "")
+        #expect(
+            NotificationServiceProcessor.lowercaseHex(ContiguousOnlyBytes(storage: [0x00, 0x0F, 0xA5, 0xFF]))
+                == "000fa5ff"
+        )
+
+        let full = Data([0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0xFF])
+        let slice = full[1..<5]
+        #expect(NotificationServiceProcessor.lowercaseHex(slice) == "deadbeef")
+
+        let digest = CryptoKit.SHA256.hash(data: Data("abc".utf8))
+        #expect(
+            NotificationServiceProcessor.lowercaseHex(digest)
+                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+    }
 }
 
 private final class LockAsyncSignal: @unchecked Sendable {
