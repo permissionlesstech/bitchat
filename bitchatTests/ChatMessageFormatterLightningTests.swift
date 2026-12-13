@@ -22,7 +22,7 @@ struct ChatMessageFormatterLightningTests {
     @Test func rejectedLightningSchemeTokensRemainVisibleInBothThemes() {
         let (viewModel, formatter) = makeFormatter()
         _ = viewModel
-        let content = "Use lightning:? or lightning:*** or {\"type\":\"lightning:pay\"} or lightning:100%"
+        let content = "Use lightning:? or lightning:*** or _lightning:100%_ or __lightning:pay__ or {\"type\":\"lightning:pay\"} or lightning:100%"
         let message = makeMessage(id: "fmt-ln-rejected", content: content)
 
         #expect(message.contentScan.lightningLinks.isEmpty)
@@ -67,6 +67,18 @@ struct ChatMessageFormatterLightningTests {
                 "Tip lightning:Alice@Example.COM.",
                 "Tip  .",
                 ["lightning:Alice@example.com"]
+            ),
+            (
+                "fmt-ln-enclosing-url-scheme",
+                "Open https://example.com/pay?uri=lightning:\(invoice1) now",
+                "Open https://example.com/pay?uri=lightning:\(invoice1) now",
+                ["lightning:\(invoice1)"]
+            ),
+            (
+                "fmt-ln-enclosing-url-bare",
+                "Open https://example.com/pay?invoice=\(invoice1) now",
+                "Open https://example.com/pay?invoice=\(invoice1) now",
+                ["lightning:\(invoice1)"]
             )
         ]
 
@@ -83,6 +95,18 @@ struct ChatMessageFormatterLightningTests {
             if testCase.id == "fmt-ln-mdlink" {
                 let urls = glass.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
                 #expect(urls == [URL(string: "https://example.com")!])
+            } else if testCase.id == "fmt-ln-enclosing-url-scheme" {
+                let expectedURL = URL(string: "https://example.com/pay?uri=lightning:\(invoice1)")!
+                let glassURLs = glass.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                let matrixURLs = matrix.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                #expect(glassURLs == [expectedURL])
+                #expect(matrixURLs.contains(expectedURL))
+            } else if testCase.id == "fmt-ln-enclosing-url-bare" {
+                let expectedURL = URL(string: "https://example.com/pay?invoice=\(invoice1)")!
+                let glassURLs = glass.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                let matrixURLs = matrix.runs.compactMap { $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                #expect(glassURLs == [expectedURL])
+                #expect(matrixURLs.contains(expectedURL))
             }
         }
     }

@@ -180,15 +180,9 @@ final class ChatMessageFormatter {
                         return LightningLinkExtractor.extractDisplayedSpans(in: content, allowedLinks: allowed)
                     }()
                     let schemeLightningRanges = lightningSpans.filter(\.isSchemeURI).map(\.range)
-                    func overlapsSchemeLightning(_ range: NSRange) -> Bool {
-                        for schemeRange in schemeLightningRanges where NSIntersectionRange(range, schemeRange).length > 0 {
-                            return true
-                        }
-                        return false
-                    }
                     func isEmbeddedInSchemeLightning(_ range: NSRange) -> Bool {
                         for schemeRange in schemeLightningRanges
-                        where range.location > schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
+                        where range.location >= schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
                             return true
                         }
                         return false
@@ -237,7 +231,7 @@ final class ChatMessageFormatter {
                     }
 
                     var keptURLRanges: [NSRange] = []
-                    for match in urlMatches where !overlapsMention(match.range) && !overlapsSchemeLightning(match.range) {
+                    for match in urlMatches where !overlapsMention(match.range) && !isEmbeddedInSchemeLightning(match.range) {
                         allMatches.append((match.range, "url"))
                         keptURLRanges.append(match.range)
                     }
@@ -253,7 +247,7 @@ final class ChatMessageFormatter {
                     }
 
                     for span in lightningSpans
-                    where !overlapsMention(span.range) && (span.isSchemeURI || !overlapsKeptURL(span.range)) {
+                    where !overlapsMention(span.range) && !overlapsKeptURL(span.range) {
                         allMatches.append((span.range, "lightning"))
                     }
                     allMatches.sort { $0.range.location < $1.range.location }
@@ -518,15 +512,9 @@ final class ChatMessageFormatter {
                     return LightningLinkExtractor.extractDisplayedSpans(in: content, allowedLinks: allowed)
                 }()
                 let schemeLightningRanges = lightningSpans.filter(\.isSchemeURI).map(\.range)
-                func overlapsSchemeLightning(_ range: NSRange) -> Bool {
-                    for schemeRange in schemeLightningRanges where NSIntersectionRange(range, schemeRange).length > 0 {
-                        return true
-                    }
-                    return false
-                }
                 func isEmbeddedInSchemeLightning(_ range: NSRange) -> Bool {
                     for schemeRange in schemeLightningRanges
-                    where range.location > schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
+                    where range.location >= schemeRange.location && NSIntersectionRange(range, schemeRange).length > 0 {
                         return true
                     }
                     return false
@@ -573,7 +561,7 @@ final class ChatMessageFormatter {
                 }
 
                 var keptURLRanges: [NSRange] = []
-                for match in urlMatches where !overlapsMention(match.range) && !overlapsSchemeLightning(match.range) {
+                for match in urlMatches where !overlapsMention(match.range) && !isEmbeddedInSchemeLightning(match.range) {
                     allMatches.append((match.range, "url"))
                     keptURLRanges.append(match.range)
                 }
@@ -587,7 +575,7 @@ final class ChatMessageFormatter {
                     return false
                 }
                 for span in lightningSpans
-                where !overlapsMention(span.range) && (span.isSchemeURI || !overlapsKeptURL(span.range)) {
+                where !overlapsMention(span.range) && !overlapsKeptURL(span.range) {
                     allMatches.append((span.range, "lightning"))
                 }
                 allMatches.sort { $0.range.location < $1.range.location }

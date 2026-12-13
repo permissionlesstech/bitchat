@@ -458,7 +458,7 @@ struct MessageFormattingEngineTests {
         ])
     }
 
-    @Test func extractLightningLinks_validatesPayloadsUnwrapsPairedMarkupAndRescansAdjacentTokens() {
+    @MainActor @Test func extractLightningLinks_validatesPayloadsUnwrapsPairedMarkupAndRescansAdjacentTokens() {
         let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
         let invoice2 = "lntb10u1pjsecondinvoice0000000000000000000000000000000000000000000"
         let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserx"
@@ -544,6 +544,49 @@ struct MessageFormattingEngineTests {
             "lightning:Alice@example.com"
         ])
         #expect(String(repeating: "lightning:", count: 5_000).extractLightningLinks().isEmpty)
+        let linearClock = ContinuousClock()
+        let linearElapsed = linearClock.measure {
+            #expect(String(repeating: "lightning:x,", count: 5_000).extractLightningLinks().isEmpty)
+            #expect(String(repeating: "lightning:)", count: 5_000).extractLightningLinks().isEmpty)
+            #expect(
+                String(repeating: "lightning:lnbc10000000000000000000(", count: 1_500).extractLightningLinks()
+                    == ["lightning:lnbc10000000000000000000"]
+            )
+        }
+        #expect(linearElapsed < .seconds(1))
+        #expect("foo_lightning:bar,lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("cafe\u{0301}_lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("lightning:https://example.com/pay,**lightning:https://example.com/tip**".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:https://example.com/tip"
+        ])
+        #expect("_lightning:https://example.com/pay?token=abc_def_".extractLightningLinks() == [
+            "lightning:https://example.com/pay?token=abc_def"
+        ])
+        let underscoreRejected = "_lightning:100%_ and __lightning:pay__"
+        #expect(underscoreRejected.extractLightningLinks().isEmpty)
+        let keychain = MockKeychain()
+        let suiteName = "MessageFormattingEngineTests.Lightning.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let rejectedMsg = BitchatMessage(sender: "bob", content: underscoreRejected, timestamp: Date(), isRelay: false)
+        #expect(String(formatter.formatMessageBody(rejectedMsg, colorScheme: .dark, theme: .liquidGlass).characters) == underscoreRejected)
+        #expect(
+            String(formatter.formatMessageAsText(rejectedMsg, colorScheme: .dark, theme: .matrix).characters)
+                == "<@bob> \(underscoreRejected) [\(rejectedMsg.formattedTimestamp)]"
+        )
 
         // Combining marks fused onto `:` are rejected instead of stripped via Character dropFirst(10);
         // fallback query suffixes and unclosed openers recover cleanly.
