@@ -298,7 +298,13 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
     var sentWiFiAccepts: [(Data, PeerID)] = []
     var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
     var injectedPackets: [BitchatPacket] = []
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket, (@MainActor @Sendable (Bool) -> Void)?) -> Bool)?
+    var onOutboundMeshPacketForBridge: (
+        @MainActor @Sendable (
+            BitchatPacket,
+            Bool,
+            (@MainActor @Sendable (Bool) -> Void)?
+        ) -> LoRaBridgeEnqueueResult
+    )?
 
     func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {
         if enabled {
@@ -1588,8 +1594,8 @@ struct LoRaBridgeServiceTests {
         bridgeB.onAvailabilityChanged = { enabled in
             bobBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, onCompletion in
-            bridgeA?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, onCompletion in
+            bridgeA?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeB.onInboundMeshPacket = { [weak bobBLE] packet in
             bobBLE?.injectExternalMeshPacket(packet)
@@ -1699,8 +1705,8 @@ struct LoRaBridgeServiceTests {
         bridgeA.onAvailabilityChanged = { enabled in
             aliceBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, onCompletion in
-            bridgeA?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, allowEviction, onCompletion in
+            bridgeA?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeA.setEnabled(true)
         bridgeA.connectToRadio(deviceID: "lora-queue-gate")
@@ -1878,8 +1884,8 @@ struct LoRaBridgeServiceTests {
         bridgeEvict.onAvailabilityChanged = { enabled in
             senderEvict.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        senderEvict.onOutboundMeshPacketForBridge = { [weak bridgeEvict] packet, onCompletion in
-            bridgeEvict?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        senderEvict.onOutboundMeshPacketForBridge = { [weak bridgeEvict] packet, allowEviction, onCompletion in
+            bridgeEvict?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
         bridgeEvict.setEnabled(true)
         bridgeEvict.connectToRadio(deviceID: "lora-evict")
@@ -1926,25 +1932,23 @@ struct LoRaBridgeServiceTests {
         let storeCheck = CourierStore(persistsToDisk: false)
         #expect(storeCheck.deposit(validEnvelope, from: aliceBLE.noiseStaticPublicKeyData(), tier: .verified))
         #expect(storeCheck.deposit(validEnvelope, from: aliceBLE.noiseStaticPublicKeyData(), tier: .verified))
-        let firstClaims = storeCheck.claimEnvelopesForExternalRadioBridge()
-        #expect(firstClaims.count == 1)
+        let firstClaim = try #require(storeCheck.claimNextEnvelopeForExternalRadioBridge())
         // In-flight claim blocks duplicate bridging while queued:
-        #expect(storeCheck.claimEnvelopesForExternalRadioBridge().isEmpty)
+        #expect(storeCheck.claimNextEnvelopeForExternalRadioBridge() == nil)
         // Rejection/eviction releases the claim so a subsequent drain retries:
         storeCheck.completeExternalRadioBridge(
-            ciphertext: firstClaims[0].envelope.ciphertext,
-            token: firstClaims[0].token,
+            ciphertext: firstClaim.envelope.ciphertext,
+            token: firstClaim.token,
             transmitted: false
         )
-        let retryClaims = storeCheck.claimEnvelopesForExternalRadioBridge()
-        #expect(retryClaims.count == 1)
+        let retryClaim = try #require(storeCheck.claimNextEnvelopeForExternalRadioBridge())
         // Confirmed air transmission marks the envelope bridged permanently:
         storeCheck.completeExternalRadioBridge(
-            ciphertext: retryClaims[0].envelope.ciphertext,
-            token: retryClaims[0].token,
+            ciphertext: retryClaim.envelope.ciphertext,
+            token: retryClaim.token,
             transmitted: true
         )
-        #expect(storeCheck.claimEnvelopesForExternalRadioBridge().isEmpty)
+        #expect(storeCheck.claimNextEnvelopeForExternalRadioBridge() == nil)
 
         let pkt1 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
         let pkt2 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
@@ -2071,8 +2075,8 @@ struct LoRaBridgeServiceTests {
         bridgeGateway.onOutboundCapacityAvailable = { [weak gatewayBLE] in
             gatewayBLE?.flushCarriedCourierEnvelopesToExternalRadio()
         }
-        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, onCompletion in
-            bridgeGateway?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, onCompletion in
+            bridgeGateway?.enqueuePacketForLoRaBridge(packet, allowEviction: allowEviction, onCompletion: onCompletion) ?? .queueFullOrUnavailable
         }
 
         var bobInboundPackets: [BitchatPacket] = []
@@ -2402,6 +2406,126 @@ struct LoRaBridgeServiceTests {
         )
         #expect(openedOnPrimary)
         #expect(primaryCapture.messages().first?.content == "relay-prekey-sibling-safe")
+    }
+
+    @Test func fortyCarriedEnvelopesRefillOnlyFreeQueueSlotsWithoutEvictingPartiallyTransmittedMultiWindowMail() throws {
+        func makeIsolatedBLEService() -> BLEService {
+            let keychain = MockKeychain()
+            let identityManager = MockIdentityManager(keychain)
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let service = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            service.courierStore = CourierStore(persistsToDisk: false)
+            return service
+        }
+
+        var clock = Date()
+        let gatewayBLE = makeIsolatedBLEService()
+        gatewayBLE.courierStore = CourierStore(persistsToDisk: false, now: { clock })
+        let bobKey = Data((0..<32).map { UInt8(($0 * 13 + 7) & 0xFF) })
+        let recipientTag = CourierEnvelope.recipientTag(
+            noiseStaticKey: bobKey,
+            epochDay: CourierEnvelope.epochDay(for: clock)
+        )
+
+        let backendGateway = MockLoRaBackend()
+        let backendBob = MockLoRaBackend()
+        backendGateway.airPeer = backendBob
+        backendBob.airPeer = backendGateway
+
+        let bridgeGateway = LoRaBridgeService(backend: backendGateway, now: { clock }, userDefaults: makeIsolatedDefaults())
+        let bridgeBob = LoRaBridgeService(backend: backendBob, now: { clock }, userDefaults: makeIsolatedDefaults())
+        bridgeGateway.scheduleDrain = { _, _ in }
+        bridgeBob.scheduleDrain = { _, _ in }
+
+        var bobReassembledPayloads: [Data] = []
+        bridgeBob.onInboundMeshPacket = { packet in
+            bobReassembledPayloads.append(packet.payload)
+        }
+
+        bridgeGateway.onAvailabilityChanged = { [weak gatewayBLE] enabled in
+            gatewayBLE?.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        bridgeGateway.onOutboundCapacityAvailable = { [weak gatewayBLE] in
+            gatewayBLE?.flushCarriedCourierEnvelopesToExternalRadio()
+        }
+        gatewayBLE.onOutboundMeshPacketForBridge = { [weak bridgeGateway] packet, allowEviction, onCompletion in
+            bridgeGateway?.enqueuePacketForLoRaBridge(
+                packet,
+                allowEviction: allowEviction,
+                onCompletion: onCompletion
+            ) ?? .queueFullOrUnavailable
+        }
+
+        // Fill all 40 slots of `gatewayBLE.courierStore` BEFORE the LoRa radio connects,
+        // starting with a 1,250-byte high-entropy envelope that spans 7 LongFast frames
+        // (> 1 rolling 60 s airtime window) followed by 39 compact envelopes.
+        var expectedPayloads: [Data] = []
+        for idx in 0..<CourierStore.Limits.maxEnvelopes {
+            let depositorKey = Data((0..<32).map { byte in UInt8(((idx / 5) * 41 + byte * 7 + 3) & 0xFF) })
+            let cipherLength = (idx == 0) ? 1250 : 96
+            let ciphertext = Data((0..<cipherLength).map { pos in
+                UInt8(((idx + 1) * 73 ^ (pos * 151) ^ (pos >> 3) ^ 0x4B) & 0xFF)
+            })
+            let env = CourierEnvelope(
+                recipientTag: recipientTag,
+                expiry: UInt64(clock.addingTimeInterval(3600).timeIntervalSince1970 * 1000),
+                ciphertext: ciphertext,
+                copies: 1
+            )
+            #expect(gatewayBLE.courierStore.deposit(env, from: depositorKey, tier: .favorite))
+            expectedPayloads.append(try #require(env.encode()))
+        }
+        #expect(!gatewayBLE.courierStore.isEmpty)
+
+        // Connect LoRa radios on LongFast (6 frames / 60 s):
+        // Window 0 transmits chunks 0..5 of Envelope #0 (1 chunk remaining at queue head)
+        // and fills slots 1..23 with Envelopes #1..#23 — Envelopes #24..#39 MUST stay in
+        // `courierStore` without evicting Envelope #0 or wasting its 6 transmitted frames!
+        bridgeBob.setEnabled(true)
+        bridgeBob.setRegionPreset(.longFast)
+        bridgeBob.connectToRadio(deviceID: "bob-40")
+
+        bridgeGateway.setEnabled(true)
+        bridgeGateway.setRegionPreset(.longFast)
+        bridgeGateway.connectToRadio(deviceID: "gw-40")
+        gatewayBLE.flushCarriedCourierEnvelopesToExternalRadio()
+
+        #expect(bridgeGateway.pendingOutboundCount == LoRaBridgeService.Limits.maxPendingOutboundPackets)
+        #expect(backendGateway.transmittedFrames.count == LoRaRegionPreset.longFast.maxFramesPerMinute)
+        #expect(bobReassembledPayloads.isEmpty) // Envelope #0 still awaits chunk 7 in Window 1
+
+        // Compute exact expected frame total across all 40 envelopes (zero wasted frames!):
+        let expectedTotalFrames = try expectedPayloads.reduce(0) { sum, payload in
+            let pkt = BitchatPacket(
+                type: MessageType.courierEnvelope.rawValue,
+                senderID: gatewayBLE.myPeerID.routingData ?? Data(count: 8),
+                recipientID: nil,
+                timestamp: UInt64(clock.timeIntervalSince1970 * 1000),
+                payload: payload,
+                signature: nil,
+                ttl: LoRaRelayPolicy.maxBridgedInboundTTL
+            )
+            let chunkCount = try #require(LoRaFrameCodec.encodePacket(pkt, preset: .longFast)).count
+            return sum + chunkCount
+        }
+
+        // Drain across rolling 60 s windows until all 40 carried envelopes finish bridging.
+        for _ in 0..<12 where bridgeGateway.packetsBridgedOutbound < CourierStore.Limits.maxEnvelopes {
+            clock = clock.addingTimeInterval(61.0)
+            bridgeGateway.drainOutboundQueue()
+        }
+
+        #expect(bridgeGateway.pendingOutboundCount == 0)
+        #expect(bridgeGateway.packetsBridgedOutbound == CourierStore.Limits.maxEnvelopes)
+        #expect(bridgeBob.packetsBridgedInbound == CourierStore.Limits.maxEnvelopes)
+        #expect(bobReassembledPayloads == expectedPayloads)
+        // Zero evictions => exact frame count transmitted with not a single wasted chunk!
+        #expect(backendGateway.transmittedFrames.count == expectedTotalFrames)
     }
 }
 

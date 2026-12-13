@@ -419,32 +419,33 @@ final class CourierStore: @unchecked Sendable {
         }
     }
 
-    /// Atomically claims carried envelopes that have not yet finished bridging
-    /// over an external radio (e.g. LoRa) and have no in-flight radio queue
-    /// attempt. Call `completeExternalRadioBridge` with `transmitted: true`
-    /// once air transmission completes (or if the envelope is permanently
-    /// ineligible for RF framing), or `false` on queue rejection/eviction so a
-    /// later queue drain or sweep retries the envelope.
-    func claimEnvelopesForExternalRadioBridge() -> [(envelope: CourierEnvelope, token: UUID)] {
+    /// Atomically claims the oldest carried envelope that has not yet finished
+    /// bridging over an external radio (e.g. LoRa), is not in `excluded`, and
+    /// has no in-flight radio queue attempt. Claiming one envelope at a time
+    /// lets the caller stop as soon as the radio queue fills without evicting
+    /// already-queued or partially transmitted packets.
+    func claimNextEnvelopeForExternalRadioBridge(
+        excluding excluded: Set<Data> = []
+    ) -> (envelope: CourierEnvelope, token: UUID)? {
         let date = now()
         return queue.sync {
-            guard !envelopes.isEmpty else { return [] }
+            guard !envelopes.isEmpty else { return nil }
             if pruneExpiredLocked(at: date) {
                 persistLocked()
             }
             pruneExternalRadioTrackingLocked()
-            var claimed: [(envelope: CourierEnvelope, token: UUID)] = []
             for stored in envelopes {
                 let key = stored.ciphertext
-                guard !bridgedExternalRadioCiphertexts.contains(key),
+                guard !excluded.contains(key),
+                      !bridgedExternalRadioCiphertexts.contains(key),
                       inFlightExternalRadioTokens[key] == nil else {
                     continue
                 }
                 let token = UUID()
                 inFlightExternalRadioTokens[key] = token
-                claimed.append((stored.envelope.withCopies(1), token))
+                return (stored.envelope.withCopies(1), token)
             }
-            return claimed
+            return nil
         }
     }
 

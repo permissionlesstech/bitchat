@@ -139,8 +139,12 @@ final class TriBandRadioCoordinator: ObservableObject {
         loraBridgeService.onOutboundCapacityAvailable = { [weak transport] in
             transport?.flushCarriedCourierEnvelopesToExternalRadio()
         }
-        transport.onOutboundMeshPacketForBridge = { [weak self] packet, onCompletion in
-            self?.loraBridgeService.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        transport.onOutboundMeshPacketForBridge = { [weak self] packet, allowEviction, onCompletion in
+            self?.loraBridgeService.enqueuePacketForLoRaBridge(
+                packet,
+                allowEviction: allowEviction,
+                onCompletion: onCompletion
+            ) ?? .queueFullOrUnavailable
         }
 
         refreshForPrivacyMode()

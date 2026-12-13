@@ -97,7 +97,7 @@ extension BLEService {
               LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return false
         }
-        return sink(packet, onCompletion)
+        return sink(packet, true, onCompletion).isEnqueued
     }
 
     @MainActor
@@ -108,28 +108,33 @@ extension BLEService {
             return
         }
         let store = courierStore
-        let claimed = store.claimEnvelopesForExternalRadioBridge()
-        guard !claimed.isEmpty else { return }
-        for (envelope, token) in claimed {
+        var skippedAlreadyQueued: Set<Data> = []
+        while !isPanicSuspended,
+              let (envelope, token) = store.claimNextEnvelopeForExternalRadioBridge(excluding: skippedAlreadyQueued) {
             let ciphertext = envelope.ciphertext
             guard let packet = makeExternalLoRaCourierPacket(envelope),
                   LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
                 store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
                 continue
             }
-            let accepted = sink(packet) { transmitted in
+            let result = sink(packet, false) { transmitted in
                 store.completeExternalRadioBridge(
                     ciphertext: ciphertext,
                     token: token,
                     transmitted: transmitted
                 )
             }
-            if !accepted {
-                store.completeExternalRadioBridge(
-                    ciphertext: ciphertext,
-                    token: token,
-                    transmitted: false
-                )
+            switch result {
+            case .enqueued:
+                continue
+            case .alreadyHandledOrIneligible:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
+            case .alreadyQueued:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: false)
+                skippedAlreadyQueued.insert(ciphertext)
+            case .queueFullOrUnavailable:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: false)
+                return
             }
         }
     }

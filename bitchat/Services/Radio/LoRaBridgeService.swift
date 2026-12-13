@@ -696,8 +696,13 @@ final class LoRaBridgeService: ObservableObject {
         let wirePacketID: UInt32
         let priority: LoRaTrafficPriority
         let enqueuedAt: Date
+        let totalChunks: Int
         var remainingChunks: [LoRaChunkFrame]
         let onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+
+        var hasTransmittedChunks: Bool {
+            remainingChunks.count < totalChunks
+        }
     }
 
     @Published private(set) var isEnabled: Bool
@@ -841,44 +846,76 @@ final class LoRaBridgeService: ObservableObject {
         _ packet: BitchatPacket,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) -> Bool {
-        guard isEnabled, connectionState.isConnected else { return false }
-        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet) else {
-            return false
+        enqueuePacketForLoRaBridge(
+            packet,
+            allowEviction: true,
+            onCompletion: onCompletion
+        ).isEnqueued
+    }
+
+    /// Evaluates `packet` for LoRa transmission and returns a structured
+    /// admission outcome. Setting `allowEviction: false` restricts admission to
+    /// free queue slots so carried-store refills never displace already-queued
+    /// or partially transmitted packets.
+    @discardableResult
+    func enqueuePacketForLoRaBridge(
+        _ packet: BitchatPacket,
+        allowEviction: Bool = true,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) -> LoRaBridgeEnqueueResult {
+        guard isEnabled, connectionState.isConnected else {
+            return .queueFullOrUnavailable
         }
-        guard let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
+        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet),
+              let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
               let firstFrame = frames.first else {
-            return false
+            return .alreadyHandledOrIneligible
         }
 
         let dedupPacketID = LoRaFrameCodec.stablePacketID(for: packet)
         let wirePacketID = firstFrame.packetID
         // Loop prevention: never re-transmit a packet/envelope we already bridged in or out.
-        guard !seenPacketIDSet.contains(dedupPacketID) else { return false }
+        if seenPacketIDSet.contains(dedupPacketID) {
+            if outboundQueue.contains(where: { $0.dedupPacketID == dedupPacketID }) {
+                return .alreadyQueued
+            }
+            return .alreadyHandledOrIneligible
+        }
 
         let entry = OutboundQueueEntry(
             dedupPacketID: dedupPacketID,
             wirePacketID: wirePacketID,
             priority: priority,
             enqueuedAt: now(),
+            totalChunks: frames.count,
             remainingChunks: frames,
             onCompletion: onCompletion
         )
 
         if outboundQueue.count >= Limits.maxPendingOutboundPackets {
-            // Evict the lowest-priority (highest rawValue), oldest entry if the new
-            // packet is at least as urgent; otherwise drop the new packet.
+            guard allowEviction else {
+                return .queueFullOrUnavailable
+            }
+            // Evict the lowest-priority (highest rawValue) entry, preferring
+            // untransmitted packets over partially transmitted ones so equal-priority
+            // bursts never waste already-spent airtime frames.
             if let victimIndex = outboundQueue.indices.max(by: { lhs, rhs in
                 let a = outboundQueue[lhs]
                 let b = outboundQueue[rhs]
                 if a.priority != b.priority { return a.priority < b.priority }
+                if a.hasTransmittedChunks != b.hasTransmittedChunks {
+                    return a.hasTransmittedChunks
+                }
                 return a.enqueuedAt > b.enqueuedAt
-            }), outboundQueue[victimIndex].priority >= priority {
+            }),
+               outboundQueue[victimIndex].priority >= priority,
+               !(outboundQueue[victimIndex].priority == priority && outboundQueue[victimIndex].hasTransmittedChunks) {
                 let evicted = outboundQueue.remove(at: victimIndex)
                 forgetSeenPacketID(evicted.dedupPacketID)
                 forgetSeenWireFrameID(evicted.wirePacketID)
                 evicted.onCompletion?(false)
             } else {
-                return false
+                return .queueFullOrUnavailable
             }
         }
 
@@ -887,11 +924,14 @@ final class LoRaBridgeService: ObservableObject {
         outboundQueue.append(entry)
         outboundQueue.sort { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.hasTransmittedChunks != rhs.hasTransmittedChunks {
+                return lhs.hasTransmittedChunks
+            }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
         pendingOutboundCount = outboundQueue.count
         drainOutboundQueue()
-        return true
+        return .enqueued
     }
 
     /// Transmits queued LoRa chunks up to the rolling 60-second airtime cap.
