@@ -31,7 +31,11 @@ struct ChatViewModelServiceBundle {
             weak var value: Transport?
         }
         let meshBox = WeakTransportBox(value: meshService)
-        let nostrTransport = nostrTransport ?? NostrTransport(keychain: keychain, idBridge: idBridge)
+        let nostrTransport = nostrTransport ?? NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager
+        )
         nostrTransport.senderPeerIDProvider = {
             meshBox.value?.myPeerID ?? PeerID(str: "")
         }
@@ -283,6 +287,22 @@ private extension ChatViewModelBootstrapper {
             .sink { [weak viewModel] _ in
                 MainActor.assumeIsolated {
                     viewModel?.syncDirectNostrRoutes()
+                }
+            }
+            .store(in: &viewModel.cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.syncDirectNostrRoutes()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.syncDirectNostrRoutes()
+                    }
                 }
             }
             .store(in: &viewModel.cancellables)

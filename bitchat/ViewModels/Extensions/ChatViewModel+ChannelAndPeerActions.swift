@@ -447,10 +447,13 @@ extension ChatViewModel {
     /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
     /// mutual-DM Noise exchange, or member-proven shared encrypted group binding.
     func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>? = nil) -> Bool {
+        guard !isPeerBlocked(peerID) else { return false }
         if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
             return true
         }
-        if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
+        if let route = nostrPeerRouteStore.route(forPeerID: peerID),
+           !identityManager.isBlocked(fingerprint: route.peerNoisePublicKey.sha256Fingerprint()),
+           !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) {
             return true
         }
         let short = peerID.toShort()

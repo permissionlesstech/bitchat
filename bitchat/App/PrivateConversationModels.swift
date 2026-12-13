@@ -802,6 +802,13 @@ final class PrivateConversationModel {
                 }
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshSelectedConversation()
+            }
+            .store(in: &cancellables)
     }
 
     private func refreshSelectedConversation() {
@@ -982,7 +989,21 @@ final class PrivateConversationModel {
             return .meshReachable
         }
         let favorite = favoriteStatus(for: headerPeerID)
-        let hasFavoriteNostr = (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
+        let isFavoriteBlocked: Bool = {
+            guard let favorite else { return false }
+            if favorite.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+               chatViewModel.identityManager.isBlocked(fingerprint: favorite.peerNoisePublicKey.sha256Fingerprint()) {
+                return true
+            }
+            if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite.peerNostrPublicKey),
+               chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
+                return true
+            }
+            return false
+        }()
+        let hasFavoriteNostr = !isFavoriteBlocked
+            && !chatViewModel.isPeerBlocked(headerPeerID)
+            && (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
         if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
             return nostrRelaysUp ? .nostrAvailable : .nostrQueued
         }
