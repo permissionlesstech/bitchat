@@ -108,6 +108,8 @@ final class GroupStore: ObservableObject {
     private nonisolated static let encryptionKeychainKey = "groupStoreEncryptionKey"
     /// Start of every per-group key name; see `keychainKey(for:)`.
     private nonisolated static let groupKeyPrefix = "groupKey-"
+    /// Start of every retired-key item name; see `retiredKeysKeychainKey(for:)`.
+    private nonisolated static let retiredKeysPrefix = "groupRetiredKeys-"
 
     /// All groups this device is a member of, in creation/join order.
     @Published private(set) var groups: [BitchatGroup] = []
@@ -730,7 +732,7 @@ final class GroupStore: ObservableObject {
     }
 
     private nonisolated static func retiredKeysKeychainKey(for groupID: Data) -> String {
-        "groupRetiredKeys-\(groupID.hexEncodedString())"
+        "\(retiredKeysPrefix)\(groupID.hexEncodedString())"
     }
 
     private func retire(_ retired: RetiredKey, groupID: Data) {
@@ -973,13 +975,15 @@ final class GroupStore: ObservableObject {
         }
     }
 
-    /// Deletes the store key and the key of every group. The deletion goes by
-    /// name prefix, because the IDs of unloaded groups were only in the deleted
-    /// file. A failure stays pending for `retryKeyScrubIfPending()`.
+    /// Deletes the store key and the current and retired keys of every group.
+    /// The deletion goes by name prefix, because the IDs of unloaded groups were
+    /// only in the deleted file. A failure stays pending for
+    /// `retryKeyScrubIfPending()`.
     private func scrubDurableKeys() {
         let storeKeyDeleted = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         let groupKeysDeleted = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
-        keyScrubPending = !(storeKeyDeleted && groupKeysDeleted)
+        let retiredKeysDeleted = keychain.deleteIdentityKeys(withPrefix: Self.retiredKeysPrefix)
+        keyScrubPending = !(storeKeyDeleted && groupKeysDeleted && retiredKeysDeleted)
     }
 
     /// Runs on every save and when protected data becomes available. Only in

@@ -312,7 +312,7 @@ struct GroupStoreTests {
         #expect(keychain.getIdentityKey(forKey: item) == nil)
         #expect(store.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == oldKey)
         keychain.blockedIdentitySaveKeys = []
-        #expect(await TestHelpers.waitUntil({ keychain.getIdentityKey(forKey: item) != nil }, timeout: TestConstants.longTimeout))
+        #expect(await TestHelpers.waitUntil { keychain.getIdentityKey(forKey: item) != nil })
         let (restarted, cleanUpRestarted) = persistingStore(keychain: keychain)
         defer { cleanUpRestarted() }
         #expect(restarted.retiredKey(forGroupID: group.groupID, epoch: group.epoch, at: Date()) == oldKey)
@@ -403,6 +403,30 @@ struct GroupStoreTests {
 
         #expect(await TestHelpers.waitUntil { keychain.getIdentityKey(forKey: item) == nil })
         withExtendedLifetime(store) {}
+    }
+
+    /// A RAM-only launch knows no group IDs, so it deletes retired keys by name too.
+    @Test func ramOnlyLaunchDeletesRetiredKeysOfGroupsFromAnEarlierLaunch() throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let everyday = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let creator = makeMember(seed: 0xC1)
+        let group = try #require(everyday.createGroup(named: "crew", creator: creator))
+        #expect(everyday.rotateKey(groupID: group.groupID, members: [creator]) != nil)
+        AppSupportFileStore.drainPendingWrites()
+        let item = "groupRetiredKeys-\(group.groupID.hexEncodedString())"
+        #expect(keychain.getIdentityKey(forKey: item) != nil)
+
+        defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+        defaults.set(false, forKey: PrivacyModeSettings.persistHistoryKey)
+        _ = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+
+        #expect(keychain.getIdentityKey(forKey: item) == nil)
     }
 
     @Test func retiredKeysStayInMemoryWhenHistoryIsNotPersisted() throws {
