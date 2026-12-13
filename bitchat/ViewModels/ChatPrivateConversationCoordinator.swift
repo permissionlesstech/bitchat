@@ -725,10 +725,10 @@ final class ChatPrivateConversationCoordinator {
         // Favorite notifications ride the PM channel over account Nostr DMs;
         // never let geohash DMs mutate favorite or identity state, and never
         // emit a redundant kind-1059 DELIVERED ACK for favorite control frames.
-        if !isGeohashDM,
-           pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
+        let trimmed = pm.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isGeohashDM, NotificationServiceProcessor.isFavoriteControlContent(trimmed) {
             handleFavoriteNotification(
-                pm.content,
+                trimmed,
                 from: convKey,
                 senderNickname: senderName,
                 senderNostrPubkeyHex: senderPubkey,
@@ -860,8 +860,7 @@ final class ChatPrivateConversationCoordinator {
         }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              !trimmed.hasPrefix("[FAVORITED]"),
-              !trimmed.hasPrefix("[UNFAVORITED]"),
+              !NotificationServiceProcessor.isFavoriteControlContent(trimmed),
               !trimmed.hasPrefix("verify:") else {
             return (convKey, false)
         }
@@ -997,8 +996,9 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        if message.content.hasPrefix("[FAVORITED]") || message.content.hasPrefix("[UNFAVORITED]") {
-            handleFavoriteNotification(message.content, from: senderPeerID, senderNickname: message.sender)
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if NotificationServiceProcessor.isFavoriteControlContent(trimmed) {
+            handleFavoriteNotification(trimmed, from: senderPeerID, senderNickname: message.sender)
             return
         }
 
