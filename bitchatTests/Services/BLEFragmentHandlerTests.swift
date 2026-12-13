@@ -40,6 +40,22 @@ struct BLEFragmentHandlerTests {
     }
 
     @Test
+    func rotatingHintsCannotEnterFragmentStorageOrRelay() {
+        let recorder = Recorder()
+        let handler = makeHandler(recorder: recorder)
+        for sender in [localPeerID, remotePeerID] {
+            let packet = makeFragmentPacket(
+                sender: sender, index: 0, total: 2, originalType: MessageType.announceV2.rawValue
+            )
+            #expect(!handler.handle(packet, from: sender))
+        }
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.appendedHeaders.isEmpty)
+        #expect(recorder.ingressChecks.isEmpty)
+        #expect(recorder.reinjectedPackets.isEmpty)
+    }
+
+    @Test
     func ownFragmentIsTrackedForSyncButNotAssembled() {
         let recorder = Recorder()
         let handler = makeHandler(recorder: recorder)

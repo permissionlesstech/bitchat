@@ -42,7 +42,8 @@ final class BLEFragmentHandler {
         // the fragment's claimed senderID must not authorize a third-party
         // reassembled inner packet.
         let rsrResponder = packet.isRSR ? boundPeerID : nil
-        guard let header = BLEFragmentHeader(packet: packet, rsrResponder: rsrResponder) else { return false }
+        guard let header = BLEFragmentHeader(packet: packet, rsrResponder: rsrResponder),
+              header.originalType != MessageType.announceV2.rawValue else { return false }
 
         // Fragments are already MTU-sized and never carry another fragment;
         // rejecting nested fragments prevents recursive reassembly, stops

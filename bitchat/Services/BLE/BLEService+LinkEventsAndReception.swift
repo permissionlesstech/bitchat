@@ -361,8 +361,7 @@ extension BLEService {
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
         priority: BLEOutboundWritePriority,
-        requiredAuthenticatedPeer: PeerID?,
-        queueOnBackpressure: Bool
+        requiredAuthenticatedPeer: PeerID?
     ) -> Bool {
         let uuid = peripheral.identifier.uuidString
         if let peerID = requiredAuthenticatedPeer {
@@ -383,7 +382,6 @@ extension BLEService {
                 peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
                 return true
             }
-            guard queueOnBackpressure else { return false }
 
             let attempt = pendingPeripheralWrites.enqueueReportingAcceptance(
                 data: data,
@@ -869,11 +867,13 @@ extension BLEService {
         // An alias is never a routing identity. Consume before attribution,
         // duplicate caches, last-seen updates, gossip and relay scheduling.
         if packet.type == MessageType.announceV2.rawValue {
-            guard TransportConfig.rotatingPresenceEnabled,
-                  let owner = linkBindings.boundPeer(for: link),
-                  linkAuth.isAuthenticated(link, for: owner),
-                  let generation = noiseService.sessionGeneration(for: owner) else { return }
-            _ = privateMediaSessions.observePresence(packet, for: owner, generation: generation, at: Date())
+            // Noise work takes a second turn on messageQueue. Take the same
+            // hop even for frames decoded together in one BLE callback.
+            guard rotatingPresenceEnabled, let lifecycle = capturePanicLifecycleGeneration() else { return }
+            messageQueue.async { [weak self] in
+                guard let self, self.isCurrentPanicLifecycleGeneration(lifecycle) else { return }
+                self.observeDirectPresence(packet, on: link)
+            }
             return
         }
         let claimedSenderID = PeerID(hexData: packet.senderID)
@@ -927,6 +927,32 @@ extension BLEService {
             boundPeerID: linkBoundPeerID,
             ingressLink: link
         )
+    }
+
+    private func observeDirectPresence(
+        _ packet: BitchatPacket, on link: BLEIngressLinkID, allowReconciliation: Bool = true
+    ) {
+        let epoch = UInt32(exactly: packet.timestamp / 3_600_000)
+        guard rotatingPresenceEnabled, let owner = linkBindings.boundPeer(for: link),
+              linkAuth.isAuthenticated(link, for: owner),
+              let generation = noiseService.sessionGeneration(for: owner) else {
+            logPresence(epoch: epoch, outcome: "hint-unauthenticated-link")
+            return
+        }
+        // M3 can be in this same burst. Its queued generation callback drains
+        // early ciphertexts. Follow that callback once, never cache early hints.
+        if allowReconciliation, privateMediaSessions.currentGeneration(for: owner) != generation,
+           let lifecycle = capturePanicLifecycleGeneration() {
+            messageQueue.async { [weak self] in
+                guard let self, self.isCurrentPanicLifecycleGeneration(lifecycle),
+                      self.linkBindings.boundPeer(for: link) == owner,
+                      self.noiseService.sessionGeneration(for: owner) == generation else { return }
+                self.observeDirectPresence(packet, on: link, allowReconciliation: false)
+            }
+            return
+        }
+        let result = privateMediaSessions.observePresence(packet, for: owner, generation: generation, at: Date())
+        logPresence(epoch: epoch, outcome: result.rawValue)
     }
 
     func handleReceivedPacket(

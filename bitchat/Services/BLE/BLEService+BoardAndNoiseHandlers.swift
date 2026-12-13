@@ -218,9 +218,30 @@ extension BLEService {
         // a rollback can become ready again without repeating capability
         // proof or announce side effects. Only the exact handshake candidate's
         // authenticated completion may promote the physical ingress link.
-        if result.didEstablishAuthenticatedSession {
+        guard result.didEstablishAuthenticatedSession else { return }
+        guard rotatingPresenceEnabled else {
             markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
+            return
         }
+        // The authenticated candidate replaced the old generation. Retire
+        // its proofs even when this handshake completed through a relay.
+        _ = linkAuth.retireLinks(ownedBy: peerID)
+        guard result.finalResponseSentDirectly != false,
+              let link = directHandshakeIngress(for: packet, peerID: peerID) else {
+            logPresence(epoch: nil, outcome: "handshake-no-direct-proof")
+            return
+        }
+        linkAuth.markAuthenticated(link, owner: peerID)
+        logPresence(epoch: nil, outcome: "handshake-direct")
+    }
+
+    private func directHandshakeIngress(for packet: BitchatPacket, peerID: PeerID) -> BLEIngressLinkID? {
+        guard packet.ttl == messageTTL, !packet.isRSR, packet.route == nil,
+              let link = activePacketIngressLink,
+              let ingress = ingressLinks.record(for: packet), ingress.link == link,
+              ingress.peerID == peerID, linkBindings.boundPeer(for: link) == peerID
+        else { return nil }
+        return link
     }
 
     func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) {
@@ -266,6 +287,15 @@ extension BLEService {
             broadcastPacket: { [weak self] packet in
                 self?.broadcastPacket(packet)
             },
+            sendFinalHandshakeOnIngress: { [weak self] packet, peerID, response in
+                guard let self, self.rotatingPresenceEnabled, !self.isPanicSuspended,
+                      let link = self.directHandshakeIngress(for: packet, peerID: peerID)
+                else { return false }
+                #if DEBUG
+                if let admit = self._test_presenceAdmission { return admit(link, response) }
+                #endif
+                return self.sendImmediateBLEFrame(response, over: link)
+            },
             updatePeerLastSeen: { [weak self] peerID in
                 self?.updatePeerLastSeen(peerID)
             },
@@ -291,11 +321,19 @@ extension BLEService {
             clearSession: { [weak self] peerID in
                 self?.clearNoiseSession(for: peerID)
             },
-            handleAuthenticatedPeerState: { [weak self] peerID, payload, generation in
-                self?.handleAuthenticatedPeerState(
-                    payload,
-                    from: peerID,
-                    sessionGeneration: generation
+            handleAuthenticatedPeerState: { [weak self] peerID, payload, generation, packet in
+                guard let self else { return }
+                // A deferred decrypt still belongs to the original physical ingress.
+                // Reassembly, relay and bridge paths cannot vouch for a direct offer.
+                var directLink: BLEIngressLinkID?
+                if self.rotatingPresenceEnabled, packet.ttl == 1, !packet.isRSR, packet.route == nil,
+                   let ingress = self.ingressLinks.record(for: packet), ingress.peerID == peerID,
+                   self.linkBindings.boundPeer(for: ingress.link) == peerID,
+                   self.linkAuth.isAuthenticated(ingress.link, for: peerID) {
+                    directLink = ingress.link
+                }
+                self.handleAuthenticatedPeerState(
+                    payload, from: peerID, sessionGeneration: generation, directLink: directLink
                 )
             },
             deliverNoisePayload: { [weak self] peerID, type, payload, timestamp in

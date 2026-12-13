@@ -70,7 +70,7 @@ public struct RotatingPresence: Sendable {
         )
         self.outgoing = BitchatPacket(
             type: MessageType.announceV2.rawValue, senderID: localAlias, recipientID: nil,
-            timestamp: UInt64(date.timeIntervalSince1970 * 1000), payload: payload, signature: nil, ttl: 1
+            timestamp: UInt64(max(0, date.timeIntervalSince1970) * 1000), payload: payload, signature: nil, ttl: 1
         )
     }
 

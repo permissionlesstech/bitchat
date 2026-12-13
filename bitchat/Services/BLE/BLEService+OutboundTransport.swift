@@ -14,6 +14,9 @@ extension BLEService {
         extraExcludedPeerID: PeerID? = nil,
         spoolEnqueuedAt: Date? = nil
     ) {
+        // Presence has no routable sender identity. The only permitted egress
+        // is a single immediate write to an authenticated physical link.
+        guard packet.type != MessageType.announceV2.rawValue else { return }
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
                 privateMediaTransferAdmissions.finish(transferId)
@@ -309,8 +312,7 @@ extension BLEService {
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
         context: String,
-        requiredAuthenticatedPeer: PeerID?,
-        queueOnBackpressure: Bool = true
+        requiredAuthenticatedPeer: PeerID?
     ) -> Bool {
         let eligible: [CBCentral]
         if let peerID = requiredAuthenticatedPeer {
@@ -328,7 +330,6 @@ extension BLEService {
             if peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: eligible) == true {
                 return true
             }
-            guard queueOnBackpressure else { return false }
             return enqueuePendingNotificationIfAccepted(
                 data: data,
                 centrals: eligible,
@@ -381,8 +382,7 @@ extension BLEService {
 
         // Retry buffers retain bytes without the authenticated link binding.
         // A presence hint can only go out immediately on its proven link.
-        let isPresenceHint = packet.type == MessageType.announceV2.rawValue
-        guard !isPresenceHint || requireNoiseAuthenticatedPeerLink else { return false }
+        guard packet.type != MessageType.announceV2.rawValue else { return false }
 
         let allLinks = snapshotAllLinks()
         let states = allLinks.peripheralStates
@@ -477,9 +477,6 @@ extension BLEService {
         )
 
         if let chunk = plan.fragmentChunkSize {
-            // Reassembly loses the authenticated physical ingress. Do not
-            // fragment or queue a best-effort rotating presence hint.
-            guard !isPresenceHint else { return false }
             guard !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty else {
                 return false
             }
@@ -494,8 +491,7 @@ extension BLEService {
         }
 
         // If directed and we currently have no links to forward on, spool for a short window
-        if !isPresenceHint,
-           let only = plan.directedPeerHint,
+        if let only = plan.directedPeerHint,
            plan.shouldSpoolDirectedPacket {
             spoolDirectedPacket(
                 packet,
@@ -519,8 +515,7 @@ extension BLEService {
                         to: s.peripheral,
                         characteristic: ch,
                         priority: outboundPriority,
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
-                        queueOnBackpressure: !isPresenceHint
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
                     ) || acceptedByPhysicalLink
                 } else {
                     writeOrEnqueue(data, to: s.peripheral, characteristic: ch, priority: outboundPriority)
@@ -537,8 +532,7 @@ extension BLEService {
                         centrals: targets,
                         characteristic: ch,
                         context: "directed",
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
-                        queueOnBackpressure: !isPresenceHint
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
                     ) || acceptedByPhysicalLink
                 } else {
                     let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"
@@ -555,6 +549,52 @@ extension BLEService {
         return !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty
     }
 
+    /// One frame on one physical link. The engine caller has checked the
+    /// link's owner. Serialize the physical check and write on bleQueue, with
+    /// no async queue, retries, fanout, source route or fragment fallback.
+    @discardableResult
+    func sendImmediateBLEFrame(_ packet: BitchatPacket, over link: BLEIngressLinkID) -> Bool {
+        guard !isPanicSuspended, packet.route == nil,
+              let data = packet.toBinaryData(padding: false) else { return false }
+        return readLinkState { store in
+            guard !isPanicSuspended else { return false }
+            switch link {
+            case .peripheral(let id):
+                guard let state = store.state(forPeripheralID: id), state.isConnected,
+                      let characteristic = state.characteristic,
+                      !pendingPeripheralWrites.peripheralIDs.contains(id),
+                      state.peripheral.canSendWriteWithoutResponse,
+                      data.count <= state.peripheral.maximumWriteValueLength(for: .withoutResponse)
+                else { return false }
+                state.peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
+                return true
+            case .central(let id):
+                guard let central = store.subscribedCentrals.first(where: { $0.identifier.uuidString == id }),
+                      let characteristic, pendingNotifications.isEmpty,
+                      data.count <= central.maximumUpdateValueLength else { return false }
+                return peripheralManager?.updateValue(
+                    data, for: characteristic, onSubscribedCentrals: [central]
+                ) == true
+            }
+        }
+    }
+
+    /// The proof and hint are admitted on the engine in the same order they
+    /// must appear on the radio. Keep the generation live through admission.
+    func sendPresenceFrame(
+        _ packet: BitchatPacket, to peer: PeerID, generation: UUID, over link: BLEIngressLinkID
+    ) -> Bool {
+        guard rotatingPresenceEnabled, !isPanicSuspended,
+              packet.ttl == 1, packet.route == nil,
+              currentNoiseAuthenticatedLinks(to: peer).contains(link) else { return false }
+        return noiseService.withCurrentSessionGeneration(for: peer, expected: generation) {
+            #if DEBUG
+            if let admit = _test_presenceAdmission { return admit(link, packet) }
+            #endif
+            return sendImmediateBLEFrame(packet, over: link)
+        } == true
+    }
+
     // Directed send helper (unicast to a specific peerID) without altering packet contents
     @discardableResult
     func sendPacketDirected(
@@ -563,6 +603,7 @@ extension BLEService {
         requireDirectPeerLink: Bool = false,
         requireNoiseAuthenticatedPeerLink: Bool = false
     ) -> Bool {
+        guard packet.type != MessageType.announceV2.rawValue else { return false }
         #if DEBUG
         _test_onOutboundPacket?(packet)
         #endif

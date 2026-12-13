@@ -7,6 +7,21 @@ struct RotatingPresenceTests {
     private let date = Date(timeIntervalSince1970: 360000)
     private let seed = Data(1...32)
 
+    @Test func clockBeforeUnixEpochClampsBothBindingAndHintToZero() throws {
+        let before = Date(timeIntervalSince1970: -3_601)
+        let alice = Curve25519.KeyAgreement.PrivateKey()
+        let bob = Curve25519.KeyAgreement.PrivateKey()
+        let signing = Curve25519.Signing.PrivateKey()
+        let binding = try RotatingPresence.binding(local: alice, signing: signing, at: before)
+        let presence = try #require(RotatingPresence(
+            binding: binding, remoteStatic: alice.publicKey.rawRepresentation,
+            signingKey: signing.publicKey.rawRepresentation, local: bob, at: before
+        ))
+        #expect(presence.epoch == 0)
+        #expect(presence.outgoing.timestamp == 0)
+        #expect(AnnounceV2Packet.decode(from: presence.outgoing.payload)?.epoch == 0)
+    }
+
     @Test func jointAndroidVectors() throws {
         let local = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: seed)
         let signing = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)

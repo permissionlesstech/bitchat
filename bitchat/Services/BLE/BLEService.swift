@@ -127,6 +127,9 @@ final class BLEService: NSObject, @unchecked Sendable {
     #if DEBUG
     // Test-only tap on the outbound pipeline so multi-node tests can ferry
     // packets between in-process service instances.
+    var _test_rotatingPresenceEnabled: Bool?
+    var _test_presenceAdmission: ((BLEIngressLinkID, BitchatPacket) -> Bool)?
+    var _test_presenceOutcome: ((UInt32?, String) -> Void)?
     var _test_onOutboundPacket: ((BitchatPacket) -> Void)?
     /// May block a synthetic CoreBluetooth receive callback immediately
     /// before it hands a packet to `messageQueue`.
@@ -141,6 +144,21 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// force the quarantine-restore handler to win the dispatch race.
     var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
     #endif
+    var rotatingPresenceEnabled: Bool {
+        #if DEBUG
+        if let override = _test_rotatingPresenceEnabled { return override }
+        #endif
+        return TransportConfig.rotatingPresenceEnabled
+    }
+
+    func logPresence(epoch: UInt32?, outcome: String) {
+        #if DEBUG
+        guard rotatingPresenceEnabled else { return }
+        _test_presenceOutcome?(epoch, outcome)
+        SecureLogger.debug("BLE presence epoch=\(epoch.map(String.init) ?? "-") outcome=\(outcome)", category: .ble)
+        #endif
+    }
+
     var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()
     // Route health for originated source routes (engine-confined).
