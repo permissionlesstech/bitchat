@@ -9,6 +9,11 @@
 import Foundation
 import Testing
 import BitFoundation
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import bitchat
 
 @MainActor
@@ -496,6 +501,119 @@ struct GroupStoreTests {
         let group = try #require(store.createGroup(named: "kept", creator: makeMember(seed: 0xC1)))
 
         #expect(keychain.getIdentityKey(forKey: "groupKey-\(group.groupID.hexEncodedString())") != nil)
+    }
+
+    @Test func returnToEverydayModeFlushesPendingScrubOfPreStealthKeysWithoutLosingLiveGroups() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        let old = try #require(initial.createGroup(named: "pre-stealth", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKeyName = "groupKey-\(old.groupID.hexEncodedString())"
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
+        keychain.simulatedIdentityDeleteFailure = true
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let ramLive = try #require(store.createGroup(named: "ram-live", creator: makeMember(seed: 0xC2)))
+        let ramLiveKeyName = "groupKey-\(ramLive.groupID.hexEncodedString())"
+        #expect(keychain.getIdentityKey(forKey: oldKeyName) != nil)
+        #expect(keychain.getIdentityKey(forKey: ramLiveKeyName) == nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
+
+        let scrubbedAndResaved = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return keychain.getIdentityKey(forKey: oldKeyName) == nil
+                && keychain.getIdentityKey(forKey: ramLiveKeyName) != nil
+        }
+        #expect(scrubbedAndResaved)
+
+        let newEveryday = try #require(store.createGroup(named: "new-everyday", creator: makeMember(seed: 0xC3)))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(keychain.getIdentityKey(forKey: "groupKey-\(newEveryday.groupID.hexEncodedString())") != nil)
+
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        #expect(reloaded.groups.map(\.groupID) == [ramLive.groupID, newEveryday.groupID])
+    }
+
+    @Test func appActivationRetriesFailedKeyScrubWithoutProtectedDataNotification() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let everyday = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        let old = try #require(everyday.createGroup(named: "old", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKeyName = "groupKey-\(old.groupID.hexEncodedString())"
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
+        keychain.simulatedIdentityDeleteFailure = true
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        #expect(keychain.getIdentityKey(forKey: oldKeyName) != nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        #if os(iOS)
+        let activeNotification = UIApplication.didBecomeActiveNotification
+        #elseif os(macOS)
+        let activeNotification = NSApplication.didBecomeActiveNotification
+        #endif
+        notificationCenter.post(name: activeNotification, object: nil)
+
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: oldKeyName) == nil
+                && keychain.getIdentityKey(forKey: "groupStoreEncryptionKey") == nil
+        }
+        #expect(deleted)
+        #expect(store.groups.isEmpty)
+    }
+
+    /// Identity restore runs `wipe()`, then `restoreFromBackup`. If the wipe's
+    /// key scrub failed, the restored group stays in RAM until the retry saves it.
+    @Test func restoreAfterFailedWipeScrubKeepsGroupUntilRetry() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let old = try #require(store.createGroup(named: "old", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKeyName = "groupKey-\(old.groupID.hexEncodedString())"
+        let backup = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let restored = try #require(backup.createGroup(named: "restored", creator: makeMember(seed: 0xC2)))
+        let restoredKey = try #require(backup.key(forGroupID: restored.groupID))
+        let restoredKeyName = "groupKey-\(restored.groupID.hexEncodedString())"
+
+        keychain.simulatedIdentityDeleteFailure = true
+        store.wipe()
+        #expect(store.restoreFromBackup(restored, key: restoredKey))
+        #expect(store.groups.map(\.groupID) == [restored.groupID])
+        #expect(keychain.getIdentityKey(forKey: oldKeyName) != nil)
+        #expect(keychain.getIdentityKey(forKey: restoredKeyName) == nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let saved = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return keychain.getIdentityKey(forKey: oldKeyName) == nil
+                && keychain.getIdentityKey(forKey: restoredKeyName) != nil
+        }
+        #expect(saved)
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        #expect(reloaded.groups.map(\.groupID) == [restored.groupID])
     }
 
     @Test func removeGroupDeletesItsKey() throws {
