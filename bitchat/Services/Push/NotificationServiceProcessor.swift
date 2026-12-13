@@ -30,21 +30,32 @@ enum NotificationServiceProcessor {
     static let genericPrivateThreadID = "bitchat-private"
     static let suppressedThreadID = "bitchat-sync"
 
-    /// Where the notification extension loads its strings from. Inside the
-    /// extension this follows the language chosen in the app (see
-    /// `ExtensionLanguage`); in the app and in tests it is the main bundle.
-    /// Resolved once per process, like the app's own language.
-    static let localizationBundle: Bundle = {
-        guard Bundle.main.bundleURL.pathExtension == "appex" else { return .main }
-        let groupID = resolveAppGroupID(
-            infoValue: Bundle.main.object(forInfoDictionaryKey: "AppGroupID") as? String,
-            fallbackBundleID: resolveMainBundleID(extensionBundleID: Bundle.main.bundleIdentifier)
-        )
-        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil else {
-            return .main
+    /// The `.lproj` the notification extension loads its strings from, set
+    /// for each notification by `useLanguage(from:)`. Until then, and in the
+    /// app and in tests, strings come from the main bundle.
+    private final class LanguageBundle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bundle: Bundle?
+
+        var current: Bundle? {
+            get { lock.lock(); defer { lock.unlock() }; return bundle }
+            set { lock.lock(); defer { lock.unlock() }; bundle = newValue }
         }
-        return ExtensionLanguage.bundle(defaults: UserDefaults(suiteName: groupID))
-    }()
+    }
+
+    private static let languageBundle = LanguageBundle()
+
+    static var localizationBundle: Bundle { languageBundle.current ?? .main }
+
+    /// Follows the language the app mirrored into the app group (see
+    /// `ExtensionLanguage`). Call it for each notification, since iOS can
+    /// reuse the extension process after the language changes, and only after
+    /// the timeout fallback is registered: this reads app-group defaults, and
+    /// that fallback must never wait on app-group IPC.
+    static func useLanguage(from sharedDefaults: UserDefaults?) {
+        let resolved = ExtensionLanguage.bundle(defaults: sharedDefaults)
+        languageBundle.current = resolved === Bundle.main ? nil : resolved
+    }
 
     static func localized(_ key: String, fallback: String, bundle: Bundle = localizationBundle) -> String {
         NSLocalizedString(key, tableName: nil, bundle: bundle, value: fallback, comment: "")

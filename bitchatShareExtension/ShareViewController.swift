@@ -23,21 +23,29 @@ final class ShareViewController: UIViewController {
         return "group.chat.bitchat"
     }()
 
-    private enum Strings {
-        /// Follows the language chosen in the app, not the device language.
-        private static let bundle: Bundle = {
-            guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil else {
-                return .main
-            }
-            return ExtensionLanguage.bundle(defaults: UserDefaults(suiteName: groupID))
-        }()
+    /// The extension's strings in the language chosen in the app, not the
+    /// device language. Resolved for each share: iOS can reuse the extension
+    /// process after the language changes.
+    private struct Strings {
+        let nothingToShare: String
+        let noShareableContent: String
+        let sharedLinkTitleFallback: String
+        let savedForReview: String
+        let failedToSave: String
 
-        static let nothingToShare = String(localized: "share.status.nothing_to_share", bundle: bundle, comment: "Shown when the share extension receives no content")
-        static let noShareableContent = String(localized: "share.status.no_shareable_content", bundle: bundle, comment: "Shown when provided content cannot be shared")
-        static let sharedLinkTitleFallback = String(localized: "share.fallback.shared_link_title", bundle: bundle, comment: "Fallback title when saving a shared link")
-        static let savedForReview = String(localized: "share.status.saved_for_review", bundle: bundle, comment: "Shown after content is staged for review in the main app")
-        static let failedToSave = String(localized: "share.status.failed_to_save", bundle: bundle, comment: "Shown when content cannot be staged for the main app")
+        init() {
+            let bundle = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) != nil
+                ? ExtensionLanguage.bundle(defaults: UserDefaults(suiteName: groupID))
+                : Bundle.main
+            nothingToShare = String(localized: "share.status.nothing_to_share", bundle: bundle, comment: "Shown when the share extension receives no content")
+            noShareableContent = String(localized: "share.status.no_shareable_content", bundle: bundle, comment: "Shown when provided content cannot be shared")
+            sharedLinkTitleFallback = String(localized: "share.fallback.shared_link_title", bundle: bundle, comment: "Fallback title when saving a shared link")
+            savedForReview = String(localized: "share.status.saved_for_review", bundle: bundle, comment: "Shown after content is staged for review in the main app")
+            failedToSave = String(localized: "share.status.failed_to_save", bundle: bundle, comment: "Shown when content cannot be staged for the main app")
+        }
     }
+
+    private lazy var strings = Strings()
 
     private let statusLabel: UILabel = {
         let l = UILabel()
@@ -69,7 +77,7 @@ final class ShareViewController: UIViewController {
     private func processShare() {
         guard let ctx = self.extensionContext,
               let item = ctx.inputItems.first as? NSExtensionItem else {
-            finishWithMessage(Strings.nothingToShare)
+            finishWithMessage(strings.nothingToShare)
             return
         }
 
@@ -91,7 +99,7 @@ final class ShareViewController: UIViewController {
             } else if let title = itemTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 saveAndFinish(text: title)
             } else {
-                finishWithMessage(Strings.noShareableContent)
+                finishWithMessage(strings.noShareableContent)
             }
             return
         }
@@ -128,7 +136,7 @@ final class ShareViewController: UIViewController {
             } else if let title = itemTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 self.saveAndFinish(text: title)
             } else {
-                self.finishWithMessage(Strings.noShareableContent)
+                self.finishWithMessage(self.strings.noShareableContent)
             }
         }
     }
@@ -137,7 +145,7 @@ final class ShareViewController: UIViewController {
     private func saveAndFinish(url: URL, title: String?) {
         let resolvedTitle = SharedContentPayload.sanitizeTitle(title)
             ?? SharedContentPayload.sanitizeTitle(url.host)
-            ?? SharedContentPayload.sanitizeTitle(Strings.sharedLinkTitleFallback)
+            ?? SharedContentPayload.sanitizeTitle(strings.sharedLinkTitleFallback)
         let payload = SharedContentPayload(
             kind: .url,
             content: url.absoluteString,
@@ -153,7 +161,7 @@ final class ShareViewController: UIViewController {
     private func stageAndFinish(_ payload: SharedContentPayload) {
         guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.groupID) != nil,
               let defaults = UserDefaults(suiteName: Self.groupID) else {
-            finishWithMessage(Strings.failedToSave)
+            finishWithMessage(strings.failedToSave)
             return
         }
         let store = SharedContentStore(defaults: defaults)
@@ -162,9 +170,9 @@ final class ShareViewController: UIViewController {
             try store.stage(payload)
             // Staging is not sending. The main app will require a second,
             // destination-labelled confirmation before filling its composer.
-            finishWithMessage(Strings.savedForReview)
+            finishWithMessage(strings.savedForReview)
         } catch {
-            finishWithMessage(Strings.failedToSave)
+            finishWithMessage(strings.failedToSave)
         }
     }
 
