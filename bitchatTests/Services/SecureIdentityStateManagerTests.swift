@@ -725,6 +725,136 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: secondHex))
     }
 
+    /// A launch before first unlock cannot read the cache, so every save is
+    /// skipped. On unlock the session's changes are replayed onto the
+    /// persisted cache, changing only the fields the session changed.
+    func test_lockedLaunch_replaysSessionChangesOntoPersistedCacheAfterUnlock() {
+        let keychain = LockableIdentityKeychain()
+        let earlierBlock = String(repeating: "a1", count: 32)
+        let petnamed = String(repeating: "a2", count: 32)
+        let sessionBlock = String(repeating: "a3", count: 32)
+        let nostrHex = String(repeating: "b4", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setBlocked(earlierBlock, isBlocked: true)
+        earlier.updateSocialIdentity(SocialIdentity(
+            fingerprint: petnamed,
+            localPetname: "Mom",
+            claimedNickname: "pat",
+            trustLevel: .casual,
+            isFavorite: false,
+            isBlocked: false,
+            notes: "call on sundays"
+        ))
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock))
+        session.setBlocked(sessionBlock, isBlocked: true)
+        session.setAssociatedNostrBlock(forFingerprint: sessionBlock, nostrPubkeyHex: nostrHex)
+        // Built from the empty session view, as a block of an unseen peer is.
+        session.updateSocialIdentity(SocialIdentity(
+            fingerprint: petnamed,
+            localPetname: nil,
+            claimedNickname: "pat-new",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: true,
+            notes: nil
+        ))
+
+        session.retryDeferredLoad()
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock), "still locked: nothing to recover yet")
+
+        let recovered = expectation(
+            forNotification: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil
+        )
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+        wait(for: [recovered], timeout: TestConstants.settleTimeout)
+
+        XCTAssertTrue(session.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(session.isBlocked(fingerprint: sessionBlock))
+        XCTAssertTrue(session.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        let merged = session.getSocialIdentity(for: petnamed)
+        XCTAssertEqual(merged?.localPetname, "Mom")
+        XCTAssertEqual(merged?.notes, "call on sundays")
+        XCTAssertEqual(merged?.trustLevel, .casual)
+        XCTAssertEqual(merged?.claimedNickname, "pat-new")
+        XCTAssertEqual(merged?.isBlocked, true)
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: sessionBlock))
+        XCTAssertTrue(nextLaunch.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        XCTAssertEqual(nextLaunch.getSocialIdentity(for: petnamed)?.localPetname, "Mom")
+        nextLaunch.setBlocked(sessionBlock, isBlocked: false)
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    func test_lockedLaunch_replayStillRefusesSigningKeyThatConflictsWithPersistedPin() {
+        let keychain = LockableIdentityKeychain()
+        let fingerprint = String(repeating: "c5", count: 32)
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        let noiseKey = Data(repeating: 0x11, count: 32)
+        let pinnedKey = Data(repeating: 0x22, count: 32)
+        let forgedKey = Data(repeating: 0x33, count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: pinnedKey,
+            claimedNickname: nil
+        )
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        // The session cannot see the pin, so it accepts this key for now.
+        session.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: forgedKey,
+            claimedNickname: nil
+        )
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertEqual(session.getCryptoIdentitiesByPeerIDPrefix(shortID).first?.signingPublicKey, pinnedKey)
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(nextLaunch.getCryptoIdentitiesByPeerIDPrefix(shortID).first?.signingPublicKey, pinnedKey)
+    }
+
+    /// A panic wipe while the keychain is locked can delete nothing; recovery
+    /// must not bring the old cache back.
+    func test_panicWipeWhileLocked_recoveryStartsFromEmptyCache() {
+        let keychain = LockableIdentityKeychain()
+        let earlierBlock = String(repeating: "d6", count: 32)
+        let afterWipe = String(repeating: "d7", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setBlocked(earlierBlock, isBlocked: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        session.clearAllIdentityData()
+        session.setBlocked(afterWipe, isBlocked: true)
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(session.isBlocked(fingerprint: afterWipe))
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(nextLaunch.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: afterWipe))
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool
@@ -831,5 +961,84 @@ private final class FailingCacheSaveKeychain: KeychainManagerProtocol, @unchecke
 
     func deleteAll(service: String) {
         serviceStorage.removeValue(forKey: service)
+    }
+}
+
+/// A keychain that behaves like one before first unlock while `isLocked`:
+/// identity reads report `.deviceLocked`, and saves and deletes fail.
+private final class LockableIdentityKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isLocked = false
+    private var storage: [String: Data] = [:]
+    private var serviceStorage: [String: [String: Data]] = [:]
+
+    var isLocked: Bool {
+        get { lock.withLock { _isLocked } }
+        set { lock.withLock { _isLocked = newValue } }
+    }
+
+    func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage[key] = keyData
+            return true
+        }
+    }
+
+    func getIdentityKey(forKey key: String) -> Data? {
+        lock.withLock { _isLocked ? nil : storage[key] }
+    }
+
+    func deleteIdentityKey(forKey key: String) -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage.removeValue(forKey: key)
+            return true
+        }
+    }
+
+    func deleteAllKeychainData() -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage.removeAll()
+            serviceStorage.removeAll()
+            return true
+        }
+    }
+
+    func secureClear(_ data: inout Data) {
+        data = Data()
+    }
+
+    func verifyIdentityKeyExists() -> Bool {
+        lock.withLock { storage["identity_noiseStaticKey"] != nil }
+    }
+
+    func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
+        lock.withLock {
+            if _isLocked { return .deviceLocked }
+            if let data = storage[key] { return .success(data) }
+            return .itemNotFound
+        }
+    }
+
+    func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
+        saveIdentityKey(keyData, forKey: key) ? .success : .otherError(OSStatus(-1))
+    }
+
+    func save(key: String, data: Data, service: String, accessible: CFString?) {
+        lock.withLock { serviceStorage[service, default: [:]][key] = data }
+    }
+
+    func load(key: String, service: String) -> Data? {
+        lock.withLock { serviceStorage[service]?[key] }
+    }
+
+    func delete(key: String, service: String) {
+        lock.withLock { _ = serviceStorage[service]?.removeValue(forKey: key) }
+    }
+
+    func deleteAll(service: String) {
+        lock.withLock { _ = serviceStorage.removeValue(forKey: service) }
     }
 }
