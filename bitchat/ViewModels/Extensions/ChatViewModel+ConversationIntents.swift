@@ -539,6 +539,12 @@ extension ChatViewModel {
         (meshService as? MeshPublicArchiving)?.purgeAllArchivedPublicMessages()
     }
 
+    /// Account bindings can come from either a direct route or a verified group member.
+    @MainActor
+    var nostrBindingStoresLoaded: Bool {
+        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
+    }
+
     // MARK: - Friend Invites
 
     @MainActor
@@ -586,13 +592,6 @@ extension ChatViewModel {
             }
         }
         return storedHexes.contains { $0 != incomingHex }
-    }
-
-    /// True once the Nostr route store and the group store finished their
-    /// first load, so `storedNostrPubkeyDiffers` sees every stored npub.
-    @MainActor
-    var nostrBindingStoresLoaded: Bool {
-        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
     }
 
     /// Waits for the first load of both stores. `false` when either stays unreadable.
