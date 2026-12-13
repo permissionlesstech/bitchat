@@ -307,7 +307,6 @@ final class UWBRangingService: ObservableObject {
         let localTokenData: Data
         var localNonce: Data?
         var remoteTokenData: Data?
-        var remoteNonce: Data?
         let startedAt: Date
     }
 
@@ -668,18 +667,7 @@ final class UWBRangingService: ObservableObject {
         if let replyTo = payload.inReplyToNonce {
             let matchesLiveSession = sessions[shortPeer]?.localNonce == replyTo
                 && !(retiredAttemptNonces[shortPeer]?.contains(replyTo) ?? false)
-            guard matchesLiveSession else {
-                if sessions[shortPeer] == nil,
-                   PrivacyModeSettings.currentMode(in: userDefaults) != .stealth,
-                   let stopPayload = UWBHandshakePayload(
-                       purpose: .stop,
-                       discoveryTokenData: Data(),
-                       timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
-                   ) {
-                    sendHandshakePayload?(stopPayload.encode(), shortPeer)
-                }
-                return
-            }
+            guard matchesLiveSession else { return }
         }
 
         if var existing = sessions[shortPeer] {
@@ -693,7 +681,6 @@ final class UWBRangingService: ObservableObject {
                     return
                 }
                 existing.remoteTokenData = payload.discoveryTokenData
-                existing.remoteNonce = payload.challengeNonce
                 sessions[shortPeer] = existing
                 activeSessionPeers.insert(shortPeer)
 
@@ -763,7 +750,6 @@ final class UWBRangingService: ObservableObject {
             existing.purpose = payload.purpose
             existing.localNonce = replyNonce
             existing.remoteTokenData = payload.discoveryTokenData
-            existing.remoteNonce = payload.challengeNonce
             sessions[shortPeer] = existing
             activeSessionPeers.insert(shortPeer)
 
@@ -829,7 +815,6 @@ final class UWBRangingService: ObservableObject {
             return
         }
         meta.remoteTokenData = payload.discoveryTokenData
-        meta.remoteNonce = payload.challengeNonce
         sessions[shortPeer] = meta
         activeSessionPeers.insert(shortPeer)
 
@@ -941,7 +926,6 @@ final class UWBRangingService: ObservableObject {
             localTokenData: localToken,
             localNonce: challengeNonce,
             remoteTokenData: nil,
-            remoteNonce: nil,
             startedAt: now()
         )
         activeSessionPeers.insert(peerID)

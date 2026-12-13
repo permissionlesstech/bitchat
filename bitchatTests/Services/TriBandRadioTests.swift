@@ -1005,6 +1005,74 @@ struct UWBRangingServiceTests {
         }
         #expect(bob.activeSessionPeers.isEmpty)
         #expect(bob.verificationState == .idle)
+
+        // 3. Bidirectional FIFO race: Alice times out and her timeout `.stop` reaches Bob
+        //    before Bob's stale reply reaches Alice. Bob then starts a brand-new attempt
+        //    (`bToA = [staleReply, freshReq]`). Alice MUST drop `staleReply` without sending
+        //    a second uncorrelated `.stop` that would kill Bob's fresh attempt!
+        var aToB: [Data] = []
+        var bToA: [Data] = []
+        var now = Date(timeIntervalSince1970: 1_766_000_000)
+        let aliceFIFO = UWBRangingService(
+            backend: backendA,
+            now: { now },
+            userDefaults: defaultsA,
+            tokenExchangeTimeoutSeconds: 0.04
+        )
+        let bobFIFO = UWBRangingService(
+            backend: backendB,
+            now: { now },
+            userDefaults: defaultsB,
+            tokenExchangeTimeoutSeconds: 1.0
+        )
+        aliceFIFO.setEnabled(true)
+        bobFIFO.setEnabled(true)
+        aliceFIFO.localFingerprintProvider = { aliceFP }
+        aliceFIFO.peerFingerprintProvider = { _ in bobFP }
+        aliceFIFO.hasEstablishedNoiseSession = { _ in true }
+        bobFIFO.localFingerprintProvider = { bobFP }
+        bobFIFO.peerFingerprintProvider = { _ in aliceFP }
+        bobFIFO.hasEstablishedNoiseSession = { _ in true }
+        aliceFIFO.sendHandshakePayload = { payload, _ in aToB.append(payload) }
+        bobFIFO.sendHandshakePayload = { payload, _ in bToA.append(payload) }
+
+        #expect(aliceFIFO.startProximityVerification(with: bobID))
+        bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+        #expect(bToA.count == 1) // Bob's stale reply queued in FIFO channel
+
+        for _ in 0..<40 {
+            if case .failed = aliceFIFO.verificationState { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(aToB.count == 1) // Alice's timeout `.stop`
+        bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+        #expect(bobFIFO.activeSessionPeers.isEmpty)
+
+        // Bob now initiates a fresh attempt while `staleReply` is still ahead of `freshReq` in `bToA`.
+        backendB.tokenToReturn = Data("bob-fresh-token".utf8)
+        backendA.tokenToReturn = Data("alice-fresh-token".utf8)
+        #expect(bobFIFO.startProximityVerification(with: aliceID))
+        #expect(bToA.count == 2)
+
+        while !bToA.isEmpty {
+            aliceFIFO.handleInboundHandshakePayload(bToA.removeFirst(), from: bobID)
+        }
+        while !aToB.isEmpty {
+            bobFIFO.handleInboundHandshakePayload(aToB.removeFirst(), from: aliceID)
+        }
+        #expect(aToB.isEmpty && bToA.isEmpty)
+
+        for _ in 0..<3 {
+            backendA.emitSample(for: bobID, distance: 0.18)
+            backendB.emitSample(for: aliceID, distance: 0.18)
+            now = now.addingTimeInterval(0.3)
+        }
+        guard case let .readyToConfirm(_, _, _, sasA) = aliceFIFO.verificationState,
+              case let .readyToConfirm(_, _, _, sasB) = bobFIFO.verificationState else {
+            Issue.record("Expected both FIFO peers readyToConfirm, got A=\(aliceFIFO.verificationState) B=\(bobFIFO.verificationState)")
+            return
+        }
+        #expect(sasA == sasB)
     }
 
     @Test func fasterPhoneConfirmingSASDoesNotAbortSlowerPhoneBeforeThirdSample() async throws {
