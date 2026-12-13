@@ -43,6 +43,12 @@ extension BLEService {
         // Encode once using a small per-type padding policy, then delegate by type
         let padForBLE = BLEOutboundPacketPolicy.padsBLEFrame(for: packetToSend.type)
 
+        // These transfers bypass sendOnAllLinks until after fragmentation.
+        // Use one link budget for the legacy preflight and the scheduler.
+        let isMedia = packetToSend.type == MessageType.fileTransfer.rawValue
+            || (packetToSend.type == MessageType.noiseEncrypted.rawValue && transferId != nil)
+        let mediaChunk = isMedia ? mediaFragmentChunkSize(for: packetToSend, firstHop: originatedFirstHop) : nil
+
         // The 256-fragment ceiling exists to protect *current Android*
         // receivers, which only ever receive private media over the directed
         // raw-file migration fallback (they do not implement the encrypted
@@ -61,12 +67,12 @@ extension BLEService {
         // reassembler can advertise its own ceiling instead of relying on the
         // capability/type proxy above.
         if let transferId,
-           PeerID(hexData: packetToSend.recipientID) != nil,
+           !BLEPacketFreshnessPolicy.isBroadcastRecipient(packetToSend.recipientID),
            packetToSend.type == MessageType.fileTransfer.rawValue {
             guard BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
                 packet: packetToSend,
                 pad: padForBLE,
-                maxChunk: nil,
+                maxChunk: mediaChunk,
                 defaultChunkSize: defaultFragmentSize,
                 bleMaxMTU: bleMaxMTU
             ) else {
@@ -115,7 +121,7 @@ extension BLEService {
             sendFragmentedPacket(
                 packetToSend,
                 pad: padForBLE,
-                maxChunk: nil,
+                maxChunk: mediaChunk,
                 directedOnlyPeer: originatedFirstHop,
                 transferId: transferId,
                 requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
@@ -131,7 +137,7 @@ extension BLEService {
             sendFragmentedPacket(
                 packetToSend,
                 pad: padForBLE,
-                maxChunk: nil,
+                maxChunk: mediaChunk,
                 directedOnlyPeer: originatedFirstHop ?? recipientPeerID,
                 transferId: transferId,
                 requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
@@ -195,22 +201,11 @@ extension BLEService {
         let directPeripheralState = directLinks.peripheralState
         let recipientCentral = directLinks.central
 
-        if let peripheralMaxLen = directPeripheralState?.peripheral.maximumWriteValueLength(for: .withoutResponse),
-           data.count > peripheralMaxLen {
-            let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
-            return
-        }
-        if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
-           data.count > centralMaxLen {
-            let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
-            return
-        }
-
-        // Direct write via peripheral link
+        // Check each role independently. A small reverse notification
+        // limit must not force fragmentation on a fitting write link.
         if let state = directPeripheralState,
            state.isConnected,
+           data.count <= state.peripheral.maximumWriteValueLength(for: .withoutResponse),
            let characteristic = state.characteristic {
             writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: outboundPriority)
             sentEncrypted = true
@@ -219,6 +214,7 @@ extension BLEService {
         // Notify via central link (dual-role)
         if !sentEncrypted,
            let recipientCentral,
+           data.count <= recipientCentral.maximumUpdateValueLength,
            let localCharacteristic = readLinkState({ _ in self.characteristic }) {
             let accepted = notifyOrEnqueueIfAccepted(
                 data: data,
@@ -233,7 +229,8 @@ extension BLEService {
         }
 
         if !sentEncrypted {
-            // Flood as last resort with recipient set; link aware
+            // The planner selects a usable bound link before calculating
+            // fragment size. Only an unbound destination falls back to flood.
             sendOnAllLinks(
                 packet: packet,
                 data: data,
@@ -359,6 +356,61 @@ extension BLEService {
         }
     }
 
+    private func mediaFragmentChunkSize(for packet: BitchatPacket, firstHop: PeerID?) -> Int? {
+        onEngine {
+            let links = snapshotAllLinks()
+            let connectedStates = links.peripheralStates.filter { $0.isConnected && $0.characteristic != nil }
+            let subscribedCentrals = links.characteristic == nil ? [] : links.centralSnapshot.centrals
+            // No links yet: keep the normal default for public gossip history.
+            guard !connectedStates.isEmpty || !subscribedCentrals.isEmpty else { return nil }
+            let plan = outboundLinkPlan(
+                for: packet,
+                dataCount: nil,
+                connectedStates: connectedStates,
+                subscribedCentrals: subscribedCentrals,
+                centralPeerBindings: links.centralSnapshot.peerIDsByCentralUUID,
+                directedOnlyPeer: firstHop
+            )
+            // No compatible link for this audience: reject before scheduling.
+            return min(plan.fragmentChunkSize ?? 0, defaultFragmentSize)
+        }
+    }
+
+    private func outboundLinkPlan(
+        for packet: BitchatPacket,
+        dataCount: Int?,
+        connectedStates: [BLEPeripheralLinkState],
+        subscribedCentrals: [CBCentral],
+        centralPeerBindings: [String: PeerID],
+        directedOnlyPeer: PeerID?,
+        ingressRecord: BLEIngressLinkRecord? = nil,
+        excludedLinks: Set<BLEIngressLinkID> = [],
+        requireDirectPeerLink: Bool = false,
+        precomputedMessageID: String? = nil
+    ) -> BLEOutboundLinkPlan {
+        let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
+            let uuid = state.peripheral.identifier.uuidString
+            return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
+        })
+        return BLEOutboundLinkPlanner.plan(
+            packet: packet,
+            dataCount: dataCount,
+            peripheralIDs: connectedStates.map { $0.peripheral.identifier.uuidString },
+            peripheralWriteLimits: connectedStates.map { $0.peripheral.maximumWriteValueLength(for: .withoutResponse) },
+            centralIDs: subscribedCentrals.map { $0.identifier.uuidString },
+            centralNotifyLimits: subscribedCentrals.map { $0.maximumUpdateValueLength },
+            ingressRecord: ingressRecord,
+            excludedLinks: excludedLinks,
+            peripheralPeerBindings: peripheralPeerBindings,
+            centralPeerBindings: centralPeerBindings,
+            preferredPeripheralPerPeer: linkBindings.preferredPeripheralBindings,
+            directAnnounceTTL: messageTTL,
+            directedOnlyPeer: directedOnlyPeer,
+            requireDirectPeerLink: requireDirectPeerLink,
+            precomputedMessageID: precomputedMessageID
+        )
+    }
+
     /// Returns true only when the packet was accepted by at least one current
     /// physical link (including its link-specific backpressure queue). A
     /// process-local directed spool is deliberately not success: callers
@@ -445,26 +497,15 @@ extension BLEService {
         }
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
 
-        let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
-        let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
-        let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
-            let uuid = state.peripheral.identifier.uuidString
-            return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
-        })
-        let plan = BLEOutboundLinkPlanner.plan(
-            packet: packet,
+        let plan = outboundLinkPlan(
+            for: packet,
             dataCount: data.count,
-            peripheralIDs: connectedPeripheralIDs,
-            peripheralWriteLimits: connectedStates.map { $0.peripheral.maximumWriteValueLength(for: .withoutResponse) },
-            centralIDs: centralIDs,
-            centralNotifyLimits: subscribedCentrals.map { $0.maximumUpdateValueLength },
+            connectedStates: connectedStates,
+            subscribedCentrals: subscribedCentrals,
+            centralPeerBindings: centralSnapshot.peerIDsByCentralUUID,
+            directedOnlyPeer: directedOnlyPeer,
             ingressRecord: ingressRecord,
             excludedLinks: excludedPeerLinks,
-            peripheralPeerBindings: peripheralPeerBindings,
-            centralPeerBindings: centralSnapshot.peerIDsByCentralUUID,
-            preferredPeripheralPerPeer: linkBindings.preferredPeripheralBindings,
-            directAnnounceTTL: messageTTL,
-            directedOnlyPeer: directedOnlyPeer,
             requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
             precomputedMessageID: resolvedMessageID
         )

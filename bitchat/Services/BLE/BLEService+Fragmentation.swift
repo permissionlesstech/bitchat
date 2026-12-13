@@ -120,6 +120,12 @@ extension BLEService {
         ) else {
             if let id = reservedTransferId {
                 releaseReservedSlot(id)
+                if request.transferId != nil {
+                    TransferProgressManager.shared.rejectBeforeStart(
+                        id: id,
+                        reason: String(localized: "content.delivery.reason.send_error", comment: "Failure reason for a generic send error")
+                    )
+                }
             }
             return false
         }

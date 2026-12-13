@@ -11,7 +11,8 @@ struct BLEOutboundLinkPlan: Equatable {
 enum BLEOutboundLinkPlanner {
     static func plan(
         packet: BitchatPacket,
-        dataCount: Int,
+        // nil asks for the budget before an always-fragmented media send.
+        dataCount: Int?,
         peripheralIDs: [String],
         peripheralWriteLimits: [Int],
         centralIDs: [String],
@@ -27,13 +28,32 @@ enum BLEOutboundLinkPlanner {
         precomputedMessageID: String? = nil
     ) -> BLEOutboundLinkPlan {
         let directedPeerHint = directedPeerHint(for: packet, explicitPeer: directedOnlyPeer)
+        // Media fragments reach all eligible links, even when the original
+        // file would have selected a subset. Size for that same audience.
+        let fanoutType = dataCount == nil ? MessageType.fragment.rawValue : packet.type
+        var blocked = excludedLinks
+        // Filter before duplicate-link collapse. A tiny subscriber must not
+        // reduce the entire broadcast to a zero-byte chunk. Compact packets
+        // can still fit directly, and an existing fragment must fit intact.
+        let minimumFrame = BLEOutboundPacketPolicy.fragmentFrameOverhead(routeCount: packet.route?.count ?? 0) + 1
+        let required = packet.type == MessageType.fragment.rawValue
+            ? (dataCount ?? minimumFrame)
+            : min(dataCount ?? minimumFrame, minimumFrame)
+        for (i, id) in peripheralIDs.enumerated()
+            where i >= peripheralWriteLimits.count || peripheralWriteLimits[i] < required {
+            blocked.insert(.peripheral(id))
+        }
+        for (i, id) in centralIDs.enumerated()
+            where i >= centralNotifyLimits.count || centralNotifyLimits[i] < required {
+            blocked.insert(.central(id))
+        }
         // Direct announces bypass the per-peer duplicate-link collapse so
         // every live link gets bound (see BLEFanoutSelector.selectLinks).
         let isDirectAnnounce = packet.type == MessageType.announce.rawValue && packet.ttl == directAnnounceTTL
         // Only compute messageID (which SHA-256 hashes payload) when subsetting
         // might actually need it or when already precomputed by the caller.
         let needsSubsetSeed = BLEFanoutSelector.shouldSubset(
-            packetType: packet.type,
+            packetType: fanoutType,
             directedPeerHint: directedPeerHint
         ) && (peripheralIDs.count > 2 || centralIDs.count > 2)
         let messageID = precomputedMessageID ?? (needsSubsetSeed ? BLEOutboundPacketPolicy.messageID(for: packet) : "")
@@ -41,14 +61,14 @@ enum BLEOutboundLinkPlanner {
             peripheralIDs: peripheralIDs,
             centralIDs: centralIDs,
             ingressLink: ingressRecord?.link,
-            excludedLinks: excludedLinks,
+            excludedLinks: blocked,
             peripheralPeerBindings: peripheralPeerBindings,
             centralPeerBindings: centralPeerBindings,
             preferredPeripheralPerPeer: preferredPeripheralPerPeer,
             collapseDuplicatePeerLinks: !isDirectAnnounce,
             directedPeerHint: directedPeerHint,
             requireDirectPeerLink: requireDirectPeerLink,
-            packetType: packet.type,
+            packetType: fanoutType,
             messageID: messageID
         )
 
@@ -60,10 +80,12 @@ enum BLEOutboundLinkPlanner {
             var minLimit: Int?
             updateMinimumLimit(&minLimit, ids: peripheralIDs, limits: peripheralWriteLimits, selected: selectedLinks.peripheralIDs)
             updateMinimumLimit(&minLimit, ids: centralIDs, limits: centralNotifyLimits, selected: selectedLinks.centralIDs)
-            if let minLimit, dataCount > minLimit {
+            if let minLimit, (dataCount ?? Int.max) > minLimit {
                 return BLEOutboundLinkPlan(
                     directedPeerHint: directedPeerHint,
-                    fragmentChunkSize: BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: minLimit),
+                    fragmentChunkSize: BLEOutboundPacketPolicy.fragmentChunkSize(
+                        forLinkLimit: minLimit, routeCount: packet.route?.count ?? 0
+                    ),
                     selectedLinks: selectedLinks,
                     shouldSpoolDirectedPacket: false
                 )

@@ -7,6 +7,8 @@ struct BLEFragmentKey: Hashable, Equatable {
 }
 
 struct BLEFragmentHeader: Equatable {
+    static let maxTotalFragments = 10_000
+
     let key: BLEFragmentKey
     let index: Int
     let total: Int
@@ -76,7 +78,7 @@ struct BLEFragmentHeader: Equatable {
         let index = Int((UInt16(packet.payload[start + 8]) << 8) | UInt16(packet.payload[start + 9]))
         let total = Int((UInt16(packet.payload[start + 10]) << 8) | UInt16(packet.payload[start + 11]))
 
-        guard total > 0 && total <= 10_000 && index >= 0 && index < total else {
+        guard total > 0 && total <= Self.maxTotalFragments && index >= 0 && index < total else {
             return nil
         }
 
