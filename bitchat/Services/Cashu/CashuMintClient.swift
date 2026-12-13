@@ -53,6 +53,34 @@ enum CashuProofState: String, Codable, Equatable, Sendable {
     case spent = "SPENT"
 }
 
+/// NUT-07 proof states as the wallet may read them. The only way to build one is from
+/// `(Y, state)` rows, which are folded fail-closed: `Y` is lowercased, an empty `Y` is
+/// skipped, rows that agree keep their state, and rows that disagree for one `Y` read as
+/// `.pending`, so callers keep recovery, claim, and send locks until the mint is consistent.
+struct CashuCheckStates: Sendable {
+    /// One state per proof, keyed by lowercase hex `Y`. A proof without a key got no answer.
+    let states: [String: CashuProofState]
+    /// Proofs whose rows disagreed. Their state in `states` is `.pending`.
+    let conflictedYs: Set<String>
+
+    init<S: Sequence>(rows: S) where S.Element == (String, CashuProofState) {
+        var states: [String: CashuProofState] = [:]
+        var conflictedYs = Set<String>()
+        for (rawY, state) in rows {
+            let y = rawY.lowercased()
+            guard !y.isEmpty else { continue }
+            if let existing = states[y], existing != state {
+                conflictedYs.insert(y)
+                states[y] = .pending
+            } else {
+                states[y] = state
+            }
+        }
+        self.states = states
+        self.conflictedYs = conflictedYs
+    }
+}
+
 enum CashuMintError: Error, Equatable, LocalizedError {
     case networkDisabled
     case torUnavailable
@@ -79,7 +107,7 @@ protocol CashuMintClientProtocol: Sendable {
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
-    func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
+    func checkStates(mintURL: String, ys: [String]) async throws -> CashuCheckStates
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
 }
 
@@ -294,46 +322,7 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         return decoded.signatures
     }
 
-    /// Collapses duplicate proof states for the same normalized `Y` fail-closed:
-    /// identical states stay as-is, while any conflicting pair collapses to `.pending`
-    /// so callers keep recovery, claim, and send locks intact until the mint is consistent.
-    static func mergeCheckState(_ lhs: CashuProofState, _ rhs: CashuProofState) -> CashuProofState {
-        lhs == rhs ? lhs : .pending
-    }
-
-    /// Normalizes `(Y, state)` entries by trimming whitespace, lowercasing `Y`, skipping
-    /// empty keys, and folding duplicate keys with `mergeCheckState`.
-    static func normalizeCheckStates<S: Sequence>(
-        _ entries: S
-    ) -> [String: CashuProofState] where S.Element == (String, CashuProofState) {
-        normalizeCheckStatesWithConflicts(entries).states
-    }
-
-    static func normalizeCheckStates(_ rawStates: [String: CashuProofState]) -> [String: CashuProofState] {
-        normalizeCheckStates(rawStates.map { ($0.key, $0.value) })
-    }
-
-    private static func normalizeCheckStatesWithConflicts<S: Sequence>(
-        _ entries: S
-    ) -> (states: [String: CashuProofState], conflictCount: Int) where S.Element == (String, CashuProofState) {
-        var result: [String: CashuProofState] = [:]
-        var conflictCount = 0
-        for (rawY, state) in entries {
-            let key = rawY.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !key.isEmpty else { continue }
-            if let existing = result[key] {
-                if existing != state {
-                    conflictCount += 1
-                }
-                result[key] = mergeCheckState(existing, state)
-            } else {
-                result[key] = state
-            }
-        }
-        return (result, conflictCount)
-    }
-
-    func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState] {
+    func checkStates(mintURL: String, ys: [String]) async throws -> CashuCheckStates {
         struct CheckRequest: Encodable {
             let Ys: [String]
         }
@@ -349,14 +338,20 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         guard let decoded = try? JSONDecoder().decode(CheckResponse.self, from: data) else {
             throw CashuMintError.invalidResponse
         }
-        let normalized = Self.normalizeCheckStatesWithConflicts(decoded.states.map { ($0.Y, $0.state) })
-        if normalized.conflictCount > 0 {
+        // A row counts only when its `Y` is one of the requested proofs (hex case aside).
+        // Rows for other proofs, and rows whose `Y` is padded or empty, are ignored, so a
+        // malformed row can neither set a proof's state nor create a conflict for it.
+        let requested = Set(ys.map { $0.lowercased() })
+        let answered = decoded.states.filter { requested.contains($0.Y.lowercased()) }
+        let ignoredCount = decoded.states.count - answered.count
+        let checked = CashuCheckStates(rows: answered.map { ($0.Y, $0.state) })
+        if !checked.conflictedYs.isEmpty || ignoredCount > 0 {
             SecureLogger.warning(
-                "CashuMintClient: conflicting duplicate /v1/checkstate rows collapsed to pending (\(normalized.conflictCount))",
+                "CashuMintClient: /v1/checkstate had \(checked.conflictedYs.count) proof(s) with conflicting rows (collapsed to pending) and \(ignoredCount) row(s) for proofs not requested (ignored)",
                 category: .session
             )
         }
-        return normalized.states
+        return checked
     }
 
     /// NUT-09 (`POST /v1/restore`): recovers blinded signatures for previously submitted
