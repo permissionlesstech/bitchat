@@ -429,4 +429,185 @@ struct PushExtensionsMediaFixTests {
         #expect(manager.restoredChannelDescriptorName(for: info.channelUUID) == "bitchat")
     }
     #endif
+
+    // MARK: - Push Keychain Access Group & Non-Filtering NSE Suppression
+
+    @Test("Info.plists use DevelopmentTeamID + PushKeychainGroup instead of unexpanded AppIdentifierPrefix and keep NotificationFilteringEntitled synced with entitlements")
+    func infoPlistsUseDevelopmentTeamIDAndSyncFilteringFlag() throws {
+        let sourceFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = sourceFile
+            .deletingLastPathComponent() // AuditFixes
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+
+        let plistPaths = [
+            "bitchat/Info.plist",
+            "bitchatNotificationServiceExtension/Info.plist",
+            "bitchatShareExtension/Info.plist"
+        ]
+        for relative in plistPaths {
+            let url = repoRoot.appendingPathComponent(relative)
+            let data = try Data(contentsOf: url)
+            let plist = try #require(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+            // `$(AppIdentifierPrefix)` is not expanded in Info.plist by Xcode and resolves to "".
+            #expect(plist["AppIdentifierPrefix"] == nil, "\(relative) must not rely on unexpanded $(AppIdentifierPrefix)")
+            #expect(plist["DevelopmentTeamID"] as? String == "$(DEVELOPMENT_TEAM)", "\(relative) must expose $(DEVELOPMENT_TEAM)")
+            #expect(plist["PushKeychainGroup"] as? String == "$(PUSH_KEYCHAIN_GROUP)", "\(relative) must expose $(PUSH_KEYCHAIN_GROUP)")
+        }
+
+        let nseInfoData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatNotificationServiceExtension/Info.plist"))
+        let nseInfo = try #require(
+            PropertyListSerialization.propertyList(from: nseInfoData, format: nil) as? [String: Any]
+        )
+        let nseEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatNotificationServiceExtension/bitchatNotificationServiceExtension.entitlements"))
+        let nseEntitlements = try #require(
+            PropertyListSerialization.propertyList(from: nseEntitlementsData, format: nil) as? [String: Any]
+        )
+        let entitlementsFiltering = (nseEntitlements["com.apple.developer.usernotifications.filtering"] as? Bool) == true
+        let infoFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
+            infoValue: nseInfo["NotificationFilteringEntitled"]
+        )
+        #expect(infoFiltering == entitlementsFiltering)
+    }
+
+    @Test("Push Keychain group resolves cleanly from DevelopmentTeamID + PushKeychainGroup and rejects placeholders")
+    func pushKeychainGroupResolvesFromDevelopmentTeamID() {
+        #expect(
+            KeychainManager.pushKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: nil,
+                developmentTeamID: "L3N5LHJD5Y",
+                pushKeychainGroup: "chat.bitchat.push"
+            ) == "L3N5LHJD5Y.chat.bitchat.push"
+        )
+        #expect(
+            KeychainManager.pushKeychainAccessGroup(
+                primaryService: "chat.bitchat.ABC123",
+                appIdentifierPrefix: "$(AppIdentifierPrefix)",
+                developmentTeamID: "ABC123",
+                pushKeychainGroup: "chat.bitchat.ABC123.push"
+            ) == "ABC123.chat.bitchat.ABC123.push"
+        )
+        #expect(
+            KeychainManager.pushKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: "",
+                developmentTeamID: "$(DEVELOPMENT_TEAM)",
+                pushKeychainGroup: "$(PUSH_KEYCHAIN_GROUP)"
+            ) == nil
+        )
+        #expect(
+            NotificationServiceProcessor.resolvePushKeychainAccessGroup(
+                mainBundleID: "chat.bitchat",
+                appIdentifierPrefix: nil,
+                developmentTeamID: "L3N5LHJD5Y",
+                pushKeychainGroup: "chat.bitchat.push"
+            ) == "L3N5LHJD5Y.chat.bitchat.push"
+        )
+        #expect(
+            NotificationServiceProcessor.resolvePushKeychainAccessGroup(
+                mainBundleID: "chat.bitchat",
+                appIdentifierPrefix: nil,
+                developmentTeamID: "L3N5LHJD5Y",
+                pushKeychainGroup: "$(PUSH_KEYCHAIN_GROUP)"
+            ) == "L3N5LHJD5Y.chat.bitchat.push"
+        )
+        #expect(
+            NotificationServiceProcessor.resolvePushKeychainAccessGroup(
+                mainBundleID: "chat.bitchat",
+                appIdentifierPrefix: nil,
+                developmentTeamID: "$(DEVELOPMENT_TEAM)",
+                pushKeychainGroup: "chat.bitchat.push"
+            ) == nil
+        )
+    }
+
+    @Test("Without filtering entitlement, suppressed controls return passive silent non-empty content and coalesce stale request IDs")
+    func nonFilteringSuppressedControlsStayPassiveAndCoalesceStaleCards() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suite = "nse-non-filtering-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let ackEmbedded = try #require(
+            NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: "msg-read-1")
+        )
+        let ackWrap = try NostrProtocol.createPrivateMessage(
+            content: ackEmbedded,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        let mutable = UNMutableNotificationContent()
+        mutable.title = "bitchat"
+        mutable.body = "New private message"
+        mutable.sound = .default
+        mutable.interruptionLevel = .timeSensitive
+        mutable.userInfo = [
+            "event_id": ackWrap.id,
+            "gw": ["p": ackWrap.pubkey, "c": ackWrap.content]
+        ]
+
+        _ = NotificationServiceProcessor.process(
+            content: mutable,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(mutable))
+
+        // Without filtering entitlement, content must be non-empty + passive + silent
+        // so iOS does not reject empty content and fall back to loud TIME SENSITIVE alerts.
+        let quiet = NotificationServiceProcessor.deliveryContent(
+            for: mutable,
+            supportsNotificationFiltering: false
+        )
+        #expect(!quiet.title.isEmpty)
+        #expect(!quiet.body.isEmpty)
+        #expect(quiet.body != NotificationServiceProcessor.fallbackBody)
+        #expect(quiet.sound == nil)
+        #expect(quiet.badge == nil)
+        #expect(quiet.interruptionLevel == .passive)
+        #expect(quiet.relevanceScore == 0)
+        #expect(quiet.threadIdentifier == NotificationServiceProcessor.suppressedThreadID)
+        #expect((quiet.userInfo["bitchat_silent_control"] as? Bool) == true)
+
+        // Burst of suppressed silent controls followed by a real DM removes each prior
+        // suppressed request ID so Notification Center never accumulates duplicate cards.
+        #expect(
+            NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+                currentRequestID: "req-ack-1",
+                isCurrentSuppressed: true,
+                in: defaults
+            ).isEmpty
+        )
+        #expect(
+            NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+                currentRequestID: "req-ack-2",
+                isCurrentSuppressed: true,
+                in: defaults
+            ) == ["req-ack-1"]
+        )
+        #expect(
+            NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+                currentRequestID: "req-real-dm",
+                isCurrentSuppressed: false,
+                in: defaults
+            ) == ["req-ack-2"]
+        )
+        #expect(NotificationServiceProcessor.drainSuppressedRequestIDs(in: defaults).isEmpty)
+
+        // A lone trailing suppressed request ID is drained when the app foregrounds.
+        _ = NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+            currentRequestID: "req-ack-trailing",
+            isCurrentSuppressed: true,
+            in: defaults
+        )
+        #expect(NotificationServiceProcessor.drainSuppressedRequestIDs(in: defaults) == ["req-ack-trailing"])
+        #expect(NotificationServiceProcessor.drainSuppressedRequestIDs(in: defaults).isEmpty)
+    }
 }

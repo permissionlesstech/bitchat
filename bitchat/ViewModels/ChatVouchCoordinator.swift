@@ -5,11 +5,10 @@ import Foundation
 
 /// The narrow surface `ChatVouchCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatVouchCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatVouchCoordinatorContextTests`).
 @MainActor
 protocol ChatVouchContext: AnyObject {
     // MARK: Identity & trust state
@@ -133,7 +132,7 @@ final class ChatVouchCoordinator {
     /// Minimum spacing between vouch batches to the same peer (persisted).
     static let batchInterval: TimeInterval = 24 * 60 * 60
 
-    private unowned let context: any ChatVouchContext
+    private weak var context: (any ChatVouchContext)?
 
     init(context: any ChatVouchContext) {
         self.context = context
@@ -142,6 +141,7 @@ final class ChatVouchCoordinator {
     /// Registers the session-established hook. Additive alongside the
     /// verification coordinator's callbacks; call once at bootstrap.
     func setupNoiseCallbacks() {
+        guard let context else { return }
         context.addPeerAuthenticatedObserver { [weak self] peerID, fingerprint in
             DispatchQueue.main.async { [weak self] in
                 self?.peerAuthenticated(peerID, fingerprint: fingerprint)
@@ -163,6 +163,7 @@ final class ChatVouchCoordinator {
     /// `peerAuthenticated` couldn't send (capabilities not yet known) goes out
     /// once the capability-bearing announce lands. Throttled per peer.
     func peersUpdated(_ peerIDs: [PeerID], now: Date = Date()) {
+        guard let context else { return }
         for peerID in peerIDs {
             guard let fingerprint = context.getFingerprint(for: peerID) else { continue }
             attemptVouch(to: peerID, fingerprint: fingerprint, now: now)
@@ -176,6 +177,7 @@ final class ChatVouchCoordinator {
     /// propagates the newly-verified identity to my other verified peers.
     /// Throttled per peer by `batchInterval`, so it can't spam.
     func vouchToConnectedVerifiedPeers(now: Date = Date()) {
+        guard let context else { return }
         var sentCount = 0
         for peerID in context.connectedPeerIDs() {
             guard let fingerprint = context.getFingerprint(for: peerID) else { continue }
@@ -197,7 +199,7 @@ final class ChatVouchCoordinator {
     /// `batchInterval`. Returns whether a batch was actually sent.
     @discardableResult
     func attemptVouch(to peerID: PeerID, fingerprint: String, now: Date = Date()) -> Bool {
-        guard context.isVerifiedFingerprint(fingerprint) else { return false }
+        guard let context, context.isVerifiedFingerprint(fingerprint) else { return false }
 
         // Capability gate, race-tolerant: a peer's `.vouch` bit is carried on
         // its announce, processed independently of the Noise handshake, so at
@@ -256,6 +258,7 @@ final class ChatVouchCoordinator {
     /// vouches for already-verified peers are dropped by the identity
     /// manager's storage gates.
     func handleVouchPayload(from peerID: PeerID, payload: Data, now: Date = Date()) {
+        guard let context else { return }
         guard let senderFingerprint = context.getFingerprint(for: peerID),
               context.isVerifiedFingerprint(senderFingerprint) else {
             SecureLogger.debug(

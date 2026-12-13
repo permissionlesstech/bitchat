@@ -3,11 +3,10 @@ import Foundation
 
 /// The narrow surface `ChatComposerCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatComposerCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatComposerCoordinatorContextTests`).
 @MainActor
 protocol ChatComposerContext: ChatIdentityContext, ChatGeohashIdentityContext {
     // MARK: Autocomplete UI state
@@ -108,13 +107,14 @@ final class ChatComposerCoordinator {
     /// bounding worst-case UAX #15 combining-mark reordering to ~1–2 ms on `@MainActor`.
     private static let maxCumulativeNonASCIIMentionUTF8Bytes = 4096
 
-    private unowned let context: any ChatComposerContext
+    private weak var context: (any ChatComposerContext)?
 
     init(context: any ChatComposerContext) {
         self.context = context
     }
 
     func updateAutocomplete(for text: String, cursorPosition: Int) {
+        guard let context else { return }
         // The query can only suggest for an @-token ending at the cursor, so
         // skip assembling the candidates (a pass over every mesh peer or
         // geohash participant) after each typing pause in plain text.
@@ -134,7 +134,7 @@ final class ChatComposerCoordinator {
     }
 
     func completeNickname(_ nickname: String, in text: inout String) -> Int {
-        guard let range = context.autocompleteRange else { return text.count }
+        guard let context, let range = context.autocompleteRange else { return text.count }
 
         let replacementStart = Range(range, in: text).map { text.distance(from: text.startIndex, to: $0.lowerBound) }
         text = context.applyAutocompleteSuggestion(nickname, to: text, range: range)
@@ -150,7 +150,7 @@ final class ChatComposerCoordinator {
     func parseMentions(from content: String) -> [String] {
         // Fast reject: almost no message contains an `@`, so skip NSString
         // bridging, regex matching, and mesh peer dictionary copy on hot paths.
-        guard content.utf8.contains(UInt8(ascii: "@")) else { return [] }
+        guard let context, content.utf8.contains(UInt8(ascii: "@")) else { return [] }
         let regex = ChatViewModel.Patterns.mention
         let nsContent = content as NSString
         let fullRange = NSRange(location: 0, length: nsContent.length)
@@ -268,6 +268,7 @@ private extension ChatComposerCoordinator {
     /// first one. Writes only the properties that change: each write
     /// republishes the composer state, which re-renders every message row.
     func setAutocompleteState(suggestions: [String], range: NSRange?) {
+        guard let context else { return }
         let isShown = !suggestions.isEmpty
         if context.autocompleteSuggestions != suggestions {
             context.autocompleteSuggestions = suggestions
@@ -284,6 +285,7 @@ private extension ChatComposerCoordinator {
     }
 
     func autocompleteCandidates(matchingPrefix prefix: String) -> [String] {
+        guard let context else { return [] }
         switch context.activeChannel {
         case .mesh:
             return context.unblockedMeshNicknames(excluding: context.meshNickname)
