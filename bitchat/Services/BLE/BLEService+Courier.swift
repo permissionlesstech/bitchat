@@ -167,8 +167,21 @@ extension BLEService {
     /// replay-rebound link, or process-local spool is not delivery.
     @discardableResult
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool {
+        // Prekey-sealed (v2) relay drops are signed by the authenticated bridge
+        // gateway so a linked sibling lacking a rotated prekey can retain a
+        // durable copy via `acceptCourierDeposit`; static-sealed (v1) drops open
+        // on every device sharing the static key and stay unsigned.
+        deliverDirectedBridgedEnvelope(envelope, to: peerID, signed: envelope.prekeyID != nil)
+    }
+
+    @discardableResult
+    private func deliverDirectedBridgedEnvelope(
+        _ envelope: CourierEnvelope,
+        to peerID: PeerID,
+        signed: Bool
+    ) -> Bool {
         guard let payload = envelope.encode() else { return false }
-        let packet = makeCourierPacket(payload, to: peerID, signed: false)
+        let packet = makeCourierPacket(payload, to: peerID, signed: signed)
         return onEngine {
             // Engine slot: the auth-link check and the directed send see one
             // consistent view of the identity domain.
@@ -263,7 +276,7 @@ extension BLEService {
             for candidate in verifiedPeersWithNoiseKeys()
             where CourierEnvelope.candidateTags(noiseStaticKey: candidate.noiseKey, around: now)
                 .contains(envelope.recipientTag) {
-                if deliverBridgedEnvelope(envelope.withCopies(1), to: candidate.peerID) {
+                if deliverDirectedBridgedEnvelope(envelope.withCopies(1), to: candidate.peerID, signed: false) {
                     deliveredToLocalNeighbor = true
                 }
             }

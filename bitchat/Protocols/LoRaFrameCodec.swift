@@ -180,8 +180,10 @@ struct LoRaChunkFrame: Equatable, Sendable {
 enum LoRaFrameCodec {
     /// Encodes a `BitchatPacket` into one or more LoRa-MTU chunk frames.
     /// Compresses with raw zlib whenever it shrinks the wire representation.
-    /// Uses a TTL-invariant packet ID so hop decrements or inbound TTL clamping
-    /// never bypass BLE ↔ LoRa loop prevention.
+    /// Uses a wire-representation digest for `LoRaChunkFrame.packetID` so distinct
+    /// outer wrappers (e.g. unsigned broadcast vs signed directed remote handover)
+    /// reassemble in isolated `LoRaReassemblyBuffer` slots without colliding or splicing,
+    /// while `stablePacketID(for: BitchatPacket)` provides the semantic loop-prevention key.
     static func encodePacket(
         _ packet: BitchatPacket,
         preset: LoRaRegionPreset
@@ -191,14 +193,12 @@ enum LoRaFrameCodec {
               raw.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
             return nil
         }
-        let packetID = stablePacketID(for: packet)
-        return encodeRawPayload(raw, maxAirFrameBytes: preset.maxAirFrameBytes, packetIDOverride: packetID)
+        return encodeRawPayload(raw, maxAirFrameBytes: preset.maxAirFrameBytes)
     }
 
     static func encodeRawPayload(
         _ raw: Data,
-        maxAirFrameBytes: Int,
-        packetIDOverride: UInt32? = nil
+        maxAirFrameBytes: Int
     ) -> [LoRaChunkFrame]? {
         guard !raw.isEmpty,
               raw.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
@@ -225,7 +225,7 @@ enum LoRaFrameCodec {
         let chunkCount = (body.count + maxChunkPayload - 1) / maxChunkPayload
         guard chunkCount >= 1, chunkCount <= LoRaChunkFrame.maxChunks else { return nil }
 
-        let packetID = packetIDOverride ?? stablePacketID(for: raw)
+        let packetID = stablePacketID(for: raw)
         var frames: [LoRaChunkFrame] = []
         frames.reserveCapacity(chunkCount)
         for index in 0..<chunkCount {

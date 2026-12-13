@@ -1948,8 +1948,8 @@ struct LoRaBridgeServiceTests {
 
         let pkt1 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
         let pkt2 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
-        let id1 = try #require(LoRaFrameCodec.encodePacket(pkt1, preset: .longFast)?.first?.packetID)
-        let id2 = try #require(LoRaFrameCodec.encodePacket(pkt2, preset: .longFast)?.first?.packetID)
+        let id1 = LoRaFrameCodec.stablePacketID(for: pkt1)
+        let id2 = LoRaFrameCodec.stablePacketID(for: pkt2)
         #expect(id1 == id2)
 
         let prekeyEnvelope = CourierEnvelope(
@@ -2214,6 +2214,194 @@ struct LoRaBridgeServiceTests {
         gatewayBLE.flushCarriedCourierEnvelopesToExternalRadio()
         bridgeGateway.drainOutboundQueue()
         #expect(bridgeGateway.packetsBridgedOutbound == bridgedBeforeReplay)
+    }
+
+    @Test func partialBroadcastChunkNeverBlocksRedundantDirectedHandoverAndRelayPrekeyHandoverRetainsDurableSiblingCopy() async throws {
+        final class OutboundCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var packets: [BitchatPacket] = []
+            func append(_ packet: BitchatPacket) { lock.withLock { packets.append(packet) } }
+            func directedCourierPackets(to recipient: PeerID) -> [BitchatPacket] {
+                let target = Data(hexString: recipient.id)
+                return lock.withLock {
+                    packets.filter { $0.type == MessageType.courierEnvelope.rawValue && $0.recipientID == target }
+                }
+            }
+        }
+
+        final class NoiseCapture: TransportEventDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var payloads: [Data] = []
+            @MainActor
+            func didReceiveTransportEvent(_ event: TransportEvent) {
+                guard case let .noisePayloadReceived(_, type, payload, _) = event,
+                      type == .privateMessage else { return }
+                lock.withLock { payloads.append(payload) }
+            }
+            func messages() -> [PrivateMessagePacket] {
+                lock.withLock { payloads.compactMap(PrivateMessagePacket.decode(from:)) }
+            }
+        }
+
+        func makeIsolatedBLEService(keychain: KeychainManagerProtocol = MockKeychain()) -> BLEService {
+            let identityManager = MockIdentityManager(keychain)
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let service = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            service.courierStore = CourierStore(persistsToDisk: false)
+            return service
+        }
+
+        // Part 1: Separate wire-chunk reassembly ID from semantic envelope dedup ID:
+        // An incomplete multi-chunk unsigned broadcast wrapper sitting in `reassembler`
+        // MUST NOT collide with or splice into a multi-chunk signed directed remote-handover
+        // wrapper carrying the exact same `CourierEnvelope`, while completed delivery still
+        // suppresses later duplicate wrappers via semantic `stablePacketID`.
+        let aliceBLE = makeIsolatedBLEService()
+        let bobBLE = makeIsolatedBLEService()
+        let bobCapture = NoiseCapture()
+        bobBLE.eventDelegate = bobCapture
+
+        // High-entropy 220-char message fits PrivateMessagePacket's 255-byte TLV
+        // while producing >= 2 incompressible LongFast chunks (> 189 bytes).
+        let largeText = Data((0..<165).map { UInt8(($0 * 131 ^ ($0 >> 2) ^ 0x5A) & 0xFF) }).base64EncodedString()
+        let envelope = try #require(
+            aliceBLE.sealBridgeCourierEnvelope(
+                largeText,
+                messageID: "pm-split-reassembly-1",
+                recipientNoiseKey: bobBLE.noiseStaticPublicKeyData()
+            )
+        )
+        let unsignedBroadcast = try #require(aliceBLE.makeExternalLoRaCourierPacket(envelope))
+        let rawDirected = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: aliceBLE.myPeerID.routingData ?? Data(),
+            recipientID: Data(hexString: bobBLE.myPeerID.id),
+            timestamp: unsignedBroadcast.timestamp + 25,
+            payload: try #require(envelope.encode()),
+            signature: nil,
+            ttl: 5
+        )
+        let signedDirected = try #require(aliceBLE.noiseService.signPacket(rawDirected))
+
+        let broadcastChunks = try #require(LoRaFrameCodec.encodePacket(unsignedBroadcast, preset: .longFast))
+        let directedChunks = try #require(LoRaFrameCodec.encodePacket(signedDirected, preset: .longFast))
+        #expect(broadcastChunks.count >= 2)
+        #expect(directedChunks.count >= 2)
+        // Wire reassembly IDs MUST differ because outer packet wrappers/bytes differ:
+        #expect(broadcastChunks[0].packetID != directedChunks[0].packetID)
+        // Semantic envelope loop-prevention IDs MUST match:
+        #expect(LoRaFrameCodec.stablePacketID(for: unsignedBroadcast) == LoRaFrameCodec.stablePacketID(for: signedDirected))
+
+        let bridgeBob = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: makeIsolatedDefaults())
+        bridgeBob.onInboundMeshPacket = { [weak bobBLE] packet in
+            bobBLE?.injectExternalMeshPacket(packet)
+        }
+        bridgeBob.setEnabled(true)
+
+        // Feed ONLY partial chunks (drop last chunk) of `unsignedBroadcast` into `bridgeBob`:
+        for partial in broadcastChunks.dropLast() {
+            bridgeBob.handleInboundAirPayload(try #require(partial.encode()))
+        }
+        #expect(bridgeBob.packetsBridgedInbound == 0)
+
+        // Now feed all chunks of `signedDirected` -> MUST reassemble cleanly without colliding!
+        for chunk in directedChunks {
+            bridgeBob.handleInboundAirPayload(try #require(chunk.encode()))
+        }
+        #expect(bridgeBob.packetsBridgedInbound == 1)
+
+        let deliveredDirected = await TestHelpers.waitUntil(
+            { !bobCapture.messages().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(deliveredDirected)
+        #expect(bobCapture.messages().first?.messageID == "pm-split-reassembly-1")
+        #expect(bobCapture.messages().first?.content == largeText)
+
+        // Trailing missing chunk of `unsignedBroadcast` arriving late is suppressed by semantic dedup!
+        if let finalChunk = broadcastChunks.last {
+            bridgeBob.handleInboundAirPayload(try #require(finalChunk.encode()))
+        }
+        #expect(bridgeBob.packetsBridgedInbound == 1)
+
+        // Part 2: Relay-fetched prekey drops (`deliverBridgedEnvelope`) handed to a linked
+        // sibling lacking the rotated prekey carry the Nostr gateway's signature so the
+        // sibling's `acceptCourierDeposit` fallback retains a durable copy for the primary
+        // device, while untrusted RF mail (`injectExternalMeshPacket`) stays unsigned!
+        let keychainPrimary = MockKeychain()
+        let primaryA = makeIsolatedBLEService(keychain: keychainPrimary)
+        let sharedNoisePriv = try #require(keychainPrimary.getIdentityKey(forKey: "noiseStaticKey"))
+        let sharedSignPriv = try #require(keychainPrimary.getIdentityKey(forKey: "ed25519SigningKey"))
+
+        let keychainSibling = MockKeychain()
+        _ = keychainSibling.saveIdentityKey(sharedNoisePriv, forKey: "noiseStaticKey")
+        _ = keychainSibling.saveIdentityKey(sharedSignPriv, forKey: "ed25519SigningKey")
+        let siblingB = makeIsolatedBLEService(keychain: keychainSibling)
+        _ = siblingB.noiseService.currentPrekeyBundle()
+
+        let primaryBundle = try #require(primaryA.noiseService.currentPrekeyBundle())
+        #expect(aliceBLE.prekeyBundleStore.ingest(primaryBundle, signingPublicKey: primaryA.noiseSigningPublicKeyData()))
+        let prekeyDrop = try #require(
+            aliceBLE.sealBridgeCourierEnvelope(
+                "relay-prekey-sibling-safe",
+                messageID: "pm-relay-prekey-1",
+                recipientNoiseKey: primaryA.noiseStaticPublicKeyData()
+            )
+        )
+        #expect(prekeyDrop.prekeyID != nil)
+
+        let nostrGateway = makeIsolatedBLEService()
+        let gatewayOut = OutboundCapture()
+        nostrGateway._test_onOutboundPacket = gatewayOut.append
+        let siblingLink = "central-sibling-b"
+        nostrGateway._test_seedConnectedPeer(
+            siblingB.myPeerID,
+            nickname: "sibling-b",
+            noisePublicKey: siblingB.noiseStaticPublicKeyData()
+        )
+        nostrGateway._test_bindCentral(siblingLink, to: siblingB.myPeerID)
+        nostrGateway._test_markNoiseAuthenticatedCentral(siblingLink, to: siblingB.myPeerID)
+
+        // `sendPacketDirected` without a live CoreBluetooth peripheral returns `false` after
+        // emitting into `_test_onOutboundPacket`, so inspect the emitted packet directly.
+        _ = nostrGateway.deliverBridgedEnvelope(prekeyDrop, to: siblingB.myPeerID)
+        let relayHandover = try #require(gatewayOut.directedCourierPackets(to: siblingB.myPeerID).first)
+        #expect(relayHandover.signature != nil)
+
+        siblingB.courierDepositPolicy = { _, _ in .verified }
+        siblingB._test_seedConnectedPeer(
+            nostrGateway.myPeerID,
+            nickname: "nostr-gw",
+            noisePublicKey: nostrGateway.noiseStaticPublicKeyData()
+        )
+        siblingB._test_handlePacket(
+            relayHandover,
+            fromPeerID: nostrGateway.myPeerID,
+            signingPublicKey: nostrGateway.noiseSigningPublicKeyData()
+        )
+        let retainedBySibling = await TestHelpers.waitUntil(
+            { !siblingB.courierStore.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(retainedBySibling)
+
+        // Sibling B hands the retained prekey envelope to Primary A, which opens it cleanly!
+        let primaryCapture = NoiseCapture()
+        primaryA.eventDelegate = primaryCapture
+        let handedEnvelopes = siblingB.courierStore.takeEnvelopes(for: primaryA.noiseStaticPublicKeyData())
+        #expect(handedEnvelopes.count == 1)
+        #expect(primaryA.openBridgedCourierEnvelope(handedEnvelopes[0]))
+        let openedOnPrimary = await TestHelpers.waitUntil(
+            { !primaryCapture.messages().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(openedOnPrimary)
+        #expect(primaryCapture.messages().first?.content == "relay-prekey-sibling-safe")
     }
 }
 
