@@ -390,9 +390,15 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             )
         }
         guard recovered else { return }
-        // Blocks from earlier sessions are visible again.
+        // Blocks, verifications, vouches and pins from earlier sessions are visible again.
+        let managerID = ObjectIdentifier(self)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+            NotificationCenter.default.post(
+                name: Self.identityStateDidRecoverNotification,
+                object: nil,
+                userInfo: [Self.managerIDUserInfoKey: managerID]
+            )
         }
     }
 
@@ -888,7 +894,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 }
             }
 
-            guard changed || self.pendingSave else { return }
+            // Record explicit unblocks (and blocks) while persistence is degraded even
+            // when the incomplete session cache already matches, so recovery replay
+            // does not restore a cleared persisted block.
+            guard changed || self.pendingSave || self.isPersistenceDegraded else { return }
             self.saveIdentityCache(recording: .setBlocked(fingerprint: fingerprint, isBlocked: isBlocked))
         }
     }
@@ -896,6 +905,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     // MARK: - Geohash (Nostr) Blocking
 
     static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
+    static let identityStateDidRecoverNotification = Notification.Name("bitchat.identityStateDidRecover")
+    static let managerIDUserInfoKey = "managerID"
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -938,7 +949,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             }
             // A replay posts once, after it finishes.
             didChange = changed && !self.isReplayingDeferredMutations
-            guard changed || self.pendingSave else { return }
+            // Record explicit unblocks while persistence is degraded even when the key
+            // is absent from the incomplete session cache, so recovery replay does not
+            // revive a previously persisted block.
+            guard changed || self.pendingSave || self.isPersistenceDegraded else { return }
             self.saveIdentityCache(recording: .setNostrBlocked(pubkeyHex: key, isBlocked: isBlocked))
         }
         if didChange {
@@ -981,7 +995,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             }
             // A replay posts once, after it finishes.
             didChange = changed && !self.isReplayingDeferredMutations
-            guard changed || self.pendingSave else { return }
+            guard changed || self.pendingSave || self.isPersistenceDegraded else { return }
             self.saveIdentityCache(recording: .setAssociatedNostrBlock(fingerprint: fingerprint, nostrPubkeyHex: key))
         }
         if didChange {
@@ -1039,8 +1053,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             let desiredTrust: TrustLevel = verified ? .verified : .casual
             let socialNeedsUpdate = self.cache.socialIdentities[fingerprint].map { $0.trustLevel != desiredTrust } ?? false
             guard wasVerified != verified || socialNeedsUpdate else {
-                // A no-op call still retries a save that failed earlier.
-                if self.pendingSave { self.saveIdentityCache() }
+                // A no-op call still retries a save that failed earlier, and records
+                // explicit unverifies/verifies against an unloaded persisted cache.
+                if self.pendingSave || self.isPersistenceDegraded {
+                    self.saveIdentityCache(recording: .setVerified(fingerprint: fingerprint, verified: verified))
+                }
                 return
             }
 

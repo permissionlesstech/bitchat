@@ -210,6 +210,19 @@ extension ChatViewModel {
         verificationCoordinator.loadVerifiedFingerprints()
     }
 
+    @MainActor
+    func handleIdentityStateRecovered() {
+        unifiedPeerService.refreshPeers()
+        loadVerifiedFingerprints()
+        for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
+            updateEncryptionStatus(for: peerID)
+        }
+        updateEncryptionStatusForPeers()
+        vouchCoordinator.vouchToConnectedVerifiedPeers()
+        syncDirectNostrRoutes()
+        notifyPeerTrustChanged()
+    }
+
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()

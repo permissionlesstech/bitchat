@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 import BitFoundation
@@ -853,6 +854,131 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         let nextLaunch = SecureIdentityStateManager(keychain)
         XCTAssertFalse(nextLaunch.isBlocked(fingerprint: earlierBlock))
         XCTAssertTrue(nextLaunch.isBlocked(fingerprint: afterWipe))
+    }
+
+    func test_lockedLaunch_explicitUnblocksAndUnverifiesAreRecordedAcrossNoOpGuards() {
+        let keychain = LockableIdentityKeychain()
+        let noiseKey = Data(repeating: 0x41, count: 32)
+        let noiseFingerprint = noiseKey.sha256Fingerprint()
+        let standaloneNostrHex = String(repeating: "e1", count: 32)
+        let linkedNostrHex = String(repeating: "e2", count: 32)
+        let verifiedFingerprint = String(repeating: "e3", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setNostrBlocked(standaloneNostrHex, isBlocked: true)
+        earlier.setBlocked(noiseFingerprint, isBlocked: true)
+        earlier.setAssociatedNostrBlock(forFingerprint: noiseFingerprint, nostrPubkeyHex: linkedNostrHex)
+        earlier.setVerified(fingerprint: verifiedFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        // Simulate an announce creating an unblocked session SocialIdentity before unblock.
+        session.upsertCryptographicIdentity(
+            fingerprint: noiseFingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: nil,
+            claimedNickname: "alice"
+        )
+        session.setNostrBlocked(standaloneNostrHex, isBlocked: false)
+        session.setBlocked(noiseFingerprint, isBlocked: false)
+        session.setVerified(fingerprint: verifiedFingerprint, verified: false)
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertFalse(session.isNostrBlocked(pubkeyHexLowercased: standaloneNostrHex))
+        XCTAssertFalse(session.isBlocked(fingerprint: noiseFingerprint))
+        XCTAssertFalse(session.isNostrBlocked(pubkeyHexLowercased: linkedNostrHex))
+        XCTAssertFalse(session.isVerified(fingerprint: verifiedFingerprint))
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: standaloneNostrHex))
+        XCTAssertFalse(nextLaunch.isBlocked(fingerprint: noiseFingerprint))
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: linkedNostrHex))
+        XCTAssertFalse(nextLaunch.isVerified(fingerprint: verifiedFingerprint))
+    }
+
+    @MainActor
+    func test_lockedLaunch_recoveryRefreshesVerifiedReplicaEncryptionStatusAndVouchAcceptance() async throws {
+        let keychain = LockableIdentityKeychain()
+        let peerNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let peerSigningPrivate = Curve25519.Signing.PrivateKey()
+        let peerSigningKey = peerSigningPrivate.publicKey.rawRepresentation
+        let peerFingerprint = peerNoiseKey.sha256Fingerprint()
+        let peerShortID = PeerID(publicKey: peerNoiseKey)
+
+        let voucheeNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let voucheeSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let voucheeFingerprint = voucheeNoiseKey.sha256Fingerprint()
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: peerFingerprint,
+            noisePublicKey: peerNoiseKey,
+            signingPublicKey: peerSigningKey,
+            markPrivateMediaCapable: true
+        )
+        earlier.setVerified(fingerprint: peerFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerShortID)
+        transport.peerFingerprints[peerShortID] = peerFingerprint
+        transport.peerNoiseStates[peerShortID] = .established
+
+        let locSuite = "locked-recovery-loc-\(UUID().uuidString)"
+        let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let vmSuite = "locked-recovery-vm-\(UUID().uuidString)"
+        let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
+        defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: session,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: vmDefaults,
+            panicMediaWipe: {}
+        )
+        viewModel.updateEncryptionStatus(for: peerShortID)
+
+        // While locked, the verified replica is empty and the live session looks unverified.
+        XCTAssertFalse(viewModel.isVerifiedFingerprint(peerFingerprint))
+        XCTAssertEqual(viewModel.getEncryptionStatus(for: peerShortID), .noiseSecured)
+
+        let voucheeFpData = try XCTUnwrap(Data(hexString: voucheeFingerprint))
+        let attestation = try XCTUnwrap(VouchAttestation.build(
+            voucheeFingerprint: voucheeFpData,
+            voucheeSigningKey: voucheeSigningKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            sign: { try? peerSigningPrivate.signature(for: $0) }
+        ))
+        let vouchPayload = try XCTUnwrap(VouchAttestation.encodeList([attestation]))
+        viewModel.vouchCoordinator.handleVouchPayload(from: peerShortID, payload: vouchPayload)
+        XCTAssertFalse(session.isVouched(fingerprint: voucheeFingerprint))
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        let deadline = Date().addingTimeInterval(TestConstants.settleTimeout)
+        while Date() < deadline {
+            if viewModel.isVerifiedFingerprint(peerFingerprint)
+                && viewModel.getEncryptionStatus(for: peerShortID) == .noiseVerified {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(viewModel.isVerifiedFingerprint(peerFingerprint))
+        XCTAssertEqual(viewModel.getEncryptionStatus(for: peerShortID), .noiseVerified)
+        XCTAssertEqual(viewModel.peerIdentityStore.encryptionStatuses[peerShortID], .noiseVerified)
+
+        viewModel.vouchCoordinator.handleVouchPayload(from: peerShortID, payload: vouchPayload)
+        XCTAssertTrue(session.isVouched(fingerprint: voucheeFingerprint))
     }
 
     private func waitUntil(

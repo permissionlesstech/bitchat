@@ -286,6 +286,24 @@ private extension ChatViewModelBootstrapper {
                 }
             }
             .store(in: &viewModel.cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.identityStateDidRecoverNotification)
+            .sink { [weak viewModel] notification in
+                let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier
+                let deliver: @MainActor @Sendable () -> Void = { [weak viewModel] in
+                    guard let viewModel else { return }
+                    if let senderID, senderID != ObjectIdentifier(viewModel.identityManager as AnyObject) {
+                        return
+                    }
+                    viewModel.handleIdentityStateRecovered()
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(deliver)
+                } else {
+                    DispatchQueue.main.async(execute: deliver)
+                }
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     func loadPersistedViewState() {
