@@ -835,7 +835,7 @@ final class LocationNotesManager: ObservableObject {
     /// cached pubkeys while keeping Combine observers alive and re-subscribing
     /// an active feed under the newly restored identity or device seed.
     func resetForIdentityChange() {
-        let shouldResubscribe = subscriptionID != nil || state == .connecting || state == .loading
+        let shouldResubscribe = state != .idle || subscriptionID != nil
         isSending = false
         cancel()
         expiryPruneTimer?.invalidate()

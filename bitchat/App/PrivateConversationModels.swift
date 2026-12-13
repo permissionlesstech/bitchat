@@ -233,7 +233,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private var lastObservedPrimaryReplacementGeneration: UInt64
     @ObservationIgnored private var lastObservedSeedReplacementGeneration: UInt64
     @ObservationIgnored private var lastObservedPrimaryPublicKeyHex: String?
-    @ObservationIgnored private var lastObservedDeviceSeed: Data?
+    @ObservationIgnored private var lastObservedDeviceSeedFingerprint: String?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -271,7 +271,7 @@ final class PrivateConversationModel {
         self.lastObservedPrimaryReplacementGeneration = resolvedIdentityBridge.currentPrimaryIdentityReplacementGeneration
         self.lastObservedSeedReplacementGeneration = resolvedIdentityBridge.currentDeviceSeedReplacementGeneration
         self.lastObservedPrimaryPublicKeyHex = resolvedIdentityBridge.existingNostrIdentityIfPresent()?.publicKeyHex.lowercased()
-        self.lastObservedDeviceSeed = resolvedIdentityBridge.exportDeviceSeedIfPresent()
+        self.lastObservedDeviceSeedFingerprint = resolvedIdentityBridge.exportDeviceSeedIfPresent()?.sha256Fingerprint()
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
@@ -415,7 +415,7 @@ final class PrivateConversationModel {
         let primaryReplacementGeneration = nostrIdentityBridge.currentPrimaryIdentityReplacementGeneration
         let seedReplacementGeneration = nostrIdentityBridge.currentDeviceSeedReplacementGeneration
         let currentPrimaryKeyHex = currentNostrIdentity?.publicKeyHex.lowercased()
-        let currentDeviceSeed = nostrIdentityBridge.exportDeviceSeedIfPresent()
+        let currentDeviceSeedFingerprint = nostrIdentityBridge.exportDeviceSeedIfPresent()?.sha256Fingerprint()
         let generationReplacedPrimary = primaryReplacementGeneration != lastObservedPrimaryReplacementGeneration
         let generationReplacedSeed = seedReplacementGeneration != lastObservedSeedReplacementGeneration
         let bridgeReplacedPrimaryIdentity: Bool
@@ -428,8 +428,8 @@ final class PrivateConversationModel {
         }
         let bridgeReplacedDeviceSeed: Bool
         if generationReplacedSeed,
-           let lastObservedDeviceSeed {
-            bridgeReplacedDeviceSeed = lastObservedDeviceSeed != currentDeviceSeed
+           let lastObservedDeviceSeedFingerprint {
+            bridgeReplacedDeviceSeed = lastObservedDeviceSeedFingerprint != currentDeviceSeedFingerprint
         } else {
             bridgeReplacedDeviceSeed = generationReplacedSeed
         }
@@ -440,10 +440,10 @@ final class PrivateConversationModel {
         } else if generationReplacedPrimary {
             lastObservedPrimaryPublicKeyHex = nil
         }
-        if let currentDeviceSeed {
-            lastObservedDeviceSeed = currentDeviceSeed
+        if let currentDeviceSeedFingerprint {
+            lastObservedDeviceSeedFingerprint = currentDeviceSeedFingerprint
         } else if generationReplacedSeed {
-            lastObservedDeviceSeed = nil
+            lastObservedDeviceSeedFingerprint = nil
         }
 
         let primaryIdentityChanged = nostrIdentityChanged || bridgeReplacedPrimaryIdentity || hasNoiseOrSigningKeyChange()
@@ -481,10 +481,14 @@ final class PrivateConversationModel {
             )
             geohashPresenceService.resetForIdentityChange()
             if !primaryIdentityChanged {
-                nostrRelayManager.resetDerivedGeohashStateForSeedChange()
+                nostrRelayManager.resetDerivedGeohashStateForSeedChange(
+                    retainedPrimaryPublicKeyHex: currentPrimaryKeyHex
+                )
                 if let vmRelayManager = chatViewModel.nostrRelayManager,
                    vmRelayManager !== nostrRelayManager {
-                    vmRelayManager.resetDerivedGeohashStateForSeedChange()
+                    vmRelayManager.resetDerivedGeohashStateForSeedChange(
+                        retainedPrimaryPublicKeyHex: currentPrimaryKeyHex
+                    )
                 }
                 chatViewModel.clearGeoDeliveryAcksForPanic()
             }

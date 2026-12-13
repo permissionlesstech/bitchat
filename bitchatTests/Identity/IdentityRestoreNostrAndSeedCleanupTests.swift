@@ -1068,6 +1068,124 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             #expect(removedIDs.isEmpty)
         }
     }
+
+    @Test("PrivateConversationModel stores only a one-way device-seed fingerprint, LocationNotesManager recovers from .noRelays after reset, and seed-only reset preserves primary-signed public-handle geo posts")
+    func seedFingerprintHygieneNoRelaysRecoveryAndPublicHandleGeoPostPreservation() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            // 1. PrivateConversationModel never holds raw 32-byte deviceSeed material in memory.
+            let keychain = PreviewKeychainManager()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let primaryIdentity = try NostrIdentity.generate()
+            let secretSeed = Data((0..<32).map { UInt8(0xA0 &+ $0) })
+            _ = try idBridge.importNostrIdentity(primaryIdentity, deviceSeed: secretSeed)
+
+            let suite = "restore-seed-hygiene-\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suite))
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+            for child in Mirror(reflecting: model).children {
+                if let rawData = child.value as? Data {
+                    #expect(rawData != secretSeed)
+                }
+            }
+
+            // 2. A mounted LocationNotesManager in `.noRelays` retains `.noRelays` across `resetForIdentityChange`
+            // so a subsequent `relayDirectoryUpdates` signal automatically subscribes once geo relays load.
+            var directoryRelays: [String] = []
+            let directorySubject = PassthroughSubject<Void, Never>()
+            var subscribedCount = 0
+            let placeManager = LocationNotesManager(
+                geohash: "u4pruy",
+                dependencies: LocationNotesDependencies(
+                    relayLookup: { _, _ in directoryRelays },
+                    subscribe: { _, _, _, _, onEOSE in
+                        subscribedCount += 1
+                        onEOSE?()
+                    },
+                    unsubscribe: { _ in },
+                    sendEvent: { _, _ in },
+                    deriveIdentity: { _ in primaryIdentity },
+                    now: Date.init,
+                    relayDirectoryUpdates: directorySubject.eraseToAnyPublisher(),
+                    anyRelayConnected: { _ in true },
+                    publicIdentity: { primaryIdentity }
+                )
+            )
+            defer { placeManager.resetForPanic() }
+            #expect(placeManager.state == .noRelays)
+            #expect(subscribedCount == 0)
+
+            placeManager.resetForIdentityChange()
+            #expect(placeManager.state == .noRelays)
+
+            directoryRelays = ["wss://relay.place.example"]
+            directorySubject.send(())
+            let recoveredFromNoRelays = await TestHelpers.waitUntil(
+                { subscribedCount == 1 && placeManager.state == .ready },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(recoveredFromNoRelays)
+
+            // 3. Seed-only reset preserves queued primary-signed `.publicHandle` posts on `.nostrGeo(...)`
+            // while dropping retired-seed `.placePersona` `.nostrGeo(...)` posts.
+            let torReady = FlagBox(false)
+            let relayManager = makeIsolatedRelayManager(torIsReady: torReady)
+            defer { relayManager.resetForPanicWipe() }
+
+            let derivedSeedIdentity = try NostrIdentity.generate()
+            let publicHandleGeoPost = try NostrEvent(
+                pubkey: primaryIdentity.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [["g", "u4pruy"]],
+                content: "public-handle-place-post"
+            ).sign(with: primaryIdentity.schnorrSigningKey())
+            let derivedPersonaGeoPost = try NostrEvent(
+                pubkey: derivedSeedIdentity.publicKeyHex,
+                createdAt: Date(),
+                kind: .textNote,
+                tags: [["g", "u4pruy"]],
+                content: "retired-seed-place-post"
+            ).sign(with: derivedSeedIdentity.schnorrSigningKey())
+
+            relayManager.sendEvent(
+                publicHandleGeoPost,
+                to: ["wss://relay.damus.io"],
+                isolationContext: .nostrGeo("u4pruy"),
+                queueIfDisconnected: true
+            )
+            relayManager.sendEvent(
+                derivedPersonaGeoPost,
+                to: ["wss://relay.damus.io"],
+                isolationContext: .nostrGeo("u4pruy"),
+                queueIfDisconnected: true
+            )
+            #expect(relayManager.messageQueue.count == 2)
+
+            relayManager.resetDerivedGeohashStateForSeedChange(
+                retainedPrimaryPublicKeyHex: primaryIdentity.publicKeyHex
+            )
+            #expect(relayManager.messageQueue.map(\.event.id) == [publicHandleGeoPost.id])
+        }
+    }
 }
 
 private final class PrekeySaveFailingKeychain: KeychainManagerProtocol, @unchecked Sendable {

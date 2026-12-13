@@ -750,16 +750,43 @@ final class NostrRelayManager: ObservableObject {
 
     /// Clears derived per-geohash identity mappings and drops queued outbound
     /// geohash/bridge sends bound to the previous device seed, while keeping
-    /// primary account `.nostrDM` sends and sockets intact.
-    func resetDerivedGeohashStateForSeedChange() {
+    /// primary account `.nostrDM` sends and unchanged-primary-signed `.publicHandle`
+    /// place sends intact.
+    func resetDerivedGeohashStateForSeedChange(retainedPrimaryPublicKeyHex: String? = nil) {
+        let retainedPrimaryHex = retainedPrimaryPublicKeyHex?.lowercased()
         for index in messageQueue.indices {
+            if let retainedPrimaryHex,
+               messageQueue[index].event.pubkey.lowercased() == retainedPrimaryHex {
+                continue
+            }
             messageQueue[index].pendingPools = messageQueue[index].pendingPools.filter {
                 !$0.context.isDynamicGeohash
             }
         }
         messageQueue.removeAll { $0.pendingPools.isEmpty }
+
+        var failedConfirmedCompletions: [(Bool) -> Void] = []
+        for (eventID, var state) in Array(confirmedSends) {
+            if let retainedPrimaryHex,
+               state.event.pubkey.lowercased() == retainedPrimaryHex {
+                continue
+            }
+            state.awaitingConnectPools = state.awaitingConnectPools.filter { !$0.context.isDynamicGeohash }
+            state.deferredPools = state.deferredPools.filter { !$0.context.isDynamicGeohash }
+            state.awaitingPools = state.awaitingPools.filter { !$0.context.isDynamicGeohash }
+            if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+                confirmedSends.removeValue(forKey: eventID)
+                failedConfirmedCompletions.append(state.completion)
+            } else {
+                confirmedSends[eventID] = state
+            }
+        }
+
         geohashByDerivedPubkeyHex.removeAll()
         derivedPubkeyInsertionOrder.removeAll()
+        for completion in failedConfirmedCompletions {
+            completion(false)
+        }
     }
 
     /// Purges queued outbound events, fails pending confirmed sends, clears
