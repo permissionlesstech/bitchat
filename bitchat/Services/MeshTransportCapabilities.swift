@@ -71,6 +71,38 @@ protocol MeshVoiceStreaming: AnyObject {
 protocol MeshCourierTransporting: AnyObject {
     @discardableResult
     func sendCourierMessage(_ content: String, messageID: String, recipientNoiseKey: Data, via couriers: [PeerID]) -> Bool
+    /// Forwards a carry-only sealed courier envelope across an attached
+    /// external off-grid bridge (e.g. LoRa) even when no direct BLE courier
+    /// neighbor is present on the local island. Returns true only when the
+    /// external radio bridge actually accepts the packet into its queue.
+    @MainActor
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool
+    /// Retries any unbridged carried envelopes in the local courier store over
+    /// an attached external radio bridge once capacity or connectivity returns.
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio()
+}
+
+extension MeshCourierTransporting {
+    @MainActor
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool {
+        false
+    }
+
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio() {}
 }
 
 /// Private groups: creator-signed state travels 1:1 over Noise sessions;
@@ -155,6 +187,22 @@ protocol MeshBridgingTransport: AnyObject {
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? { get set }
 }
 
+/// Outcome of submitting a mesh packet to an external off-grid radio bridge.
+enum LoRaBridgeEnqueueResult: Equatable, Sendable {
+    /// Accepted into the radio outbound queue (or transmitted immediately).
+    case enqueued
+    /// Already bridged across the external radio or permanently ineligible.
+    case alreadyHandledOrIneligible
+    /// An identical semantic packet/envelope is already waiting in the radio queue.
+    case alreadyQueued
+    /// Rejected transiently because the radio queue is full or the radio is offline.
+    case queueFullOrUnavailable
+
+    var isEnqueued: Bool {
+        self == .enqueued
+    }
+}
+
 /// Tri-Band Radio Fabric transport surface (UWB, P2P Wi-Fi bulk, LoRa bridge).
 /// Keeps all three auxiliary radio bands decoupled from `BLEService`.
 protocol MeshTriBandTransporting: AnyObject {
@@ -176,6 +224,21 @@ protocol MeshTriBandTransporting: AnyObject {
     func injectExternalMeshPacket(_ packet: BitchatPacket)
 
     /// Invoked on the main actor when an eligible local/relayed packet leaves
-    /// the mesh so an attached LoRa bridge can forward it long-range.
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? { get set }
+    /// the mesh so an attached LoRa bridge can forward it long-range. Pass
+    /// `allowEviction: false` when refilling from durable carried stores so
+    /// backlog retries only fill free queue slots without displacing in-flight
+    /// packets. Invokes `onCompletion` with `true` on full air transmission or
+    /// `false` if evicted/cleared before leaving the radio.
+    var onOutboundMeshPacketForBridge: (
+        @MainActor @Sendable (
+            _ packet: BitchatPacket,
+            _ allowEviction: Bool,
+            _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+        ) -> LoRaBridgeEnqueueResult
+    )? { get set }
+
+    /// Flushes carried courier envelopes that have not yet been bridged over
+    /// the external radio when queue capacity frees up or a radio connects.
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio()
 }

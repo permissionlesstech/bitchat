@@ -14,7 +14,6 @@
 //
 
 import BitFoundation
-import Compression
 import CryptoKit
 import Foundation
 
@@ -181,8 +180,10 @@ struct LoRaChunkFrame: Equatable, Sendable {
 enum LoRaFrameCodec {
     /// Encodes a `BitchatPacket` into one or more LoRa-MTU chunk frames.
     /// Compresses with raw zlib whenever it shrinks the wire representation.
-    /// Uses a TTL-invariant packet ID so hop decrements or inbound TTL clamping
-    /// never bypass BLE ↔ LoRa loop prevention.
+    /// Uses a wire-representation digest for `LoRaChunkFrame.packetID` so distinct
+    /// outer wrappers (e.g. unsigned broadcast vs signed directed remote handover)
+    /// reassemble in isolated `LoRaReassemblyBuffer` slots without colliding or splicing,
+    /// while `stablePacketID(for: BitchatPacket)` provides the semantic loop-prevention key.
     static func encodePacket(
         _ packet: BitchatPacket,
         preset: LoRaRegionPreset
@@ -192,14 +193,12 @@ enum LoRaFrameCodec {
               raw.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
             return nil
         }
-        let packetID = stablePacketID(for: packet)
-        return encodeRawPayload(raw, maxAirFrameBytes: preset.maxAirFrameBytes, packetIDOverride: packetID)
+        return encodeRawPayload(raw, maxAirFrameBytes: preset.maxAirFrameBytes)
     }
 
     static func encodeRawPayload(
         _ raw: Data,
-        maxAirFrameBytes: Int,
-        packetIDOverride: UInt32? = nil
+        maxAirFrameBytes: Int
     ) -> [LoRaChunkFrame]? {
         guard !raw.isEmpty,
               raw.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
@@ -211,7 +210,7 @@ enum LoRaFrameCodec {
         let body: Data
         let compressed: Bool
         if raw.count >= 64,
-           let deflated = zlibCompress(raw),
+           let deflated = CompressionUtil.compressRawDeflate(raw),
            deflated.count + 2 < raw.count {
             var framed = Data(capacity: 2 + deflated.count)
             framed.appendBigEndian(UInt16(raw.count))
@@ -226,7 +225,7 @@ enum LoRaFrameCodec {
         let chunkCount = (body.count + maxChunkPayload - 1) / maxChunkPayload
         guard chunkCount >= 1, chunkCount <= LoRaChunkFrame.maxChunks else { return nil }
 
-        let packetID = packetIDOverride ?? stablePacketID(for: raw)
+        let packetID = stablePacketID(for: raw)
         var frames: [LoRaChunkFrame] = []
         frames.reserveCapacity(chunkCount)
         for index in 0..<chunkCount {
@@ -256,13 +255,36 @@ enum LoRaFrameCodec {
               Int(originalSize) <= LoRaChunkFrame.maxEncodedPacketBytes else {
             return nil
         }
-        return zlibDecompress(Data(body.dropFirst(2)), expectedSize: Int(originalSize))
+        return CompressionUtil.decompressRawDeflate(
+            Data(body.dropFirst(2)),
+            expectedSize: Int(originalSize),
+            maxOutputBytes: LoRaChunkFrame.maxEncodedPacketBytes
+        )
     }
 
     /// TTL- and route-invariant 32-bit digest for LoRa chunk assembly & loop
     /// prevention: relays decrement TTL and swap source routes, so hashing only
     /// the immutable packet identity fields prevents BLE ↔ LoRa echo loops.
+    /// Sealed `CourierEnvelope` packets derive their digest strictly from the
+    /// immutable inner envelope (`recipientTag`, `expiry`, `prekeyID`,
+    /// `ciphertext`) so gateways can stamp a fresh outer BLE hop timestamp
+    /// without breaking LoRa deduplication across retries or multiple gateways.
     static func stablePacketID(for packet: BitchatPacket) -> UInt32 {
+        if packet.type == MessageType.courierEnvelope.rawValue,
+           let envelope = CourierEnvelope.decode(packet.payload) {
+            var preimage = Data(capacity: 32 + envelope.recipientTag.count + envelope.ciphertext.count)
+            preimage.append(packet.type)
+            preimage.append(envelope.recipientTag)
+            preimage.appendBigEndian(envelope.expiry)
+            if let prekeyID = envelope.prekeyID {
+                preimage.append(1)
+                preimage.appendBigEndian(prekeyID)
+            } else {
+                preimage.append(0)
+            }
+            preimage.append(envelope.ciphertext)
+            return stablePacketID(for: preimage)
+        }
         var preimage = Data(capacity: 32 + packet.payload.count)
         preimage.append(packet.type)
         preimage.append(packet.senderID)
@@ -279,53 +301,14 @@ enum LoRaFrameCodec {
         return digest.prefix(4).readBigEndian(UInt32.self) ?? 0
     }
 
-    private static func zlibCompress(_ data: Data) -> Data? {
-        let dstCapacity = data.count + 64
-        var output = Data(count: dstCapacity)
-        let compressedSize = data.withUnsafeBytes { srcPtr in
-            output.withUnsafeMutableBytes { dstPtr in
-                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
-                }
-                return compression_encode_buffer(
-                    dstBase,
-                    dstCapacity,
-                    srcBase,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard compressedSize > 0 else { return nil }
-        output.count = compressedSize
-        return output
-    }
-
-    private static func zlibDecompress(_ data: Data, expectedSize: Int) -> Data? {
-        guard expectedSize > 0, expectedSize <= LoRaChunkFrame.maxEncodedPacketBytes else {
-            return nil
-        }
-        var output = Data(count: expectedSize)
-        let decodedSize = data.withUnsafeBytes { srcPtr in
-            output.withUnsafeMutableBytes { dstPtr in
-                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
-                }
-                return compression_decode_buffer(
-                    dstBase,
-                    expectedSize,
-                    srcBase,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard decodedSize == expectedSize else { return nil }
-        return output
+    /// Deterministic 8-byte pseudo-sender ID derived solely from the canonical
+    /// `CourierEnvelope` bytes so an RF peer cannot forge a receiving gateway's
+    /// or multi-hop recipient's `PeerID` to trigger BLE `senderIsSelf` /
+    /// `selfLoopback` relay suppression.
+    static func syntheticCourierSenderID(forCanonicalPayload canonicalPayload: Data) -> Data {
+        var input = Data("bitchat-lora-courier-sender-v1".utf8)
+        input.append(canonicalPayload)
+        return Data(SHA256.hash(data: input).prefix(8))
     }
 }
 

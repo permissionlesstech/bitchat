@@ -49,7 +49,7 @@ private final class ZlibScratchBuffers {
     }
 }
 
-struct CompressionUtil {
+public enum CompressionUtil {
     // Compression threshold - don't compress if data is smaller than this
     static let compressionThreshold = 100 // bytes
 
@@ -162,5 +162,63 @@ struct CompressionUtil {
             if unique >= stopAt { break }
         }
         return unique
+    }
+
+    /// Compresses `data` with raw DEFLATE (`COMPRESSION_ZLIB`) using thread-local
+    /// scratch buffers without enforcing `compressionThreshold` or strict shrinkage.
+    public static func compressRawDeflate(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        let dstCapacity = data.count + 64
+        guard let rawDest = malloc(dstCapacity) else { return nil }
+        let destPtr = rawDest.assumingMemoryBound(to: UInt8.self)
+        let scratch = ZlibScratchBuffers.encodeScratch()
+
+        let compressedSize = data.withUnsafeBytes { sourceBuffer -> Int in
+            guard let sourcePtr = sourceBuffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_encode_buffer(
+                destPtr, dstCapacity,
+                sourcePtr, data.count,
+                scratch, COMPRESSION_ZLIB
+            )
+        }
+
+        guard compressedSize > 0 else {
+            free(rawDest)
+            return nil
+        }
+        let output = Data(bytes: rawDest, count: compressedSize)
+        free(rawDest)
+        return output
+    }
+
+    /// Decompresses a raw DEFLATE (`COMPRESSION_ZLIB`) payload using thread-local
+    /// scratch buffers, succeeding only when the decoded length equals `expectedSize`
+    /// within `maxOutputBytes`.
+    public static func decompressRawDeflate(
+        _ data: Data,
+        expectedSize: Int,
+        maxOutputBytes: Int
+    ) -> Data? {
+        guard !data.isEmpty, expectedSize > 0, expectedSize <= maxOutputBytes else {
+            return nil
+        }
+        guard let rawDest = malloc(expectedSize) else { return nil }
+        let destPtr = rawDest.assumingMemoryBound(to: UInt8.self)
+        let scratch = ZlibScratchBuffers.decodeScratch()
+
+        let decodedSize = data.withUnsafeBytes { sourceBuffer -> Int in
+            guard let sourcePtr = sourceBuffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_decode_buffer(
+                destPtr, expectedSize,
+                sourcePtr, data.count,
+                scratch, COMPRESSION_ZLIB
+            )
+        }
+
+        guard decodedSize == expectedSize else {
+            free(rawDest)
+            return nil
+        }
+        return Data(bytesNoCopy: rawDest, count: decodedSize, deallocator: .free)
     }
 }

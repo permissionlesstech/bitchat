@@ -65,6 +65,9 @@ final class MessageRouter {
     func retryBridgeCourierDeposits() {
         let hasCourierTransports = routes.transports.contains { $0 is MeshCourierTransporting }
         guard bridgeCourierDeposit != nil || hasCourierTransports else { return }
+        for transport in routes.transports {
+            (transport as? MeshCourierTransporting)?.flushCarriedCourierEnvelopesToExternalRadio()
+        }
         let currentDate = now()
         for (peerID, queue) in outbox.snapshot {
             guard courierDirectory.noiseKey(peerID) != nil else { continue }
@@ -277,22 +280,53 @@ final class MessageRouter {
         // key — so it runs before the courier-slot bookkeeping.
         requestBridgeCourierDeposit(entry, for: peerID, recipientKey: recipientKey)
         let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
-        guard remainingSlots > 0 else { return }
+        if remainingSlots > 0 {
+            for transport in routes.transports {
+                guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+                let couriers = courierDirectory.eligibleCouriers(
+                    on: transport,
+                    recipientKey: recipientKey,
+                    excluding: entry.depositedCourierKeys,
+                    limit: remainingSlots
+                )
+                guard !couriers.isEmpty else { continue }
+                if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
+                    SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
+                    recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
+                    onMessageCarried?(messageID, peerID)
+                    break
+                }
+            }
+        }
 
-        for transport in routes.transports {
-            guard let courierTransport = transport as? MeshCourierTransporting else { continue }
-            let couriers = courierDirectory.eligibleCouriers(
-                on: transport,
-                recipientKey: recipientKey,
-                excluding: entry.depositedCourierKeys,
-                limit: remainingSlots
-            )
-            guard !couriers.isEmpty else { continue }
-            if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
-                SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
-                recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
-                onMessageCarried?(messageID, peerID)
-                return
+        let attemptKey = PeerMessageKey(peerID: peerID, messageID: messageID)
+        if let token = attempts[attemptKey, default: .init()].beginExternalRadioBridge() {
+            var acceptedByRadio = false
+            for transport in routes.transports {
+                guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+                if courierTransport.bridgeCourierMessageOverExternalRadio(
+                    entry.content,
+                    messageID: messageID,
+                    recipientNoiseKey: recipientKey,
+                    onCompletion: { [weak self] transmitted in
+                        guard let self,
+                              self.attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: transmitted) == true else {
+                            return
+                        }
+                        guard transmitted,
+                              let current = self.outbox.message(messageID, for: peerID),
+                              current.depositedCourierKeys.isEmpty else {
+                            return
+                        }
+                        self.onMessageCarried?(messageID, peerID)
+                    }
+                ) {
+                    acceptedByRadio = true
+                    break
+                }
+            }
+            if !acceptedByRadio {
+                _ = attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: false)
             }
         }
     }
