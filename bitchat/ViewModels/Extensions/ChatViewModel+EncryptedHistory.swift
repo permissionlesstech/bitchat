@@ -22,7 +22,12 @@ extension ChatViewModel {
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
         for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
-            encryptedHistoryStore.setTimer(.off, for: alias)
+            if timer == .off {
+                encryptedHistoryStore.setTimer(.off, for: alias)
+            } else if encryptedHistoryStore.timer(for: alias) != .off
+                        || conversations.conversationsByID[.directPeer(alias)] != nil {
+                encryptedHistoryStore.setTimer(timer, for: alias)
+            }
         }
         encryptedHistoryStore.setTimer(timer, for: peerID)
         pruneExpiredPrivateMessages(for: peerID)
@@ -215,6 +220,7 @@ extension ChatViewModel {
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) },
             synchronous: true
         )
     }
@@ -813,7 +819,8 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
         )
     }
 
@@ -834,7 +841,8 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.scopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs,
+                effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
             )
             self.historyPersistTask = nil
         }

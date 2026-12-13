@@ -1610,12 +1610,17 @@ struct ChatViewModelEncryptedHistoryTests {
     }
 
     @Test("markPrivateMessagesAsRead and pruneAllExpiredPrivateMessages resolve disappearing timer across unconsolidated peer aliases")
-    func disappearingTimerAppliesAcrossUnconsolidatedPeerAliasesBeforeReadReceipts() throws {
-        let (vm, _, url, defaults, suiteName) = makeViewModel()
+    func disappearingTimerAppliesAcrossUnconsolidatedPeerAliasesBeforeReadReceipts() async throws {
+        let (vm, keychain, url, defaults, suiteName) = makeViewModel()
         defer {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
             defaults.removePersistentDomain(forName: suiteName)
         }
+        let vmReady = await TestHelpers.waitUntil(
+            { !vm.encryptedHistoryStore.isLoadInFlight },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(vmReady)
         let transport = try #require(vm.meshService as? MockTransport)
 
         let noiseKey = Data(repeating: 0x33, count: 32)
@@ -1723,6 +1728,20 @@ struct ChatViewModelEncryptedHistoryTests {
         _ = vm.conversations.append(tenDayMsg, to: .directPeer(nostrAlias))
         vm.pruneAllExpiredPrivateMessages(now: now)
         #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.map(\.id) == ["ten-day-nostr-alias"])
+
+        // Selecting `.ephemeral` on one alias must never leak unconsolidated sibling alias buckets
+        // onto disk when `flushPersistedPrivateHistorySynchronously()` builds the encrypted snapshot.
+        vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+        vm.setDisappearingTimer(.ephemeral, for: shortPeer)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let snapshot = reader.load(now: now)
+        #expect(snapshot?.messagesByPeerID[stablePeer.id] == nil)
+        #expect(snapshot?.messagesByPeerID[shortPeer.id] == nil)
+        #expect(snapshot?.messagesByPeerID[nostrAlias.id] == nil)
     }
 }
 
