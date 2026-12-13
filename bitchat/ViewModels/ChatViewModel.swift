@@ -1010,7 +1010,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         nostrTransport: NostrTransport? = nil,
-        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = {
+            TestEnvironment.isRunningTests ? true : NetworkActivationService.shared.activationAllowed
+        },
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,

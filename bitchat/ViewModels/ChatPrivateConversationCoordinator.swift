@@ -753,7 +753,8 @@ final class ChatPrivateConversationCoordinator {
             // NSE push handoff (which could not send wire ACKs before relays
             // reconnected); skip redundant ACKs for already-persisted history or
             // BLE-delivered duplicates so reconnects never cause ACK push storms.
-            if context.consumePendingPushHandoffAck(messageId) {
+            if context.isNostrOutboundAllowed,
+               context.consumePendingPushHandoffAck(messageId) {
                 sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
             }
             // If this message was already inserted ahead of relay replay (e.g.
@@ -976,14 +977,18 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func sendDeliveryAckIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity) {
-        guard let context, context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
+        guard let context,
+              context.isNostrOutboundAllowed,
+              context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
         context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
     }
 
     /// Sends a READ for `messageId` from `id` unless `peerID`'s thread
     /// already handled that read.
     func sendReadReceiptIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity, in peerID: PeerID) {
-        guard let context, context.markReadReceiptSent(messageId, in: peerID) else { return }
+        guard let context,
+              context.isNostrOutboundAllowed,
+              context.markReadReceiptSent(messageId, in: peerID) else { return }
         context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id)
     }
 

@@ -596,7 +596,8 @@ extension ChatViewModel {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
 
-        if let myInvite = buildMyFriendInvite(),
+        if isNostrDMRelayConnected(),
+           let myInvite = buildMyFriendInvite(),
            let nostrTransport = messageRouter.nostrTransport {
             nostrTransport.sendFriendInviteAcceptance(
                 to: invite.stablePeerID,

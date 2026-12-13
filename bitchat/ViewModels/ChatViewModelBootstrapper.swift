@@ -721,12 +721,19 @@ private extension ChatViewModelBootstrapper {
         guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
         let courier = BridgeCourierService.shared
 
-        courier.bridgeEnabled = { BridgeService.shared.isEnabled }
+        courier.bridgeEnabled = { [weak viewModel] in
+            guard let viewModel else { return false }
+            return BridgeService.shared.isEnabled
+                && viewModel.networkActivationAllowed
+                && viewModel.isNostrActivationAllowed()
+        }
         // A geo/custom relay does not make a global courier drop durable.
-        // Require an actually connected default (DM) relay so `sendEvent`
-        // writes to at least one intended relay instead of only entering its
-        // process-local pending queue.
-        courier.relaysConnected = { NostrRelayManager.shared.isDMRelayConnected }
+        // Require an actually connected default (DM) relay and allowed Nostr
+        // activation so `sendEvent` writes to at least one intended relay
+        // instead of leaking traffic while Nostr or panic recovery is gated.
+        courier.relaysConnected = { [weak viewModel] in
+            viewModel?.isNostrDMRelayConnected() ?? false
+        }
         courier.publishEvent = { event, completion in
             // Default (DM) relays: drops need the standing global relay set,
             // not geo relays — sender and recipient share no cell.
@@ -789,6 +796,12 @@ private extension ChatViewModelBootstrapper {
                 BridgeCourierService.shared.refreshAfterVerifiedAnnounce()
             }
         }
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { _ in BridgeCourierService.shared.refresh() }
+            .store(in: &viewModel.cancellables)
 
         // Relay connectivity gates everything; refresh (re)opens or closes.
         // Deduped: refresh() resubscribes, and the raw publisher re-emits on

@@ -346,6 +346,7 @@ final class MessageRouter {
         for peerID: PeerID,
         recipientKey: Data
     ) {
+        guard routes.isNostrDeliveryAllowed?() ?? true else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
               let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }

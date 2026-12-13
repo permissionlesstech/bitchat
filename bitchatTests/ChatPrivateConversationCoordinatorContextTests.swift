@@ -190,12 +190,14 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var displayNamesByPubkey: [String: String] = [:]
     var geohashesByGeoDM: [PeerID: String] = [:]
     var nostrRelayConnected = true
+    var nostrOutboundAllowed = true
     var myNostrIdentityOverride: NostrIdentity?
     var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
     var isNostrRelayConnected: Bool { nostrRelayConnected }
+    var isNostrOutboundAllowed: Bool { nostrOutboundAllowed }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
@@ -2616,5 +2618,62 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
+    }
+
+    @Test @MainActor
+    func inboundNostrDM_whenNostrOutboundDisallowed_withholdsDeliveryAndReadAcksWithoutBurningReadReceipt() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "c", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+
+        context.nostrOutboundAllowed = false
+        context.isAppActive = true
+        context.sendReadReceiptsEnabled = true
+        context.selectedPrivateChatPeer = convKey
+        context.recordPendingPushHandoffAck("handoff-pre-1")
+        _ = context.appendPrivateMessage(
+            BitchatMessage(
+                id: "handoff-pre-1",
+                sender: "Alice",
+                content: "from push handoff",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: convKey
+            ),
+            to: convKey
+        )
+
+        // Replay of push-handoff message while Nostr outbound is disallowed must keep pending handoff ACK and not burn READ.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "handoff-pre-1", content: "from push handoff"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+        #expect(!context.hasHandledRead("handoff-pre-1", in: convKey))
+
+        // Brand-new inbound GeoDM while Nostr outbound is disallowed appends locally without emitting wire ACKs or burning READ.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-in-1", content: "hello"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(context.privateMessages(for: convKey).map(\.id).contains("gated-in-1"))
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(!context.hasHandledRead("gated-in-1", in: convKey))
+        #expect(!context.sentGeoDeliveryAcks.contains(
+            NostrInboundDMKey(messageID: "gated-in-1", recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex)
+        ))
     }
 }

@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import CryptoKit
 import Foundation
 import Testing
@@ -16,7 +17,11 @@ import Testing
 @MainActor
 struct ChatViewModelFriendInviteTests {
 
-    private func makeViewModel(transport: MockTransport) -> (ChatViewModel, SecureIdentityStateManager) {
+    private func makeViewModel(
+        transport: MockTransport,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { true }
+    ) -> (ChatViewModel, SecureIdentityStateManager) {
         let keychain = MockKeychain()
         let identityManager = SecureIdentityStateManager(keychain)
         let suiteName = "friend-invite-tests-\(UUID().uuidString)"
@@ -30,6 +35,8 @@ struct ChatViewModelFriendInviteTests {
             transport: transport,
             locationManager: LocationChannelManager(storage: storage),
             userDefaults: ud,
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: nostrActivationAllowed,
             panicMediaWipe: {}
         )
         return (vm, identityManager)
@@ -92,6 +99,112 @@ struct ChatViewModelFriendInviteTests {
             vm.registerVerifiedFriendInviteIdentity(secondInvite)
             #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: secondNoiseKey) == secondNostr.publicKeyHex)
             #expect(vm.nostrKeyMapping[secondInvite.stablePeerID] == secondNostr.publicKeyHex)
+        }
+    }
+
+    @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
+    func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let localNostr = try NostrIdentity.generate()
+            let remoteNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let remoteSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let remoteNostr = try NostrIdentity.generate()
+            let remoteInvite = try #require(FriendInvite.makeSigned(
+                nickname: "GatedAlice",
+                noisePublicKey: remoteNoiseKey,
+                signingPublicKey: remoteSigningKey,
+                nostrIdentity: remoteNostr
+            ))
+            defer {
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: remoteNoiseKey)
+            }
+
+            var sentEvents = 0
+            var confirmedSends = 0
+            let nostrTransport = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { FavoritesPersistenceService.shared.favorites },
+                    favoriteStatusForNoiseKey: { FavoritesPersistenceService.shared.getFavoriteStatus(for: $0) },
+                    favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
+                    currentIdentity: { localNostr },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in sentEvents += 1 },
+                    sendEventImmediately: { _, completion in
+                        confirmedSends += 1
+                        completion(true)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+
+            var allowNostr = false
+            let transport = MockTransport()
+            let (vm, _) = makeViewModel(
+                transport: transport,
+                nostrTransport: nostrTransport,
+                nostrActivationAllowed: { allowNostr }
+            )
+            vm.nickname = "LocalBob"
+            #expect(await TestHelpers.waitUntil({ nostrTransport.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+            let groupPeerID = PeerID(groupID: Data(repeating: 0x55, count: 16))
+            let member = GroupMember(
+                fingerprint: remoteInvite.noiseFingerprint,
+                signingKey: remoteSigningKey,
+                nickname: "GatedAlice",
+                nostrPubkeyHex: remoteNostr.publicKeyHex
+            )
+
+            // 1. Media Nostr identity helper checks injected `networkActivationAllowed && isNostrActivationAllowed()`.
+            #expect(vm.currentNostrIdentityForMedia(to: groupPeerID) == nil)
+
+            // 2. Group Nostr wrappers perform zero sends and report false while `allowNostr == false`.
+            vm.sendGroupKeyUpdateViaNostr(Data([0x01, 0x02]), toPubkeyHex: remoteNostr.publicKeyHex)
+            vm.sendGroupMessageViaNostr(Data([0x03, 0x04]), toPubkeyHex: remoteNostr.publicKeyHex)
+            var confirmedMsgOutcome: Bool?
+            vm.sendGroupMessageViaNostrConfirmed(Data([0x05]), toPubkeyHex: remoteNostr.publicKeyHex) {
+                confirmedMsgOutcome = $0
+            }
+            var confirmedStateOutcome: Bool?
+            vm.sendGroupStateViaNostrConfirmed(Data([0x06]), kind: .keyUpdate, to: member) {
+                confirmedStateOutcome = $0
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+            #expect(sentEvents == 0)
+            #expect(confirmedSends == 0)
+            #expect(confirmedMsgOutcome == false)
+            #expect(confirmedStateOutcome == false)
+
+            // 3. Accepting a friend invite while Nostr is disallowed must NOT publish over Nostr,
+            // and instead queues `[FAVORITED]` in FavoriteNotificationQueue until Nostr reopens.
+            let acceptResult = vm.acceptFriendInvite(remoteInvite)
+            if case .failure(let err) = acceptResult {
+                Issue.record("Unexpected invite failure: \(err)")
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+            #expect(sentEvents == 0)
+            #expect(confirmedSends == 0)
+
+            // 4. Reopen Nostr activation: media helper succeeds, queued invite favorite flushes, and group Nostr sends work.
+            allowNostr = true
+            #expect(vm.currentNostrIdentityForMedia(to: groupPeerID) != nil)
+            vm.setPanicRecoveryBlocked(true)
+            #expect(vm.currentNostrIdentityForMedia(to: groupPeerID) == nil)
+            vm.setPanicRecoveryBlocked(false)
+
+            vm.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            #expect(await TestHelpers.waitUntil({ sentEvents == 1 }, timeout: TestConstants.settleTimeout))
+
+            var unlockedMsgOutcome: Bool?
+            vm.sendGroupMessageViaNostrConfirmed(Data([0x07]), toPubkeyHex: remoteNostr.publicKeyHex) {
+                unlockedMsgOutcome = $0
+            }
+            #expect(await TestHelpers.waitUntil({ confirmedSends == 1 && unlockedMsgOutcome == true }, timeout: TestConstants.settleTimeout))
         }
     }
 }
