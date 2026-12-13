@@ -7,6 +7,7 @@ struct MessageRowView: View, Equatable {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @ThemedPalette private var palette
 
     let message: BitchatMessage
@@ -16,6 +17,8 @@ struct MessageRowView: View, Equatable {
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
     let groupPosition: MessageGroupPosition
+    let actionsTargetThisList: Bool
+    let blockTarget: ConversationTarget?
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -29,6 +32,8 @@ struct MessageRowView: View, Equatable {
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
         groupPosition: MessageGroupPosition = .standalone,
+        actionsTargetThisList: Bool = true,
+        blockTarget: ConversationTarget? = nil,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -42,6 +47,8 @@ struct MessageRowView: View, Equatable {
         self.reactions = reactions
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
+        self.actionsTargetThisList = actionsTargetThisList
+        self.blockTarget = blockTarget
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -66,6 +73,13 @@ struct MessageRowView: View, Equatable {
         return candidate
     }
 
+    nonisolated static func allowsComposerActions(
+        privatePeer: PeerID?,
+        selectedPrivatePeerID: PeerID?
+    ) -> Bool {
+        privatePeer != nil || selectedPrivatePeerID == nil
+    }
+
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
         lhs.messageIdentity == rhs.messageIdentity
             && lhs.deliveryStatus == rhs.deliveryStatus
@@ -73,6 +87,8 @@ struct MessageRowView: View, Equatable {
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
+            && lhs.actionsTargetThisList == rhs.actionsTargetThisList
+            && lhs.blockTarget == rhs.blockTarget
     }
 
     var body: some View {
@@ -84,7 +100,7 @@ struct MessageRowView: View, Equatable {
             .contextMenu {
                 let isRegularMessage = message.sender != "system"
                 let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
-                if isRegularMessage {
+                if isRegularMessage, actionsTargetThisList {
                     Button {
                         onReply(
                             MessageReplyTarget(
@@ -119,23 +135,29 @@ struct MessageRowView: View, Equatable {
                     // "DM" would reopen the current chat; keep both in public
                     // channels and multi-party private groups.
                     if Self.showsMentionAndDMActions(privatePeer: privatePeer) {
-                        Button(String(localized: "content.actions.mention")) {
-                            onInsertMention(message.sender)
+                        if actionsTargetThisList {
+                            Button(String(localized: "content.actions.mention")) {
+                                onInsertMention(message.sender)
+                            }
                         }
                         if let peerID = message.senderPeerID {
                             Button(String(localized: "content.actions.direct_message")) {
                                 appEnvironmentModels.require("MessageRowView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                    showSidebar = true
+                                if !isSplitLayout {
+                                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                        showSidebar = true
+                                    }
                                 }
                             }
                         }
                     }
-                    Button(String(localized: "content.actions.hug")) {
-                        conversationUIModel.sendHug(to: message.sender)
-                    }
-                    Button(String(localized: "content.actions.slap")) {
-                        conversationUIModel.sendSlap(to: message.sender)
+                    if actionsTargetThisList {
+                        Button(String(localized: "content.actions.hug")) {
+                            conversationUIModel.sendHug(to: message.sender)
+                        }
+                        Button(String(localized: "content.actions.slap")) {
+                            conversationUIModel.sendSlap(to: message.sender)
+                        }
                     }
                 }
                 if let copyText = Self.copyableText(for: message) {
@@ -150,7 +172,11 @@ struct MessageRowView: View, Equatable {
                 }
                 if showsUserActions {
                     Button(String(localized: "content.actions.block"), role: .destructive) {
-                        conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
+                        conversationUIModel.block(
+                            peerID: message.senderPeerID,
+                            displayName: message.sender,
+                            from: blockTarget
+                        )
                     }
                 }
             }
@@ -161,6 +187,7 @@ struct MessageRowView: View, Equatable {
 
     @ViewBuilder
     private var rowContent: some View {
+        let reactionHandler: ((String) -> Void)? = actionsTargetThisList ? onReact : nil
         if message.sender == "system" {
             if theme.usesGlassChrome {
                 Text(verbatim: message.content)
@@ -187,7 +214,7 @@ struct MessageRowView: View, Equatable {
                     groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
+                    MessageReactionChipsView(reactions: reactions, onToggleReaction: reactionHandler)
                 }
             }
             .padding(.vertical, isHighlighted ? 4 : 0)
@@ -208,7 +235,7 @@ struct MessageRowView: View, Equatable {
                     groupPosition: groupPosition
                 )
                 if !reactions.isEmpty {
-                    MessageReactionChipsView(reactions: reactions, onToggleReaction: onReact)
+                    MessageReactionChipsView(reactions: reactions, onToggleReaction: reactionHandler)
                 }
             }
             .padding(.vertical, isHighlighted ? 4 : 0)
@@ -226,7 +253,7 @@ struct MessageRowView: View, Equatable {
                 reactions: reactions,
                 isHighlighted: isHighlighted,
                 groupPosition: groupPosition,
-                onToggleReaction: onReact,
+                onToggleReaction: reactionHandler,
                 onTapQuote: onTapQuote
             )
             .equatable()
