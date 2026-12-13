@@ -5,11 +5,12 @@ import Foundation
 
 /// The narrow surface `ChatPeerIdentityCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPeerIdentityCoordinatorContextTests`) and makes its true
-/// dependencies explicit. Several members are flattened service accesses —
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see
+/// `ChatPeerIdentityCoordinatorContextTests`). Several members are flattened
+/// service accesses —
 /// this coordinator implements the `ChatViewModel`-level peer-identity API, so
 /// its context members deliberately sit one level below those wrappers
 /// (`unifiedIsBlocked(_:)` vs `isPeerBlocked(_:)`, `unifiedFingerprint(for:)`
@@ -254,7 +255,7 @@ extension ChatViewModel: ChatPeerIdentityContext {
 
 @MainActor
 final class ChatPeerIdentityCoordinator {
-    private unowned let context: any ChatPeerIdentityContext
+    private weak var context: (any ChatPeerIdentityContext)?
 
     init(context: any ChatPeerIdentityContext) {
         self.context = context
@@ -262,6 +263,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func openMostRelevantPrivateChat() {
+        guard let context else { return }
         let unreadSorted = context.unreadPrivateMessages
             .map { ($0, context.privateMessages(for: $0).last?.timestamp ?? Date.distantPast) }
             .sorted { $0.1 > $1.1 }
@@ -280,12 +282,12 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func isPeerBlocked(_ peerID: PeerID) -> Bool {
-        context.unifiedIsBlocked(peerID)
+        context?.unifiedIsBlocked(peerID) ?? false
     }
 
     @MainActor
     func hasUnreadMessages(for peerID: PeerID, unreadPrivateMessages: Set<PeerID>? = nil) -> Bool {
-        let unreadSet = unreadPrivateMessages ?? context.unreadPrivateMessages
+        let unreadSet = unreadPrivateMessages ?? context?.unreadPrivateMessages ?? []
         guard !unreadSet.isEmpty else { return false }
 
         let aliases = peerUnreadAliases(for: peerID)
@@ -326,7 +328,8 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func updatePrivateChatPeerIfNeeded() {
-        guard let chatFingerprint = context.selectedPrivateChatFingerprint,
+        guard let context,
+              let chatFingerprint = context.selectedPrivateChatFingerprint,
               let currentPeerID = currentPeerID(forFingerprint: chatFingerprint) else {
             return
         }
@@ -346,7 +349,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func startPrivateChat(with peerID: PeerID) {
-        guard peerID != context.myPeerID else { return }
+        guard let context, peerID != context.myPeerID else { return }
 
         // Group chats are virtual conversations: no peer identity, favorites,
         // handshake, or message consolidation applies — just select the chat.
@@ -428,6 +431,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func endPrivateChat() {
+        guard let context else { return }
         context.selectedPrivateChatPeer = nil
         context.selectedPrivateChatFingerprint = nil
     }
@@ -446,6 +450,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func updateEncryptionStatusForPeers() {
+        guard let context else { return }
         for peerID in context.connectedPeers {
             updateEncryptionStatus(for: peerID)
         }
@@ -453,6 +458,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func updateEncryptionStatus(for peerID: PeerID) {
+        guard let context else { return }
         if context.hasEstablishedNoiseSession(with: peerID) {
             context.setEncryptionStatus(verifiedEncryptionStatus(for: peerID), for: peerID)
         } else if context.hasNoiseSession(with: peerID) {
@@ -466,6 +472,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func getEncryptionStatus(for peerID: PeerID) -> EncryptionStatus {
+        guard let context else { return .none }
         if let cachedStatus = context.cachedEncryptionStatus(for: peerID) {
             return cachedStatus
         }
@@ -497,12 +504,12 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func invalidateEncryptionCache(for peerID: PeerID? = nil) {
-        context.invalidateStoredEncryptionCache(for: peerID)
+        context?.invalidateStoredEncryptionCache(for: peerID)
     }
 
     @MainActor
     func getFingerprint(for peerID: PeerID) -> String? {
-        context.unifiedFingerprint(for: peerID)
+        context?.unifiedFingerprint(for: peerID)
     }
 
     @MainActor
@@ -513,22 +520,24 @@ final class ChatPeerIdentityCoordinator {
             return peerID.id
         }
 
-        // Local aliases outrank announced nicknames so a saved petname is
-        // actually visible after the fingerprint sheet dismisses.
-        if let fingerprint = getFingerprint(for: peerID),
-           let identity = context.socialIdentity(forFingerprint: fingerprint),
-           let petname = identity.localPetname,
-           !petname.isEmpty {
-            return petname
-        }
+        if let context {
+            // Local aliases outrank announced nicknames so a saved petname is
+            // actually visible after the fingerprint sheet dismisses.
+            if let fingerprint = getFingerprint(for: peerID),
+               let identity = context.socialIdentity(forFingerprint: fingerprint),
+               let petname = identity.localPetname,
+               !petname.isEmpty {
+                return petname
+            }
 
-        if let nickname = context.meshPeerNicknames()[peerID] {
-            return nickname
-        }
+            if let nickname = context.meshPeerNicknames()[peerID] {
+                return nickname
+            }
 
-        if let fingerprint = getFingerprint(for: peerID),
-           let identity = context.socialIdentity(forFingerprint: fingerprint) {
-            return identity.claimedNickname
+            if let fingerprint = getFingerprint(for: peerID),
+               let identity = context.socialIdentity(forFingerprint: fingerprint) {
+                return identity.claimedNickname
+            }
         }
 
         let prefixLength = min(4, peerID.id.count)
@@ -538,11 +547,12 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func getMyFingerprint() -> String {
-        context.noiseIdentityFingerprint()
+        context?.noiseIdentityFingerprint() ?? ""
     }
 
     @MainActor
     func getPeerIDForNickname(_ nickname: String) -> PeerID? {
+        guard let context else { return nil }
         // Queries arrive from typed commands and message content, so bring
         // them to the same canonical (NFC) form nicknames are stored in.
         let nickname = nickname.normalizedNickname
@@ -583,6 +593,7 @@ final class ChatPeerIdentityCoordinator {
 
     @MainActor
     func nicknameForPeer(_ peerID: PeerID) -> String {
+        guard let context else { return "anon" }
         if let name = context.peerNickname(for: peerID) {
             return name
         }
@@ -603,6 +614,7 @@ final class ChatPeerIdentityCoordinator {
 private extension ChatPeerIdentityCoordinator {
     @MainActor
     func currentPeerID(forFingerprint fingerprint: String) -> PeerID? {
+        guard let context else { return nil }
         for peerID in context.connectedPeers where getFingerprint(for: peerID) == fingerprint {
             return peerID
         }
@@ -613,12 +625,13 @@ private extension ChatPeerIdentityCoordinator {
     func migrateChatState(from oldPeerID: PeerID, to newPeerID: PeerID) {
         // The store migration dedups by message ID, preserves timestamp
         // order, carries the unread flag, and removes the old chat.
-        context.migratePrivateChat(from: oldPeerID, to: newPeerID)
+        context?.migratePrivateChat(from: oldPeerID, to: newPeerID)
     }
 
     @MainActor
     func verifiedEncryptionStatus(for peerID: PeerID) -> EncryptionStatus {
-        if let fingerprint = getFingerprint(for: peerID),
+        if let context,
+           let fingerprint = getFingerprint(for: peerID),
            context.isVerifiedFingerprint(fingerprint) {
             return .noiseVerified
         }
@@ -639,6 +652,7 @@ private extension ChatPeerIdentityCoordinator {
 
     @MainActor
     func resolvePeerAliases(for peerID: PeerID) -> (noiseKey: Data?, nostrPeerID: PeerID?) {
+        guard let context else { return (nil, nil) }
         let peer = context.unifiedPeer(for: peerID)
         var resolvedNoiseKey = validNoiseKey(peer?.noisePublicKey)
         var resolvedNostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: peer?.nostrPublicKey)
@@ -689,6 +703,7 @@ private extension ChatPeerIdentityCoordinator {
 
     @MainActor
     func fallbackNoiseKey(for peerID: PeerID, unifiedPeer: BitchatPeer?) -> Data? {
+        guard let context else { return nil }
         if (peerID.prefix == .empty || peerID.prefix == .noise),
            peerID.isNoiseKeyHex,
            let directNoiseKey = validNoiseKey(peerID.noiseKey) {
