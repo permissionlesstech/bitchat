@@ -71,6 +71,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String]
     /// Whether notifications/audio are muted for this conversation.
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool
+    /// Backing preferences store for Walkie-Talkie live-voice settings and per-chat policies.
+    var pttUserDefaults: UserDefaults { get }
     /// Whether `peerID`'s conversation still contains a message with `messageID`
     /// (used to avoid resurrecting rows cleared while a remote upgrade downloaded).
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool
@@ -87,6 +89,7 @@ protocol ChatLiveVoiceContext: AnyObject {
 }
 
 extension ChatLiveVoiceContext {
+    var pttUserDefaults: UserDefaults { .standard }
     func setActiveDirectVoiceTalker(_ talker: LiveVoiceTalker?) {}
     func resolveAuthorizedGroupPeerID(forGroupID groupID: Data, senderPeerID: PeerID) -> PeerID? { nil }
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {}
@@ -98,6 +101,8 @@ extension ChatLiveVoiceContext {
 }
 
 extension ChatViewModel: ChatLiveVoiceContext {
+    var pttUserDefaults: UserDefaults { pttDefaults }
+
     var isViewingPublicMeshTimeline: Bool {
         selectedPrivateChatPeer == nil && activeChannel == .mesh
     }
@@ -280,13 +285,27 @@ enum VoiceBurstScope: Hashable {
 /// bubble so nobody sees a duplicate.
 @MainActor
 final class ChatLiveVoiceCoordinator {
+    private var liveVoiceEnabledOverride: (() -> Bool)?
     /// Injectable so tests exercise the live path without racing other
     /// suites through the shared UserDefaults-backed preference (which now
-    /// defaults OFF).
-    var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+    /// defaults OFF). Defaults to reading `context.pttUserDefaults`.
+    var liveVoiceEnabled: () -> Bool {
+        get {
+            if let liveVoiceEnabledOverride {
+                return liveVoiceEnabledOverride
+            }
+            let defaults = context?.pttUserDefaults ?? .standard
+            return { PTTSettings.liveVoiceEnabled(in: defaults) }
+        }
+        set {
+            liveVoiceEnabledOverride = newValue
+        }
+    }
     /// Injectable so tests exercise Stealth Mode fetch gating without mutating
     /// shared `UserDefaults.standard`.
     var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
+    /// Foreground check for speaker autoplay; injectable for headless CLI test hosts.
+    var isForegroundAppActive: () -> Bool = { PTTSettings.isAppActive }
     /// Builds the speaker player for an auto-played burst. Tests return nil so
     /// no real AVAudioEngine starts in the test host.
     var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
@@ -963,6 +982,8 @@ final class ChatLiveVoiceCoordinator {
         // Live playback only when the user is looking at this conversation
         // with the app frontmost, live voice enabled, speaker unmuted, and the
         // conversation's auto-listen policy allows automatic playback.
+        let pttDefaults = context.pttUserDefaults
+        let publicAutoPlay = PTTSettings.publicAutoPlayEnabled(in: pttDefaults)
         let isViewing: Bool
         let policyAllowsAutoPlay: Bool
         switch scope {
@@ -974,7 +995,9 @@ final class ChatLiveVoiceCoordinator {
                 fallbackChatKeys: context.autoListenPolicyFallbackKeys(for: peerID),
                 isChatMuted: context.isConversationMutedForLiveVoice(peerID),
                 liveEnabled: liveVoiceEnabled(),
-                isSpeakerMuted: PTTSettings.isAutoListenMuted
+                publicAutoPlay: publicAutoPlay,
+                isSpeakerMuted: PTTSettings.isAutoListenMuted,
+                defaults: pttDefaults
             )
         case .group(let groupPeerID):
             isViewing = context.selectedPrivateChatPeer == groupPeerID
@@ -983,7 +1006,9 @@ final class ChatLiveVoiceCoordinator {
                 chatKey: context.autoListenPolicyKey(for: groupPeerID),
                 isChatMuted: context.isConversationMutedForLiveVoice(groupPeerID),
                 liveEnabled: liveVoiceEnabled(),
-                isSpeakerMuted: PTTSettings.isAutoListenMuted
+                publicAutoPlay: publicAutoPlay,
+                isSpeakerMuted: PTTSettings.isAutoListenMuted,
+                defaults: pttDefaults
             )
         case .publicMesh:
             isViewing = context.isViewingPublicMeshTimeline
@@ -992,10 +1017,12 @@ final class ChatLiveVoiceCoordinator {
                 chatKey: nil,
                 isChatMuted: false,
                 liveEnabled: liveVoiceEnabled(),
-                isSpeakerMuted: PTTSettings.isAutoListenMuted
+                publicAutoPlay: publicAutoPlay,
+                isSpeakerMuted: PTTSettings.isAutoListenMuted,
+                defaults: pttDefaults
             )
         }
-        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, isForegroundAppActive(), isViewing {
             assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()

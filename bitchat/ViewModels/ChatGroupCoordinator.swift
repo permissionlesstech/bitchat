@@ -446,7 +446,7 @@ final class ChatGroupCoordinator {
         keyDelivery.removeGroup(group.groupID)
         inbox.removeGroup(group.groupID)
         CrewRadarStore.shared.removeGroup(group.groupID)
-        PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
+        PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id], in: context.pttDefaults)
     }
 
     // MARK: - BLE Reconnect Key Replay & Sync
