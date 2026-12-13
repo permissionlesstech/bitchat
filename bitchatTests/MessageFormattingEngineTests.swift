@@ -558,6 +558,21 @@ struct MessageFormattingEngineTests {
             "lightning:Alice@example.com"
         ])
         #expect("cafe\u{0301}_lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("cafe\u{0301}lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("1\u{FE0F}\u{20E3}lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("\u{26A1}\u{FE0F}lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("\u{26A1}\u{FE0F}_lightning:https://example.com/pay_".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("lightning:https://example.com/pay\u{26A1}\u{FE0F}lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:Alice@example.com"
+        ])
+        #expect("<lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM>".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM"
+        ])
         #expect("lightning:https://example.com/pay,**lightning:https://example.com/tip**".extractLightningLinks() == [
             "lightning:https://example.com/pay",
             "lightning:https://example.com/tip"

@@ -168,17 +168,49 @@ extension String {
         return true
     }
 
-    private static func isIdentifierScalar(_ scalar: Unicode.Scalar) -> Bool {
-        if scalar.properties.isAlphabetic || scalar.properties.isJoinControl {
+    private static func isBaseIdentifierScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isAlphabetic {
             return true
         }
         switch scalar.properties.generalCategory {
-        case .decimalNumber, .letterNumber, .otherNumber,
-             .nonspacingMark, .spacingMark, .enclosingMark:
+        case .decimalNumber, .letterNumber, .otherNumber:
             return true
         default:
             return false
         }
+    }
+
+    private static func isIgnorableBoundaryExtender(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isGraphemeExtend
+            || scalar.properties.isVariationSelector
+            || scalar.properties.isEmojiModifier
+            || scalar.properties.isJoinControl {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isPrecededByIdentifier(before index: String.Index, in source: String) -> Bool {
+        let scalars = source.unicodeScalars
+        var cursor = index
+        while cursor > scalars.startIndex {
+            let prevIdx = scalars.index(before: cursor)
+            let scalar = scalars[prevIdx]
+            if isBaseIdentifierScalar(scalar) {
+                return true
+            }
+            if isIgnorableBoundaryExtender(scalar) {
+                cursor = prevIdx
+                continue
+            }
+            return false
+        }
+        return false
     }
 
     private static func isValidLightningSchemeStart(at index: String.Index, in source: String) -> Bool {
@@ -187,18 +219,18 @@ extension String {
         let prevIdx = scalars.index(before: index)
         let prev = scalars[prevIdx]
         if prev != "_" {
-            return !isIdentifierScalar(prev)
+            return !isPrecededByIdentifier(before: index, in: source)
         }
         // Allow standalone `_lightning:` and `__lightning:` emphasis openers while rejecting `foo_lightning:`.
         if prevIdx == scalars.startIndex { return true }
         let prev2Idx = scalars.index(before: prevIdx)
         let prev2 = scalars[prev2Idx]
         if prev2 != "_" {
-            return !isIdentifierScalar(prev2)
+            return !isPrecededByIdentifier(before: prevIdx, in: source)
         }
         if prev2Idx == scalars.startIndex { return true }
         let prev3 = scalars[scalars.index(before: prev2Idx)]
-        return prev3 != "_" && !isIdentifierScalar(prev3)
+        return prev3 != "_" && !isPrecededByIdentifier(before: prev2Idx, in: source)
     }
 
     private static func findNextLightningScheme(in source: String, from start: String.Index) -> String.Index? {
@@ -339,9 +371,10 @@ extension String {
 
             let nextIndex = raw.index(after: index)
 
-            // Split adjacent `lightning:` URIs separated by non-identifier delimiters without spaces.
-            if (!usesURLRules || (ch != "=" && ch != "/")),
-               ch != "_", !ch.unicodeScalars.contains(where: isIdentifierScalar),
+            // Split adjacent `lightning:` URIs separated by non-identifier delimiters without spaces,
+            // except inside explicitly delimited literal URLs (`<...>`, `` `...` ``, `"..."`).
+            if (!usesURLRules || (outerContext != .literalDelimiter && ch != "=" && ch != "/")),
+               ch != "_", !ch.unicodeScalars.contains(where: isBaseIdentifierScalar),
                hasAdjacentLightningOpener(raw[nextIndex...]) {
                 stoppedAtIndex = nextIndex
                 break
