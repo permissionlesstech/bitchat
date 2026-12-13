@@ -126,8 +126,8 @@ final class GroupStore: ObservableObject {
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
-    private var loadUnavailable = false
-    private var isInitialLoadPending = false
+    @Published private var loadUnavailable = false
+    @Published private var isInitialLoadPending = false
     private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
     private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async

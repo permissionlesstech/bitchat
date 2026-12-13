@@ -77,6 +77,7 @@ struct CreateGroupSheet: View {
                             .textFieldStyle(.plain)
                             .bitchatFont(size: 15)
                             .foregroundColor(palette.primary)
+                            .privacyAutocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.words)
                             #endif

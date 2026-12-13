@@ -387,6 +387,9 @@ struct ContactDetailSheet: View {
                 }
 
                 if fpState.canEditLocalAlias && !summary.isGeoPeer && !summary.isBridgedPeer {
+                    let isRAMOnlyContact = !privateConversationModel.allowsEncryptedMediaDiskCache(
+                        for: summary.conversationPeerID ?? conversationPeerID ?? peerID
+                    )
                     VStack(alignment: .leading, spacing: 6) {
                         Text(String(localized: "fingerprint.local_alias.label", defaultValue: "Local Alias", comment: "Label for local alias field"))
                             .bitchatFont(size: 11, weight: .semibold)
@@ -399,6 +402,7 @@ struct ContactDetailSheet: View {
                         .textFieldStyle(.plain)
                         .bitchatFont(size: 14)
                         .foregroundColor(palette.primary)
+                        .privacyAutocorrectionDisabled(isRAMOnlyContact)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(palette.background)

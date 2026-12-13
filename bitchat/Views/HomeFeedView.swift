@@ -544,6 +544,7 @@ private struct HomeFeedComposerBar: View {
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
+                    .privacyAutocorrectionDisabled()
                     .lineLimit(1...maxDraftLines)
                     .padding(.vertical, 8)
                     .padding(.horizontal, 10)

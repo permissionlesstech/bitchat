@@ -191,6 +191,14 @@ enum PrivacyModeSettings {
         return defaults.object(forKey: hideAppSwitcherKey) as? Bool ?? true
     }
 
+    /// Whether keyboard autocorrection and dictionary learning should be disabled.
+    /// Always `true` in Stealth Mode or whenever private chat history is
+    /// RAM-only (`persistPrivateHistory == false`) so iOS does not learn typed
+    /// words into the system keyboard dictionary.
+    static func shouldDisableKeyboardAutocorrection(in defaults: UserDefaults = .standard) -> Bool {
+        currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults)
+    }
+
     #if os(iOS)
     static var hideAppSwitcherScreen: Bool {
         get { shouldHideAppSwitcherScreen() }

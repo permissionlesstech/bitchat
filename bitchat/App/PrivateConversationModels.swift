@@ -303,6 +303,7 @@ final class PrivateConversationModel {
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
         _ = settingsRevision
+        _ = contactStatusRevision
         return chatViewModel.allowsEncryptedMediaDiskCache(for: peerID)
     }
 
@@ -802,6 +803,24 @@ final class PrivateConversationModel {
                 }
             }
             .store(in: &cancellables)
+
+        notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.settingsRevision &+= 1
+            }
+            .store(in: &cancellables)
+
+        Publishers.Merge3(
+            chatViewModel.encryptedHistoryStore.objectWillChange,
+            chatViewModel.groupStore.objectWillChange,
+            chatViewModel.nostrPeerRouteStore.objectWillChange
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.settingsRevision &+= 1
+        }
+        .store(in: &cancellables)
     }
 
     private func refreshSelectedConversation() {
