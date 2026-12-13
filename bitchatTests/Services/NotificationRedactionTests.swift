@@ -79,8 +79,15 @@ struct NotificationRedactionTests {
         #expect(!content.body.contains("regroup"))
     }
 
-    @Test func redactedGeohashActivityWithholdsTheGeohash() throws {
-        let (service, deliverer) = makeService(hidePreviews: true)
+    @Test func disablingHistoryAlsoHidesPublicLocationActivity() throws {
+        let suiteName = "bitchat.tests.notifications.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        NotificationPrivacySettings.setHideMessagePreviews(false, in: defaults)
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
+        let (service, deliverer) = makeService(
+            hidePreviews: NotificationPrivacySettings.hideMessagePreviews(in: defaults)
+        )
 
         service.sendGeohashActivityNotification(
             geohash: "u4pruyd",

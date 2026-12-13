@@ -36303,7 +36303,7 @@
       }
     },
     "app_info.settings.ram_only.always_on": {
-      "comment": "Caption shown under app-switcher privacy when forced on because local chat history is disabled",
+      "comment": "Caption shown under privacy settings forced on because local chat history is disabled",
       "localizations": {
         "am": {
           "stringUnit": {
