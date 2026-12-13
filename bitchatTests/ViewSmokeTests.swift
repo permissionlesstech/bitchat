@@ -1419,6 +1419,97 @@ struct ViewSmokeTests {
             placeTimelineTopY <= 1,
             "Active Place room in Glass should remain full-bleed under floating AppTopBar (placeTimelineTopY=\(placeTimelineTopY))"
         )
+
+        // Toggling vertical-rail mode on Nearby must preserve timeline UIScrollView identity
+        // (and any mid-history scroll offset) across both Liquid Glass and Matrix layouts.
+        featureModels.locationChannelsModel.select(.mesh)
+        let historyBatch = (0..<35).map { idx in
+            BitchatMessage(
+                id: "rail-toggle-\(idx)",
+                sender: "alice",
+                content: "Mesh history line \(idx)\nSecond line \(idx)",
+                timestamp: Date(timeIntervalSince1970: 1_700_010_000 + Double(idx)),
+                isRelay: false
+            )
+        }
+        viewModel.conversations.appendBatch(historyBatch, to: .mesh)
+
+        struct NearbyRailToggleHarness: View {
+            let railLayout: DuoVerticalRailLayout
+            let theme: AppTheme
+            let featureModels: SmokeFeatureModels
+            var isRailEnabled: Bool
+
+            var body: some View {
+                installSmokeEnvironment(
+                    ContentView(initialTab: .nearby)
+                        .environment(\.appTheme, theme)
+                        .environment(\.verticalRailLayoutOverride, isRailEnabled ? railLayout : nil),
+                    featureModels: featureModels
+                )
+            }
+        }
+
+        for theme in [AppTheme.liquidGlass, .matrix] {
+            let toggleHost = UIHostingController(
+                rootView: NearbyRailToggleHarness(
+                    railLayout: railLayout,
+                    theme: theme,
+                    featureModels: featureModels,
+                    isRailEnabled: false
+                )
+            )
+            window.rootViewController = toggleHost
+            toggleHost.view.frame = duoBounds
+            toggleHost.view.setNeedsLayout()
+            toggleHost.view.layoutIfNeeded()
+
+            let scrollViewBefore = try #require(collectScrollViews(in: toggleHost.view).first { sv in
+                let originInHost = sv.superview?.convert(sv.frame.origin, to: toggleHost.view) ?? .zero
+                return originInHost.x < 380
+            })
+            scrollViewBefore.setContentOffset(CGPoint(x: 0, y: 24), animated: false)
+            toggleHost.view.layoutIfNeeded()
+
+            toggleHost.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 20, right: 84)
+            toggleHost.rootView.isRailEnabled = true
+            toggleHost.view.setNeedsLayout()
+            toggleHost.view.layoutIfNeeded()
+
+            let scrollViewDuringRail = try #require(collectScrollViews(in: toggleHost.view).first { sv in
+                let originInHost = sv.superview?.convert(sv.frame.origin, to: toggleHost.view) ?? .zero
+                return originInHost.x < 380
+            })
+            #expect(
+                scrollViewDuringRail === scrollViewBefore,
+                "Enabling vertical rail in \(theme) must not destroy and recreate the Nearby timeline ScrollView"
+            )
+            let maxBottomOffset = max(
+                0,
+                scrollViewDuringRail.contentSize.height - scrollViewDuringRail.bounds.height + scrollViewDuringRail.adjustedContentInset.bottom
+            )
+            if maxBottomOffset > 120 {
+                #expect(
+                    scrollViewDuringRail.contentOffset.y < maxBottomOffset - 60,
+                    "Enabling vertical rail in \(theme) must not snap a mid-history reader to the bottom (offset=\(scrollViewDuringRail.contentOffset.y), maxBottom=\(maxBottomOffset))"
+                )
+            }
+
+            toggleHost.additionalSafeAreaInsets = .zero
+            toggleHost.rootView.isRailEnabled = false
+            toggleHost.view.setNeedsLayout()
+            toggleHost.view.layoutIfNeeded()
+
+            let scrollViewAfter = try #require(collectScrollViews(in: toggleHost.view).first { sv in
+                let originInHost = sv.superview?.convert(sv.frame.origin, to: toggleHost.view) ?? .zero
+                return originInHost.x < 380
+            })
+            #expect(
+                scrollViewAfter === scrollViewBefore,
+                "Disabling vertical rail in \(theme) must not destroy and recreate the Nearby timeline ScrollView"
+            )
+        }
+
         window.isHidden = true
     }
 
