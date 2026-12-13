@@ -49,9 +49,15 @@ struct WireFormatAppVectorTests {
             let encodedHex: String
         }
         struct PrivateMessageSection: Decodable {
+            struct ExtendedCase: Decodable {
+                let messageID: String
+                let content: String
+                let encodedHex: String
+            }
             let messageID: String
             let content: String
             let encodedHex: String
+            let extendedContent: ExtendedCase
         }
         struct NoisePayloadSection: Decodable {
             struct Case: Decodable {
@@ -151,6 +157,21 @@ struct WireFormatAppVectorTests {
         let decoded = try #require(PrivateMessagePacket.decode(from: expected))
         #expect(decoded.messageID == section.messageID)
         #expect(decoded.content == section.content)
+
+        let ext = section.extendedContent
+        let expectedExtended = try #require(Data(hexString: ext.encodedHex))
+        #expect(!PrivateMessagePacket.contentFitsOnWire(ext.content))
+        #expect(PrivateMessagePacket.allowsExtendedEncodingOverNostr(ext.content))
+        #expect(PrivateMessagePacket.contentFitsOnNostrWire(ext.content))
+        #expect(EncryptedRemoteMedia.parseMarker(from: ext.content) != nil)
+
+        let extendedPacket = PrivateMessagePacket(messageID: ext.messageID, content: ext.content)
+        #expect(extendedPacket.encode() == nil)
+        #expect(extendedPacket.encode(allowExtendedContent: true) == expectedExtended)
+
+        let decodedExtended = try #require(PrivateMessagePacket.decode(from: expectedExtended))
+        #expect(decodedExtended.messageID == ext.messageID)
+        #expect(decodedExtended.content == ext.content)
     }
 
     @Test func noisePayloadsMatchVectors() throws {
