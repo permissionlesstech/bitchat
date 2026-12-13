@@ -38,6 +38,7 @@ struct ArtiRuntime: Sendable {
     var socksProbeTimeout: TimeInterval
     var pollIntervalNanoseconds: UInt64
     var stopPollIntervalNanoseconds: UInt64
+    var restartCooldown: TimeInterval = 0
     var rebuildURLSession: @Sendable () -> Void = {}
     var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
 
@@ -53,9 +54,7 @@ struct ArtiRuntime: Sendable {
         bootstrapSummary: {
             var buf = [CChar](repeating: 0, count: 512)
             let written = arti_bootstrap_summary(&buf, Int32(buf.count))
-            guard written > 0 else { return "" }
-            let bytes = buf.prefix(Int(written)).map { UInt8(bitPattern: $0) }
-            return String(bytes: bytes, encoding: .utf8) ?? ""
+            return TorManager.decodeBootstrapSummaryBuffer(buf, written: written)
         },
         probeSocks: { port in
             await TorManager.probeSocksOnce(port: port)
@@ -77,6 +76,7 @@ struct ArtiRuntime: Sendable {
         socksProbeTimeout: 80.0,
         pollIntervalNanoseconds: 1_000_000_000,
         stopPollIntervalNanoseconds: 100_000_000,
+        restartCooldown: 3.0,
         rebuildURLSession: { TorURLSession.shared.rebuild() }
     )
 }
@@ -155,7 +155,7 @@ public final class TorManager: ObservableObject {
     // dropped — it is recorded here and honored when the shutdown finishes.
     private var shutdownsInFlight = 0
     private var startPendingAfterShutdown = false
-    private var wipeDataDirectoryOnShutdown = false
+    private var shutdownRemediation: StorageRemediation? = nil
     private var bootstrapMonitorStarted = false
     /// Set after our own `stop()` (restart or shutdown) so the next `start()`
     /// never mistakes a still-reaping prior Tokio runtime (`IS_REAPING`) for a
@@ -180,6 +180,8 @@ public final class TorManager: ObservableObject {
     /// Bounds automatic corrupt-state recovery to one clean wipe-and-retry per
     /// bootstrap cycle so persistent filesystem errors cannot loop endlessly.
     private var didAttemptCorruptStateRecovery = false
+    /// Remediation stays pending until the old runtime exits and the delete succeeds.
+    private var deferredRestartRemediation: StorageRemediation?
     private(set) var activeStartTask: Task<Void, Never>?
     private(set) var activeRestartTask: Task<Void, Never>?
 
@@ -205,18 +207,54 @@ public final class TorManager: ObservableObject {
         self.notificationCenter = notificationCenter
     }
 
-    /// Returns true when an Arti diagnostic summary indicates a corrupted or
-    /// unreadable local state/cache directory that can be recovered by clearing
-    /// `Application Support/bitchat/arti` and bootstrapping fresh.
-    public nonisolated static func isRecoverableStorageError(_ summary: String) -> Bool {
-        let storageErrorTags = [
-            "[PersistentStateCorrupted]",
-            "[CacheCorrupted]",
-            "[CacheAccessFailed]",
-            "[PersistentStateAccessFailed]",
-            "[StorageIO]"
-        ]
-        return storageErrorTags.contains { summary.contains($0) }
+    enum StorageRemediation: Equatable, Sendable {
+        /// Malformed SQLite directory cache under `arti/cache`; clear only
+        /// `cache/` so persistent Tor entry guards in `arti/state/` survive.
+        case clearCache
+        /// Corrupted persistent state under `arti/state`; wipe `arti/` fresh.
+        case clearAll
+
+        func targetDirectory(in dataDir: URL) -> URL {
+            switch self {
+            case .clearCache:
+                return dataDir.appendingPathComponent("cache", isDirectory: true)
+            case .clearAll:
+                return dataDir
+            }
+        }
+    }
+
+    nonisolated static func decodeBootstrapSummaryBuffer(_ buf: [CChar], written: Int32) -> String {
+        guard written > 0 else { return "" }
+        let count = min(Int(written), buf.count)
+        var nullTerminated = buf.prefix(count).map { UInt8(bitPattern: $0) }
+        nullTerminated.append(0)
+        return nullTerminated.withUnsafeBufferPointer { ptr in
+            String.decodeCString(ptr.baseAddress, as: UTF8.self, repairingInvalidCodeUnits: true)?.result ?? ""
+        }
+    }
+
+    /// Classifies whether an Arti diagnostic summary indicates actual on-disk
+    /// corruption (and which subdirectory to clear). Transient lock,
+    /// permission, or I/O errors (`*AccessFailed`, `[StorageIO]`,
+    /// `[LocalResourceAlreadyInUse]`) return `nil` so persistent entry guards
+    /// in `arti/state/` are never deleted on locked-device or low-disk errors.
+    nonisolated static func storageRemediation(for summary: String) -> StorageRemediation? {
+        if summary.contains("[PersistentStateCorrupted]") {
+            return .clearAll
+        }
+        if summary.contains("[CacheCorrupted]") {
+            return .clearCache
+        }
+        return nil
+    }
+
+    private func mergeShutdownRemediation(_ incoming: StorageRemediation) {
+        if shutdownRemediation == .clearAll || incoming == .clearAll {
+            shutdownRemediation = .clearAll
+        } else {
+            shutdownRemediation = .clearCache
+        }
     }
 
     // MARK: - Public API
@@ -240,10 +278,14 @@ public final class TorManager: ObservableObject {
             return
         }
         guard !isStarting else { return }
+        if let deferredRestartRemediation {
+            performRetryBootstrap(remediation: deferredRestartRemediation, consumeRecoveryAllowance: false)
+            return
+        }
         didStart = true
         hasAttemptedStart = true
         isDormant = false
-        wipeDataDirectoryOnShutdown = false
+        shutdownRemediation = nil
         isStarting = true
         bootstrapDidStall = false
         bootstrapSummary = ""
@@ -255,29 +297,65 @@ public final class TorManager: ObservableObject {
     }
 
     /// Explicitly retries Tor bootstrap after a stall or failure (for example,
-    /// when the user taps the Tor connectivity banner). Clears on-disk Arti
-    /// state/cache only when requested or when the last failure indicated
-    /// local storage corruption.
-    public func retryBootstrap(clearState: Bool = false) {
+    /// when the user taps the Tor connectivity banner).
+    public func retryBootstrap() {
+        let remediation: StorageRemediation?
+        if let deferredRestartRemediation {
+            remediation = deferredRestartRemediation
+        } else if !didAttemptCorruptStateRecovery,
+                  let detected = Self.storageRemediation(for: bootstrapSummary) {
+            remediation = detected
+        } else {
+            remediation = nil
+        }
+        performRetryBootstrap(remediation: remediation, consumeRecoveryAllowance: remediation != nil)
+    }
+
+    func retryBootstrap(clearState: Bool) {
+        performRetryBootstrap(
+            remediation: clearState ? .clearAll : nil,
+            consumeRecoveryAllowance: false
+        )
+    }
+
+    private func performRetryBootstrap(
+        remediation: StorageRemediation?,
+        consumeRecoveryAllowance: Bool
+    ) {
         guard allowAutoStart, isAppForeground else { return }
-        let shouldClearState = clearState || Self.isRecoverableStorageError(bootstrapSummary)
         guard !isStarting, !restarting else { return }
-        guard !isReady || shouldClearState else { return }
+        guard !isReady || remediation != nil else { return }
         if shutdownsInFlight > 0 {
-            SecureLogger.debug("TorManager: retryBootstrap(clearState=\(shouldClearState)) deferred - shutdown in flight", category: .tor)
+            SecureLogger.debug(
+                "TorManager: retryBootstrap(remediation=\(String(describing: remediation))) deferred - shutdown in flight",
+                category: .tor
+            )
             startPendingAfterShutdown = true
-            if shouldClearState {
-                wipeDataDirectoryOnShutdown = true
+            if let remediation {
+                mergeShutdownRemediation(remediation)
+                if consumeRecoveryAllowance {
+                    didAttemptCorruptStateRecovery = true
+                }
             }
             return
+        }
+        if remediation == nil,
+           runtime.restartCooldown > 0,
+           let last = lastRestartAt,
+           Date().timeIntervalSince(last) < runtime.restartCooldown {
+            SecureLogger.debug("TorManager: retryBootstrap() skipped - recent restart", category: .tor)
+            return
+        }
+        if consumeRecoveryAllowance {
+            didAttemptCorruptStateRecovery = true
         }
         restarting = true
         let expectedGeneration = bootstrapGeneration
         SecureLogger.info(
-            "TorManager: retryBootstrap(clearState=\(shouldClearState)) requested",
+            "TorManager: retryBootstrap(remediation=\(String(describing: remediation))) requested",
             category: .tor
         )
-        scheduleRestart(clearState: shouldClearState, expectedGeneration: expectedGeneration)
+        scheduleRestart(remediation: remediation, expectedGeneration: expectedGeneration)
     }
 
     public func setAppForeground(_ foreground: Bool) {
@@ -374,6 +452,8 @@ public final class TorManager: ObservableObject {
     private func startArti(generation: Int, panicEpoch: Int) {
         guard let dirURL = dataDirectoryURL() else {
             isStarting = false
+            didStart = false
+            bootstrapMonitorStarted = false
             bootstrapSummary = "Error [StorageIO]: Application Support directory unavailable"
             if !bootstrapDidStall { bootstrapDidStall = true }
             SecureLogger.error("TorManager: \(bootstrapSummary)", category: .tor)
@@ -574,22 +654,18 @@ public final class TorManager: ObservableObject {
         let deadline = Date().addingTimeInterval(runtime.bootstrapTimeout)
         var didComplete = false
         var exitedEarly = false
-        var lastSummary = ""
 
         while Date() < deadline {
             let progress = Int(runtime.bootstrapProgress())
             let running = runtime.isRunning() != 0
-            let summary = runtime.bootstrapSummary()
-            if !summary.isEmpty {
-                lastSummary = summary
-            }
+            let summary = (progress >= 100 || !running) ? runtime.bootstrapSummary() : ""
 
             let stillCurrent: Bool = await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return false }
                 if self.bootstrapProgress != progress {
                     self.bootstrapProgress = progress
                 }
-                if !summary.isEmpty, self.bootstrapSummary != summary {
+                if progress >= 100, !summary.isEmpty, self.bootstrapSummary != summary {
                     self.bootstrapSummary = summary
                 }
                 if progress >= 100, self.isStarting {
@@ -621,22 +697,21 @@ public final class TorManager: ObservableObject {
         // hence the generation check.
         if !didComplete {
             let didExitEarly = exitedEarly
-            let finalSummary = runtime.bootstrapSummary()
-            let diagnosticSummary = finalSummary.isEmpty ? lastSummary : finalSummary
+            let diagnosticSummary = runtime.bootstrapSummary()
 
-            let recoveryGeneration: Int? = await MainActor.run {
+            let recoveryPlan: (remediation: StorageRemediation, expectedGeneration: Int)? = await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return nil }
                 if !diagnosticSummary.isEmpty {
                     self.bootstrapSummary = diagnosticSummary
                 }
 
-                // Auto-recover once when Arti exits with a local storage/cache
-                // corruption error so wedged on-disk state self-heals without
-                // requiring a reinstall. Claim `restarting` atomically here so
-                // recovery can never be dropped after consuming the allowance.
+                // Auto-recover once when Arti exits with a genuine local
+                // corruption error (`[CacheCorrupted]` clears `cache/` only;
+                // `[PersistentStateCorrupted]` clears `arti/`). Claim
+                // `restarting` atomically here so recovery cannot be dropped.
                 if didExitEarly,
                    !self.didAttemptCorruptStateRecovery,
-                   Self.isRecoverableStorageError(diagnosticSummary),
+                   let remediation = Self.storageRemediation(for: diagnosticSummary),
                    self.allowAutoStart,
                    self.isAppForeground,
                    !self.restarting {
@@ -644,10 +719,10 @@ public final class TorManager: ObservableObject {
                     self.isStarting = false
                     self.restarting = true
                     SecureLogger.warning(
-                        "TorManager: Arti exited with storage error (\(diagnosticSummary)); wiping Arti state directory and retrying once",
+                        "TorManager: Arti exited with corrupt storage (\(diagnosticSummary)); applying \(remediation) and retrying once",
                         category: .tor
                     )
-                    return self.bootstrapGeneration
+                    return (remediation, self.bootstrapGeneration)
                 }
 
                 if self.isStarting { self.isStarting = false }
@@ -670,8 +745,12 @@ public final class TorManager: ObservableObject {
                 return nil
             }
 
-            if let expectedGeneration = recoveryGeneration {
-                await self.restartArti(clearState: true, expectedGeneration: expectedGeneration)
+            if let plan = recoveryPlan {
+                await self.restartArti(
+                    remediation: plan.remediation,
+                    expectedGeneration: plan.expectedGeneration,
+                    fromAutoRecovery: true
+                )
                 return
             }
 
@@ -739,13 +818,13 @@ public final class TorManager: ObservableObject {
         restarting = true
         let expectedGeneration = bootstrapGeneration
         SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
-        scheduleRestart(clearState: false, expectedGeneration: expectedGeneration)
+        scheduleRestart(remediation: nil, expectedGeneration: expectedGeneration)
     }
 
-    private func scheduleRestart(clearState: Bool, expectedGeneration: Int) {
+    private func scheduleRestart(remediation: StorageRemediation?, expectedGeneration: Int) {
         activeRestartTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
-            await self.restartArti(clearState: clearState, expectedGeneration: expectedGeneration)
+            await self.restartArti(remediation: remediation, expectedGeneration: expectedGeneration)
         }
     }
 
@@ -781,15 +860,16 @@ public final class TorManager: ObservableObject {
         socksReady = false
         bootstrapProgress = 0
         bootstrapSummary = ""
+        bootstrapDidStall = false
         let wasActive = didStart || isStarting || restarting || bootstrapMonitorStarted || shutdownsInFlight > 0
         isStarting = false
         restarting = false
         drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
         guard wasActive else {
-            if wipeDataDirectoryOnShutdown {
-                wipeDataDirectoryOnShutdown = false
-                removeDataDirectoryOnDisk()
+            if let remediation = shutdownRemediation {
+                shutdownRemediation = nil
+                removeDataDirectoryOnDisk(remediation: remediation)
             }
             return
         }
@@ -808,6 +888,7 @@ public final class TorManager: ObservableObject {
                     self.socksReady = false
                     self.bootstrapProgress = 0
                     self.bootstrapSummary = ""
+                    self.bootstrapDidStall = false
                     self.isStarting = false
                     self.didStart = false
                     self.isDormant = false
@@ -816,12 +897,12 @@ public final class TorManager: ObservableObject {
                     self.didAttemptCorruptStateRecovery = false
                 }
                 // Wait for every overlapping shutdown before running deferred
-                // panic wipes or deferred starts; `wipeDataDirectoryOnShutdown`
+                // panic wipes or deferred starts; `shutdownRemediation`
                 // stays active even if panic wipe bumped `bootstrapGeneration`.
                 guard self.shutdownsInFlight == 0 else { return }
-                if self.wipeDataDirectoryOnShutdown {
-                    self.wipeDataDirectoryOnShutdown = false
-                    self.removeDataDirectoryOnDisk()
+                if let remediation = self.shutdownRemediation {
+                    self.shutdownRemediation = nil
+                    self.removeDataDirectoryOnDisk(remediation: remediation)
                 }
                 if self.startPendingAfterShutdown {
                     self.startPendingAfterShutdown = false
@@ -858,6 +939,7 @@ public final class TorManager: ObservableObject {
         restarting = false
         bootstrapMonitorStarted = false
         didAttemptCorruptStateRecovery = false
+        deferredRestartRemediation = nil
         drainReadyWaiters(returning: false)
         runtime.rebuildURLSession()
 
@@ -871,7 +953,7 @@ public final class TorManager: ObservableObject {
         if shutdownsInFlight > 0 {
             // Keep the deferred flag set as defense-in-depth in case an
             // in-flight shutdown task completes after we return.
-            wipeDataDirectoryOnShutdown = true
+            shutdownRemediation = .clearAll
         }
         let (stillRunning, removed) = lifecycleFence.withPanicTransaction {
             _ = runtime.stop()
@@ -882,38 +964,40 @@ public final class TorManager: ObservableObject {
                 usleep(20_000)
                 polls += 1
             }
-            return (runtime.isRunning() != 0, removeDataDirectoryOnDisk())
+            return (runtime.isRunning() != 0, removeDataDirectoryOnDisk(remediation: .clearAll))
         }
         if stillRunning {
-            wipeDataDirectoryOnShutdown = true
+            shutdownRemediation = .clearAll
         } else if shutdownsInFlight == 0 {
-            wipeDataDirectoryOnShutdown = false
+            shutdownRemediation = nil
         }
         return removed
     }
 
     @discardableResult
-    private func removeDataDirectoryOnDisk() -> Bool {
+    private func removeDataDirectoryOnDisk(remediation: StorageRemediation = .clearAll) -> Bool {
         guard let dir = dataDirectoryURL() else { return true }
-        guard FileManager.default.fileExists(atPath: dir.path) else { return true }
-        do {
-            try FileManager.default.removeItem(at: dir)
-            return true
-        } catch {
-            SecureLogger.error("TorManager: failed to remove Arti state directory during panic wipe: \(error)", category: .tor)
-            return false
-        }
+        return removeArtiDirectory(at: remediation.targetDirectory(in: dir))
     }
 
-    nonisolated private func restartArti(clearState: Bool = false, expectedGeneration: Int) async {
-        SecureLogger.debug("TorManager: restartArti(clearState=\(clearState)) starting", category: .tor)
-        let state: (ArtiLifecycleExecutor, Int)? = await MainActor.run {
+    nonisolated private func restartArti(
+        remediation: StorageRemediation? = nil,
+        expectedGeneration: Int,
+        fromAutoRecovery: Bool = false
+    ) async {
+        SecureLogger.debug("TorManager: restartArti(remediation=\(String(describing: remediation))) starting", category: .tor)
+        let state: (ArtiLifecycleExecutor, Int, StorageRemediation?)? = await MainActor.run {
             guard self.restarting,
                   self.bootstrapGeneration == expectedGeneration,
                   self.allowAutoStart,
                   self.isAppForeground else {
                 if self.bootstrapGeneration == expectedGeneration {
                     self.restarting = false
+                    if fromAutoRecovery {
+                        self.didStart = false
+                        self.bootstrapMonitorStarted = false
+                        self.didAttemptCorruptStateRecovery = false
+                    }
                 }
                 return nil
             }
@@ -932,15 +1016,24 @@ public final class TorManager: ObservableObject {
             self.lastRestartAt = Date()
             self.runtime.rebuildURLSession()
             self.notificationCenter.post(name: .TorWillRestart, object: nil)
-            return (self.artiExecutor, self.bootstrapGeneration)
+            let pendingRemediation = self.deferredRestartRemediation == .clearAll
+                ? StorageRemediation.clearAll
+                : remediation ?? self.deferredRestartRemediation
+            return (self.artiExecutor, self.bootstrapGeneration, pendingRemediation)
         }
-        guard let (executor, generation) = state else { return }
+        guard let (executor, generation, pendingRemediation) = state else { return }
 
-        await executor.stop(
-            maxPolls: 40,
-            clearDirectoryAt: clearState ? dataDirectoryURL() : nil,
+        let targetCleanupURL = pendingRemediation.flatMap { remediation in
+            dataDirectoryURL().map { remediation.targetDirectory(in: $0) }
+        }
+        // Give the old runtime the combined stop + pre-start reap allowance
+        // before reporting a stall. Cleanup must still happen before any start.
+        let stopped = await executor.stop(
+            maxPolls: 100,
+            clearDirectoryAt: targetCleanupURL,
             ifCurrentGeneration: generation
         )
+        let canRestart = stopped && (pendingRemediation == nil || targetCleanupURL != nil)
 
         await MainActor.run {
             // Release restart ownership before handing off to `startIfNeeded()`
@@ -961,6 +1054,16 @@ public final class TorManager: ObservableObject {
             self.isStarting = false
             self.bootstrapMonitorStarted = false
             self.didStart = false
+            guard canRestart else {
+                // Only a still-current attempt can hand cleanup off to a retry.
+                // A restart superseded during stop must not wipe a later run's state.
+                self.deferredRestartRemediation = pendingRemediation
+                self.bootstrapSummary = "Error [RestartDeferred]: prior Arti runtime or storage cleanup unavailable"
+                self.bootstrapDidStall = true
+                self.notificationCenter.post(name: .TorBootstrapDidStall, object: nil)
+                return
+            }
+            self.deferredRestartRemediation = nil
             // Any interface switch during `stop()` is satisfied by the fresh
             // `startIfNeeded()` we are about to launch on the current interface.
             self.pendingInterfaceChangeRestart = false
@@ -1031,7 +1134,7 @@ public final class TorManager: ObservableObject {
         restarting = true
         let expectedGeneration = bootstrapGeneration
         SecureLogger.info("TorManager: restarting Arti after network interface change", category: .tor)
-        scheduleRestart(clearState: false, expectedGeneration: expectedGeneration)
+        scheduleRestart(remediation: nil, expectedGeneration: expectedGeneration)
     }
 
     /// Driven by `NetworkActivationService`'s single `NWPathReachabilityMonitor`
@@ -1241,7 +1344,7 @@ private actor ArtiLifecycleExecutor {
             }
             lifecycleFence.withDirectoryRemovalTransaction {
                 if lifecycleFence.shouldWipeDirectoryAfterSupersede(since: panicEpoch) {
-                    removeDataDirectory(at: dirURL)
+                    removeArtiDirectory(at: dirURL)
                 }
             }
             return .superseded
@@ -1249,24 +1352,28 @@ private actor ArtiLifecycleExecutor {
         return outcome
     }
 
+    @discardableResult
     func stop(
         maxPolls: Int,
         clearDirectoryAt dirURL: URL? = nil,
         ifCurrentGeneration expectedGeneration: Int? = nil
-    ) async {
+    ) async -> Bool {
         await acquire()
         defer { release() }
+        if let expectedGeneration, !lifecycleFence.isCurrent(generation: expectedGeneration) { return false }
         _ = runtime.stop()
         if runtime.isRunning() != 0 {
-            await pollUntilStopped(maxPolls: maxPolls)
+            await pollUntilStopped(maxPolls: maxPolls, generation: expectedGeneration)
         }
-        if let dirURL, let expectedGeneration {
-            lifecycleFence.withDirectoryRemovalTransaction {
-                if lifecycleFence.isCurrent(generation: expectedGeneration) {
-                    removeDataDirectory(at: dirURL)
-                }
+        guard runtime.isRunning() == 0 else { return false }
+        guard let dirURL, let expectedGeneration else { return true }
+        var removed = false
+        lifecycleFence.withDirectoryRemovalTransaction {
+            if lifecycleFence.isCurrent(generation: expectedGeneration) {
+                removed = removeArtiDirectory(at: dirURL)
             }
         }
+        return removed
     }
 
     private func pollUntilStopped(maxPolls: Int, generation: Int? = nil) async {
@@ -1279,9 +1386,17 @@ private actor ArtiLifecycleExecutor {
             waited += 1
         }
     }
+}
 
-    private func removeDataDirectory(at dirURL: URL) {
-        try? FileManager.default.removeItem(at: dirURL)
+@discardableResult
+private func removeArtiDirectory(at dirURL: URL) -> Bool {
+    guard FileManager.default.fileExists(atPath: dirURL.path) else { return true }
+    do {
+        try FileManager.default.removeItem(at: dirURL)
+        return true
+    } catch {
+        SecureLogger.error("TorManager: failed to remove Arti directory (\(dirURL.lastPathComponent)): \(error)", category: .tor)
+        return false
     }
 }
 
