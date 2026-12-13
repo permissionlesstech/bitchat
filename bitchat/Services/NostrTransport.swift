@@ -2,6 +2,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Combine
+import os
 import Tor
 
 // Minimal Nostr transport conforming to Transport for offline sending
@@ -19,6 +20,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// stay queued until a relay actually accepts the event.
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
         private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
+        private let customSendEventWithCompletionIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor @Sendable () -> Void) -> Void)?
         private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
         let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
@@ -45,6 +47,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             ackPacer: AckPacer? = nil,
             peerInteropStore: NostrPeerInteropStore = .shared,
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
+            sendEventWithCompletionIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor @Sendable () -> Void) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
         ) {
@@ -60,6 +63,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 completion(true)
             }
             self.customSendEventIsolated = sendEventIsolated
+            self.customSendEventWithCompletionIsolated = sendEventWithCompletionIsolated
             self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
             self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
@@ -71,11 +75,23 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
-        func dispatchEvent(_ event: NostrEvent, isolationContext: TorURLSession.IsolationContext) {
-            if let customSendEventIsolated {
+        func dispatchEvent(
+            _ event: NostrEvent,
+            isolationContext: TorURLSession.IsolationContext,
+            completion: (@MainActor @Sendable () -> Void)? = nil
+        ) {
+            if let customSendEventWithCompletionIsolated {
+                if let completion {
+                    customSendEventWithCompletionIsolated(event, isolationContext, completion)
+                } else {
+                    customSendEventWithCompletionIsolated(event, isolationContext) {}
+                }
+            } else if let customSendEventIsolated {
                 customSendEventIsolated(event, isolationContext)
+                completion?()
             } else {
                 sendEvent(event)
+                completion?()
             }
         }
 
@@ -112,6 +128,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 ackPacer: NostrTransport.sharedAckPacer,
                 sendEventIsolated: { event, context in
                     NostrRelayManager.shared.sendEvent(event, isolationContext: context)
+                },
+                sendEventWithCompletionIsolated: { event, context, completion in
+                    NostrRelayManager.shared.sendEvent(event, isolationContext: context, completion: completion)
                 },
                 sendEventImmediatelyIsolated: { event, context, completion in
                     NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
@@ -334,48 +353,104 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// written to the relay pool before background teardown disconnects.
         func trackAsyncDispatch() -> DispatchCompletionToken {
             let tokenID = UUID()
-            queue.async {
+            let capturedGeneration = queue.sync { () -> UInt64 in
                 self.inFlightTokens.insert(tokenID)
+                return self.generation
             }
             return DispatchCompletionToken { [weak self] in
                 guard let self else { return }
                 self.queue.async {
-                    self.inFlightTokens.remove(tokenID)
-                    self.notifyIdleWaitersIfDrained()
+                    if self.generation == capturedGeneration {
+                        self.inFlightTokens.remove(tokenID)
+                        self.notifyIdleWaitersIfDrained()
+                    }
                 }
             }
         }
 
         /// Suspends until all queued ACKs across all lanes have popped and their
-        /// detached gift-wrap dispatches have handed off to the relay manager,
-        /// or `timeout` elapses. Returns `true` when fully drained.
+        /// detached gift-wrap dispatches have finished writing to connected relay
+        /// sockets, or `timeout` elapses or the calling task is cancelled.
+        /// Returns `true` when fully drained.
         @discardableResult
         func awaitIdle(timeout: TimeInterval) async -> Bool {
+            if Task.isCancelled {
+                return queue.sync { isDrainedLocked }
+            }
             guard timeout > 0 else {
                 return queue.sync { isDrainedLocked }
             }
             let waiterID = UUID()
-            return await withCheckedContinuation { continuation in
-                self.queue.async { [weak self] in
-                    guard let self else {
-                        continuation.resume(returning: true)
+            enum WaiterState {
+                case pending
+                case active(CheckedContinuation<Bool, Never>)
+                case cancelledBeforeContinuation
+                case resumed
+            }
+            let state = OSAllocatedUnfairLock(initialState: WaiterState.pending)
+            let finish: @Sendable (Bool) -> Void = { result in
+                let continuation: CheckedContinuation<Bool, Never>? = state.withLock { current in
+                    switch current {
+                    case .active(let cont):
+                        current = .resumed
+                        return cont
+                    case .pending:
+                        current = .cancelledBeforeContinuation
+                        return nil
+                    case .cancelledBeforeContinuation, .resumed:
+                        return nil
+                    }
+                }
+                continuation?.resume(returning: result)
+            }
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let shouldEnqueue: Bool = state.withLock { current in
+                        switch current {
+                        case .pending:
+                            current = .active(continuation)
+                            return true
+                        case .cancelledBeforeContinuation, .active, .resumed:
+                            current = .resumed
+                            return false
+                        }
+                    }
+                    guard shouldEnqueue else {
+                        continuation.resume(returning: false)
                         return
                     }
-                    if self.isDrainedLocked {
-                        continuation.resume(returning: true)
-                        return
-                    }
-                    self.idleWaiters[waiterID] = { drained in
-                        continuation.resume(returning: drained)
-                    }
-                    self.scheduleAfter(timeout) { [weak self] in
-                        guard let self else { return }
-                        self.queue.async {
-                            if let resume = self.idleWaiters.removeValue(forKey: waiterID) {
-                                resume(false)
+                    self.queue.async { [weak self] in
+                        guard let self else {
+                            finish(true)
+                            return
+                        }
+                        if self.isDrainedLocked {
+                            finish(true)
+                            return
+                        }
+                        let alreadyResumed = state.withLock {
+                            if case .resumed = $0 { return true }
+                            return false
+                        }
+                        guard !alreadyResumed else { return }
+                        self.idleWaiters[waiterID] = finish
+                        self.scheduleAfter(timeout) { [weak self] in
+                            guard let self else {
+                                finish(false)
+                                return
+                            }
+                            self.queue.async {
+                                _ = self.idleWaiters.removeValue(forKey: waiterID)
+                                finish(false)
                             }
                         }
                     }
+                }
+            } onCancel: {
+                finish(false)
+                self.queue.async { [weak self] in
+                    _ = self?.idleWaiters.removeValue(forKey: waiterID)
                 }
             }
         }
@@ -1159,7 +1234,6 @@ extension NostrTransport {
         let dependencies = self.dependencies
         let wrapToken = dependencies.ackPacer.trackAsyncDispatch()
         Task.detached(priority: .userInitiated) {
-            defer { wrapToken.complete() }
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
                 recipientPubkey: recipientHex,
@@ -1172,20 +1246,27 @@ extension NostrTransport {
                 if let confirmedCompletion {
                     await MainActor.run { confirmedCompletion(false) }
                 }
+                wrapToken.complete()
                 return
             }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == generation else {
                     confirmedCompletion?(false)
+                    wrapToken.complete()
                     return
                 }
                 if registerPending {
                     dependencies.registerPendingGiftWrap(event.id)
                 }
                 if let confirmedCompletion {
-                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext, completion: confirmedCompletion)
+                    dependencies.dispatchEventImmediately(event, isolationContext: isolationContext) { accepted in
+                        confirmedCompletion(accepted)
+                        wrapToken.complete()
+                    }
                 } else {
-                    dependencies.dispatchEvent(event, isolationContext: isolationContext)
+                    dependencies.dispatchEvent(event, isolationContext: isolationContext) {
+                        wrapToken.complete()
+                    }
                 }
             }
         }

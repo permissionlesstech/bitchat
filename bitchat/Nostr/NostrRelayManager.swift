@@ -837,17 +837,25 @@ final class NostrRelayManager: ObservableObject {
         to relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
         queueIfDisconnected: Bool = true,
-        requiresLocationAuthorization: Bool = false
+        requiresLocationAuthorization: Bool = false,
+        completion: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        guard dependencies.activationAllowed() else { return }
+        guard dependencies.activationAllowed() else {
+            completion?()
+            return
+        }
         if requiresLocationAuthorization,
            !(hasLocationPermission && dependencies.hasLocationPermission()) {
+            completion?()
             return
         }
         let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
             let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
-            guard !targetRelays.isEmpty else { return }
+            guard !targetRelays.isEmpty else {
+                completion?()
+                return
+            }
             let targetPools = Set(targetRelays.map { RelayPoolKey(url: $0, context: context) })
             if queueIfDisconnected {
                 enqueuePendingSend(
@@ -857,28 +865,23 @@ final class NostrRelayManager: ObservableObject {
                 )
             }
             ensureConnections(to: targetRelays, isolationContext: context)
+            completion?()
             return
         }
         let requestedRelays = relayUrls ?? defaultRelays
         let targetRelays = allowedRelayList(from: requestedRelays)
-        guard !targetRelays.isEmpty else { return }
+        guard !targetRelays.isEmpty else {
+            completion?()
+            return
+        }
         ensureConnections(to: targetRelays, isolationContext: context)
 
+        var connectedTargets: [(RelayPoolKey, NostrRelayConnectionProtocol)] = []
         var stillPending = Set<RelayPoolKey>()
-        var encodedMessage: String?
         for relayUrl in targetRelays {
             let poolKey = RelayPoolKey(url: relayUrl, context: context)
             if let connection = connectedConnection(for: poolKey) {
-                if encodedMessage == nil {
-                    guard let encoded = encodeEventMessage(event) else { return }
-                    encodedMessage = encoded
-                }
-                sendEncodedToRelay(
-                    event: event,
-                    encodedMessage: encodedMessage!,
-                    connection: connection,
-                    poolKey: poolKey
-                )
+                connectedTargets.append((poolKey, connection))
             } else {
                 stillPending.insert(poolKey)
             }
@@ -889,6 +892,40 @@ final class NostrRelayManager: ObservableObject {
                 pendingPools: stillPending,
                 requiresLocationAuthorization: requiresLocationAuthorization
             )
+        }
+        guard !connectedTargets.isEmpty,
+              let encodedMessage = encodeEventMessage(event) else {
+            completion?()
+            return
+        }
+        if let completion {
+            let writes = connectedTargets.map { ($0.0, $0.1, UUID()) }
+            let remaining = OSAllocatedUnfairLock(initialState: Set(writes.map(\.2)))
+            for (poolKey, connection, writeID) in writes {
+                sendEncodedToRelay(
+                    event: event,
+                    encodedMessage: encodedMessage,
+                    connection: connection,
+                    poolKey: poolKey
+                ) { _ in
+                    let didFinishAll = remaining.withLock { ids -> Bool in
+                        guard ids.remove(writeID) != nil else { return false }
+                        return ids.isEmpty
+                    }
+                    if didFinishAll {
+                        completion()
+                    }
+                }
+            }
+        } else {
+            for (poolKey, connection) in connectedTargets {
+                sendEncodedToRelay(
+                    event: event,
+                    encodedMessage: encodedMessage,
+                    connection: connection,
+                    poolKey: poolKey
+                )
+            }
         }
     }
 
