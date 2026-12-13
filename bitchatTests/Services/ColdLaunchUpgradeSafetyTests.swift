@@ -137,6 +137,71 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(wiped.routes.isEmpty)
     }
 
+    func test_nostrPeerRouteStore_retriesOnUnlockAndHonorsRemovalsWhileLocked() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let kept = Data(repeating: 0x11, count: 32)
+        let removed = Data(repeating: 0x22, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertTrue(seed.upsert(noisePublicKey: kept, nostrPubkey: pubkey, nickname: "alice"))
+        XCTAssertTrue(seed.upsert(noisePublicKey: removed, nostrPubkey: String(repeating: "b", count: 64), nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedReadError = .deviceLocked
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, loadSynchronously: false)
+        let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(store.routes.isEmpty)
+        store.removeRoute(forFingerprint: removed.sha256Fingerprint())
+
+        // An early notification must not flush the empty store or lose the removal.
+        let reads = keychain.getIdentityKeyCallCount
+        let notification = EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification
+        center.post(name: notification, object: nil)
+        let retried = await TestHelpers.waitUntil {
+            store.isInitialLoadSettled && keychain.getIdentityKeyCallCount > reads
+        }
+        guard retried else { return XCTFail("Expected a retry while the key was still locked") }
+        XCTAssertTrue(store.routes.isEmpty)
+
+        keychain.simulatedReadError = nil
+        center.post(name: notification, object: nil)
+        let recovered = await TestHelpers.waitUntil { store.noisePublicKey(forNostrPubkey: pubkey) == kept }
+        XCTAssertTrue(recovered)
+        XCTAssertNil(store.nostrPubkeyHex(forNoiseKey: removed))
+        AppSupportFileStore.drainPendingWrites()
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), kept)
+        XCTAssertNil(reloaded.nostrPubkeyHex(forNoiseKey: removed))
+    }
+
+    func test_nostrPeerRouteStore_unlockFlushesFirstRouteWhenKeyCreationWasLocked() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url)
+        let noise = Data(repeating: 0x33, count: 32)
+        let pubkey = String(repeating: "c", count: 64)
+
+        keychain.simulatedReadError = .deviceLocked
+        XCTAssertTrue(store.upsert(noisePublicKey: noise, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        keychain.simulatedReadError = nil
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let saved = await TestHelpers.waitUntil { FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertTrue(saved)
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
+    }
+
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
