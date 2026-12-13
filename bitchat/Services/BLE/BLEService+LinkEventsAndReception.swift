@@ -885,8 +885,7 @@ extension BLEService {
             // arriving on a second unbound link (e.g. dual links to one phone)
             // may bind that unbound link safely; unverified announces never
             // enter `verifiedDirectAnnounceOwners` and never bind any link.
-            if packet.type == MessageType.announce.rawValue,
-               packet.ttl == messageTTL,
+            if BLEIngressLinkRegistry.isDirectAnnounce(packet, directAnnounceTTL: messageTTL),
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
@@ -913,7 +912,8 @@ extension BLEService {
             from: context.receivedFromPeerID,
             precomputedMessageID: messageID,
             boundPeerID: linkBoundPeerID,
-            ingressLink: link
+            ingressLink: link,
+            validatedSyncResponderID: context.syncActivityResponderID
         )
     }
 
@@ -922,7 +922,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        validatedSyncResponderID: PeerID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -953,7 +954,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    validatedSyncResponderID: validatedSyncResponderID
                 )
             }
             return
@@ -976,7 +978,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    validatedSyncResponderID: validatedSyncResponderID
                 )
             }
         } else {
@@ -985,7 +988,8 @@ extension BLEService {
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
                 boundPeerID: boundPeerID,
-                ingressLink: inheritedIngressLink
+                ingressLink: inheritedIngressLink,
+                validatedSyncResponderID: validatedSyncResponderID
             )
         }
     }
@@ -995,7 +999,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        validatedSyncResponderID: PeerID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -1130,7 +1135,11 @@ extension BLEService {
             return
         }
         
-        if forwardAlongRouteIfNeeded(packet) {
+        if packet.isRSR, let validatedSyncResponderID {
+            requestSyncManager.recordResponseActivity(from: validatedSyncResponderID)
+        }
+        
+        if !packet.isRSR, forwardAlongRouteIfNeeded(packet) {
             return
         }
         
@@ -1165,6 +1174,7 @@ extension BLEService {
     }
 
     func scheduleRelayIfNeeded(_ packet: BitchatPacket, senderID: PeerID, messageID: String) {
+        guard !packet.isRSR else { return }
         let degree = peerRegistry.connectedCount
         let decision = BLEReceivePipeline.relayDecision(
             for: packet,

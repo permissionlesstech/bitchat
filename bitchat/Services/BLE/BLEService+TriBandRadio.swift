@@ -70,7 +70,7 @@ extension BLEService {
     // MARK: - Band 3: LoRa Inbound Packet Injection
 
     func injectExternalMeshPacket(_ packet: BitchatPacket) {
-        guard !isPanicSuspended else { return }
+        guard !isPanicSuspended, !packet.isRSR else { return }
         let senderPeer = PeerID(hexData: packet.senderID)
         handleReceivedPacket(packet, from: senderPeer)
     }

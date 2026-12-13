@@ -73,7 +73,7 @@ enum LoRaRelayPolicy {
     /// link and assigns its queue priority. Returns `nil` for ineligible types
     /// (voice, media, fragments, sync, announces, handshakes, pings).
     static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
-        guard packet.ttl > 0 else { return nil }
+        guard packet.ttl > 0, !packet.isRSR else { return nil }
         guard let rawBytes = packet.toBinaryData(padding: false),
               !rawBytes.isEmpty,
               rawBytes.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
