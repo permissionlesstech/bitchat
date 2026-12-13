@@ -2697,9 +2697,17 @@ struct ChatPrivateConversationCoordinatorContextTests {
             NostrInboundDMKey(messageID: "gated-in-1", recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex)
         ))
 
-        // Reopening Nostr outbound and running recovery flush immediately emits both deferred DELIVERED ACKs
-        // and consumes the preserved push-handoff ACK marker.
+        // Reopening Nostr outbound while Tor/DM relays are still reconnecting must keep both
+        // deferred ACK records and persisted push-handoff markers intact until a relay is live.
         context.nostrOutboundAllowed = true
+        context.nostrRelayConnected = false
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+
+        // Once a live relay connects, recovery flush emits both deferred DELIVERED ACKs
+        // and consumes the preserved push-handoff ACK marker.
+        context.nostrRelayConnected = true
         coordinator.flushPendingGeohashDMs()
         #expect(Set(context.geoDeliveryAcks.map(\.messageID)) == ["handoff-pre-1", "gated-in-1"])
         #expect(!context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))

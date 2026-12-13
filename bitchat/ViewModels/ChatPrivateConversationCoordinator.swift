@@ -1107,7 +1107,9 @@ final class ChatPrivateConversationCoordinator {
     private func flushPendingDeliveryAcks(now: Date = Date()) {
         guard let context, !pendingDeliveryAcks.isEmpty else { return }
         pendingDeliveryAcks.removeAll { now.timeIntervalSince($0.queuedAt) > 24 * 60 * 60 }
-        guard !pendingDeliveryAcks.isEmpty, context.isNostrOutboundAllowed else { return }
+        guard !pendingDeliveryAcks.isEmpty,
+              context.isNostrOutboundAllowed,
+              context.isNostrRelayConnected else { return }
 
         let queued = pendingDeliveryAcks
         pendingDeliveryAcks.removeAll()
