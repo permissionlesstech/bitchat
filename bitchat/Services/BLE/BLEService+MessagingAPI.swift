@@ -431,7 +431,7 @@ extension BLEService {
             localPeerID: myPeerID,
             directAnnounceTTL: messageTTL,
             isValidSyncResponse: { [requestSyncManager] peerID in
-                requestSyncManager.isValidResponse(from: peerID, isRSR: true)
+                requestSyncManager.isValidResponse(from: peerID, isRSR: true, recordActivity: false)
             }
         ) {
         case .success(let context):
@@ -460,8 +460,9 @@ extension BLEService {
         switch BLEIngressPacketGuard.validatePayload(
             packet,
             from: peerID,
+            localPeerID: myPeerID,
             isValidSyncResponse: { [requestSyncManager] peerID in
-                requestSyncManager.isValidResponse(from: peerID, isRSR: true)
+                requestSyncManager.isValidResponse(from: peerID, isRSR: true, recordActivity: false)
             }
         ) {
         case .success:
