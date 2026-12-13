@@ -767,6 +767,84 @@ struct PrivateConversationModelTests {
                 && runtime.appChromeModel.hasUnreadPrivateMessages
         }, timeout: TestConstants.settleTimeout)
         #expect(restoredOnFingerprintUnblock)
+
+        // 3. Saved unread Noise DM whose only Nostr association is a verified shared-group
+        // binding (no favorite or saved direct route) keeps unread badge and inbox/recent
+        // row visibility strictly aligned across Nostr block and unblock.
+        runtime.conversations.markRead(.directPeer(offlineFullID))
+        let groupBoundNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let groupBoundSigningKey = TestHelpers.generateRandomData(length: 32)
+        let groupBoundFullID = PeerID(hexData: groupBoundNoiseKey)
+        let groupBoundFP = groupBoundNoiseKey.sha256Fingerprint()
+        let groupBoundNostr = try NostrIdentity.generate()
+
+        runtime.chatViewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: groupBoundFP,
+            noisePublicKey: groupBoundNoiseKey,
+            signingPublicKey: groupBoundSigningKey,
+            claimedNickname: "GroupOnlyPeer"
+        )
+        let bindingGroupID = Data(repeating: 0x72, count: 16)
+        let bindingGroup = BitchatGroup(
+            groupID: bindingGroupID,
+            name: "BindingGroup",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: myFP, signingKey: Data(repeating: 0x01, count: 32), nickname: "Me"),
+                GroupMember(fingerprint: groupBoundFP, signingKey: groupBoundSigningKey, nickname: "GroupOnlyPeer")
+            ],
+            creatorFingerprint: myFP
+        )
+        #expect(runtime.chatViewModel.groupStore.upsert(
+            bindingGroup,
+            key: Data(repeating: 0x9A, count: BitchatGroup.keyLength)
+        ))
+        #expect(runtime.chatViewModel.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: bindingGroupID,
+            memberFingerprint: groupBoundFP,
+            signingKey: groupBoundSigningKey,
+            nostrPubkeyHex: groupBoundNostr.publicKeyHex
+        ))
+
+        _ = runtime.conversations.append(
+            BitchatMessage(
+                id: "group-bound-unread-dm-1",
+                sender: "GroupOnlyPeer",
+                content: "group-linked unread dm",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: groupBoundFullID
+            ),
+            to: .directPeer(groupBoundFullID)
+        )
+        runtime.conversations.markUnread(.directPeer(groupBoundFullID))
+
+        let groupBoundVisibleBeforeBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs == [groupBoundFullID]
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+                && runtime.peerListModel.inboxRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+                && runtime.peerListModel.recentChatRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundVisibleBeforeBlock)
+
+        runtime.chatViewModel.identityManager.setNostrBlocked(groupBoundNostr.publicKeyHex, isBlocked: true)
+        let groupBoundHiddenOnBlock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs.isEmpty
+                && !runtime.appChromeModel.hasUnreadPrivateMessages
+                && !runtime.peerListModel.inboxRows.contains(where: { $0.peerID == groupBoundFullID || $0.pinKey == groupBoundFP })
+                && !runtime.peerListModel.recentChatRows.contains(where: { $0.peerID == groupBoundFullID })
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundHiddenOnBlock)
+
+        runtime.chatViewModel.identityManager.setNostrBlocked(groupBoundNostr.publicKeyHex, isBlocked: false)
+        let groupBoundRestoredOnUnblock = await TestHelpers.waitUntil({
+            runtime.privateInboxModel.unreadPeerIDs == [groupBoundFullID]
+                && runtime.appChromeModel.hasUnreadPrivateMessages
+                && runtime.peerListModel.inboxRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+                && runtime.peerListModel.recentChatRows.first(where: { $0.peerID == groupBoundFullID })?.hasUnread == true
+        }, timeout: TestConstants.settleTimeout)
+        #expect(groupBoundRestoredOnUnblock)
     }
 
     @Test("reloadIdentityAfterRestore detects Noise static and Ed25519 signing key changes even when Nostr identity is unchanged")

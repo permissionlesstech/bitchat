@@ -70,108 +70,23 @@ extension ChatViewModel {
         unifiedPeerService.resolveBlockTargetFingerprint(for: peerID)
     }
 
-    /// True when a direct conversation with `peerID` is hidden from inbox and
-    /// recent chat lists by either a Noise fingerprint block or a Nostr pubkey block.
+    /// Filters direct/group routing `PeerID`s down to conversations not hidden
+    /// from inbox and recent chat lists by a Noise fingerprint block or a Nostr
+    /// pubkey block. Shares `ContactBlockLookup` with `PeerListModel` so global
+    /// unread badges and visible inbox rows stay strictly aligned.
     @MainActor
-    func isDirectConversationBlocked(_ peerID: PeerID) -> Bool {
-        guard !peerID.isGroup else { return false }
-        if isPeerBlocked(peerID) {
-            return true
+    func filterVisibleDirectPeerIDs(_ peerIDs: Set<PeerID>) -> Set<PeerID> {
+        guard peerIDs.contains(where: { !$0.isGroup }) else { return peerIDs }
+        let blockLookup = ContactBlockLookup(
+            chatViewModel: self,
+            favorites: FavoritesPersistenceService.shared.favorites,
+            fingerprintForNoiseKey: { [unifiedPeerService] noiseKey in
+                unifiedPeerService.cachedFingerprint(forNoiseKey: noiseKey)
+            }
+        )
+        return peerIDs.filter { peerID in
+            peerID.isGroup || !blockLookup.isBlocked(peerID: peerID)
         }
-
-        let resolvedNoiseKey: Data? = {
-            if (peerID.prefix == .empty || peerID.prefix == .noise),
-               peerID.isNoiseKeyHex,
-               let key = peerID.noiseKey,
-               key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                return key
-            }
-            if let peer = getPeer(byID: peerID),
-               peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                return peer.noisePublicKey
-            }
-            if peerID.isGeoDM, let accountKey = accountDMNoiseKey(for: peerID) {
-                return accountKey
-            }
-            if peerID.prefix == .empty, peerID.isShort {
-                return knownOfflineNoiseKey(forShortPeerID: peerID)
-            }
-            return nil
-        }()
-
-        let resolvedFingerprint = getFingerprint(for: peerID)
-            ?? resolveBlockTargetFingerprint(for: peerID)
-            ?? resolvedNoiseKey?.sha256Fingerprint()
-        if let resolvedFingerprint, identityManager.isBlocked(fingerprint: resolvedFingerprint) {
-            return true
-        }
-
-        if peerID.isGeoDM {
-            if let mapped = fullNostrHex(forSenderPeerID: peerID),
-               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
-               identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
-                return true
-            }
-            if identityManager.getBlockedNostrPubkeys().contains(where: { PeerID(nostr_: $0) == peerID }) {
-                return true
-            }
-        }
-
-        let favorite: FavoritesPersistenceService.FavoriteRelationship? = {
-            if let resolvedNoiseKey, let rel = FavoritesPersistenceService.shared.getFavoriteStatus(for: resolvedNoiseKey) {
-                return rel
-            }
-            if peerID.prefix == .empty, peerID.isShort,
-               let rel = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID) {
-                return rel
-            }
-            if let resolvedFingerprint {
-                return FavoritesPersistenceService.shared.favorite(forFingerprint: resolvedFingerprint)?.relationship
-            }
-            return nil
-        }()
-        if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite?.peerNostrPublicKey),
-           identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
-            return true
-        }
-
-        let routeHex = (resolvedNoiseKey.flatMap { nostrPeerRouteStore.routes[$0]?.nostrPubkeyHex })
-            ?? nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID)
-            ?? resolvedFingerprint.flatMap { nostrPeerRouteStore.route(forFingerprint: $0)?.nostrPubkeyHex }
-        if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: routeHex),
-           identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
-            return true
-        }
-
-        let targetShort = (peerID.prefix == .empty || peerID.prefix == .noise) ? peerID.toShort() : nil
-        for group in groupStore.groups {
-            for member in group.members {
-                let matchesFP = resolvedFingerprint.map { member.fingerprint == $0 } ?? false
-                let matchesShort = targetShort.map { String(member.fingerprint.prefix(16)) == $0.id } ?? false
-                guard matchesFP || matchesShort,
-                      let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
-                      identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
-                    continue
-                }
-                let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
-                guard let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
-                    .first(where: { $0.fingerprint == member.fingerprint }),
-                      identity.signingPublicKey == member.signingKey else {
-                    continue
-                }
-                if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
-                   favoriteOwner != identity.publicKey {
-                    continue
-                }
-                if let routeOwner = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex),
-                   routeOwner != identity.publicKey {
-                    continue
-                }
-                return true
-            }
-        }
-
-        return false
     }
 
     // Helper method to update selectedPrivateChatPeer if fingerprint matches
@@ -412,7 +327,8 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
     }
 
-    /// Returns a 1:1 Nostr route for `member` in `group` ONLY when:
+    /// Returns the cryptographically verified `(pubkeyHex, noisePublicKey)` pair
+    /// for `member` in `group` ONLY when:
     /// 1. `member` cryptographically proved ownership of `pubkeyHex` via a bidirectional
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
     ///    unverified third-party `GroupStatePayload.memberRouting` assertion), and
@@ -421,15 +337,13 @@ extension ChatViewModel {
     ///    group creator cannot pair a victim's Noise fingerprint with a fake signing key), and
     /// 3. `pubkeyHex` is not already bound to a different Noise static key in
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
-    func verifiedGroupMemberDirectNostrRoute(
+    func verifiedGroupMemberNostrBinding(
         for member: GroupMember,
         in group: BitchatGroup
     ) -> (pubkeyHex: String, noisePublicKey: Data)? {
         let myFingerprint = myNoiseFingerprint()
         guard member.fingerprint != myFingerprint,
-              !identityManager.isBlocked(fingerprint: member.fingerprint),
-              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
-              !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
             return nil
         }
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
@@ -447,6 +361,18 @@ extension ChatViewModel {
             return nil
         }
         return (pubkeyHex, identity.publicKey)
+    }
+
+    func verifiedGroupMemberDirectNostrRoute(
+        for member: GroupMember,
+        in group: BitchatGroup
+    ) -> (pubkeyHex: String, noisePublicKey: Data)? {
+        guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+              let verified = verifiedGroupMemberNostrBinding(for: member, in: group),
+              !identityManager.isNostrBlocked(pubkeyHexLowercased: verified.pubkeyHex) else {
+            return nil
+        }
+        return verified
     }
 
     /// Computes supplemental 1:1 Nostr DM routes from verified per-peer sources only.

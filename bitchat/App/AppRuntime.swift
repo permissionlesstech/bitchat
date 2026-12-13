@@ -143,12 +143,13 @@ final class AppRuntime {
         let chatVMForInbox = self.chatViewModel
         self.privateInboxModel = PrivateInboxModel(
             conversations: conversations,
-            isPeerHidden: { [weak chatVMForInbox] peerID in
-                chatVMForInbox?.isDirectConversationBlocked(peerID) ?? false
+            filterVisiblePeers: { [weak chatVMForInbox] peerIDs in
+                chatVMForInbox?.filterVisibleDirectPeerIDs(peerIDs) ?? peerIDs
             },
             invalidationPublishers: [
                 self.chatViewModel.nostrPeerRouteStore.$routes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-                self.chatViewModel.groupStore.$groups.dropFirst().map { _ in () }.eraseToAnyPublisher()
+                self.chatViewModel.groupStore.$groups.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+                NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated")).map { _ in () }.eraseToAnyPublisher()
             ]
         )
         self.locationChannelsModel = LocationChannelsModel(manager: locationManager)

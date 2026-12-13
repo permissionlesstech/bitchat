@@ -111,7 +111,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         noiseKeyFingerprintCache.removeAll(keepingCapacity: false)
     }
 
-    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+    func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
         if let cached = noiseKeyFingerprintCache[noiseKey] {
             return cached
         }

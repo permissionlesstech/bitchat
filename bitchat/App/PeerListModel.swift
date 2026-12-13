@@ -429,7 +429,8 @@ final class PeerListModel {
         chatViewModel.groupStore.$groups
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.setNeedsRefresh([.mesh, .groups, .inbox])
+                self?.groupInviteCandidateRevision &+= 1
+                self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
             }
             .store(in: &cancellables)
 
@@ -574,7 +575,7 @@ final class PeerListModel {
     }
 
     private func refresh(sections: RefreshSections) {
-        let unreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
+        let rawUnreadPeerIDs = conversations.unreadDirectRoutingPeerIDs()
         let groupNostrShortIDs: Set<String> = (sections.contains(.mesh) || sections.contains(.inbox))
             ? chatViewModel.groupNostrShortPeerIDs()
             : []
@@ -587,6 +588,12 @@ final class PeerListModel {
                 fingerprintForNoiseKey: cachedFingerprint(forNoiseKey:)
             )
             : nil
+        let unreadPeerIDs: Set<PeerID>
+        if let blockLookup, rawUnreadPeerIDs.contains(where: { !$0.isGroup }) {
+            unreadPeerIDs = rawUnreadPeerIDs.filter { $0.isGroup || !blockLookup.isBlocked(peerID: $0) }
+        } else {
+            unreadPeerIDs = rawUnreadPeerIDs
+        }
 
         let nextMeshRows: [MeshPeerRow]
         if sections.contains(.mesh), let blockLookup {
@@ -1126,13 +1133,14 @@ final class PeerListModel {
 }
 
 @MainActor
-private struct ContactBlockLookup {
+struct ContactBlockLookup {
     let chatViewModel: ChatViewModel
     let routes: [Data: NostrPeerRouteStore.Route]
     let fingerprintForNoiseKey: @MainActor (Data) -> String
-    private let nostrHexByNoiseKey: [Data: String]
-    private let nostrHexByFingerprint: [String: String]
-    private let nostrHexByShortPeerID: [PeerID: [String]]
+    private let nostrHexesByNoiseKey: [Data: [String]]
+    private let nostrHexesByFingerprint: [String: [String]]
+    private let nostrHexesByShortPeerID: [PeerID: [String]]
+    private let noiseKeyByVerifiedNostrHex: [String: Data]
 
     init(
         chatViewModel: ChatViewModel,
@@ -1143,29 +1151,69 @@ private struct ContactBlockLookup {
         self.routes = chatViewModel.nostrPeerRouteStore.routes
         self.fingerprintForNoiseKey = fingerprintForNoiseKey
 
-        var byNoiseKey: [Data: String] = [:]
-        var byFP: [String: String] = [:]
+        var byNoiseKey: [Data: [String]] = [:]
+        var byFP: [String: [String]] = [:]
         var byShort: [PeerID: [String]] = [:]
+        var noiseByHex: [String: Data] = [:]
         byNoiseKey.reserveCapacity(favorites.count)
         byFP.reserveCapacity(favorites.count)
         byShort.reserveCapacity(favorites.count)
+
+        func appendBinding(noiseKey: Data, fingerprint: String, nostrHex: String) {
+            if !(byNoiseKey[noiseKey]?.contains(nostrHex) ?? false) {
+                byNoiseKey[noiseKey, default: []].append(nostrHex)
+            }
+            if !(byFP[fingerprint]?.contains(nostrHex) ?? false) {
+                byFP[fingerprint, default: []].append(nostrHex)
+            }
+            if fingerprint.count >= 16 {
+                let shortID = PeerID(str: String(fingerprint.prefix(16)))
+                if !(byShort[shortID]?.contains(nostrHex) ?? false) {
+                    byShort[shortID, default: []].append(nostrHex)
+                }
+            }
+            if noiseByHex[nostrHex] == nil {
+                noiseByHex[nostrHex] = noiseKey
+            }
+        }
 
         for (noiseKey, rel) in favorites {
             guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
                   let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) else {
                 continue
             }
-            byNoiseKey[noiseKey] = hex
-            let fp = fingerprintForNoiseKey(noiseKey)
-            byFP[fp] = hex
-            if fp.count >= 16 {
-                byShort[PeerID(str: String(fp.prefix(16))), default: []].append(hex)
+            appendBinding(noiseKey: noiseKey, fingerprint: fingerprintForNoiseKey(noiseKey), nostrHex: hex)
+        }
+
+        for (noiseKey, route) in self.routes where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex),
+               noiseByHex[hex] == nil {
+                noiseByHex[hex] = noiseKey
             }
         }
 
-        self.nostrHexByNoiseKey = byNoiseKey
-        self.nostrHexByFingerprint = byFP
-        self.nostrHexByShortPeerID = byShort
+        for group in chatViewModel.groupStore.groups {
+            for member in group.members {
+                guard let verified = chatViewModel.verifiedGroupMemberNostrBinding(for: member, in: group),
+                      verified.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+                    continue
+                }
+                if let existingOwner = noiseByHex[verified.pubkeyHex],
+                   existingOwner != verified.noisePublicKey {
+                    continue
+                }
+                appendBinding(
+                    noiseKey: verified.noisePublicKey,
+                    fingerprint: member.fingerprint,
+                    nostrHex: verified.pubkeyHex
+                )
+            }
+        }
+
+        self.nostrHexesByNoiseKey = byNoiseKey
+        self.nostrHexesByFingerprint = byFP
+        self.nostrHexesByShortPeerID = byShort
+        self.noiseKeyByVerifiedNostrHex = noiseByHex
     }
 
     func isNostrPubkeyBlocked(_ rawPubkey: String?) -> Bool {
@@ -1181,14 +1229,61 @@ private struct ContactBlockLookup {
         fingerprint: String? = nil,
         peer: BitchatPeer? = nil
     ) -> Bool {
-        if isNostrPubkeyBlocked(peer?.reachableNostrPublicKey) {
+        let resolvedPeer = peer ?? chatViewModel.getPeer(byID: peerID)
+        let resolvedNoiseKey = resolveNoiseKey(peerID: peerID, noiseKey: noiseKey, peer: resolvedPeer)
+        let resolvedFingerprint = fingerprint
+            ?? resolvedNoiseKey.map { fingerprintForNoiseKey($0) }
+            ?? chatViewModel.getFingerprint(for: peerID)
+            ?? chatViewModel.resolveBlockTargetFingerprint(for: peerID)
+        return isNostrBlockedResolved(
+            peerID: peerID,
+            resolvedNoiseKey: resolvedNoiseKey,
+            resolvedFingerprint: resolvedFingerprint,
+            resolvedPeer: resolvedPeer
+        )
+    }
+
+    func isBlocked(
+        peerID: PeerID,
+        noiseKey: Data? = nil,
+        fingerprint: String? = nil,
+        peer: BitchatPeer? = nil
+    ) -> Bool {
+        guard !peerID.isGroup else { return false }
+        if chatViewModel.isPeerBlocked(peerID) {
+            return true
+        }
+        let resolvedPeer = peer ?? chatViewModel.getPeer(byID: peerID)
+        let resolvedNoiseKey = resolveNoiseKey(peerID: peerID, noiseKey: noiseKey, peer: resolvedPeer)
+        let resolvedFingerprint = fingerprint
+            ?? resolvedNoiseKey.map { fingerprintForNoiseKey($0) }
+            ?? chatViewModel.getFingerprint(for: peerID)
+            ?? chatViewModel.resolveBlockTargetFingerprint(for: peerID)
+        if let resolvedFingerprint,
+           chatViewModel.identityManager.isBlocked(fingerprint: resolvedFingerprint) {
+            return true
+        }
+        return isNostrBlockedResolved(
+            peerID: peerID,
+            resolvedNoiseKey: resolvedNoiseKey,
+            resolvedFingerprint: resolvedFingerprint,
+            resolvedPeer: resolvedPeer
+        )
+    }
+
+    private func isNostrBlockedResolved(
+        peerID: PeerID,
+        resolvedNoiseKey: Data?,
+        resolvedFingerprint: String?,
+        resolvedPeer: BitchatPeer?
+    ) -> Bool {
+        if isNostrPubkeyBlocked(resolvedPeer?.reachableNostrPublicKey) {
             return true
         }
 
-        let resolvedNoiseKey = resolveNoiseKey(peerID: peerID, noiseKey: noiseKey, peer: peer)
         if let resolvedNoiseKey {
-            if let favHex = nostrHexByNoiseKey[resolvedNoiseKey],
-               chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: favHex) {
+            if let boundHexes = nostrHexesByNoiseKey[resolvedNoiseKey],
+               boundHexes.contains(where: { chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: $0) }) {
                 return true
             }
             if let routeHex = routes[resolvedNoiseKey]?.nostrPubkeyHex,
@@ -1197,10 +1292,9 @@ private struct ContactBlockLookup {
             }
         }
 
-        let resolvedFingerprint = fingerprint ?? resolvedNoiseKey.map { fingerprintForNoiseKey($0) }
         if let resolvedFingerprint {
-            if let favHex = nostrHexByFingerprint[resolvedFingerprint],
-               chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: favHex) {
+            if let boundHexes = nostrHexesByFingerprint[resolvedFingerprint],
+               boundHexes.contains(where: { chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: $0) }) {
                 return true
             }
             if let routeHex = chatViewModel.nostrPeerRouteStore.route(forFingerprint: resolvedFingerprint)?.nostrPubkeyHex,
@@ -1213,8 +1307,8 @@ private struct ContactBlockLookup {
            resolvedFingerprint == nil,
            peerID.prefix == .empty,
            peerID.isShort {
-            if let favHexes = nostrHexByShortPeerID[peerID],
-               favHexes.contains(where: { chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: $0) }) {
+            if let boundHexes = nostrHexesByShortPeerID[peerID],
+               boundHexes.contains(where: { chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: $0) }) {
                 return true
             }
             if let routeHex = chatViewModel.nostrPeerRouteStore.route(forPeerID: peerID)?.nostrPubkeyHex,
@@ -1235,29 +1329,6 @@ private struct ContactBlockLookup {
         return false
     }
 
-    func isBlocked(
-        peerID: PeerID,
-        noiseKey: Data? = nil,
-        fingerprint: String? = nil,
-        peer: BitchatPeer? = nil
-    ) -> Bool {
-        if chatViewModel.isPeerBlocked(peerID) {
-            return true
-        }
-        let resolvedNoiseKey = resolveNoiseKey(peerID: peerID, noiseKey: noiseKey, peer: peer)
-        let resolvedFingerprint = fingerprint ?? resolvedNoiseKey.map { fingerprintForNoiseKey($0) }
-        if let resolvedFingerprint,
-           chatViewModel.identityManager.isBlocked(fingerprint: resolvedFingerprint) {
-            return true
-        }
-        return isNostrBlocked(
-            peerID: peerID,
-            noiseKey: resolvedNoiseKey,
-            fingerprint: resolvedFingerprint,
-            peer: peer
-        )
-    }
-
     private func resolveNoiseKey(
         peerID: PeerID,
         noiseKey: Data?,
@@ -1274,6 +1345,25 @@ private struct ContactBlockLookup {
            let key = peerID.noiseKey,
            key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             return key
+        }
+        if peerID.isGeoDM {
+            if let accountKey = chatViewModel.accountDMNoiseKey(for: peerID),
+               accountKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return accountKey
+            }
+            if chatViewModel.geoDMGeohashByPeerID[peerID] == nil,
+               let mapped = chatViewModel.fullNostrHex(forSenderPeerID: peerID),
+               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
+               NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: hex, geohash: nil) != nil,
+               let verifiedNoiseKey = noiseKeyByVerifiedNostrHex[hex] {
+                return verifiedNoiseKey
+            }
+        }
+        if peerID.prefix == .empty,
+           peerID.isShort,
+           let offlineKey = chatViewModel.knownOfflineNoiseKey(forShortPeerID: peerID),
+           offlineKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return offlineKey
         }
         return nil
     }

@@ -25,7 +25,7 @@ final class PrivateInboxModel {
     private(set) var landingRequestToken: UInt64 = 0
 
     @ObservationIgnored private let conversations: ConversationStore
-    @ObservationIgnored private let isPeerHidden: ((PeerID) -> Bool)?
+    @ObservationIgnored private let filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
     @ObservationIgnored private let unreadPeerIDsSubject: CurrentValueSubject<Set<PeerID>, Never>
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
@@ -35,15 +35,15 @@ final class PrivateInboxModel {
 
     init(
         conversations: ConversationStore,
-        isPeerHidden: ((PeerID) -> Bool)? = nil,
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)? = nil,
         invalidationPublishers: [AnyPublisher<Void, Never>] = []
     ) {
         self.conversations = conversations
-        self.isPeerHidden = isPeerHidden
+        self.filterVisiblePeers = filterVisiblePeers
         self.selectedPeerID = conversations.selectedPrivatePeerID
         let initialUnread = Self.filterVisibleUnreadPeerIDs(
             conversations.unreadDirectRoutingPeerIDs(),
-            isPeerHidden: isPeerHidden
+            filterVisiblePeers: filterVisiblePeers
         )
         self.unreadPeerIDs = initialUnread
         self.unreadPeerIDsSubject = CurrentValueSubject(initialUnread)
@@ -114,7 +114,7 @@ final class PrivateInboxModel {
             }
             .store(in: &cancellables)
 
-        if isPeerHidden != nil {
+        if filterVisiblePeers != nil {
             NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
@@ -174,7 +174,7 @@ final class PrivateInboxModel {
     private func refreshUnreadPeerIDs() {
         let next = Self.filterVisibleUnreadPeerIDs(
             conversations.unreadDirectRoutingPeerIDs(),
-            isPeerHidden: isPeerHidden
+            filterVisiblePeers: filterVisiblePeers
         )
         guard unreadPeerIDs != next else { return }
         unreadPeerIDs = next
@@ -183,10 +183,10 @@ final class PrivateInboxModel {
 
     private static func filterVisibleUnreadPeerIDs(
         _ rawPeerIDs: Set<PeerID>,
-        isPeerHidden: ((PeerID) -> Bool)?
+        filterVisiblePeers: ((Set<PeerID>) -> Set<PeerID>)?
     ) -> Set<PeerID> {
-        guard let isPeerHidden, !rawPeerIDs.isEmpty else { return rawPeerIDs }
-        return rawPeerIDs.filter { !isPeerHidden($0) }
+        guard let filterVisiblePeers, !rawPeerIDs.isEmpty else { return rawPeerIDs }
+        return filterVisiblePeers(rawPeerIDs)
     }
 
     private func isDirect(_ id: ConversationID) -> Bool {
