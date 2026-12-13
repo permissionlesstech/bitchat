@@ -788,4 +788,43 @@ struct MessageListScrollPolicyTests {
             userScrolledUpSinceComposerFocus: true
         ))
     }
+
+    @Test
+    func restingAndExpandedWindowCounts_respectActiveUnreadBacklogFloor() {
+        let messages = timeline(0..<450)
+
+        // 320 unread messages (`m130`..`m449`): resting at bottom keeps 325 rows
+        // instead of shrinking to 150, and drops back to 150 once anchor clears.
+        #expect(Policy.restingWindowCountAtBottom(
+            initialCount: 150,
+            unreadAnchorMessageID: "m130",
+            contextAbove: 5,
+            in: messages
+        ) == 325)
+        #expect(Policy.restingWindowCountAtBottom(
+            initialCount: 150,
+            unreadAnchorMessageID: nil,
+            contextAbove: 5,
+            in: messages
+        ) == 150)
+
+        // Even if stored `current` was 150 while `m130` forced 325 rendered rows,
+        // expanding steps from 325 (+150 -> clamped to 450) instead of 150 + 150 = 300.
+        #expect(Policy.expandedWindowCount(
+            current: 150,
+            step: 150,
+            unreadAnchorMessageID: "m130",
+            contextAbove: 5,
+            in: messages
+        ) == 450)
+
+        // Mid-sized unread backlog (`m240`, 215 rendered rows) steps a full +150 to 365.
+        #expect(Policy.expandedWindowCount(
+            current: 150,
+            step: 150,
+            unreadAnchorMessageID: "m240",
+            contextAbove: 5,
+            in: messages
+        ) == 365)
+    }
 }

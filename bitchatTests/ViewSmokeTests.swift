@@ -1941,5 +1941,110 @@ struct ViewSmokeTests {
         await expectSettledAtBottom(after: "sending a reply")
         window.isHidden = true
     }
+
+    @Test("PrivateMessageListView preserves unread window floor at bottom and expands older history above 300+ unread rows")
+    func privateMessageListView_largeUnreadBacklogStillExpandsAfterVisitingBottom() async {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let peerID = PeerID(str: "9988776655443322")
+        let convID = ConversationID.directPeer(peerID)
+
+        // 80 read + 320 unread messages (325 rows needed for `u-80` + 5 context, > 150 + 150 = 300).
+        let batch: [BitchatMessage] = (0..<400).map { idx in
+            BitchatMessage(
+                id: "u-\(idx)",
+                sender: "Eve",
+                content: "Message \(idx) in large unread backlog expansion test.",
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peerID
+            )
+        }
+        viewModel.conversations.appendBatch(batch, to: convID)
+        viewModel.conversations.markUnread(convID, firstUnreadMessageID: "u-80")
+        viewModel.conversations.setSelectedPrivatePeer(peerID)
+        viewModel.conversations.markRead(convID)
+
+        @MainActor
+        final class HostState: ObservableObject {
+            @Published var isAtBottom = true
+            @Published var windowCount: [PeerID: Int] = [:]
+            @Published var showSidebar = false
+        }
+
+        struct Host: View {
+            let peerID: PeerID
+            let models: SmokeFeatureModels
+            @ObservedObject var state: HostState
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: peerID,
+                    isAtBottom: $state.isAtBottom,
+                    windowCountPrivate: $state.windowCount,
+                    showSidebar: $state.showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let state = HostState()
+        let host = UIHostingController(
+            rootView: Host(peerID: peerID, models: models, state: state).environment(\.appTheme, .liquidGlass)
+        )
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        if let windowScene {
+            window.frame = windowScene.coordinateSpace.bounds
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        guard let sv = findScrollView(in: host.view) else {
+            Issue.record("Expected UIScrollView inside PrivateMessageListView")
+            window.isHidden = true
+            return
+        }
+
+        // Visit the bottom (triggering `returnWindowToInitialSize`) while the unread divider stays active.
+        let bottomY = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        sv.setContentOffset(CGPoint(x: 0, y: bottomY), animated: false)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect((state.windowCount[peerID] ?? 0) >= 325)
+
+        // Scroll back to the top of the 325-row window (`u-75`); expansion must reach all 400 messages.
+        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let expanded = await TestHelpers.waitUntil(
+            { state.windowCount[peerID] == 400 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(
+            expanded,
+            "Expected windowCount to expand from 325 to 400 after visiting bottom (windowCount=\(state.windowCount[peerID] ?? 0))"
+        )
+        window.isHidden = true
+    }
     #endif
 }

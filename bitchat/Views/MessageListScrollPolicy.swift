@@ -229,6 +229,43 @@ enum MessageListScrollPolicy {
         return max(current, needed)
     }
 
+    /// Target window size when the reader returns to the bottom: trims extra
+    /// history expanded above the viewport while keeping any active unread
+    /// boundary (plus `contextAbove` rows) inside the rendered window.
+    static func restingWindowCountAtBottom(
+        initialCount: Int,
+        unreadAnchorMessageID: String?,
+        contextAbove: Int = 5,
+        in messages: [BitchatMessage]
+    ) -> Int {
+        windowCountIncludingMessage(
+            current: initialCount,
+            messageID: unreadAnchorMessageID,
+            contextAbove: contextAbove,
+            in: messages
+        )
+    }
+
+    /// Next window size when the top rendered row triggers history expansion:
+    /// steps by `step` above the effective rendered window (floored by any
+    /// active unread boundary) rather than raw stored `current`, so unread
+    /// backlogs wider than `current + step` still expand older history.
+    static func expandedWindowCount(
+        current: Int,
+        step: Int,
+        unreadAnchorMessageID: String?,
+        contextAbove: Int = 5,
+        in messages: [BitchatMessage]
+    ) -> Int {
+        let effectiveCurrent = windowCountIncludingMessage(
+            current: current,
+            messageID: unreadAnchorMessageID,
+            contextAbove: contextAbove,
+            in: messages
+        )
+        return min(messages.count, effectiveCurrent + max(0, step))
+    }
+
     /// The newest message that actually renders a row (excluding whitespace-only
     /// messages and consumed reaction control messages).
     static func newestRenderedMessage(
