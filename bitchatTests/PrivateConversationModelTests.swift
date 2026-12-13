@@ -20,6 +20,7 @@ struct PrivateConversationModelTests {
     private func makeGeohashAckCaptureTransport(
         keychain: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
+        ackPacer: NostrTransport.AckPacer? = nil,
         onSend: @escaping @MainActor @Sendable (NostrEvent) -> Void
     ) -> NostrTransport {
         NostrTransport(
@@ -37,7 +38,7 @@ struct PrivateConversationModelTests {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
                 relayConnectivity: { Just(true).eraseToAnyPublisher() },
-                ackPacer: NostrTransport.sharedAckPacer
+                ackPacer: ackPacer
             )
         )
     }
@@ -212,6 +213,7 @@ struct PrivateConversationModelTests {
             vm.geohashNostrTransportStorage = makeGeohashAckCaptureTransport(
                 keychain: keychain,
                 idBridge: idBridge,
+                ackPacer: NostrTransport.sharedAckPacer,
                 onSend: { sentAckEvents.append($0) }
             )
             let model = PrivateConversationModel(

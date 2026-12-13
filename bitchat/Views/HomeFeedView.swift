@@ -220,7 +220,10 @@ struct HomeFeedView: View {
                     }
                 } else {
                     ForEach(items) { item in
-                        let postGeohash = item.savedPlaceGeohash ?? item.note.geohash.trimmedOrNilIfEmpty
+                        let rawPostGeohash = item.savedPlaceGeohash ?? item.note.geohash.trimmedOrNilIfEmpty
+                        let postGeohash = rawPostGeohash.flatMap { gh -> String? in
+                            Geohash.isValidGeohash(gh) ? gh.lowercased() : nil
+                        }
                         let placeLabel = postGeohash.map { gh -> String in
                             if let name = locationChannelsModel.bookmarkNames[gh]?.trimmedOrNilIfEmpty {
                                 return "\(name) · #\(gh)"

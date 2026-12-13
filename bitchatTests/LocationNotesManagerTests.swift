@@ -28,6 +28,60 @@ struct LocationNotesManagerTests {
     }
 
     @Test
+    func invalidGeohash_failsClosedWithoutRelayLookupIdentityOrCarriedFallback() async throws {
+        var relayLookupCalled = false
+        var subscribeCalled = false
+        var deriveCalled = false
+        let directorySubject = PassthroughSubject<Void, Never>()
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in
+                relayLookupCalled = true
+                return ["wss://relay.one"]
+            },
+            subscribe: { _, _, _, _, _ in
+                subscribeCalled = true
+            },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in
+                deriveCalled = true
+                return try NostrIdentity.generate()
+            },
+            now: { Date() },
+            relayDirectoryUpdates: directorySubject.eraseToAnyPublisher()
+        )
+
+        // The rejected Unicode input lowercases to valid ASCII. Retry must
+        // honor construction-time validation, not validate the stored label.
+        let manager = LocationNotesManager(geohash: "9q8yyK", dependencies: deps)
+        manager.refresh()
+        directorySubject.send(())
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        let sender = try NostrIdentity.generate()
+        let nullIslandNote = try NostrProtocol.createGeohashTextNote(
+            content: "from gulf of guinea",
+            geohash: "s00",
+            senderIdentity: sender
+        )
+        manager.ingestCarriedEvent(nullIslandNote)
+
+        #expect(relayLookupCalled == false)
+        #expect(deriveCalled == false)
+        #expect(subscribeCalled == false)
+        #expect(manager.state == .noRelays)
+        #expect(manager.initialLoadComplete)
+        #expect(manager.notes.isEmpty)
+
+        manager.cancel()
+        #expect(manager.state == .noRelays)
+
+        let kelvinManager = LocationNotesManager(geohash: "9q8yy\u{212A}", dependencies: deps)
+        #expect(kelvinManager.state == .noRelays)
+        #expect(relayLookupCalled == false)
+    }
+
+    @Test
     func noRelays_resubscribesWhenDirectoryRefreshes() async throws {
         var relays: [String] = []
         var subscribeCount = 0
