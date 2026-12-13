@@ -50,6 +50,7 @@ struct AppEnvironmentModels: Equatable {
         }
         appChromeModel.dismissWalkieTalkie()
         privateConversationModel.endConversation()
+        appChromeModel.clearFingerprint()
         appChromeModel.requestPlaceChatMode(for: channel)
         publicChatModel.requestLanding()
     }

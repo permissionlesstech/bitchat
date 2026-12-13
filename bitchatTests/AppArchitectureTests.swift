@@ -997,26 +997,31 @@ struct AppArchitectureTests {
 
         let dmPeer = PeerID(str: "0123456789abcdef")
         runtime.chatViewModel.startPrivateChat(with: dmPeer)
+        runtime.appChromeModel.showFingerprint(for: dmPeer)
         await waitUntil { runtime.privateConversationModel.selectedPeerID == dmPeer }
         #expect(runtime.privateConversationModel.selectedPeerID == dmPeer)
+        #expect(runtime.appChromeModel.showingFingerprintFor == dmPeer)
 
-        // Invalid geohash URL leaves open DM, tokens, and requestedPlaceChannel untouched.
+        // Invalid geohash URL leaves open DM, fingerprint target, tokens, and requestedPlaceChannel untouched.
         let initialWalkieToken = runtime.appChromeModel.dismissWalkieTalkieToken
         let initialPlaceToken = runtime.appChromeModel.requestPlaceChatModeToken
         let initialLandingToken = runtime.publicChatModel.landingRequestToken
         runtime.environmentModels.openInAppGeohashURL(URL(string: "bitchat://geohash/a")!)
         #expect(runtime.privateConversationModel.selectedPeerID == dmPeer)
+        #expect(runtime.appChromeModel.showingFingerprintFor == dmPeer)
         #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialWalkieToken)
         #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceToken)
         #expect(runtime.publicChatModel.landingRequestToken == initialLandingToken)
         #expect(runtime.appChromeModel.consumeRequestedPlaceChannel() == nil)
 
         // Mixed-case in-app bitchat://geohash/U link inside a DM closes the DM,
+        // clears any fingerprint/contact sheet target so it cannot fall through to root,
         // dismisses Walkie-Talkie, selects #u, and publishes requestedPlaceChannel.
         let expectedU = GeohashChannel(level: .region, geohash: "u")
         runtime.environmentModels.openInAppGeohashURL(URL(string: "BITCHAT://GEOHASH/U")!)
         #expect(runtime.privateConversationModel.selectedPeerID == nil)
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
+        #expect(runtime.appChromeModel.showingFingerprintFor == nil)
         #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialWalkieToken + 1)
         #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceToken + 1)
         #expect(runtime.publicChatModel.landingRequestToken == initialLandingToken + 1)
@@ -1033,8 +1038,10 @@ struct AppArchitectureTests {
         #expect(runtime.appChromeModel.consumeRequestedPlaceChannel() == expectedU)
 
         // Re-opening #u via external deep link when selectedChannel is already .location(#u)
-        // (for example after cold launch or tapping Back) also requests Place room entry.
+        // (for example after cold launch or tapping Back) also requests Place room entry and clears fingerprint target.
+        runtime.appChromeModel.showFingerprint(for: dmPeer)
         runtime.handleOpenURL(URL(string: "bitchat://geohash/U")!)
+        #expect(runtime.appChromeModel.showingFingerprintFor == nil)
         #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceToken + 3)
         #expect(runtime.publicChatModel.landingRequestToken == initialLandingToken + 3)
         #expect(runtime.appChromeModel.consumeRequestedPlaceChannel() == expectedU)

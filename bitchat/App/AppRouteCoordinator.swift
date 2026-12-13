@@ -97,6 +97,7 @@ final class AppRouteCoordinator {
             if let channel = models.locationChannelsModel.teleport(to: geohash) {
                 models.appChromeModel.dismissWalkieTalkie()
                 chatViewModel.endPrivateChat()
+                models.appChromeModel.clearFingerprint()
                 models.appChromeModel.requestPlaceChatMode(for: channel)
                 models.publicChatModel.requestLanding()
                 dependencies.clearDeliveredNotifications([NotificationService.geohashThreadID(for: channel.geohash)])

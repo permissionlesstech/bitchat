@@ -259,7 +259,7 @@ struct ContentView: View {
                 showWalkieTalkieSheet: $sheets.showWalkieTalkie,
                 activePlaceChannel: activePlaceChannel,
                 activePlaceMode: $activePlaceMode,
-                onOpenRequestedPlaceChannel: presentPlaceChannel,
+                onOpenRequestedPlaceChannel: openRequestedPlaceChannel,
                 onSyncViewingState: syncNearbyViewingState
             ))
             .onChange(of: scenePhase) { _, phase in
@@ -324,6 +324,14 @@ struct ContentView: View {
                 systemImage: "gearshape.fill"
             )
         ]
+    }
+
+    private func openRequestedPlaceChannel(_ channel: GeohashChannel) {
+        sheets.dismissForPlaceRoomNavigation()
+        if selectedPrivatePeerID == nil {
+            appChromeModel.clearFingerprint()
+        }
+        presentPlaceChannel(channel)
     }
 
     private func presentPlaceChannel(_ channel: GeohashChannel) {
