@@ -331,6 +331,28 @@ struct ChatVerificationCoordinatorContextTests {
         #expect(context.postedLocalNotifications.count == 1)
         #expect(context.sentResponses.count == 2)
     }
+
+    @MainActor
+    @Test func noiseCallbacksNoOpAfterContextDeallocates() async throws {
+        weak var weakContext: MockChatVerificationContext?
+        let coordinator: ChatVerificationCoordinator
+        let callbacks: (onPeerAuthenticated: (PeerID, String) -> Void, onHandshakeRequired: (PeerID) -> Void)
+
+        do {
+            let context = MockChatVerificationContext()
+            weakContext = context
+            coordinator = ChatVerificationCoordinator(context: context)
+            coordinator.setupNoiseCallbacks()
+            callbacks = try #require(context.installedCallbacks)
+        }
+
+        #expect(weakContext == nil)
+        let peerID = PeerID(str: "1122334455667788")
+        callbacks.onPeerAuthenticated(peerID, String(repeating: "f", count: 64))
+        callbacks.onHandshakeRequired(peerID)
+        await waitForMainQueue()
+        _ = coordinator
+    }
 }
 
 /// The installed callbacks hop through `DispatchQueue.main.async`; tests must

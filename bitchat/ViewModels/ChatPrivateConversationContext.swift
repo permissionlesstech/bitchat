@@ -18,11 +18,11 @@ struct NostrInboundDMKey: Hashable {
 
 /// The narrow surface `ChatPrivateConversationCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPrivateConversationCoordinatorContextTests`) and makes
-/// its true dependencies explicit. The surface is intentionally large — it
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// async relay callbacks can never trap on owner teardown (see
+/// `ChatPrivateConversationCoordinatorContextTests`). The surface is intentionally large — it
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor

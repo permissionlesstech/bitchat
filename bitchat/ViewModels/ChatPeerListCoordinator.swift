@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatPeerListCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPeerListCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatPeerListCoordinatorContextTests`).
 @MainActor
 protocol ChatPeerListContext: AnyObject {
     // MARK: Connection & chat state
@@ -63,7 +62,7 @@ extension ChatViewModel: ChatPeerListContext {
 
 @MainActor
 final class ChatPeerListCoordinator {
-    private unowned let context: any ChatPeerListContext
+    private weak var context: (any ChatPeerListContext)?
     private var recentlySeenPeers: Set<PeerID> = []
     // The "bitchatters nearby" notification only fires on the transition from
     // an empty mesh to a populated one — joining peers while already meshed
@@ -115,6 +114,7 @@ final class ChatPeerListCoordinator {
 private extension ChatPeerListCoordinator {
     @MainActor
     func handlePeerListUpdate(_ peers: [PeerID]) {
+        guard let context else { return }
         cleanupStaleUnreadPeerIDs()
 
         let meshPeers = peers.filter { peerID in
@@ -132,6 +132,7 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func handleNetworkAvailability(_ meshPeers: [PeerID]) {
+        guard let context else { return }
         let currentTime = now()
         let meshPeerSet = Set(meshPeers)
 
@@ -212,6 +213,7 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func cleanupStaleUnreadPeerIDs() {
+        guard let context else { return }
         let currentPeerIDs = Set(context.unifiedPeers.map(\.peerID))
         let staleIDs = context.unreadPrivateMessages.subtracting(currentPeerIDs)
 
@@ -259,6 +261,7 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func resetNotificationStateIfMeshEmpty(resetLog: String, skipLog: (Int) -> String) {
+        guard let context else { return }
         let activeMeshPeerCount = context.activeMeshPeerCount()
         if activeMeshPeerCount == 0 {
             recentlySeenPeers.removeAll()

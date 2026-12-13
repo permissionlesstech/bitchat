@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatOutgoingCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatOutgoingCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatOutgoingCoordinatorContextTests`).
 @MainActor
 protocol ChatOutgoingContext: ChatIdentityContext {
     // MARK: Channel & selection state
@@ -65,7 +64,7 @@ extension ChatViewModel: ChatOutgoingContext {
 
 @MainActor
 final class ChatOutgoingCoordinator {
-    private unowned let context: any ChatOutgoingContext
+    private weak var context: (any ChatOutgoingContext)?
 
     init(context: any ChatOutgoingContext) {
         self.context = context
@@ -77,11 +76,11 @@ final class ChatOutgoingCoordinator {
     /// Transport acknowledgements are tracked separately.
     @discardableResult
     func sendMessage(_ content: String) -> Bool {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
+        guard let trimmed = content.trimmedOrNilIfEmpty, let context else { return false }
 
         if content.hasPrefix("/") {
-            Task { @MainActor [weak context = self.context] in
-                context?.handleCommand(content)
+            Task { @MainActor [weak self] in
+                self?.context?.handleCommand(content)
             }
             return true
         }
@@ -115,6 +114,7 @@ final class ChatOutgoingCoordinator {
 
 private extension ChatOutgoingCoordinator {
     func sendMeshPublicMessage(originalContent: String, trimmed: String, mentions: [String]) {
+        guard let context else { return }
         let timestamp = Date()
         // Use the cross-device deterministic `MeshMessageIdentity.stableID` for
         // regular public mesh messages so sender and receivers share the exact
@@ -153,6 +153,7 @@ private extension ChatOutgoingCoordinator {
     }
 
     func sendGeohashPublicMessage(_ trimmed: String, mentions: [String], channel: GeohashChannel) -> Bool {
+        guard let context else { return false }
         let identity: NostrIdentity
         let event: NostrEvent
         let teleported = context.isTeleported
@@ -199,6 +200,7 @@ private extension ChatOutgoingCoordinator {
     }
 
     func appendLocalEcho(_ message: BitchatMessage, to conversationID: ConversationID) {
+        guard let context else { return }
         context.appendPublicMessage(message, to: conversationID)
 
         let contentKey = context.normalizedContentKey(message.content)
