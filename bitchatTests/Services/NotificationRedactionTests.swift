@@ -58,7 +58,8 @@ struct NotificationRedactionTests {
         service.sendPrivateMessageNotification(
             from: "alice",
             message: "meet at the north gate",
-            peerID: PeerID(str: "00112233445566ff")
+            peerID: PeerID(str: "00112233445566ff"),
+            forceRedact: false
         )
 
         let content = try #require(deliverer.requests.first).content
@@ -100,7 +101,8 @@ struct NotificationRedactionTests {
         service.sendPrivateMessageNotification(
             from: "alice",
             message: "meet at the north gate",
-            peerID: PeerID(str: "00112233445566ff")
+            peerID: PeerID(str: "00112233445566ff"),
+            forceRedact: false
         )
         service.sendGeohashActivityNotification(
             geohash: "u4pruyd",
@@ -159,6 +161,33 @@ struct NotificationRedactionTests {
         // Re-enabling history restores the Everyday opt-out preference.
         PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
         #expect(!NotificationPrivacySettings.hideMessagePreviews(in: defaults))
+    }
+
+    @Test(arguments: [true, false])
+    func checksConversationPolicyOnlyWhenPreviewsCanBeShown(hidePreviews: Bool) {
+        let (service, deliverer) = makeService(hidePreviews: hidePreviews)
+        let dm = PeerID(str: "00112233445566ff")
+        let group = PeerID(str: "group_00112233445566778899aabbccddeeff")
+        var checked: [PeerID] = []
+        func requiresRedaction(_ peer: PeerID) -> Bool {
+            checked.append(peer)
+            return false
+        }
+
+        service.sendPrivateMessageNotification(
+            from: "alice", message: "hello", peerID: dm, forceRedact: requiresRedaction(dm)
+        )
+        service.sendGroupMessageNotification(
+            from: "bob", groupName: "ops", message: "hello", groupPeerID: group,
+            forceRedact: requiresRedaction(group)
+        )
+        service.sendGroupInviteNotification(
+            groupName: "ops", notice: "hello", groupPeerID: group, forceRedact: requiresRedaction(group)
+        )
+
+        #expect(checked == (hidePreviews ? [] : [dm, group, group]))
+        #expect(deliverer.requests.count == 3)
+        #expect(deliverer.requests.allSatisfy { ($0.content.body == "hello") == !hidePreviews })
     }
 
     @Test func forceRedactOverridesShownPreviewsForDMGroupAndInvite() throws {

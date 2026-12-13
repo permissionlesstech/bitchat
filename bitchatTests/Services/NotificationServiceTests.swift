@@ -88,7 +88,7 @@ final class NotificationServiceTests: XCTestCase {
         )
         let peerID = PeerID(str: "deadbeefdeadbeef")
 
-        service.sendPrivateMessageNotification(from: "Alice", message: "hi", peerID: peerID)
+        service.sendPrivateMessageNotification(from: "Alice", message: "hi", peerID: peerID, forceRedact: false)
 
         let request = requests.singleValue
         XCTAssertEqual(request?.content.title, "🔒 DM from Alice")
@@ -113,12 +113,14 @@ final class NotificationServiceTests: XCTestCase {
         service.sendPrivateMessageNotification(
             from: "Lulose",
             message: "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
-            peerID: peerID
+            peerID: peerID,
+            forceRedact: false
         )
         service.sendPrivateMessageNotification(
             from: "Lulose",
             message: "[react:7831339C:❤️]",
-            peerID: peerID
+            peerID: peerID,
+            forceRedact: false
         )
 
         XCTAssertEqual(requests.count, 2)
@@ -139,7 +141,7 @@ final class NotificationServiceTests: XCTestCase {
         )
         let peerID = PeerID(str: "deadbeefdeadbeef")
 
-        service.sendPrivateMessageNotification(from: "Alice", message: "hi", peerID: peerID)
+        service.sendPrivateMessageNotification(from: "Alice", message: "hi", peerID: peerID, forceRedact: false)
 
         let request = requests.singleValue
         XCTAssertFalse(request?.content.title.contains("Alice") ?? true)
@@ -350,12 +352,14 @@ final class NotificationServiceTests: XCTestCase {
             from: "Alice",
             groupName: "Squad",
             message: "[voice] clip.m4a",
-            groupPeerID: groupPeerID
+            groupPeerID: groupPeerID,
+            forceRedact: false
         )
         shown.sendGroupInviteNotification(
             groupName: "Squad",
             notice: "You joined Squad",
-            groupPeerID: groupPeerID
+            groupPeerID: groupPeerID,
+            forceRedact: false
         )
 
         let hidden = NotificationService(
@@ -367,7 +371,8 @@ final class NotificationServiceTests: XCTestCase {
             from: "Alice",
             groupName: "Squad",
             message: "secret",
-            groupPeerID: groupPeerID
+            groupPeerID: groupPeerID,
+            forceRedact: false
         )
 
         XCTAssertEqual(requests.count, 3)
@@ -427,11 +432,11 @@ final class NotificationServiceTests: XCTestCase {
         )
         let peerID = PeerID(str: "deadbeefdeadbeef")
 
-        service.sendPrivateMessageNotification(from: "Alice", message: "one", peerID: peerID, threadKey: "fp-alice", isCatchUp: true)
+        service.sendPrivateMessageNotification(from: "Alice", message: "one", peerID: peerID, threadKey: "fp-alice", isCatchUp: true, forceRedact: false)
         now.addTimeInterval(1.0)
-        service.sendPrivateMessageNotification(from: "Alice", message: "two", peerID: peerID, threadKey: "fp-alice", isCatchUp: true)
+        service.sendPrivateMessageNotification(from: "Alice", message: "two", peerID: peerID, threadKey: "fp-alice", isCatchUp: true, forceRedact: false)
         now.addTimeInterval(5.0)
-        service.sendPrivateMessageNotification(from: "Alice", message: "three", peerID: peerID, threadKey: "fp-alice", isCatchUp: false)
+        service.sendPrivateMessageNotification(from: "Alice", message: "three", peerID: peerID, threadKey: "fp-alice", isCatchUp: false, forceRedact: false)
 
         XCTAssertEqual(requests.count, 3)
         // Catch-up messages share one updatable identifier per thread.
@@ -494,7 +499,8 @@ final class NotificationServiceTests: XCTestCase {
         service.sendPrivateMessageNotification(
             from: "Alice",
             message: "here",
-            peerID: PeerID(str: "0011223344556677")
+            peerID: PeerID(str: "0011223344556677"),
+            forceRedact: false
         )
         XCTAssertEqual(requests.count, 1)
         XCTAssertFalse(requests[0].content.title.contains("Alice"))

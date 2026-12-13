@@ -238,12 +238,18 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        allowsConversationPersistence(for: peerID)
+    }
+
+    /// Whether this conversation's history policy permits durable copies.
+    /// Callers can impose additional rules for media files or notification previews.
+    func allowsConversationPersistence(for peerID: PeerID) -> Bool {
         guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) else {
             return false
         }
         // Fails closed while history load is in flight or unavailable, and
         // short-circuits immediately when `peerID` itself is `.ephemeral`.
-        if encryptedHistoryStore.requiresMemoryOnlyMedia(for: peerID) {
+        if encryptedHistoryStore.requiresMemoryOnlyRetention(for: peerID) {
             return false
         }
         guard !peerID.isGroup,
@@ -281,7 +287,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             for: peerID,
             ephemeralCandidates: ephemeralCandidates
         ).contains {
-            encryptedHistoryStore.requiresMemoryOnlyMedia(for: $0)
+            encryptedHistoryStore.requiresMemoryOnlyRetention(for: $0)
         }
     }
 

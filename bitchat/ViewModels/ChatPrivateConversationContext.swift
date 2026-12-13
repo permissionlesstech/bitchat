@@ -441,7 +441,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
             peerID: peerID,
             threadKey: threadKey,
             isCatchUp: isCatchUp,
-            forceRedact: !allowsEncryptedMediaDiskCache(for: peerID)
+            forceRedact: !allowsConversationPersistence(for: peerID)
         )
     }
 
