@@ -732,6 +732,40 @@ struct BlossomEncryptedMediaServiceTests {
             )
         }
         #expect(cancelAttempts.withLock { $0 } == 2)
+
+        // A task cancelled during the recovery Tor wait ends as cancelled,
+        // not as `torNotReady`. `TorManager.awaitReady` returns false then.
+        let waitCancelWaits = Box<Int>(0)
+        let cancelledDuringWait = BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: {
+                    let waits = waitCancelWaits.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    guard waits == 2 else { return true }
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return false
+                },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in throw URLError(.cancelled) },
+                now: { Date() }
+            )
+        )
+        // Its own task, so the cancel does not reach the test's task.
+        let upload = Task {
+            try await cancelledDuringWait.uploadEncryptedBlob(
+                plaintext: plaintext,
+                mimeType: "audio/mp4",
+                fileName: "voice.m4a",
+                senderIdentity: sender
+            )
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await upload.value
+        }
+        #expect(waitCancelWaits.withLock { $0 } == 2)
     }
 
     @Test("downloadAndDecryptBlob fails with diskCacheDisabled before any Tor wait or network request")

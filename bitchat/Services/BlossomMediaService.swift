@@ -527,7 +527,13 @@ final class BlossomMediaService {
                 guard dependencies.isNetworkActivationAllowed() else {
                     throw BlossomMediaError.networkDisabled
                 }
-                guard await dependencies.awaitTorReady() else {
+                // `awaitReady` also returns false when this task is cancelled
+                // during the wait, so check cancellation before the Tor error.
+                let torReady = await dependencies.awaitTorReady()
+                guard panicGeneration == generation, !Task.isCancelled else {
+                    throw CancellationError()
+                }
+                guard torReady else {
                     throw BlossomMediaError.torNotReady
                 }
                 remainingCandidates.insert(baseURL, at: 0)
