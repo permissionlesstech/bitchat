@@ -425,6 +425,7 @@ final class PrivateConversationModel {
             chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
+            chatViewModel.resetMediaAndVoiceForIdentityChange()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()

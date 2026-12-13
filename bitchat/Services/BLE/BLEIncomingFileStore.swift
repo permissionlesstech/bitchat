@@ -520,6 +520,45 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         }
     }
 
+    /// Removes managed incoming/outgoing BLE media files and resets the private
+    /// media receipt ledger when switching to a different identity, without
+    /// arming crash-recovery panic markers. Under unit tests, skips touching
+    /// the host Application Support tree when no isolated `baseDirectory` was injected.
+    func wipeManagedMediaForIdentityChange() {
+        storageLock.lock.withLock {
+            defer {
+                privateMediaReceipts.resetForPanic()
+                pendingDeliveryTracker.removeAll()
+            }
+            guard baseDirectory != nil || !TestEnvironment.isRunningTests else {
+                return
+            }
+            do {
+                let filesDirectory = try rootDirectory()
+                    .appendingPathComponent("files", isDirectory: true)
+                if fileManager.fileExists(atPath: filesDirectory.path) {
+                    try fileManager.removeItem(at: filesDirectory)
+                }
+                _ = try Self.createMediaDirectoryTree(
+                    in: baseDirectory,
+                    fileManager: fileManager
+                )
+                for subdirectory in Self.mediaSubdirectories {
+                    _ = try Self.createMediaDirectoryTree(
+                        in: baseDirectory,
+                        subdirectory: subdirectory,
+                        fileManager: fileManager
+                    )
+                }
+            } catch {
+                SecureLogger.error(
+                    "Failed to wipe managed BLE media during identity change: \(error)",
+                    category: .media
+                )
+            }
+        }
+    }
+
     /// Marks an incoming file as awaiting asynchronous UI delivery so quota
     /// eviction and age-based retention cannot unlink it before the UI receives
     /// the message. Ref-counted per standardized path.

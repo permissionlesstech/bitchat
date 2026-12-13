@@ -730,10 +730,14 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
-        let didReload: Bool = onEngine {
-            guard !isPanicSuspended else { return false }
+        let reloadResult: (
+            identityChanged: Bool,
+            transfers: [(id: String, workItems: [DispatchWorkItem])],
+            pauseTokens: [UUID]
+        )? = onEngine {
+            guard !isPanicSuspended else { return nil }
             if onlyIfPending {
-                guard pendingIdentityReload else { return false }
+                guard pendingIdentityReload else { return nil }
             }
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
@@ -742,9 +746,10 @@ final class BLEService: NSObject, @unchecked Sendable {
                 case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
                     pendingIdentityReload = true
                     SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
-                    return false
+                    return nil
                 }
             }
+            let previous = noiseService
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
             ingressLinks.removeAll()
@@ -758,15 +763,58 @@ final class BLEService: NSObject, @unchecked Sendable {
                 ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
+            // A key held only in memory (locked Keychain at launch) differs from
+            // the saved key of the same identity. That is not a replacement, so
+            // it must not wipe the user's media.
+            let staticKeyChanged =
+                !previous.usesEphemeralStaticIdentityKey
+                && !reloaded.usesEphemeralStaticIdentityKey
+                && reloaded.staticIdentityPublicKey.rawRepresentation != previous.staticIdentityPublicKey.rawRepresentation
+            let signingKeyChanged =
+                !previous.usesEphemeralSigningKey
+                && !reloaded.usesEphemeralSigningKey
+                && reloaded.signingPublicKey.rawRepresentation != previous.signingPublicKey.rawRepresentation
+            let identityChanged = staticKeyChanged || signingKeyChanged
+            let pauseTokens: [UUID]
+            let transfers: [(id: String, workItems: [DispatchWorkItem])]
+            if identityChanged {
+                pauseTokens = outboundFragmentTransfers.activeScanPauseTokens
+                transfers = outboundFragmentTransfers.removeAll()
+                fragmentAssemblyBuffer.removeAll()
+                pendingDirectedRelays.removeAll()
+                pendingPrekeyBundles.removeAll()
+                scheduledRelays.cancelAll()
+                privateMediaTransferAdmissions.cancelAll()
+            } else {
+                pauseTokens = []
+                transfers = []
+            }
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
             pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
-            return true
+            return (identityChanged, transfers, pauseTokens)
         }
-        guard didReload, !isPanicSuspended else { return }
+        guard let reloadResult else { return }
+        if reloadResult.identityChanged {
+            for entry in reloadResult.transfers {
+                entry.workItems.forEach { $0.cancel() }
+                TransferProgressManager.shared.cancel(id: entry.id)
+            }
+            if !reloadResult.pauseTokens.isEmpty {
+                let tokens = reloadResult.pauseTokens
+                bleQueue.async { [weak self] in
+                    guard let self else { return }
+                    for token in tokens {
+                        self.radio.endFragmentScanPause(token: token)
+                    }
+                }
+            }
+            incomingFileStore.wipeManagedMediaForIdentityChange()
+        }
+        guard !isPanicSuspended else { return }
         restartGossipManager()
         requestPeerDataPublish()
         sendAnnounce(forceSend: true)
@@ -822,6 +870,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             // These callbacks belong to pre-panic transfer state. Invoking
             // them would let queued UI work recreate or resend wiped media.
             privateMediaSessions.panicReset()
+            privateMediaTransferAdmissions.cancelAll()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()

@@ -747,16 +747,23 @@ final class BlossomMediaService {
         return (cgImage, cost)
     }
 
+    /// Identity-replacement hook: fences in-flight uploads/downloads, drops
+    /// outgoing cache claims, and clears decoded/decrypted caches without
+    /// erasing a user-configured Blossom server preference.
+    func resetCachesForIdentityChange() {
+        panicGeneration &+= 1
+        cache.reset()
+        invalidateAndClearEncryptedRemoteMediaCache()
+    }
+
     /// Panic-wipe hook: clears cached decrypted/verified remote images,
     /// invalidates in-flight remote-media cache writes, and resets any custom
     /// Blossom server preference.
     func resetForPanic() {
-        panicGeneration &+= 1
         failedHostCooldownUntil.removeAll(keepingCapacity: false)
         lastCooldownObservationAt = nil
-        cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
-        invalidateAndClearEncryptedRemoteMediaCache()
+        resetCachesForIdentityChange()
     }
 
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)

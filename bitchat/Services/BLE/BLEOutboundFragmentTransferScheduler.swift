@@ -110,6 +110,10 @@ struct BLEOutboundFragmentTransferScheduler {
         pendingTransfers.count
     }
 
+    var activeScanPauseTokens: [UUID] {
+        activeTransfers.values.compactMap(\.scanPauseToken)
+    }
+
     mutating func removeAll() -> [(id: String, workItems: [DispatchWorkItem])] {
         let active = activeTransfers.map { ($0.key, $0.value.workItems) }
         activeTransfers.removeAll()

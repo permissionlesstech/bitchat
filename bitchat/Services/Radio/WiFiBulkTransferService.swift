@@ -1091,10 +1091,14 @@ final class WiFiBulkTransferService: ObservableObject {
         completedBurstCount = 0
     }
 
-    func resetForPanic() {
+    func resetTransfersForIdentityChange() {
         cancelAllTransfers(triggerFallbacks: false)
         lastTransferStats = nil
         completedBurstCount = 0
+    }
+
+    func resetForPanic() {
+        resetTransfersForIdentityChange()
         isEnabled = false
         onAvailabilityChanged?(false)
     }
