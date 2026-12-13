@@ -1286,6 +1286,17 @@ struct ViewSmokeTests {
             DuoRailActionItem(id: "notices", systemImage: "pin.fill", accessibilityLabel: "Notices", badgeCount: 2, action: {})
         ]
 
+        let savedSettingsPane = UserDefaults.standard.string(forKey: AppInfoView.selectedPaneStorageKey)
+        defer {
+            if let savedSettingsPane {
+                UserDefaults.standard.set(savedSettingsPane, forKey: AppInfoView.selectedPaneStorageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppInfoView.selectedPaneStorageKey)
+            }
+        }
+
+        let placeChannel = GeohashChannel(level: .city, geohash: "ez")
+
         for theme in [AppTheme.liquidGlass, .matrix] {
             let rail = DuoVerticalRail(
                 layout: railLayout,
@@ -1303,13 +1314,112 @@ struct ViewSmokeTests {
                 let compact = installSmokeEnvironment(
                     ContentView(initialTab: tab)
                         .environment(\.appTheme, theme)
-                        .environment(\.usesVerticalChromeRail, true)
+                        .environment(\.verticalRailLayoutOverride, railLayout)
                         .frame(width: 382, height: 658),
                     featureModels: featureModels
                 )
                 _ = mount(compact)
             }
+
+            UserDefaults.standard.set(AppInfoView.Pane.settings.rawValue, forKey: AppInfoView.selectedPaneStorageKey)
+            let settingsPane = installSmokeEnvironment(
+                ContentView(initialTab: .settings)
+                    .environment(\.appTheme, theme)
+                    .environment(\.verticalRailLayoutOverride, railLayout)
+                    .frame(width: 382, height: 658),
+                featureModels: featureModels
+            )
+            _ = mount(settingsPane)
+            UserDefaults.standard.set(AppInfoView.Pane.info.rawValue, forKey: AppInfoView.selectedPaneStorageKey)
+
+            let placeRoom = installSmokeEnvironment(
+                ContentView(initialTab: .places, initialPlaceChannel: placeChannel)
+                    .environment(\.appTheme, theme)
+                    .environment(\.verticalRailLayoutOverride, railLayout)
+                    .frame(width: 382, height: 658),
+                featureModels: featureModels
+            )
+            _ = mount(placeRoom)
         }
+
+        func collectScrollViews(in view: UIView) -> [UIScrollView] {
+            var result: [UIScrollView] = []
+            if let scrollView = view as? UIScrollView {
+                result.append(scrollView)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        // Verify synchronous rail mount + stacked Nearby CompactRailTitleHeader in Liquid Glass:
+        // At 466x440 with 84pt trailing safe-area column (availableHeight = 242pt), Nearby's 4-item
+        // actions capsule scrolls inside the trailing rail column (minX >= 382pt) on the first layout
+        // pass, while the `#mesh` timeline stacks beneath CompactRailTitleHeader with zero top inset.
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let duoBounds = CGRect(x: 0, y: 0, width: 466, height: 440)
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: duoBounds)
+        window.frame = duoBounds
+
+        let nearbyHost = UIHostingController(rootView: installSmokeEnvironment(
+            ContentView(initialTab: .nearby)
+                .environment(\.appTheme, .liquidGlass)
+                .environment(\.verticalRailLayoutOverride, railLayout),
+            featureModels: featureModels
+        ))
+        nearbyHost.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 20, right: 84)
+        window.rootViewController = nearbyHost
+        window.makeKeyAndVisible()
+        nearbyHost.view.frame = duoBounds
+        nearbyHost.view.setNeedsLayout()
+        nearbyHost.view.layoutIfNeeded()
+
+        let nearbyScrollViews = collectScrollViews(in: nearbyHost.view)
+        let railScrollView = nearbyScrollViews.first { sv in
+            let originInHost = sv.superview?.convert(sv.frame.origin, to: nearbyHost.view) ?? .zero
+            return originInHost.x >= 380
+        }
+        #expect(railScrollView != nil, "Expected ContentNavigationRail to mount synchronously in trailing 84pt column")
+
+        let timelineScrollView = try #require(nearbyScrollViews.first { sv in
+            let originInHost = sv.superview?.convert(sv.frame.origin, to: nearbyHost.view) ?? .zero
+            return originInHost.x < 380
+        })
+        let timelineTopY = (timelineScrollView.superview?.convert(timelineScrollView.frame.origin, to: nearbyHost.view) ?? .zero).y
+        #expect(
+            timelineTopY >= 28,
+            "Nearby vertical-rail Glass timeline must stack below CompactRailTitleHeader (timelineTopY=\(timelineTopY))"
+        )
+        #expect(
+            timelineScrollView.adjustedContentInset.top <= 1,
+            "Nearby vertical-rail Glass timeline must not apply floating top chrome inset (top=\(timelineScrollView.adjustedContentInset.top))"
+        )
+
+        // Active Place room keeps floating AppTopBar (back button + Chat|Feed picker) even with vertical rail.
+        featureModels.locationChannelsModel.select(.location(placeChannel))
+        let placeHost = UIHostingController(rootView: installSmokeEnvironment(
+            ContentView(initialTab: .places, initialPlaceChannel: placeChannel)
+                .environment(\.appTheme, .liquidGlass)
+                .environment(\.verticalRailLayoutOverride, railLayout),
+            featureModels: featureModels
+        ))
+        placeHost.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 20, right: 84)
+        window.rootViewController = placeHost
+        placeHost.view.frame = duoBounds
+        placeHost.view.setNeedsLayout()
+        placeHost.view.layoutIfNeeded()
+
+        let placeTimelineScrollView = try #require(collectScrollViews(in: placeHost.view).first { sv in
+            let originInHost = sv.superview?.convert(sv.frame.origin, to: placeHost.view) ?? .zero
+            return originInHost.x < 380
+        })
+        let placeTimelineTopY = (placeTimelineScrollView.superview?.convert(placeTimelineScrollView.frame.origin, to: placeHost.view) ?? .zero).y
+        #expect(
+            placeTimelineTopY <= 1,
+            "Active Place room in Glass should remain full-bleed under floating AppTopBar (placeTimelineTopY=\(placeTimelineTopY))"
+        )
+        window.isHidden = true
     }
 
     @Test("Duo Flex tabletop layout mounts Walkie-Talkie and Verification cleanly")

@@ -28,6 +28,7 @@ struct PublicConversationPane: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appTheme) private var appTheme
     @Environment(\.contentFlexLayout) private var flexLayout
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
 
     let header: ContentHeaderView
@@ -44,8 +45,16 @@ struct PublicConversationPane: View {
         privateConversationModel.selectedPeerID == nil && !isShowingPlaceFeed
     }
 
+    /// Nearby (`placeChannel == nil`) renders a frameless `CompactRailTitleHeader`
+    /// when the Duo vertical rail is active, so stack it directly above the
+    /// timeline with `.hideTopScrollEdgeEffect()` like `ChatsInboxView`,
+    /// `PlacesTabView`, and `AppInfoView`.
+    private var usesStackedRailHeader: Bool {
+        usesVerticalChromeRail && placeChannel == nil
+    }
+
     private var glassTopContentInset: CGFloat {
-        appTheme.usesGlassChrome ? viewport.topChromeHeight : 0
+        (appTheme.usesGlassChrome && !usesStackedRailHeader) ? viewport.topChromeHeight : 0
     }
 
     private var glassBottomContentInset: CGFloat {
@@ -89,34 +98,60 @@ struct PublicConversationPane: View {
     }
 
     /// Glass scrolls under floating chrome. Explicit content margins avoid
-    /// double top-insetting the full-bleed timeline on iOS.
+    /// double top-insetting the full-bleed timeline on iOS. When Nearby uses
+    /// the frameless vertical-rail title header, stack the header above the
+    /// timeline while keeping the floating glass composer at the bottom.
+    @ViewBuilder
     private var glassLayout: some View {
-        timeline
-            .overlay(alignment: .top) {
+        if usesStackedRailHeader {
+            VStack(spacing: 0) {
                 roomHeader
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        if abs(viewport.topChromeHeight - height) > 0.5 {
-                            viewport.topChromeHeight = height
-                        }
-                    }
+                timeline
+                    .hideTopScrollEdgeEffect()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .overlay(alignment: .bottom) {
-                if showsComposer {
-                    composer
+                composerOverlay
+            }
+        } else {
+            timeline
+                .overlay(alignment: .top) {
+                    roomHeader
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            if abs(viewport.bottomChromeHeight - height) > 0.5 {
-                                viewport.bottomChromeHeight = height
+                            if abs(viewport.topChromeHeight - height) > 0.5 {
+                                viewport.topChromeHeight = height
                             }
                         }
                 }
-            }
+                .overlay(alignment: .bottom) {
+                    composerOverlay
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var composerOverlay: some View {
+        if showsComposer {
+            composer
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if abs(viewport.bottomChromeHeight - height) > 0.5 {
+                        viewport.bottomChromeHeight = height
+                    }
+                }
+        }
     }
 
     private var stackedLayout: some View {
         VStack(spacing: 0) {
             roomHeader
-            timeline
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Group {
+                if usesStackedRailHeader {
+                    timeline.hideTopScrollEdgeEffect()
+                } else {
+                    timeline
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             if showsComposer {
                 composer
             }
