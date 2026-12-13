@@ -144,7 +144,14 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "cold-launch-outbox-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let fileURL = dir.appendingPathComponent("group_outbox.sealed")
 
         let groupID = Data(repeating: 0x33, count: 16)
@@ -170,6 +177,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         _ = seeder.enqueue(entry1)
@@ -179,6 +188,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         _ = upgraded.enqueue(entry2)
@@ -192,6 +203,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         XCTAssertEqual(Set(reloaded.entries.map(\.messageID)), ["m1", "m2"])
@@ -200,6 +213,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         wiped.wipe()
@@ -210,7 +225,14 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_groupOutboxStore_asyncLoadInvokesRestorationCallbackForDeliveryRecovery() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "cold-launch-outbox-recovery-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let fileURL = dir.appendingPathComponent("group_outbox_recovery.sealed")
 
         let groupID = Data(repeating: 0x44, count: 16)
@@ -218,6 +240,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         _ = seeder.enqueue(GroupOutboxStore.Entry(
@@ -236,6 +260,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         let exp = expectation(description: "onEntriesRestored fires after async outbox load")

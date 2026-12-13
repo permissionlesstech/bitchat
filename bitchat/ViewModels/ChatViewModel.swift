@@ -109,6 +109,24 @@ struct PanicNetworkLifecycle: Sendable {
     }
 }
 
+/// Panic-wipe steps that keep pre-wipe alerts off the Lock Screen.
+///
+/// `fenceExtension` must run before `clear`. The Notification Service
+/// Extension is a separate process: until its shared key is gone and its
+/// generation has advanced, it can still post a decrypted banner after
+/// Notification Center was emptied.
+struct PanicNotificationOperations: Sendable {
+    let fenceExtension: @MainActor @Sendable () -> Void
+    let clear: @MainActor @Sendable () -> Void
+
+    static var live: PanicNotificationOperations {
+        PanicNotificationOperations(
+            fenceExtension: { PushNotificationExtensionBridge.clearAll() },
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() }
+        )
+    }
+}
+
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing `SynchronousMessageTransportEventDelegate` to handle network events.
@@ -354,6 +372,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let keychain: KeychainManagerProtocol
     let panicRecoveryOperations: PanicRecoveryOperations
     let panicNetworkLifecycle: PanicNetworkLifecycle
+    let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
     /// Private group membership: keys in the keychain, metadata on disk.
@@ -551,6 +570,17 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // Single-writer: mutate only via `markGeoDeliveryAckSent(_:fromIdentity:)` below.
     private(set) var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
 
+    // BitChat message IDs pre-inserted via NSE push handoff that still owe
+    // their initial Nostr `DELIVERED` ACK once live relay replay arrives.
+    // Persisted in `EncryptedHistoryStore` so an app restart before relay
+    // replay still sends the ACK without re-acking older restored history.
+    private(set) var pendingPushHandoffAckIDs: Set<String> = [] {
+        didSet {
+            guard !isRestoringPersistedHistory, oldValue != pendingPushHandoffAckIDs else { return }
+            schedulePersistPrivateHistory()
+        }
+    }
+
     // Track app startup phase to prevent marking old messages as unread
     var isStartupPhase = true
 
@@ -622,6 +652,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
+        pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
     }
 
     @MainActor
@@ -793,6 +824,37 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         sentGeoDeliveryAcks.contains(NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex))
     }
 
+    /// Records that `messageID` was pre-inserted via NSE push handoff and still
+    /// needs its initial Nostr `DELIVERED` ACK once relay replay arrives.
+    @MainActor
+    func recordPendingPushHandoffAck(_ messageID: String) {
+        if pendingPushHandoffAckIDs.count >= EncryptedHistoryStore.maxPendingPushHandoffAckIDs,
+           !pendingPushHandoffAckIDs.contains(messageID) {
+            pendingPushHandoffAckIDs.removeAll(keepingCapacity: true)
+        }
+        pendingPushHandoffAckIDs.insert(messageID)
+    }
+
+    /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
+    /// when a live `DELIVERED` ACK is still owed.
+    @MainActor
+    @discardableResult
+    func consumePendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.remove(messageID) != nil
+    }
+
+    /// Restores pending push-handoff ACK IDs from the sealed history snapshot,
+    /// skipping any message not present in `validMessageIDs` or already ACKed
+    /// during this session before async load settled.
+    @MainActor
+    func restorePendingPushHandoffAcks(_ ids: [String], validMessageIDs: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let alreadyAckedIDs = Set(sentGeoDeliveryAcks.map(\.messageID))
+        for id in ids where validMessageIDs.contains(id) && !alreadyAckedIDs.contains(id) {
+            pendingPushHandoffAckIDs.insert(id)
+        }
+    }
+
     /// Forgets that read receipts were sent for `ids` so READ acks can be
     /// re-sent after the peer reconnects. Withheld IDs stay recorded: no
     /// READ was sent for them, so there is nothing to re-send. Both callers
@@ -807,6 +869,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// message. Returns the number of records removed.
     @MainActor
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int {
+        if !pendingPushHandoffAckIDs.isEmpty {
+            pendingPushHandoffAckIDs.formIntersection(conversations.allDirectMessageIDs())
+        }
         let threadRecordsRemoved = pruneStaleThreadReadRecords()
         guard !sentReadReceipts.isEmpty else { return threadRecordsRemoved }
         let kept = sentReadReceipts.intersection(validMessageIDs)
@@ -954,7 +1019,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
-        panicNetworkLifecycle: PanicNetworkLifecycle = .noop
+        panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
+        panicNotificationOperations: PanicNotificationOperations = .live
     ) {
         let conversations = conversations ?? ConversationStore()
         let peerIdentityStore = peerIdentityStore ?? PeerIdentityStore()
@@ -973,6 +1039,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicRecoveryOperations = panicRecoveryOperations
             ?? .ephemeral(wipeMedia: panicMediaWipe ?? {})
         self.panicNetworkLifecycle = panicNetworkLifecycle
+        self.panicNotificationOperations = panicNotificationOperations
         self.isNostrActivationAllowed = nostrActivationAllowed
         self.groupStore = GroupStore(
             keychain: keychain,
@@ -981,7 +1048,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.groupOutboxStore = GroupOutboxStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: userDefaults
         )
         self.nostrPeerRouteStore = NostrPeerRouteStore(
             keychain: keychain,

@@ -249,10 +249,16 @@ extension NostrRelayManager {
         if isPermanentlyFailed(poolKey) {
             return
         }
-        if let index = relayIndexByKey[poolKey],
-           relayStates[index].reconnectAttempts >= maxReconnectAttempts {
-            relayStates[index].reconnectAttempts = 0
-            relayStates[index].lastError = nil
+        if let index = relayIndexByKey[poolKey] {
+            if let nextReconnectTime = relayStates[index].nextReconnectTime,
+               dependencies.now() < nextReconnectTime {
+                return
+            }
+            relayStates[index].nextReconnectTime = nil
+            if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
+                relayStates[index].reconnectAttempts = 0
+                relayStates[index].lastError = nil
+            }
         }
 
         if shouldWaitForTorBeforeConnecting {
@@ -311,8 +317,20 @@ extension NostrRelayManager {
     nonisolated static let defaultKeepalivePingIntervalSeconds: TimeInterval = 45.0
     nonisolated static let defaultKeepalivePongTimeoutSeconds: TimeInterval = 15.0
     nonisolated static let stalledTorRestartCooldownSeconds: TimeInterval = 120.0
+    nonisolated static let stalledTorRestartMaxCooldownSeconds: TimeInterval = 1800.0
     nonisolated static let sendTriggeredRecoveryCooldownSeconds: TimeInterval = 5.0
     nonisolated static let stalledTorFailedWaveThreshold: Int = 2
+
+    /// Minimum time after the last stalled-Tor restart before the next one:
+    /// 120s after the first, doubling after each restart that brought no DM
+    /// relay back, capped at 30 minutes.
+    nonisolated static func stalledTorRestartCooldown(afterConsecutiveRestarts restarts: Int) -> TimeInterval {
+        let doublings = min(max(restarts - 1, 0), 16)
+        return min(
+            stalledTorRestartCooldownSeconds * pow(2.0, Double(doublings)),
+            stalledTorRestartMaxCooldownSeconds
+        )
+    }
 
     enum BoundedPingOutcome: Sendable {
         case pong(Error?)
@@ -696,6 +714,7 @@ extension NostrRelayManager {
                 dmTorFailedPoolsInCurrentWave.removeAll()
                 dmTorFailedWaveCount = 0
                 lastStalledTorRestartAt = nil
+                consecutiveStalledTorRestarts = 0
             }
             flushConfirmedSendsAwaitingConnect(for: poolKey)
             flushMessageQueue(for: poolKey)
@@ -840,13 +859,18 @@ extension NostrRelayManager {
         )
 
         let gen = connectionGeneration
+        let expectedAttempt = relayStates[index].reconnectAttempts
         dependencies.scheduleAfter(backoffInterval) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 guard gen == self.connectionGeneration else { return }
-                if self.relayIndexByKey[poolKey] != nil {
-                    self.connectToRelayPool(poolKey)
+                guard let currentIndex = self.relayIndexByKey[poolKey],
+                      self.relayStates[currentIndex].nextReconnectTime == nextReconnectTime,
+                      self.relayStates[currentIndex].reconnectAttempts == expectedAttempt else {
+                    return
                 }
+                self.relayStates[currentIndex].nextReconnectTime = nil
+                self.connectToRelayPool(poolKey)
             }
         }
     }
@@ -885,11 +909,13 @@ extension NostrRelayManager {
                dependencies.torIsForeground(),
                dependencies.restartTorForStalledCircuits != nil {
                 let now = dependencies.now()
+                let cooldown = Self.stalledTorRestartCooldown(afterConsecutiveRestarts: consecutiveStalledTorRestarts)
                 let cooldownPassed = lastStalledTorRestartAt.map {
-                    now.timeIntervalSince($0) >= Self.stalledTorRestartCooldownSeconds
+                    now.timeIntervalSince($0) >= cooldown
                 } ?? true
                 if cooldownPassed {
                     lastStalledTorRestartAt = now
+                    consecutiveStalledTorRestarts += 1
                     dmTorFailedWaveCount = 0
                     SecureLogger.warning(
                         "🔄 All DM relays failed across consecutive Tor circuits while Tor reported ready; restarting Arti",
@@ -912,8 +938,9 @@ extension NostrRelayManager {
     }
 
     private func scheduleStandingPoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+        let scheduledReconnectTime = dependencies.now().addingTimeInterval(delay)
         if let index = relayIndexByKey[poolKey] {
-            relayStates[index].nextReconnectTime = dependencies.now().addingTimeInterval(delay)
+            relayStates[index].nextReconnectTime = scheduledReconnectTime
         }
         let gen = connectionGeneration
         dependencies.scheduleAfter(delay) { [weak self] in
@@ -924,6 +951,7 @@ extension NostrRelayManager {
                       self.isStandingDefaultPool(poolKey),
                       self.allowDefaultRelays,
                       let index = self.relayIndexByKey[poolKey],
+                      self.relayStates[index].nextReconnectTime == scheduledReconnectTime,
                       !self.relayStates[index].isConnected,
                       self.connections[poolKey] == nil else { return }
                 self.relayStates[index].reconnectAttempts = 0

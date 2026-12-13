@@ -18,11 +18,11 @@ struct NostrInboundDMKey: Hashable {
 
 /// The narrow surface `ChatPrivateConversationCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPrivateConversationCoordinatorContextTests`) and makes
-/// its true dependencies explicit. The surface is intentionally large — it
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// async relay callbacks can never trap on owner teardown (see
+/// `ChatPrivateConversationCoordinatorContextTests`). The surface is intentionally large — it
 /// documents the coordinator's real coupling to private-chat state, peer
 /// identity, and the routing/ack transports.
 @MainActor
@@ -82,6 +82,13 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// already recorded one — the caller must skip sending.
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
+    /// Records that `messageID` was pre-inserted via NSE push handoff and still
+    /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
+    func recordPendingPushHandoffAck(_ messageID: String)
+    /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
+    /// when a live `DELIVERED` ACK is still owed.
+    @discardableResult
+    func consumePendingPushHandoffAck(_ messageID: String) -> Bool
     /// Moves the open private chat to `newPeerID` when the current selection is
     /// one of the peer IDs being migrated away.
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
@@ -90,6 +97,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func peerNickname(for peerID: PeerID) -> String?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool
     func isPeerBlocked(_ peerID: PeerID) -> Bool
     func noisePublicKey(for peerID: PeerID) -> Data?
     /// Resolves a short conversation ID when its live mesh identity is gone.
@@ -177,12 +185,16 @@ extension ChatPrivateConversationContext {
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }
+    func recordPendingPushHandoffAck(_ messageID: String) {}
+    @discardableResult
+    func consumePendingPushHandoffAck(_ messageID: String) -> Bool { false }
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
     var usesConfirmedNostrPrivateSend: Bool { false }
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
@@ -230,6 +242,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         meshService.isPeerReachable(peerID)
+    }
+
+    func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool {
+        meshService.confirmsPrivateSendImmediately(to: peerID)
     }
 
     func noisePublicKey(for peerID: PeerID) -> Data? {

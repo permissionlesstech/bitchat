@@ -175,6 +175,7 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
             synchronous: true
         )
     }
@@ -737,6 +738,10 @@ extension ChatViewModel {
                 }
             }
         }
+        restorePendingPushHandoffAcks(
+            snapshot.pendingPushHandoffAckIDs,
+            validMessageIDs: conversations.allDirectMessageIDs()
+        )
         let activeViewedPeer = isAppActive ? selectedPrivateChatPeer : nil
         conversations.mergeRestoredUnreadPeers(
             restoredUnreadPeers,
@@ -778,7 +783,8 @@ extension ChatViewModel {
             sentReadReceipts: sentReadReceipts,
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
-            scopedWithheldReadReceipts: scopedWithheldReadReceipts
+            scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
         )
     }
 
@@ -798,7 +804,8 @@ extension ChatViewModel {
                 sentReadReceipts: self.sentReadReceipts,
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.scopedReadReceipts,
-                scopedWithheldReadReceipts: self.scopedWithheldReadReceipts
+                scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
+                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
             )
             self.historyPersistTask = nil
         }

@@ -47,7 +47,7 @@ extension AppInfoView {
                         icon: "globe.americas.fill",
                         tint: .purple,
                         title: String(localized: "onboarding.feature.places.title", defaultValue: "Places", comment: "Quick guide title for Places"),
-                        detail: String(localized: "app_info.quick_guide.places", defaultValue: "Explore city channels, local feeds, and Location Notes around the world on the 3D globe.", comment: "Quick guide description for Places")
+                        detail: String(localized: "app_info.quick_guide.places", defaultValue: "Explore city channels and local feeds around the world on the 3D globe.", comment: "Quick guide description for Places")
                     )
                 }
             }

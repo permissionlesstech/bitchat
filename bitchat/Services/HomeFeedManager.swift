@@ -34,7 +34,6 @@ struct HomeFeedDependencies {
     var publicIdentity: () throws -> NostrIdentity?
     var ensureProfiles: @MainActor (_ pubkeys: [String]) -> Void
     var isNetworkActivationAllowed: @MainActor () -> Bool = { true }
-    var isLocationNotesEnabled: () -> Bool = { LocationNotesSettings.enabled }
     var now: () -> Date
     var isPublicHandleEnabled: @MainActor () -> Bool = { false }
     var geoRelayLookup: GeoRelayLookup = { _, _ in [] }
@@ -147,7 +146,6 @@ final class HomeFeedManager: ObservableObject {
     private nonisolated(unsafe) let dependencies: HomeFeedDependencies
     private var placeManagers: [String: LocationNotesManager] = [:]
     private var placeCancellables: [String: AnyCancellable] = [:]
-    private var settingsCancellable: AnyCancellable?
     private var networkAvailableCancellable: AnyCancellable?
     private var relayDirectoryCancellable: AnyCancellable?
     private var followingNotes: [LocationNotesManager.Note] = []
@@ -157,7 +155,6 @@ final class HomeFeedManager: ObservableObject {
     private var followingSubscriptionID: String?
     private var geoFollowingSubscriptionIDs: [String: String] = [:]
     private var pendingFollowingEOSEIDs = Set<String>()
-    private var requestedBookmarks: [String] = []
     private var subscribedBookmarks: [String] = []
     private var subscribedFollows: [String] = []
     private var subscribedFollowsByGeohash: [String: [String]] = [:]
@@ -169,26 +166,6 @@ final class HomeFeedManager: ObservableObject {
 
     init(dependencies: HomeFeedDependencies = .live) {
         self.dependencies = dependencies
-        self.settingsCancellable = NotificationCenter.default
-            .publisher(for: LocationNotesSettings.didChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, self.isActive else { return }
-                let notesEnabled = self.dependencies.isLocationNotesEnabled()
-                if !notesEnabled {
-                    self.releaseAllPlaceManagers()
-                    self.subscribedBookmarks = []
-                    self.closeGeoFollowingSubscriptions()
-                    self.rebuildItems()
-                } else {
-                    if self.requestedBookmarks != self.subscribedBookmarks {
-                        self.reconcilePlaceManagers(targetBookmarks: self.requestedBookmarks)
-                        self.subscribedBookmarks = self.requestedBookmarks
-                    }
-                    self.subscribeMissingGeoFollows()
-                    self.rebuildItems()
-                }
-            }
         self.networkAvailableCancellable = dependencies.networkBecameAvailable()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -253,18 +230,11 @@ final class HomeFeedManager: ObservableObject {
     ) {
         guard isActive else { return }
 
-        let validBookmarks = Array(
+        let normalizedBookmarks = Array(
             NSOrderedSet(array: bookmarks.map { $0.lowercased() }.filter { Geohash.isValidGeohash($0) })
                 .compactMap { $0 as? String }
                 .prefix(Self.maxSubscribedPlaces)
         )
-        requestedBookmarks = validBookmarks
-
-        // Respect the Location Notes privacy kill switch: when disabled, do
-        // not acquire or maintain pooled place subscriptions.
-        let normalizedBookmarks: [String] = dependencies.isLocationNotesEnabled()
-            ? validBookmarks
-            : []
         let normalizedFollows = Array(
             NSOrderedSet(array: followedPubkeys.compactMap { NostrProtocol.normalizePubkeyHex($0) })
                 .compactMap { $0 as? String }
@@ -323,7 +293,6 @@ final class HomeFeedManager: ObservableObject {
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
-        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
         subscribedFollowsByGeohash = [:]
@@ -333,18 +302,8 @@ final class HomeFeedManager: ObservableObject {
 
     func refresh() {
         guard isActive else { return }
-        if !dependencies.isLocationNotesEnabled() {
-            if !placeManagers.isEmpty || !subscribedBookmarks.isEmpty {
-                releaseAllPlaceManagers()
-                subscribedBookmarks = []
-            }
-        } else if requestedBookmarks != subscribedBookmarks {
-            reconcilePlaceManagers(targetBookmarks: requestedBookmarks)
-            subscribedBookmarks = requestedBookmarks
-        } else {
-            for manager in placeManagers.values {
-                manager.refresh()
-            }
+        for manager in placeManagers.values {
+            manager.refresh()
         }
         let ownPublicHex: String? = dependencies.isPublicHandleEnabled()
             ? (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
@@ -524,7 +483,6 @@ final class HomeFeedManager: ObservableObject {
         followingRepliesByRootID.removeAll(keepingCapacity: false)
         followingNoteIDs.removeAll(keepingCapacity: false)
         deletedFollowingIDs.removeAll(keepingCapacity: false)
-        requestedBookmarks = []
         subscribedBookmarks = []
         subscribedFollows = []
         subscribedFollowsByGeohash = [:]
@@ -566,15 +524,6 @@ final class HomeFeedManager: ObservableObject {
         for manager in managers {
             dependencies.releasePlaceManager(manager)
         }
-    }
-
-    private func closeGeoFollowingSubscriptions() {
-        for sub in geoFollowingSubscriptionIDs.values {
-            pendingFollowingEOSEIDs.remove(sub)
-            dependencies.unsubscribe(sub)
-        }
-        geoFollowingSubscriptionIDs.removeAll()
-        isLoadingFollowing = !pendingFollowingEOSEIDs.isEmpty
     }
 
     private func closeFollowingSubscription() {
@@ -648,7 +597,7 @@ final class HomeFeedManager: ObservableObject {
     /// `.nostrGeo(geohash)` stream isolation so per-place posts (`.placePersona`)
     /// that are never sent to default relays still appear in Home Feed.
     private func subscribeGeoFollows(_ pubkeysByGeohash: [String: [String]]) {
-        guard dependencies.isLocationNotesEnabled(), !pubkeysByGeohash.isEmpty else { return }
+        guard !pubkeysByGeohash.isEmpty else { return }
         for gh in pubkeysByGeohash.keys.sorted().prefix(Self.maxSubscribedFollowedPlaces) {
             guard let ghAuthors = pubkeysByGeohash[gh], !ghAuthors.isEmpty else { continue }
             subscribeGeoFollow(geohash: gh, authors: ghAuthors)
@@ -656,7 +605,7 @@ final class HomeFeedManager: ObservableObject {
     }
 
     private func subscribeMissingGeoFollows() {
-        guard dependencies.isLocationNotesEnabled(), !subscribedFollowsByGeohash.isEmpty else { return }
+        guard !subscribedFollowsByGeohash.isEmpty else { return }
         for gh in subscribedFollowsByGeohash.keys.sorted().prefix(Self.maxSubscribedFollowedPlaces) {
             guard let ghAuthors = subscribedFollowsByGeohash[gh], !ghAuthors.isEmpty else { continue }
             if let existingID = geoFollowingSubscriptionIDs[gh],
