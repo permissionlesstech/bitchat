@@ -151,6 +151,17 @@ enum PrivateConversationAvailability: Equatable {
     }
 }
 
+extension PrivateConversationHeaderState {
+    /// True when this conversation delivers to at least one recipient over
+    /// Nostr relays (a Nostr-routed DM or a group with remote Nostr members),
+    /// even if other group members are also reachable on local Bluetooth mesh.
+    var routesOverNostr: Bool {
+        availability.routesOverNostr
+            || groupNostrReachableCount > 0
+            || groupNostrQueuedCount > 0
+    }
+}
+
 enum ContactAvailability: Equatable {
     case bluetoothConnected
     case meshReachable

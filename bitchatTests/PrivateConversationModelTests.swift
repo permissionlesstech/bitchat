@@ -1199,4 +1199,69 @@ struct PrivateConversationModelTests {
             #expect(UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) == nil)
         }
     }
+
+    @Test("selectedHeaderState.routesOverNostr is true for hybrid groups even when local mesh peers make availability bluetoothConnected")
+    func selectedHeaderStateRoutesOverNostrForHybridGroups() throws {
+        let (model, vm, _, _, transport) = makeModel()
+
+        let myMember = GroupMember(
+            fingerprint: vm.getMyFingerprint(),
+            signingKey: vm.meshService.noiseStaticPublicKeyData(),
+            nickname: "Me"
+        )
+
+        let meshNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let meshFP = meshNoiseKey.sha256Fingerprint()
+        let meshShortID = PeerID(publicKey: meshNoiseKey)
+        transport.connectedPeers.insert(meshShortID)
+        let meshMember = GroupMember(
+            fingerprint: meshFP,
+            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nickname: "Bob"
+        )
+
+        let remoteNostrIdentity = try NostrIdentity.generate()
+        let remoteNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let remoteMember = GroupMember(
+            fingerprint: remoteNoiseKey.sha256Fingerprint(),
+            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nickname: "Charlie",
+            nostrPubkeyHex: remoteNostrIdentity.publicKeyHex
+        )
+
+        let groupKey = Data(repeating: 0x42, count: BitchatGroup.keyLength)
+        let hybridGroup = BitchatGroup(
+            groupID: Data(repeating: 0x21, count: BitchatGroup.groupIDLength),
+            name: "HybridOps",
+            epoch: 1,
+            members: [myMember, meshMember, remoteMember],
+            creatorFingerprint: myMember.fingerprint
+        )
+        #expect(vm.groupStore.upsert(hybridGroup, key: groupKey))
+
+        model.openConversation(for: hybridGroup.peerID)
+        let hybridHeader = try #require(model.selectedHeaderState)
+        #expect(hybridHeader.availability == .bluetoothConnected)
+        #expect(!hybridHeader.availability.routesOverNostr)
+        #expect(hybridHeader.groupMeshReachableCount == 1)
+        #expect(hybridHeader.groupNostrReachableCount + hybridHeader.groupNostrQueuedCount == 1)
+        #expect(hybridHeader.routesOverNostr)
+
+        let meshOnlyGroup = BitchatGroup(
+            groupID: Data(repeating: 0x22, count: BitchatGroup.groupIDLength),
+            name: "MeshOnly",
+            epoch: 1,
+            members: [myMember, meshMember],
+            creatorFingerprint: myMember.fingerprint
+        )
+        #expect(vm.groupStore.upsert(meshOnlyGroup, key: groupKey))
+
+        model.openConversation(for: meshOnlyGroup.peerID)
+        let meshHeader = try #require(model.selectedHeaderState)
+        #expect(meshHeader.availability == .bluetoothConnected)
+        #expect(meshHeader.groupMeshReachableCount == 1)
+        #expect(meshHeader.groupNostrReachableCount == 0)
+        #expect(meshHeader.groupNostrQueuedCount == 0)
+        #expect(!meshHeader.routesOverNostr)
+    }
 }

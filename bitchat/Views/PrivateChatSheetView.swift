@@ -321,7 +321,7 @@ struct ContentPrivateChatSheetView: View {
         let torIssue: ConnectivityIssue? = {
             // `ConnectivityIssue.resolveForPeopleSheet` leaves Tor to this
             // banner under the same condition, so the sheet never shows it twice.
-            guard privateConversationModel.selectedHeaderState?.availability.routesOverNostr == true else {
+            guard privateConversationModel.selectedHeaderState?.routesOverNostr == true else {
                 return nil
             }
             return ConnectivityIssue.resolveTorOnly(
