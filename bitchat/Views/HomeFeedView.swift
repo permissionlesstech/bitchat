@@ -127,7 +127,7 @@ struct HomeFeedView: View {
                 }
             }
             .sheet(item: $selectedThread, onDismiss: releaseOwnedThreadManager) { selection in
-                let isLocalPlace = locationChannelsModel.availableChannels.contains { $0.geohash == selection.geohash }
+                let isLocalPlace = locationChannelsModel.availableChannels.containsRegionalGeohash(selection.geohash)
                 PlaceThreadSheet(
                     rootNote: selection.note,
                     geohash: selection.geohash,

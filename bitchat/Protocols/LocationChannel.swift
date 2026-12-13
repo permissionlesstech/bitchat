@@ -94,6 +94,19 @@ struct GeohashChannel: Codable, Equatable, Hashable, Identifiable {
     }
 }
 
+extension Collection where Element == GeohashChannel {
+    /// True when any device-derived regional channel lies inside (or equals)
+    /// `geohash`. Because geohashes are hierarchical prefixes and regional
+    /// channels span up to building precision (8), prefix containment recognizes
+    /// enclosing precision-1 (`#u`) and precision-3 (`#u4p`) cells without
+    /// falsely matching sub-building precisions (9–12).
+    func containsRegionalGeohash(_ geohash: String) -> Bool {
+        let normalized = geohash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return contains { $0.geohash.lowercased().hasPrefix(normalized) }
+    }
+}
+
 /// Identifier for current public chat channel (mesh or a location geohash).
 enum ChannelID: Equatable, Codable {
     case mesh

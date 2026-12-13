@@ -112,6 +112,8 @@ final class LocationChannelsModel {
            !explicit.isEmpty {
             return explicit
         }
+        // Exact match only: enclosing precision-1/3 cells must use their own
+        // composite name or #geohash rather than a single country/province label.
         if availableChannels.contains(where: { $0.geohash == channel.geohash }),
            let localName = locationNames[channel.level]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !localName.isEmpty {
@@ -152,7 +154,7 @@ final class LocationChannelsModel {
     /// loaded (for example after location permission is revoked).
     func selectPlaceChannel(_ channel: GeohashChannel) {
         if !availableChannels.isEmpty {
-            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
+            let isRegional = availableChannels.containsRegionalGeohash(channel.geohash)
             markTeleported(for: channel.geohash, !isRegional)
         }
         select(.location(channel))
