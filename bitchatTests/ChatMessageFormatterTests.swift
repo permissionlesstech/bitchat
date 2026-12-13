@@ -71,9 +71,10 @@ struct ChatMessageFormatterTests {
     /// One people-sheet render asks for a color per row. Each lookup used to
     /// rebuild the palette from a fresh roster scan, making the sheet O(N²):
     /// 60 rows cost 3,600 block checks before a single row was laid out.
-    @Test func geohashColorLookupsDoNotRescanTheRoster() {
+    @Test func geohashColorLookupsDoNotRescanTheRoster() async {
         let viewModel = makeViewModel()
-        let pubkeys = seedParticipants(60, in: viewModel)
+        await TestHelpers.waitForMainQueueTurn()
+        let pubkeys = await seedParticipants(60, in: viewModel)
         let counter = RosterScanCountingContext(base: viewModel)
         viewModel.participantTracker.configure(context: counter)
         defer { viewModel.participantTracker.configure(context: viewModel) }
@@ -87,13 +88,15 @@ struct ChatMessageFormatterTests {
 
     /// The palette follows roster membership: a newcomer gets a palette slot
     /// (not the hash fallback) and people already on screen keep theirs.
-    @Test func paletteTracksMembershipChangesWithoutRecoloringExistingRows() {
+    @Test func paletteTracksMembershipChangesWithoutRecoloringExistingRows() async {
         let viewModel = makeViewModel()
-        let pubkeys = seedParticipants(10, in: viewModel)
+        await TestHelpers.waitForMainQueueTurn()
+        let pubkeys = await seedParticipants(10, in: viewModel)
         let before = pubkeys.map { viewModel.colorForNostrPubkey($0, isDark: true) }
 
         let newcomer = String(format: "%064x", 0xfeed)
         viewModel.participantTracker.recordParticipant(pubkeyHex: newcomer, geohash: geohash)
+        await viewModel.participantTracker.pendingRefreshTask?.value
 
         // Palette colors use the configured saturation, which the hash
         // fallback can never produce exactly, so inequality proves a slot.
@@ -101,8 +104,9 @@ struct ChatMessageFormatterTests {
         #expect(pubkeys.map { viewModel.colorForNostrPubkey($0, isDark: true) } == before)
     }
 
-    @Test func formatMessageBodyAndHeaderHandleMentionsHashtagsURLsAndSystemMessages() {
+    @Test func formatMessageBodyAndHeaderHandleMentionsHashtagsURLsAndSystemMessages() async {
         let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
         viewModel.nickname = "jack"
         let formatter = ChatMessageFormatter(viewModel: viewModel)
 
@@ -168,7 +172,7 @@ struct ChatMessageFormatterTests {
 
         // colorForSenderName matches self, geohash participants, and unknown fallback.
         #expect(formatter.colorForSenderName("jack", isDark: true) == PeerColorContrast.selfColor(isDark: true))
-        let pubkeys = seedParticipants(3, in: viewModel)
+        let pubkeys = await seedParticipants(3, in: viewModel)
         viewModel.locationPresenceStore.setNickname("GeoAlice", for: pubkeys[0])
         viewModel.participantTracker.noteDisplayNameChanged(pubkeyHex: pubkeys[0])
         _ = formatter.colorForSenderName("GeoAlice", isDark: true)
@@ -196,13 +200,15 @@ struct ChatMessageFormatterTests {
         )
     }
 
-    private func seedParticipants(_ count: Int, in viewModel: ChatViewModel) -> [String] {
+    private func seedParticipants(_ count: Int, in viewModel: ChatViewModel) async -> [String] {
         let tracker = viewModel.participantTracker
         tracker.setActiveGeohash(geohash)
         let pubkeys = (1...count).map { String(format: "%064x", $0) }
         for pubkey in pubkeys {
             tracker.recordParticipant(pubkeyHex: pubkey, geohash: geohash)
         }
+        await tracker.pendingRefreshTask?.value
+        #expect(tracker.visiblePeople.count == count)
         return pubkeys
     }
 }
