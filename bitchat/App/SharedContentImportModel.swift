@@ -53,12 +53,30 @@ struct SharedContentOffer: Identifiable, Sendable, Equatable {
 @Observable
 @MainActor
 final class SharedContentImportModel {
+    static let resetForIdentityChangeNotification = Notification.Name("bitchat.sharedContentResetForIdentityChange")
+
     private(set) var offer: SharedContentOffer?
 
     @ObservationIgnored private let store: SharedContentStore?
+    @ObservationIgnored private nonisolated(unsafe) var resetObserver: NSObjectProtocol?
 
     init(store: SharedContentStore?) {
         self.store = store
+        resetObserver = NotificationCenter.default.addObserver(
+            forName: Self.resetForIdentityChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.discardAll()
+            }
+        }
+    }
+
+    deinit {
+        if let resetObserver {
+            NotificationCenter.default.removeObserver(resetObserver)
+        }
     }
 
     @discardableResult
