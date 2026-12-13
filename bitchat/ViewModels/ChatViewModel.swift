@@ -118,11 +118,27 @@ struct PanicNetworkLifecycle: Sendable {
 struct PanicNotificationOperations: Sendable {
     let fenceExtension: @MainActor @Sendable () -> Void
     let clear: @MainActor @Sendable () -> Void
+    let syncPersistPrivateHistory: @MainActor @Sendable (Bool) -> Void
+
+    init(
+        fenceExtension: @escaping @MainActor @Sendable () -> Void,
+        clear: @escaping @MainActor @Sendable () -> Void,
+        syncPersistPrivateHistory: @escaping @MainActor @Sendable (Bool) -> Void = { persist in
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+        }
+    ) {
+        self.fenceExtension = fenceExtension
+        self.clear = clear
+        self.syncPersistPrivateHistory = syncPersistPrivateHistory
+    }
 
     static var live: PanicNotificationOperations {
         PanicNotificationOperations(
             fenceExtension: { PushNotificationExtensionBridge.clearAll() },
-            clear: { NotificationService.shared.clearAllNotificationsForPanic() }
+            clear: { NotificationService.shared.clearAllNotificationsForPanic() },
+            syncPersistPrivateHistory: { persist in
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(persist)
+            }
         )
     }
 }
