@@ -9,11 +9,11 @@ import UIKit
 
 /// The narrow surface `ChatPublicConversationCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPublicConversationCoordinatorContextTests`) and makes
-/// its true dependencies explicit. The surface is intentionally large — it
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see
+/// `ChatPublicConversationCoordinatorContextTests`). The surface is intentionally large — it
 /// documents the coordinator's real coupling to the public timeline, the
 /// conversation stores, geohash participants, and the inbound public message
 /// pipeline.
@@ -177,14 +177,14 @@ extension ChatViewModel: ChatPublicConversationContext {
 
 @MainActor
 final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
-    private unowned let context: any ChatPublicConversationContext
+    private weak var context: (any ChatPublicConversationContext)?
 
     init(context: any ChatPublicConversationContext) {
         self.context = context
     }
 
     func visibleGeohashPeople() -> [GeoPerson] {
-        context.visibleGeoPeople()
+        context?.visibleGeoPeople() ?? []
     }
 
     func getVisibleGeoParticipants() -> [CommandGeoParticipant] {
@@ -192,7 +192,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func geohashParticipantCount(for geohash: String) -> Int {
-        context.geoParticipantCount(for: geohash)
+        context?.geoParticipantCount(for: geohash) ?? 0
     }
 
     func displayNameForPubkey(_ pubkeyHex: String) -> String {
@@ -200,11 +200,11 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func isBlocked(_ pubkeyHexLowercased: String) -> Bool {
-        context.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+        context?.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased) ?? false
     }
 
     func isGeohashUserBlocked(pubkeyHexLowercased: String) -> Bool {
-        context.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased)
+        context?.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased) ?? false
     }
 
     func blockGeohashUser(
@@ -212,13 +212,14 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         displayName: String,
         target: ConversationTarget? = nil
     ) {
+        guard let context else { return }
         let hex = pubkeyHexLowercased.lowercased()
         context.setNostrBlocked(hex, isBlocked: true)
         context.removeGeoParticipant(pubkeyHex: hex)
 
         let targetGeohash = target?.geohash ?? context.currentGeohash
         if let gh = targetGeohash {
-            let predicate: (BitchatMessage) -> Bool = { [unowned context] message in
+            let predicate: (BitchatMessage) -> Bool = { message in
                 guard let senderPeerID = message.senderPeerID,
                       senderPeerID.isGeoDM || senderPeerID.isGeoChat else {
                     return false
@@ -256,6 +257,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         displayName: String,
         target: ConversationTarget? = nil
     ) {
+        guard let context else { return }
         context.setNostrBlocked(pubkeyHexLowercased, isBlocked: false)
         let confirmation = String(
             format: String(
@@ -276,6 +278,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     /// lowercase copy: `publicKeyHex` is already lowercase.
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String {
         let suffix = String(pubkeyHex.suffix(4))
+        guard let context else { return "anon#\(suffix)" }
         let key = pubkeyHex.lowercased()
         if let geohash = context.currentGeohash,
            let myGeoIdentity = try? context.deriveNostrIdentity(forGeohash: geohash),
@@ -289,6 +292,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func currentPublicSender() -> (name: String, peerID: PeerID) {
+        guard let context else { return ("", PeerID(str: "")) }
         var displaySender = context.nickname
         var senderPeerID = context.myPeerID
         if case .location(let channel) = context.activeChannel,
@@ -301,6 +305,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func removeMessage(withID messageID: String, cleanupFile: Bool = false) {
+        guard let context else { return }
         var removedMessage = context.removePublicMessage(withID: messageID)
 
         if let removedPrivateMessage = context.removePrivateMessage(withID: messageID) {
@@ -314,6 +319,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func clearCurrentPublicTimeline() {
+        guard let context else { return }
         context.clearPublicConversation(ConversationID(channelID: context.activeChannel))
 
         // Clearing the mesh timeline also dismisses its archived echoes and
@@ -361,10 +367,12 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func addSystemMessage(_ content: String, timestamp: Date = Date()) {
+        guard let context else { return }
         addSystemMessage(content, to: ConversationID(channelID: context.activeChannel), timestamp: timestamp)
     }
 
     func addSystemMessage(_ content: String, to conversation: ConversationID, timestamp: Date = Date()) {
+        guard let context else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -375,6 +383,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func addMeshOnlySystemMessage(_ content: String) {
+        guard let context else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -385,6 +394,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func addPublicSystemMessage(_ content: String) {
+        guard let context else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -397,14 +407,15 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) {
+        guard let context else { return }
         let resolvedChannel = targetChannel ?? context.activeChannel
         if case .location(let channel) = resolvedChannel {
             // Capture sender nickname and teleport flag synchronously before
             // the async hop so a channel switch never tags the event wrong.
             let capturedNickname = context.nickname
             let capturedTeleported = context.isTeleported
-            Task { @MainActor [weak context] in
-                guard let context else { return }
+            Task { @MainActor [weak self] in
+                guard let context = self?.context else { return }
                 do {
                     let identity = try context.deriveNostrIdentity(forGeohash: channel.geohash)
                     let event = try NostrProtocol.createEphemeralGeohashEvent(
@@ -468,6 +479,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
     @discardableResult
     func handlePublicMessage(_ message: BitchatMessage) -> Bool {
+        guard let context else { return false }
         if context.isMessageBlocked(message) { return false }
 
         let isGeo = message.senderPeerID?.isGeoChat == true
@@ -561,7 +573,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func checkForMentions(_ message: BitchatMessage) {
-        guard !message.isPrivate else { return }
+        guard let context, !message.isPrivate else { return }
         guard let mentions = message.mentions, !mentions.isEmpty else { return }
         // Reaction controls collapse into chips or hide as orphans in the UI,
         // so forged targets/emojis (`[react:@me:👍]`) must never trigger mentions.
@@ -615,6 +627,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func actionHapticKind(for message: BitchatMessage) -> ActionHapticKind? {
+        guard let context else { return nil }
         // Fast reject: almost no message is a hug or slap action; avoid
         // geohash identity lookup and token allocations on ordinary chat traffic.
         let hasHugEmoji = message.content.contains("🫂")
@@ -669,19 +682,19 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     func pipeline(_: PublicMessagePipeline, normalizeContent content: String) -> String {
-        context.normalizedContentKey(content)
+        context?.normalizedContentKey(content) ?? ""
     }
 
     func pipeline(_: PublicMessagePipeline, contentTimestampForKey key: String) -> Date? {
-        context.contentTimestamp(forKey: key)
+        context?.contentTimestamp(forKey: key)
     }
 
     func pipeline(_: PublicMessagePipeline, recordContentKey key: String, timestamp: Date) {
-        context.recordContentKey(key, timestamp: timestamp)
+        context?.recordContentKey(key, timestamp: timestamp)
     }
 
     func pipeline(_: PublicMessagePipeline, commit message: BitchatMessage, to conversationID: ConversationID) -> Bool {
-        context.appendPublicMessage(message, to: conversationID)
+        context?.appendPublicMessage(message, to: conversationID) ?? false
     }
 
     func pipeline(
@@ -689,11 +702,11 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         commitBatch messages: [BitchatMessage],
         to conversationID: ConversationID
     ) -> [BitchatMessage] {
-        context.appendPublicMessages(messages, to: conversationID)
+        context?.appendPublicMessages(messages, to: conversationID) ?? []
     }
 
     func pipelinePrewarmMessage(_: PublicMessagePipeline, message: BitchatMessage) {
-        context.prewarmMessageFormatting(message)
+        context?.prewarmMessageFormatting(message)
     }
 }
 
@@ -701,10 +714,10 @@ private extension ChatPublicConversationCoordinator {
     func normalizedSenderKey(for message: BitchatMessage) -> String {
         if let senderPeerID = message.senderPeerID {
             if senderPeerID.isGeoChat || senderPeerID.isGeoDM {
-                let full = (context.nostrKeyMapping[senderPeerID] ?? senderPeerID.bare).lowercased()
+                let full = (context?.nostrKeyMapping[senderPeerID] ?? senderPeerID.bare).lowercased()
                 return "nostr:" + full
             } else if senderPeerID.id.count == 16,
-                      let full = context.cachedStablePeerID(for: senderPeerID)?.id.lowercased() {
+                      let full = context?.cachedStablePeerID(for: senderPeerID)?.id.lowercased() {
                 return "noise:" + full
             } else {
                 return "mesh:" + senderPeerID.id.lowercased()
@@ -717,7 +730,8 @@ private extension ChatPublicConversationCoordinator {
     /// a relay echo of my geochat text), by its sender ID rather than its
     /// display name, so a namesake's mention or hug still reaches me.
     func isOwnMessage(_ message: BitchatMessage) -> Bool {
-        message.isOwn(
+        guard let context else { return false }
+        return message.isOwn(
             myPeerID: context.myPeerID,
             // The ID my own public rows carry in the active channel.
             myGeoChatPeerID: currentPublicSender().peerID

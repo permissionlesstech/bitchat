@@ -523,6 +523,9 @@ final class ChatMediaTransferCoordinator {
         let barrier = imagePreparationBarrier
         let generation = barrier.currentGeneration
         let blossomMediaService = self.blossomMediaService
+        // Claim the decrypted cache before the upload starts, so a wipe or a
+        // RAM-only clear during the upload also stops the plaintext write.
+        let cacheClaim = blossomMediaService.claimCacheForOutgoingMedia()
 
         let uploadID = UUID()
         remoteUploadTasks[transferId]?.task.cancel()
@@ -530,6 +533,7 @@ final class ChatMediaTransferCoordinator {
             id: uploadID,
             task: Task { @MainActor [weak self] in
                 defer {
+                    blossomMediaService.releaseCacheClaim(cacheClaim)
                     if self?.remoteUploadTasks[transferId]?.id == uploadID {
                         self?.remoteUploadTasks.removeValue(forKey: transferId)
                     }
@@ -558,11 +562,14 @@ final class ChatMediaTransferCoordinator {
                     let marker = try EncryptedRemoteMedia.encodeMarker(descriptor)
                     // Only cache the decrypted plaintext once transfer ownership is
                     // still live and the marker is about to enter the timeline, so
-                    // canceled uploads or `/clear` never leave orphaned files.
+                    // canceled uploads or `/clear` never leave orphaned files. The
+                    // claim skips the write if a wipe or RAM-only clear ran during
+                    // the upload; the send itself still goes out.
                     _ = blossomMediaService.precacheDecryptedFile(
                         plaintext: plaintext,
                         descriptor: descriptor,
-                        allowDiskCache: context.allowsEncryptedMediaDiskCache(for: peerID)
+                        allowDiskCache: context.allowsEncryptedMediaDiskCache(for: peerID),
+                        claim: cacheClaim
                     )
                     // Swap out the temporary local placeholder with the real
                     // encrypted marker message so it travels through NIP-17 /
