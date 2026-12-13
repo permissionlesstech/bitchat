@@ -539,6 +539,12 @@ extension ChatViewModel {
         (meshService as? MeshPublicArchiving)?.purgeAllArchivedPublicMessages()
     }
 
+    /// Account bindings can come from either a direct route or a verified group member.
+    @MainActor
+    var nostrBindingStoresLoaded: Bool {
+        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
+    }
+
     // MARK: - Friend Invites
 
     @MainActor

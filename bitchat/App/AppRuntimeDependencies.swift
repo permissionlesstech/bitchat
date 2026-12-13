@@ -66,6 +66,11 @@ struct AppRuntimeDependencies {
             nostrKeyMapping: keyMap
         )
     }
+    var configurePushExtensionEphemeralSyncProvider: (
+        _ ephemeralPushFilter: @escaping @MainActor () -> PushWakeupService.EphemeralPushFilter?
+    ) -> Void = { provider in
+        PushWakeupService.shared.configureEphemeralPushFilterProvider(provider)
+    }
     var refreshPushRegistrationIfNeeded: () async -> Void = {
         await PushWakeupService.shared.refreshRegistrationIfNeeded()
     }

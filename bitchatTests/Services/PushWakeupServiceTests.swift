@@ -1494,6 +1494,123 @@ struct PushWakeupServiceTests {
         #expect(syncedPayloads.value.count == countBeforeStealth)
     }
 
+    @Test @MainActor func syncExtensionBridgeIfAvailableSyncsEphemeralPubkeysAcrossAliasesAndPreservesOnNil() async throws {
+        let localIdentity = try NostrIdentity.generate()
+        let aliceIdentity = try NostrIdentity.generate()
+        let bobIdentity = try NostrIdentity.generate()
+        let charlieIdentity = try NostrIdentity.generate()
+
+        let suiteName = "push-ext-ephemeral-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushWakeupSettings.setEnabled(true, in: defaults)
+        let aliceNoiseKey = Data(repeating: 0xA1, count: 32)
+        let aliceShortID = PeerID(publicKey: aliceNoiseKey)
+        let bobPeerID = PeerID(nostr_: bobIdentity.publicKeyHex)
+
+        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+            aliceNoiseKey: .init(
+                peerNoisePublicKey: aliceNoiseKey,
+                peerNostrPublicKey: aliceIdentity.npub,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )
+        ]
+
+        let filterBox = MutableBox<PushWakeupService.EphemeralPushFilter?>(
+            PushWakeupService.EphemeralPushFilter(
+                nostrPubkeys: [charlieIdentity.npub],
+                noiseFingerprintsAndPeerIDs: [aliceShortID.id, bobPeerID.id]
+            )
+        )
+        let syncedPayloads = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { localIdentity },
+                requestSystemPushRegistration: {},
+                favorites: { favorites },
+                blockedNostrPubkeys: { [] },
+                syncExtensionBridge: { payload in
+                    var current = syncedPayloads.value
+                    current.append(payload)
+                    syncedPayloads.value = current
+                    PushNotificationExtensionBridge.sync(
+                        nostrPrivateKey: payload.nostrPrivateKey,
+                        hideMessagePreviews: false,
+                        persistPrivateHistory: true,
+                        peerNames: payload.peerNames,
+                        peerIDs: payload.peerIDs,
+                        blockedPubkeys: payload.blockedPubkeys,
+                        mutedPubkeys: payload.mutedPubkeys,
+                        ephemeralPubkeys: payload.ephemeralPubkeys,
+                        in: defaults
+                    )
+                },
+                now: { Date() }
+            )
+        )
+
+        service.configureExtensionSyncProviders(
+            blockedNostrPubkeys: { [] },
+            isFingerprintBlocked: { _ in false },
+            nostrKeyMapping: { [bobPeerID: bobIdentity.publicKeyHex] },
+            ephemeralPushFilter: { filterBox.value }
+        )
+
+        let expectedSet: Set<String> = [
+            aliceIdentity.publicKeyHex.lowercased(),
+            bobIdentity.publicKeyHex.lowercased(),
+            charlieIdentity.publicKeyHex.lowercased()
+        ]
+        let payload1 = try #require(syncedPayloads.value.last)
+        #expect(Set(payload1.ephemeralPubkeys ?? []) == expectedSet)
+        let sealed1 = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
+        #expect(Set(sealed1.ephemeralPubkeys) == expectedSet)
+
+        // While cold-launch stores are still loading (`nil` filter), previously sealed `ephemeralPubkeys` stay intact.
+        filterBox.value = nil
+        service.syncExtensionBridgeIfAvailable()
+        let payload2 = try #require(syncedPayloads.value.last)
+        #expect(payload2.ephemeralPubkeys == nil)
+        let sealed2 = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
+        #expect(Set(sealed2.ephemeralPubkeys) == expectedSet)
+
+        // Post-restore cold launch where Charlie's `nostr_<16hex>` timer is restored without `nostrKeyMapping`
+        // preserves Charlie's previously sealed 64-hex pubkey rather than clobbering it.
+        let charliePeerID = PeerID(nostr_: charlieIdentity.publicKeyHex)
+        filterBox.value = PushWakeupService.EphemeralPushFilter(
+            unresolvedAccountNostrPeerIDs: [charliePeerID.id]
+        )
+        service.syncExtensionBridgeIfAvailable()
+        let payloadColdLaunch = try #require(syncedPayloads.value.last)
+        #expect(payloadColdLaunch.ephemeralPubkeys == [charliePeerID.id])
+        let sealedColdLaunch = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
+        #expect(sealedColdLaunch.ephemeralPubkeys == [charlieIdentity.publicKeyHex.lowercased()])
+        #expect(sealedColdLaunch.isEphemeralSender(charlieIdentity.publicKeyHex))
+
+        // Once timers settle with zero `.ephemeral` chats, `ephemeralPubkeys` clears to `[]`.
+        filterBox.value = PushWakeupService.EphemeralPushFilter()
+        service.syncExtensionBridgeIfAvailable()
+        let payload3 = try #require(syncedPayloads.value.last)
+        #expect(payload3.ephemeralPubkeys == [])
+        let sealed3 = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
+        #expect(sealed3.ephemeralPubkeys.isEmpty)
+    }
+
     @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-panic-noloc-\(UUID().uuidString)"
