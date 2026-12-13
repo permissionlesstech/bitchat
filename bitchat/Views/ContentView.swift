@@ -154,6 +154,7 @@ struct ContentView: View {
                         clearImagePreview: { sheets.isImagePreviewPresented = false }
                     )
                 }, id: draftModel.id)
+                privateConversationModel.bindComposerDraft(draftModel)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -290,6 +291,7 @@ struct ContentView: View {
             ))
             .onDisappear {
                 draftModel.cancelAutocompleteDebounce()
+                draftModel.bindIdentityChangeReset(source: nil)
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
             }

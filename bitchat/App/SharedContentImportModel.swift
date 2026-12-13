@@ -59,20 +59,48 @@ final class SharedContentImportModel {
     private(set) var offer: SharedContentOffer?
 
     @ObservationIgnored private let store: SharedContentStore?
+    @ObservationIgnored private nonisolated(unsafe) var resetNotificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var resetObserver: NSObjectProtocol?
 
-    init(store: SharedContentStore?) {
+    init(
+        store: SharedContentStore?,
+        notificationCenter: NotificationCenter = .default,
+        identityResetSource: AnyObject? = nil
+    ) {
         self.store = store
-        resetObserver = NotificationCenter.default.addObserver(
+        self.resetNotificationCenter = notificationCenter
+        if let identityResetSource {
+            bindIdentityChangeReset(source: identityResetSource, notificationCenter: notificationCenter)
+        }
+    }
+
+    func bindIdentityChangeReset(
+        source: AnyObject?,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        if let resetObserver {
+            resetNotificationCenter.removeObserver(resetObserver)
+            self.resetObserver = nil
+        }
+        self.resetNotificationCenter = notificationCenter
+        guard let source else { return }
+        resetObserver = notificationCenter.addObserver(
             forName: Self.resetForIdentityChangeNotification,
-            object: nil,
-            queue: .main
+            object: source,
+            queue: nil
         ) { [weak self] notification in
             let ephemeralMode = notification.userInfo?[Self.ephemeralPrivacyModeUserInfoKey] as? Bool
-            MainActor.assumeIsolated {
+            let resetAction: @MainActor @Sendable () -> Void = { [weak self] in
                 self?.discardAll()
                 if let ephemeralMode {
                     self?.store?.setEphemeralPrivacyMode(ephemeralMode)
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(resetAction)
+            } else {
+                Task { @MainActor in
+                    resetAction()
                 }
             }
         }
@@ -80,7 +108,7 @@ final class SharedContentImportModel {
 
     deinit {
         if let resetObserver {
-            NotificationCenter.default.removeObserver(resetObserver)
+            resetNotificationCenter.removeObserver(resetObserver)
         }
     }
 

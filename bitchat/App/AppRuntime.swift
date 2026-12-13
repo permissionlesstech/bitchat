@@ -175,6 +175,7 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
+        self.privateConversationModel.bindSharedContentImport(sharedContentImportModel)
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,

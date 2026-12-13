@@ -253,8 +253,11 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                 hasLinkedDevicesProvider: { false }
             )
 
-            // 1. Seed ComposerDraftStore + live ComposerDraftModel text & reply target.
+            // 1. Seed ComposerDraftStore + live ComposerDraftModel text & reply target (plus an unbound draft to verify scoping).
             let draftModel = ComposerDraftModel()
+            model.bindComposerDraft(draftModel)
+            let unboundDraftModel = ComposerDraftModel()
+            unboundDraftModel.replaceText("unrelated-window-draft")
             ComposerDraftStore.save("persona-a-saved-dm-draft", for: .privateChat(stableID: "fp-persona-a"), scope: draftModel.id)
             draftModel.replaceText("persona-a-live-typed-draft")
             draftModel.setReplyTarget(
@@ -284,6 +287,7 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                 keyStore: InMemorySharedContentKeyStore()
             )
             let sharedImportModel = SharedContentImportModel(store: sharedStore)
+            model.bindSharedContentImport(sharedImportModel)
             try sharedStore.stage(.text("persona-a-shared-secret"))
             _ = sharedImportModel.refresh(destination: .mesh)
             #expect(sharedStore.pending() != nil)
@@ -325,6 +329,7 @@ struct IdentityRestoreLocalAndPushCleanupTests {
             #expect(ComposerDraftStore.load(.privateChat(stableID: "fp-persona-a"), scope: draftModel.id).isEmpty)
             #expect(draftModel.messageText.isEmpty)
             #expect(draftModel.replyTarget == nil)
+            #expect(unboundDraftModel.messageText == "unrelated-window-draft")
             #expect(InboxPinnedChats.pinnedKeys(in: mainDefaults).isEmpty)
             #expect(InboxMutedChats.mutedKeys(in: mainDefaults).isEmpty)
             #expect(!vm.publicMessagePipeline.containsMessage(withID: "pub-buffered-persona-a"))
