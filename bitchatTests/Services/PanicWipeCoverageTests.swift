@@ -36,6 +36,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool { true }
             func getIdentityKey(forKey key: String) -> Data? { nil }
             func deleteIdentityKey(forKey key: String) -> Bool { true }
+            func deleteIdentityKeys(withPrefix prefix: String) -> Bool { true }
             func deleteAllKeychainData() -> Bool { true }
             func secureClear(_ data: inout Data) { data = Data() }
             func verifyIdentityKeyExists() -> Bool { false }
