@@ -575,8 +575,7 @@ final class AppRuntime {
             if !dependencies.torIsReady() {
                 dependencies.torEnsureRunningOnForeground()
                 if chatViewModel.torPendingActivity == nil,
-                   chatViewModel.torTransientStatus == nil,
-                   !chatViewModel.torBlocked {
+                   chatViewModel.torTransientStatus == nil {
                     syncInitialTorStatusIfNeeded()
                 }
             }

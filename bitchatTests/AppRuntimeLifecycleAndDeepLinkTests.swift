@@ -373,6 +373,51 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             bgRuntime.chatViewModel.torTransientStatus == nil && bgRuntime.chatViewModel.torPendingActivity == nil
         })
         #expect(cleared)
+
+        // 3. Stale `torBlocked` from a pre-background stall: if an overlapping background wake
+        // starts a fresh bootstrap (whose `.TorWillRestart`/`.TorWillStart` events are suppressed
+        // while backgrounded) and the user returns to foreground mid-bootstrap, foreground resync
+        // must clear `torBlocked` and arm `.starting` instead of leaving a dead Retry banner up.
+        let stalledBgCenter = NotificationCenter()
+        let stalledIsBackgrounded = Box(true)
+        var stalledBgDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        stalledBgDeps.notificationCenter = stalledBgCenter
+        stalledBgDeps.isApplicationBackgrounded = { stalledIsBackgrounded.withLock { $0 } }
+        stalledBgDeps.torIsReadyOrStarting = { true }
+
+        let stalledBgRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: stalledBgDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        stalledBgRuntime.chatViewModel.torTransientBannerDebounce = 0
+        stalledBgRuntime.start()
+        // Seed the pre-background stalled state preserved across `handleTorDidStop()`.
+        stalledBgRuntime.chatViewModel.handleTorBootstrapDidStall()
+        stalledBgRuntime.chatViewModel.handleTorDidStop()
+        #expect(stalledBgRuntime.chatViewModel.torBlocked)
+
+        // Background wake starts Arti while still backgrounded; UI notifications stay suppressed.
+        stalledBgCenter.post(name: .TorWillRestart, object: nil)
+        stalledBgCenter.post(name: .TorWillStart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(stalledBgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(stalledBgRuntime.chatViewModel.torTransientStatus == nil)
+
+        // Foreground entry while that retry is still in flight reconciles the stale blocked banner.
+        stalledIsBackgrounded.withLock { $0 = false }
+        stalledBgRuntime.handleDidBecomeActiveNotification()
+        #expect(!stalledBgRuntime.chatViewModel.torBlocked)
+        #expect(stalledBgRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(stalledBgRuntime.chatViewModel.torTransientStatus == .starting)
     }
 
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")
