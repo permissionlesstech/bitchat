@@ -61,21 +61,9 @@ extension LocationNotesManager {
                 attachments: attachments,
                 createdAt: dependencies.now()
             )
-            let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-            let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
-            let uplinked = !hasConnectedRelays
-                && dependencies.uplinkViaMesh(event, geohash, mirrorToDefaultRelays)
-            guard canSendToRelays || uplinked else {
-                state = relays.isEmpty ? .noRelays : .connecting
-                errorMessage = Strings.noRelays
-                return false
-            }
-            if canSendToRelays && mirrorToDefaultRelays {
-                dependencies.sendToDefaultRelays(event)
-            }
-            publishAndEcho(
+            guard publishFeedEvent(event, to: relays, mirrorToDefaultRelays: mirrorToDefaultRelays) else { return false }
+            echoPost(
                 event: event,
-                relays: canSendToRelays ? relays : [],
                 content: trimmed,
                 nickname: nickname,
                 expiresAt: expiresAt,
@@ -92,9 +80,29 @@ extension LocationNotesManager {
         }
     }
 
-    private func publishAndEcho(
+    /// A queued copy still needs a gateway attempt. Both routes use the
+    /// same signed event so a later relay flush is deduplicated by ID.
+    private func publishFeedEvent(
+        _ event: NostrEvent,
+        to relays: [String],
+        mirrorToDefaultRelays: Bool = false
+    ) -> Bool {
+        let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
+        let admission = canSendToRelays ? dependencies.sendEvent(event, relays) : .rejected
+        let uplinked = admission != .submitted && dependencies.uplinkViaMesh(event, geohash, mirrorToDefaultRelays)
+        guard admission != .rejected || uplinked else {
+            state = relays.isEmpty ? .noRelays : .connecting
+            errorMessage = Strings.noRelays
+            return false
+        }
+        if canSendToRelays && mirrorToDefaultRelays {
+            dependencies.sendToDefaultRelays(event)
+        }
+        return true
+    }
+
+    private func echoPost(
         event: NostrEvent,
-        relays: [String],
         content: String,
         nickname: String,
         expiresAt: Date?,
@@ -103,9 +111,6 @@ extension LocationNotesManager {
         replyTo: NostrProtocol.ThreadReference?,
         attachments: [NostrProtocol.MediaAttachment] = []
     ) {
-        if !relays.isEmpty {
-            dependencies.sendEvent(event, relays)
-        }
         let normalizedID = event.id.lowercased()
         let powDifficulty = NostrProtocol.validatedPoWDifficulty(idHex: event.id, tags: event.tags)
         let echo = Note(
@@ -187,7 +192,7 @@ extension LocationNotesManager {
                         senderIdentity: existing.signer,
                         geohash: geohash
                     )
-                    dependencies.sendEvent(deletion, relays)
+                    _ = dependencies.sendEvent(deletion, relays)
                 }
                 return true
             } else {
@@ -199,18 +204,8 @@ extension LocationNotesManager {
                     senderIdentity: identity,
                     createdAt: dependencies.now()
                 )
-                let canSendToRelays = dependencies.activationAllowed() && !relays.isEmpty
-                let hasConnectedRelays = canSendToRelays && dependencies.anyRelayConnected(relays)
                 // Reactions are signed per geohash and never mirrored.
-                let uplinked = !hasConnectedRelays && dependencies.uplinkViaMesh(reactionEvent, geohash, false)
-                guard canSendToRelays || uplinked else {
-                    state = relays.isEmpty ? .noRelays : .connecting
-                    errorMessage = Strings.noRelays
-                    return false
-                }
-                if canSendToRelays {
-                    dependencies.sendEvent(reactionEvent, relays)
-                }
+                guard publishFeedEvent(reactionEvent, to: relays) else { return false }
                 let reactionID = reactionEvent.id.lowercased()
                 recordReactionEventID(reactionID)
                 applyReaction(
@@ -258,7 +253,7 @@ extension LocationNotesManager {
                 senderIdentity: identity,
                 geohash: targetGeohash
             )
-            dependencies.sendEvent(deletion, relays)
+            _ = dependencies.sendEvent(deletion, relays)
             if usedPublicHandle {
                 dependencies.sendToDefaultRelays(deletion)
             }

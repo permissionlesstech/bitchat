@@ -63,6 +63,7 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
 
     // MARK: Nostr identity & blocking (shared with the other contexts)
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
+    func sendGeohash(context: ChatViewModel.GeoOutgoingContext) -> Bool
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool)
 
@@ -406,39 +407,25 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         context.recordContentKey(contentKey, timestamp: systemMessage.timestamp)
     }
 
-    func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) {
-        guard let context else { return }
+    @discardableResult
+    func sendPublicRaw(_ content: String, to targetChannel: ChannelID? = nil) -> Bool {
+        guard let context else { return false }
         let resolvedChannel = targetChannel ?? context.activeChannel
         if case .location(let channel) = resolvedChannel {
-            // Capture sender nickname and teleport flag synchronously before
-            // the async hop so a channel switch never tags the event wrong.
-            let capturedNickname = context.nickname
-            let capturedTeleported = context.isTeleported
-            Task { @MainActor [weak self] in
-                guard let context = self?.context else { return }
-                do {
-                    let identity = try context.deriveNostrIdentity(forGeohash: channel.geohash)
-                    let event = try NostrProtocol.createEphemeralGeohashEvent(
-                        content: content,
-                        geohash: channel.geohash,
-                        senderIdentity: identity,
-                        nickname: capturedNickname,
-                        teleported: capturedTeleported
-                    )
-                    let targetRelays = GeoRelayDirectory.shared.closestRelays(
-                        toGeohash: channel.geohash,
-                        count: TransportConfig.nostrGeoRelayCount
-                    )
-                    guard !targetRelays.isEmpty else {
-                        SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); refusing default-relay fallback", category: .nostr)
-                        return
-                    }
-                    NostrRelayManager.shared.sendEvent(event, to: targetRelays)
-                } catch {
-                    SecureLogger.error("❌ Failed to send geohash raw message: \(error)", category: .session)
-                }
+            do {
+                let identity = try context.deriveNostrIdentity(forGeohash: channel.geohash)
+                let event = try NostrProtocol.createEphemeralGeohashEvent(
+                    content: content,
+                    geohash: channel.geohash,
+                    senderIdentity: identity,
+                    nickname: context.nickname,
+                    teleported: context.isTeleported
+                )
+                return context.sendGeohash(context: (channel, event, identity, context.isTeleported))
+            } catch {
+                SecureLogger.error("Failed to prepare geohash action: \(error)", category: .session)
+                return false
             }
-            return
         }
 
         context.sendMeshMessage(
@@ -447,6 +434,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             messageID: UUID().uuidString,
             timestamp: Date()
         )
+        return true
     }
 
     /// - Parameter powBits: validated NIP-13 difficulty of the source Nostr

@@ -245,7 +245,7 @@ struct Phase2StoresAndHomeFeedTests {
                         onEOSE?()
                     },
                     unsubscribe: { _ in },
-                    sendEvent: { _, _ in },
+                    sendEvent: { _, _ in .submitted },
                     deriveIdentity: { _ in try NostrIdentity.generate() },
                     now: { currentNow }
                 ))
@@ -362,7 +362,10 @@ struct Phase2StoresAndHomeFeedTests {
             relayLookup: { _, _ in ["wss://geo.relay"] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in geoSent.append(event) },
+            sendEvent: { event, _ in
+                geoSent.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in placeID },
             now: { Date(timeIntervalSince1970: 1_700_000_000) },
             publicIdentity: { globalID },
@@ -413,7 +416,7 @@ struct Phase2StoresAndHomeFeedTests {
                         onEOSE?()
                     },
                     unsubscribe: { _ in },
-                    sendEvent: { _, _ in },
+                    sendEvent: { _, _ in .submitted },
                     deriveIdentity: { _ in try NostrIdentity.generate() },
                     now: { now }
                 )
@@ -501,7 +504,7 @@ struct Phase2StoresAndHomeFeedTests {
                 relayLookup: { _, _ in [] },
                 subscribe: { _, _, _, _, _ in },
                 unsubscribe: { _ in },
-                sendEvent: { _, _ in },
+                sendEvent: { _, _ in .submitted },
                 deriveIdentity: { _ in try NostrIdentity.generate() },
                 now: Date.init
             )) },

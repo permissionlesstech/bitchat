@@ -87,7 +87,7 @@ struct Phase3FeedTests {
             relayLookup: { _, _ in [] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { now }
         )
@@ -96,6 +96,59 @@ struct Phase3FeedTests {
         rxGateway.injectFeedInbound = { event, _ in manager.ingestCarriedEvent(event) }
         rxGateway.handleMeshCarrier(broadcasted[0], from: depositor, directedToUs: false)
         #expect(manager.notes.map(\.id) == [remotePost.id])
+    }
+
+    @Test(arguments: [NostrRelayManager.SendAdmission.queued, .rejected, .submitted], [true, false])
+    func feedFallbackUsesActualAdmissionForPostsAndReactions(
+        admission: NostrRelayManager.SendAdmission,
+        gatewayAccepts: Bool
+    ) throws {
+        let relayURLs = ["wss://geo.example"]
+        let identity = try NostrIdentity.generate()
+        var attempted: [String] = []
+        var uplinks: [String] = []
+        var mirrorFlags: [Bool] = []
+        var mirrored: [String] = []
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in relayURLs },
+            subscribe: { _, _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendEvent: { event, targets in
+                #expect(targets == relayURLs)
+                #expect(event.tags.contains(["g", "9q8yy"]))
+                attempted.append(event.id)
+                return admission
+            },
+            deriveIdentity: { _ in identity },
+            now: { Date() }
+        )
+        // A stale preflight result must not decide whether to try BLE.
+        deps.anyRelayConnected = { _, _ in admission != .submitted }
+        deps.publicIdentity = { identity }
+        deps.sendToDefaultRelays = { mirrored.append($0.id) }
+        deps.uplinkViaMesh = { event, geohash, mirror in
+            #expect(geohash == "9q8yy")
+            uplinks.append(event.id)
+            mirrorFlags.append(mirror)
+            return gatewayAccepts
+        }
+        let manager = LocationNotesManager(geohash: "9Q8YY", dependencies: deps)
+        let target = LocationNotesManager.Note(
+            id: String(repeating: "a", count: 64), pubkey: identity.publicKeyHex,
+            content: "target", createdAt: Date(), nickname: nil, geohash: "9q8yy"
+        )
+        let accepted = admission != .rejected || gatewayAccepts
+        let posted = manager.sendFeedPost(content: "checking the route", nickname: "alice", identityMode: .publicHandle)
+        #expect(posted == accepted)
+        #expect(manager.toggleReaction(emoji: "🔥", on: target) == accepted)
+        try #require(attempted.count == 2)
+        #expect(uplinks == (admission == .submitted ? [] : attempted))
+        #expect(mirrorFlags == (admission == .submitted ? [] : [true, false]))
+        #expect(mirrored == (accepted ? [attempted[0]] : []))
+        #expect(manager.notes.map(\.id) == (accepted ? [attempted[0]] : []))
+        #expect(manager.reactions(forNoteID: target.id).map(\.emoji) == (accepted ? ["🔥"] : []))
+        #expect(manager.reactionEventIDs.contains(attempted[1]) == accepted)
+        #expect((manager.errorMessage == nil) == accepted)
     }
 
     @Test
@@ -107,11 +160,11 @@ struct Phase3FeedTests {
             relayLookup: { _, _ in [] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { now }
         )
-        deps.anyRelayConnected = { _ in false }
+        deps.anyRelayConnected = { _, _ in false }
         deps.uplinkViaMesh = { event, gh, _ in
             uplinked.append((event, gh))
             return true
@@ -146,11 +199,11 @@ struct Phase3FeedTests {
             relayLookup: { _, _ in [] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
-        deps.anyRelayConnected = { _ in false }
+        deps.anyRelayConnected = { _, _ in false }
         deps.publicIdentity = { publicIdentity }
         deps.uplinkViaMesh = { _, _, mirrorToDefaultRelays in
             mirrorFlags.append(mirrorToDefaultRelays)

@@ -7,11 +7,7 @@
 // `ChatViewModel`, following the `ChatDeliveryCoordinatorContextTests` /
 // `ChatPrivateConversationCoordinatorContextTests` exemplars.
 //
-// Scope note: haptics (UIApplication) and the geohash branch of
-// `sendPublicRaw` (NostrRelayManager.shared, GeoRelayDirectory.shared) are
-// intentionally not exercised here. `checkForMentions` posts through the
-// injected context (`notifyMention(from:message:)`) and is covered, as are
-// the mesh branch of `sendPublicRaw` and all timeline/store/blocking flows.
+// Notifications and outbound geo events are captured by the injected context.
 //
 
 import Testing
@@ -143,6 +139,14 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
 
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity {
         Self.dummyIdentity
+    }
+
+    var acceptsGeoSend = true
+    private(set) var geoSends: [ChatViewModel.GeoOutgoingContext] = []
+
+    func sendGeohash(context: ChatViewModel.GeoOutgoingContext) -> Bool {
+        geoSends.append(context)
+        return acceptsGeoSend
     }
 
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
@@ -841,8 +845,10 @@ struct ChatPublicConversationCoordinatorContextTests {
         #expect(context.archivePurgeCount == 1)
 
         // 3. sendPublicRaw targeting a location channel does not route over mesh transport.
-        coordinator.sendPublicRaw("hello geo", to: .location(channel))
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(coordinator.sendPublicRaw("hello geo", to: .location(channel)))
+        #expect(context.geoSends.first?.channel == channel)
+        context.acceptsGeoSend = false
+        #expect(!coordinator.sendPublicRaw("no route", to: .location(channel)))
         #expect(context.sentMeshMessages.isEmpty)
     }
 

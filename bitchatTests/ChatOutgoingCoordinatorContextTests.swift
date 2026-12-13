@@ -80,8 +80,10 @@ private final class MockChatOutgoingContext: ChatOutgoingContext {
         sentMeshMessages.append((content, mentions, messageID, timestamp))
     }
 
-    func sendGeohash(context: ChatViewModel.GeoOutgoingContext) {
+    var acceptsGeohash = true
+    func sendGeohash(context: ChatViewModel.GeoOutgoingContext) -> Bool {
         sentGeohashContexts.append(context)
+        return acceptsGeohash
     }
 
     private(set) var bridgedMessages: [(content: String, senderPeerID: PeerID, timestamp: Date)] = []
@@ -245,11 +247,21 @@ struct ChatOutgoingCoordinatorContextTests {
             #expect(context.sentGeohashContexts.isEmpty)
 
             context.deriveNostrIdentityError = nil
+            context.acceptsGeohash = false
+            #expect(draft.takeMessageToSend(ifAcceptedBy: coordinator.sendMessage) == nil)
+            #expect(draft.messageText == original)
+            #expect(draft.replyTarget == reply)
+            #expect(context.appendedPublicMessages.isEmpty)
+            #expect(context.recordedContentKeys.isEmpty)
+            #expect(context.systemMessages.count == 2)
+            #expect(context.sentGeohashContexts.count == 1)
+
+            context.acceptsGeohash = true
             let accepted = draft.takeMessageToSend(ifAcceptedBy: coordinator.sendMessage)
             let expected = MessageInteractionCodec.encodeReply(to: reply, body: "Meet there?")
             #expect(accepted == expected)
             #expect(context.appendedPublicMessages.map(\.message.content) == [expected])
-            #expect(context.sentGeohashContexts.count == 1)
+            #expect(context.sentGeohashContexts.count == 2)
             #expect(draft.messageText.isEmpty)
             #expect(draft.replyTarget == nil)
             #expect(ComposerDraftStore.load(key, scope: draft.id).isEmpty)

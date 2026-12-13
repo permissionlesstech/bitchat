@@ -778,19 +778,125 @@ struct ChatNostrCoordinatorContextTests {
             identity: identity,
             teleported: true
         )
-        coordinator.subscriptions.sendGeohash(context: geoCtx)
+        #expect(coordinator.subscriptions.sendGeohash(context: geoCtx))
 
         #expect(context.nostrKeyMapping[PeerID(nostr: identity.publicKeyHex)] == identity.publicKeyHex)
         #expect(context.recordedNostrEventIDs.contains(event.id))
         #expect(context.teleportedKeys.contains(identity.publicKeyHex.lowercased()))
     }
 
+    @Test @MainActor
+    func geoSendFallsBackUntilTargetURLAndIsolationPoolAreBothConnected() async throws {
+        let context = MockChatNostrContext()
+        let manager = makeIsolatedRelayManager(hasLocationPermission: true)
+        context.nostrRelayManager = manager
+        let target = ["wss://geo.example"]
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        let geoPool = TorURLSession.IsolationContext.nostrGeo(channel.geohash)
+        manager.ensureConnections(to: target, isolationContext: .nostrDM)
+        manager.ensureConnections(to: target, isolationContext: .nostrGeo("dr5ru"))
+        manager.ensureConnections(to: ["wss://other.example"], isolationContext: geoPool)
+        let ready = await TestHelpers.waitUntil {
+            manager.isAnyRelayConnected(among: target, isolationContext: .nostrDM)
+                && manager.isAnyRelayConnected(among: target, isolationContext: .nostrGeo("dr5ru"))
+                && manager.isAnyRelayConnected(among: ["wss://other.example"], isolationContext: geoPool)
+        }
+        try #require(ready)
+        #expect(!manager.isAnyRelayConnected(among: target, isolationContext: geoPool))
+
+        let suite = "GeoFallback-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gateway = GatewayService(defaults: defaults) { Date() }
+        gateway.relaysConnected = { manager.isConnected }
+        gateway.availableGatewayPeers = { [PeerID(str: "8877665544332211")] }
+        var forwarded: [String] = []
+        gateway.sendToGatewayPeer = { payload, _ in
+            guard let event = NostrCarrierPacket.decode(payload)?.event() else { return false }
+            forwarded.append(event.id)
+            return true
+        }
+        let stack = ChatNostrCoordinator(context: context)
+        var dependencies = GeohashSubscriptionDependencies.live
+        dependencies.closestRelays = { _, _ in target }
+        dependencies.uplinkViaMesh = { event, geohash in
+            gateway.uplinkViaMesh(event: event, geohash: geohash)
+        }
+        let subscriptions = GeohashSubscriptionManager(
+            context: context, inbound: stack.inbound, presence: stack.presence, dependencies: dependencies
+        )
+        let identity = try NostrIdentity.generate()
+        func outgoing(_ body: String) throws -> ChatViewModel.GeoOutgoingContext {
+            let event = try NostrProtocol.createEphemeralGeohashEvent(
+                content: body, geohash: channel.geohash, senderIdentity: identity
+            )
+            return (channel, event, identity, false)
+        }
+        let first = try outgoing("via gateway")
+        #expect(subscriptions.sendGeohash(context: first))
+        #expect(forwarded == [first.event.id])
+        #expect(manager.debugPendingMessageQueueCount == 1)
+        #expect(context.publicSystemMessages.count == 1)
+
+        let connected = await TestHelpers.waitUntil {
+            manager.isAnyRelayConnected(among: target, isolationContext: geoPool)
+        }
+        try #require(connected)
+        let second = try outgoing("direct")
+        #expect(subscriptions.sendGeohash(context: second))
+        #expect(forwarded == [first.event.id])
+        #expect(manager.debugPendingMessageQueueCount == 0)
+    }
+
+    @Test @MainActor
+    func geoSendRequiresRelayAdmissionOrGatewayHandoff() throws {
+        let context = MockChatNostrContext()
+        let manager = makeIsolatedRelayManager(activationAllowed: false)
+        context.nostrRelayManager = manager
+        let stack = ChatNostrCoordinator(context: context)
+        let identity = try NostrIdentity.generate()
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "offline", geohash: channel.geohash, senderIdentity: identity
+        )
+        let outgoing: ChatViewModel.GeoOutgoingContext = (channel, event, identity, true)
+        for targets in [[], ["wss://gate-closed.example"]] {
+            var dependencies = GeohashSubscriptionDependencies.live
+            dependencies.closestRelays = { _, _ in targets }
+            dependencies.uplinkViaMesh = { _, _ in false }
+            let subscriptions = GeohashSubscriptionManager(
+                context: context, inbound: stack.inbound, presence: stack.presence, dependencies: dependencies
+            )
+            #expect(!subscriptions.sendGeohash(context: outgoing))
+            #expect(manager.debugPendingMessageQueueCount == 0)
+            #expect(manager.geohash(forDerivedPubkeyHex: identity.publicKeyHex) == nil)
+            #expect(context.recordedParticipants.isEmpty)
+            #expect(context.recordedNostrEventIDs.isEmpty)
+            #expect(context.nostrKeyMapping.isEmpty)
+            #expect(context.teleportedKeys.isEmpty)
+        }
+
+        var dependencies = GeohashSubscriptionDependencies.live
+        dependencies.closestRelays = { _, _ in [] }
+        dependencies.uplinkViaMesh = { _, _ in true }
+        let subscriptions = GeohashSubscriptionManager(
+            context: context, inbound: stack.inbound, presence: stack.presence, dependencies: dependencies
+        )
+        #expect(subscriptions.sendGeohash(context: outgoing))
+        #expect(context.recordedNostrEventIDs == [event.id])
+        #expect(context.recordedParticipants == [identity.publicKeyHex])
+        #expect(context.publicSystemMessages.count == 1)
+    }
+
     @MainActor
-    private func makeIsolatedRelayManager(hasLocationPermission: Bool = false) -> NostrRelayManager {
+    private func makeIsolatedRelayManager(
+        hasLocationPermission: Bool = false,
+        activationAllowed: Bool = true
+    ) -> NostrRelayManager {
         let session = StubRelaySession()
         return NostrRelayManager(
             dependencies: NostrRelayManagerDependencies(
-                activationAllowed: { true },
+                activationAllowed: { activationAllowed },
                 userTorEnabled: { false },
                 hasMutualFavorites: { false },
                 hasLocationPermission: { hasLocationPermission },

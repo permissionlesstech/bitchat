@@ -272,7 +272,7 @@ private final class DiagnosticsMockContext: CommandContextProvider {
     func sendPrivateMessage(_ content: String, to peerID: PeerID) {}
     func clearCurrentPublicTimeline() {}
     func clearPrivateChat(_ peerID: PeerID) {}
-    func sendPublicRaw(_ content: String) {}
+    func sendPublicRaw(_ content: String) -> Bool { true }
     func sendPublicMessage(_ content: String) {}
     func groupCreate(named name: String) -> CommandResult { .handled }
     func groupInvite(nickname: String) -> CommandResult { .handled }

@@ -369,7 +369,7 @@ final class LocationNotesManager: ObservableObject {
             // EOSE with no data and zero connected target relays means the
             // 10s fallback fired while Tor was still warming up — showing
             // "no notes" would be a lie. Wait visibly and retry.
-            if self.notes.isEmpty, !self.dependencies.anyRelayConnected(relays) {
+            if self.notes.isEmpty, !self.dependencies.anyRelayConnected(relays, self.geohash) {
                 self.state = .connecting
                 self.scheduleConnectivityRetry(relays: relays)
             } else if self.state != .ready {
@@ -810,7 +810,7 @@ final class LocationNotesManager: ObservableObject {
             connectivityRetryTimer = nil
             return
         }
-        guard dependencies.anyRelayConnected(relays) else { return }
+        guard dependencies.anyRelayConnected(relays, geohash) else { return }
         connectivityRetryTimer?.invalidate()
         connectivityRetryTimer = nil
         SecureLogger.debug("LocationNotesManager: relay came up, retrying notes fetch for \(geohash)", category: .nostr)

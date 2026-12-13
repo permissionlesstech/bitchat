@@ -388,8 +388,8 @@ final class GeohashSubscriptionManager {
     }
 
     @MainActor
-    func sendGeohash(context geoContext: ChatViewModel.GeoOutgoingContext) {
-        guard let context else { return }
+    func sendGeohash(context geoContext: ChatViewModel.GeoOutgoingContext) -> Bool {
+        guard let context else { return false }
         let channel = geoContext.channel
         let event = geoContext.event
         let identity = geoContext.identity
@@ -400,25 +400,21 @@ final class GeohashSubscriptionManager {
         )
 
         let relayManager = relayManager(for: context)
-        relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: channel.geohash)
-        if targetRelays.isEmpty {
-            SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); not sending", category: .nostr)
-        } else {
-            relayManager.sendEvent(
-                event,
-                to: targetRelays,
-                isolationContext: .nostrGeo(channel.geohash.lowercased())
-            )
-        }
+        let admission = relayManager.sendEvent(
+            event,
+            to: targetRelays,
+            isolationContext: .nostrGeo(channel.geohash.lowercased())
+        )
 
-        // Mesh gateway uplink: with no working relay connection, hand the
-        // locally signed event to a mesh peer advertising the gateway
-        // capability (keys never leave this device — only the finished,
-        // signed event travels). Uplink is only ever attempted here, for a
-        // freshly composed event, never for received carrier events (loop
-        // rule 3 in GatewayService).
-        if dependencies.uplinkViaMesh(event, channel.geohash),
-           gatewayNoticeGeohashes.insert(channel.geohash).inserted {
+        // Only a write on this channel's target sockets suppresses the BLE
+        // fallback. A queued copy and the carrier share the signed event ID.
+        let uplinked = admission != .submitted && dependencies.uplinkViaMesh(event, channel.geohash)
+        guard admission != .rejected || uplinked else {
+            SecureLogger.warning("Geo: neither relay nor gateway accepted outgoing message", category: .nostr)
+            return false
+        }
+        relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: channel.geohash)
+        if uplinked, gatewayNoticeGeohashes.insert(channel.geohash).inserted {
             context.addGeohashSystemMessage(
                 String(
                     localized: "system.gateway.sent_via_mesh",
@@ -446,6 +442,7 @@ final class GeohashSubscriptionManager {
         }
 
         context.recordProcessedEphemeralNostrEvent(event.id)
+        return true
     }
 
     @MainActor

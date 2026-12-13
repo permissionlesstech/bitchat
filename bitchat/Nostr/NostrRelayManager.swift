@@ -831,23 +831,31 @@ final class NostrRelayManager: ObservableObject {
         connectToRelayPools(poolKeys)
     }
 
+    /// Local admission only. A socket write is not a relay acknowledgment.
+    enum SendAdmission {
+        case rejected
+        case queued
+        case submitted
+    }
+
     /// Send an event to specified relays (or default relays if none specified).
+    @discardableResult
     func sendEvent(
         _ event: NostrEvent,
         to relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
         queueIfDisconnected: Bool = true,
         requiresLocationAuthorization: Bool = false
-    ) {
-        guard dependencies.activationAllowed() else { return }
+    ) -> SendAdmission {
+        guard dependencies.activationAllowed() else { return .rejected }
         if requiresLocationAuthorization,
            !(hasLocationPermission && dependencies.hasLocationPermission()) {
-            return
+            return .rejected
         }
         let context = resolveIsolationContext(explicit: isolationContext, forEvent: event)
+        let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
+        guard !targetRelays.isEmpty else { return .rejected }
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
-            let targetRelays = allowedRelayList(from: relayUrls ?? defaultRelays)
-            guard !targetRelays.isEmpty else { return }
             let targetPools = Set(targetRelays.map { RelayPoolKey(url: $0, context: context) })
             if queueIfDisconnected {
                 enqueuePendingSend(
@@ -857,11 +865,8 @@ final class NostrRelayManager: ObservableObject {
                 )
             }
             ensureConnections(to: targetRelays, isolationContext: context)
-            return
+            return queueIfDisconnected ? .queued : .rejected
         }
-        let requestedRelays = relayUrls ?? defaultRelays
-        let targetRelays = allowedRelayList(from: requestedRelays)
-        guard !targetRelays.isEmpty else { return }
         ensureConnections(to: targetRelays, isolationContext: context)
 
         var stillPending = Set<RelayPoolKey>()
@@ -870,7 +875,7 @@ final class NostrRelayManager: ObservableObject {
             let poolKey = RelayPoolKey(url: relayUrl, context: context)
             if let connection = connectedConnection(for: poolKey) {
                 if encodedMessage == nil {
-                    guard let encoded = encodeEventMessage(event) else { return }
+                    guard let encoded = encodeEventMessage(event) else { return .rejected }
                     encodedMessage = encoded
                 }
                 sendEncodedToRelay(
@@ -890,6 +895,8 @@ final class NostrRelayManager: ObservableObject {
                 requiresLocationAuthorization: requiresLocationAuthorization
             )
         }
+        if encodedMessage != nil { return .submitted }
+        return queueIfDisconnected ? .queued : .rejected
     }
 
     /// Attempts an event on target relays in the isolated pool and reports
