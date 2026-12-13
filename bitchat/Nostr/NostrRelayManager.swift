@@ -493,9 +493,11 @@ final class NostrRelayManager: ObservableObject {
 
     func ensureRelayInboundPipeline(for poolKey: RelayPoolKey, connectionID: ObjectIdentifier) {
         let pipelineKey = poolKey.pipelineKey
+        let pipelineEpoch = inboundRouter.currentResetEpoch()
         let started = inboundRouter.startPipeline(for: pipelineKey, connectionID: connectionID) { [weak self] stream in
             Task.detached(priority: .userInitiated) {
                 for await frame in stream {
+                    guard !Task.isCancelled else { break }
                     guard let parsed = ParsedInbound(frame.message) else { continue }
                     guard let self else { return }
                     switch parsed {
@@ -535,7 +537,13 @@ final class NostrRelayManager: ObservableObject {
                             expectedGeneration: subscriptionGeneration
                         ) {
                         case .recorded:
-                            await self.deliverVerifiedInboundEvent(subscriptionID: subId, event: event, from: poolKey)
+                            guard !Task.isCancelled else { break }
+                            await self.deliverVerifiedInboundEvent(
+                                subscriptionID: subId,
+                                event: event,
+                                from: poolKey,
+                                expectedResetEpoch: resetEpoch
+                            )
                         case .staleSubscription:
                             continue
                         case .duplicate(let total, let subTotal):
@@ -547,7 +555,13 @@ final class NostrRelayManager: ObservableObject {
                             continue
                         }
                     case .eose, .ok:
-                        await self.handleParsedMessage(parsed, from: poolKey)
+                        guard !Task.isCancelled,
+                              self.inboundRouter.currentResetEpoch() == pipelineEpoch else { break }
+                        await self.handleParsedMessage(
+                            parsed,
+                            from: poolKey,
+                            expectedResetEpoch: pipelineEpoch
+                        )
                     }
                 }
             }
@@ -761,8 +775,33 @@ final class NostrRelayManager: ObservableObject {
         }
         connections.removeAll()
         teardownAllRelayInboundPipelines(cancelTasks: true)
-        let nonDMKeys = Set(relayIndexByKey.keys.filter { $0.context != .nostrDM })
-        removeRelayPools(in: nonDMKeys)
+
+        // Panic wipe always erases custom operator relays (`NostrRelaySettings.reset()`),
+        // even when `NetworkActivationService.stopForPanic()` runs before settings wipe
+        // or before `DispatchQueue.main` Combine notifications drain before `start()`.
+        var seenBuiltIns = Set<String>()
+        defaultRelays = Self.builtInRelays
+            .compactMap { NostrRelayURL.normalized($0) }
+            .filter { seenBuiltIns.insert($0).inserted }
+        defaultRelaySet = Set(defaultRelays)
+        hasMutualFavorites = dependencies.hasMutualFavorites()
+        hasLocationPermission = dependencies.hasLocationPermission()
+        hasNostrGroups = dependencies.hasNostrGroups()
+        hasFollowedAuthors = dependencies.hasFollowedAuthors()
+        let wasAllowDefaultRelays = allowDefaultRelays
+        allowDefaultRelays = hasMutualFavorites
+            || hasLocationPermission
+            || dependencies.isInLocationChannel()
+            || hasNostrGroups
+            || hasFollowedAuthors
+
+        let keysToRemove = Set(relayIndexByKey.keys.filter { !allowDefaultRelays || !isStandingDefaultPool($0) })
+        removeRelayPools(in: keysToRemove)
+        if allowDefaultRelays {
+            for url in defaultRelays {
+                appendRelayIfMissing(RelayPoolKey(url: url, context: .nostrDM))
+            }
+        }
         markRelaySocketsClosed(resetState: true)
         subscriptions.removeAll()
         pendingSubscriptions.removeAll()
@@ -795,6 +834,9 @@ final class NostrRelayManager: ObservableObject {
         }
 
         updateConnectionStatus()
+        if allowDefaultRelays != wasAllowDefaultRelays {
+            defaultRelayPolicySubject.send(allowDefaultRelays)
+        }
     }
 
     func markRelaySocketsClosed(resetState: Bool) {
