@@ -63,11 +63,18 @@ final class SimulatedMesh: @unchecked Sendable {
         let identityManager = MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
         let scheduler = BLEEngineManualScheduler()
+        // Noise handshake timeouts are wall-clock timers that scheduler time
+        // never advances. With the 10 s production default, a starved runner
+        // stalling at a test's awaits let a handshake started before
+        // `connect` time out and retry, and `settleUntil` then gave up before
+        // the next real timeout could recover it.
         let service = BLEService(
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
             initializeBluetoothManagers: false,
+            noiseHandshakeTimeout: TestConstants.unlosableInterval,
+            noiseResponderHandshakeTimeout: TestConstants.unlosableInterval,
             engineScheduler: scheduler
         )
         let index = nodes.count
