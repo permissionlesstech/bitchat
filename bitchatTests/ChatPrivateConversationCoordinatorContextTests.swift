@@ -2617,4 +2617,60 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
     }
+
+    @Test @MainActor
+    func ingestPushDecryptedStandardNIP17Message_consolidatesConnectedShortAliasResolvesFavoriteNameAndSuppressesLocalNotify() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "e", count: 64)
+        let recipientHex = String(repeating: "f", count: 64)
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let now = Date()
+
+        // Contact is connected on BLE (`shortPeerID`), while push handoff arrives keyed by 64-hex `stablePeerID`,
+        // and `selectedPrivateChatPeer` is not yet set (matching `AppRouteCoordinator.openPush` order).
+        context.isAppActive = true
+        context.selectedPrivateChatPeer = nil
+        context.connectedPeers.insert(shortPeerID)
+        context.noiseKeysByPeerID[shortPeerID] = noiseKey
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = .init(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: senderHex,
+            peerNickname: "Alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: now,
+            lastUpdated: now
+        )
+
+        let result = coordinator.ingestPushDecryptedStandardNIP17Message(
+            messageID: "nip17-push-1",
+            content: "Hello from Damus",
+            senderPubkey: senderHex.uppercased(),
+            convKey: stablePeerID,
+            recipientPubkeyHex: recipientHex,
+            messageTimestamp: now
+        )
+        #expect(result.didInsert)
+        #expect(result.conversationPeerID == shortPeerID)
+        #expect(context.privateChats[shortPeerID]?.map(\.id) == ["nip17-push-1"])
+        #expect(context.privateChats[shortPeerID]?.first?.sender == "Alice")
+        #expect(context.privateChats[stablePeerID]?.isEmpty ?? true)
+        #expect(context.privateMessageNotifications.isEmpty)
+
+        // Relay replay of the same NIP-17 rumor is deduplicated cleanly under the same recipient identity.
+        coordinator.handleStandardNIP17Message(
+            messageID: "nip17-push-1",
+            content: "Hello from Damus",
+            senderPubkey: senderHex,
+            convKey: stablePeerID,
+            recipientPubkeyHex: recipientHex,
+            messageTimestamp: now,
+            isSelfCopy: false
+        )
+        #expect(context.privateChats[shortPeerID]?.map(\.id) == ["nip17-push-1"])
+        #expect(context.privateMessageNotifications.isEmpty)
+    }
 }

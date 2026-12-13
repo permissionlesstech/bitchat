@@ -907,15 +907,94 @@ final class ChatPrivateConversationCoordinator {
         return (conversationPeerID, true)
     }
 
+    /// Immediately appends a standard NIP-17 plaintext DM already authenticated
+    /// and decrypted on-device by `bitchatNotificationServiceExtension`,
+    /// consolidating any BLE short-ID / Noise-key aliases and returning the
+    /// canonical `conversationPeerID` without re-firing a local notification.
+    @discardableResult
+    func ingestPushDecryptedStandardNIP17Message(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        recipientPubkeyHex: String,
+        messageTimestamp: Date
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        guard let context else { return (convKey, false) }
+        let normalizedSender = senderPubkey.lowercased()
+        if context.isNostrBlocked(pubkeyHexLowercased: normalizedSender)
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return (convKey, false)
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("verify:") else {
+            return (convKey, false)
+        }
+
+        let conversationPeerID = consolidateAccountConversationAliases(
+            for: convKey,
+            accountPubkey: normalizedSender
+        )
+        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else {
+            return (conversationPeerID, false)
+        }
+        if peerThreadsContainMessage(
+            messageID,
+            in: conversationPeerID,
+            aliasesOf: convKey,
+            accountPubkey: normalizedSender
+        ) {
+            return (conversationPeerID, false)
+        }
+        if context.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: conversationPeerID,
+            senderPubkey: normalizedSender,
+            timestamp: messageTimestamp
+        ) {
+            return (conversationPeerID, false)
+        }
+
+        let senderName = resolvedNostrSenderName(senderPubkey: normalizedSender, convKey: conversationPeerID)
+        let message = processActionMessage(
+            BitchatMessage(
+                id: messageID,
+                sender: senderName,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: context.nickname,
+                senderPeerID: conversationPeerID,
+                deliveryStatus: .delivered(to: context.nickname, at: Date())
+            )
+        )
+
+        if context.absorbFinalizedPrivateVoiceNote(message) {
+            PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+            _ = PushNotificationExtensionBridge.consumeDeliveredEventIDs([messageID])
+            return (conversationPeerID, false)
+        }
+
+        guard context.appendPrivateMessage(message, to: conversationPeerID) else {
+            return (conversationPeerID, false)
+        }
+        PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+        _ = PushNotificationExtensionBridge.consumeDeliveredEventIDs([messageID])
+        return (conversationPeerID, true)
+    }
+
     private func resolvedNostrSenderName(senderPubkey: String, convKey: PeerID) -> String {
         guard let context else { return "anon#\(senderPubkey.suffix(4))" }
-        if let noiseKey = convKey.noiseKey,
+        let noiseKey = convKey.noiseKey ?? context.noisePublicKey(for: convKey)
+        if let noiseKey,
            let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname,
            !favoriteNickname.isEmpty {
             return favoriteNickname
         }
         if !convKey.isGeoDM,
-           let hybridNick = context.hybridSenderNickname(for: convKey, noiseKey: convKey.noiseKey),
+           let hybridNick = context.hybridSenderNickname(for: convKey, noiseKey: noiseKey),
            !hybridNick.isEmpty {
             return hybridNick
         }
