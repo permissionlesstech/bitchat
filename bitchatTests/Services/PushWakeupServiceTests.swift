@@ -2361,6 +2361,52 @@ struct PushWakeupServiceTests {
             isRemote: true
         )
         #expect(runtime.conversations.selectedPrivatePeerID == shortPeerID)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
+
+        // 3. Tapping a pre-#2448 legacy metadata-only handoff (`decryptedContent == nil`,
+        //    `isBitChatEmbedded == nil`) consolidates to the BLE-connected short thread
+        //    without overwriting an already learned BitChat wire mode.
+        let bitchatSender = try NostrIdentity.generate()
+        let bitchatNoiseKey = Data(repeating: 0x7B, count: 32)
+        let bitchatShortID = PeerID(publicKey: bitchatNoiseKey)
+        transport.connectedPeers.insert(bitchatShortID)
+        transport.peerFingerprints[bitchatShortID] = bitchatNoiseKey.sha256Fingerprint()
+        runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: bitchatNoiseKey,
+            nostrPubkey: bitchatSender.publicKeyHex,
+            nickname: "Bob"
+        )
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: bitchatSender.publicKeyHex)
+
+        let legacyMetadataHandoff = PushAuthenticatedHandoff(
+            id: "legacy-metadata-only-1",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: bitchatSender.publicKeyHex,
+            peerID: nil,
+            rumorID: "legacy-rumor-1",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: nil,
+            storedAt: Int(now.timeIntervalSince1970)
+        )
+        let sealedLegacy = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [legacyMetadataHandoff],
+                nostrPrivateKey: localIdentity.privateKey
+            )
+        )
+        defaults.set(sealedLegacy, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        runtime.chatViewModel.endPrivateChat()
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "legacy-metadata-only-1"
+            ],
+            isRemote: true
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == bitchatShortID)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: bitchatSender.publicKeyHex) == .bitchatNIP44v2)
     }
 
     @MainActor

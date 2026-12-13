@@ -290,10 +290,12 @@ final class AppRouteCoordinator {
     ) -> PeerID? {
         guard handoff.isGroupMessage != true else { return nil }
         let senderHex = handoff.senderPubkeyHex.lowercased()
-        let wireMode: NostrPeerWireMode = handoff.isBitChatEmbedded == true
-            ? ((handoff.isLegacyV2 ?? true) ? .bitchatLegacyV2 : .bitchatNIP44v2)
-            : .standardNIP17Plaintext
-        NostrPeerInteropStore.shared.recordMode(wireMode, forPubkeyHex: senderHex)
+        if let isBitChatEmbedded = handoff.isBitChatEmbedded {
+            let wireMode: NostrPeerWireMode = isBitChatEmbedded
+                ? ((handoff.isLegacyV2 ?? true) ? .bitchatLegacyV2 : .bitchatNIP44v2)
+                : .standardNIP17Plaintext
+            NostrPeerInteropStore.shared.recordMode(wireMode, forPubkeyHex: senderHex)
+        }
         chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
         guard let content = handoff.decryptedContent, !content.isEmpty else {
             return chatViewModel.privateConversationCoordinator.consolidateAccountConversationAliases(
