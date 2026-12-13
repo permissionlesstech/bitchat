@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Combine
+import CoreBluetooth
 import CryptoKit
 import Foundation
 import Testing
@@ -210,6 +211,7 @@ struct IdentityRestoreMediaTeardownTests {
                     chatViewModel: vm,
                     conversations: conversations,
                     nostrIdentityBridge: idBridge,
+                    notificationCenter: NotificationCenter(),
                     hasLinkedDevicesProvider: { false }
                 )
 
@@ -305,6 +307,7 @@ struct IdentityRestoreMediaTeardownTests {
                 chatViewModel: vm,
                 conversations: conversations,
                 nostrIdentityBridge: idBridge,
+                notificationCenter: NotificationCenter(),
                 hasLinkedDevicesProvider: { false }
             )
 
@@ -583,6 +586,7 @@ struct IdentityRestoreMediaTeardownTests {
                     chatViewModel: vm,
                     conversations: conversations,
                     nostrIdentityBridge: idBridge,
+                    notificationCenter: NotificationCenter(),
                     hasLinkedDevicesProvider: { false }
                 )
 
@@ -686,10 +690,28 @@ struct IdentityRestoreMediaTeardownTests {
                 userDefaults: storage,
                 panicMediaWipe: {}
             )
+            let isolatedCenter = NotificationCenter()
+            let defaultRecordingVM = VoiceRecordingViewModel()
+            let defaultMockSession = MockAbortableVoiceCaptureSession(
+                outputURL: tempDir.appendingPathComponent("voice_default_center.m4a")
+            )
+            defaultRecordingVM.sessionProvider = { defaultMockSession }
+            defaultRecordingVM.start(shouldShow: true, target: .publicMesh)
+            let defaultStarted = await TestHelpers.waitUntil(
+                {
+                    if case .recording = defaultRecordingVM.state { return true }
+                    return false
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(defaultStarted)
+            defer { defaultRecordingVM.panicWipe() }
+
             let model = PrivateConversationModel(
                 chatViewModel: vm,
                 conversations: conversations,
                 nostrIdentityBridge: idBridge,
+                notificationCenter: isolatedCenter,
                 hasLinkedDevicesProvider: { false }
             )
 
@@ -697,7 +719,7 @@ struct IdentityRestoreMediaTeardownTests {
                 outputURL: tempDir.appendingPathComponent("voice_0123456789abcdef.m4a")
             )
             var currentClock = Date(timeIntervalSince1970: 1_000)
-            let recordingVM = VoiceRecordingViewModel()
+            let recordingVM = VoiceRecordingViewModel(notificationCenter: isolatedCenter)
             recordingVM.now = { currentClock }
             recordingVM.sessionProvider = { mockSession }
 
@@ -734,6 +756,8 @@ struct IdentityRestoreMediaTeardownTests {
             #expect(mockSession.panicCancelCount == 1)
             #expect(mockSession.finishCount == 0)
             #expect(sentNotes.isEmpty)
+            // Unrelated recorder VMs observing NotificationCenter.default remain untouched.
+            #expect(defaultMockSession.panicCancelCount == 0)
         }
     }
 
@@ -886,10 +910,31 @@ struct IdentityRestoreMediaTeardownTests {
             )
             vm.publicMessagePipeline.enqueue(bufferedMediaMessage, to: ConversationID(channelID: .mesh))
             #expect(vm.publicMessagePipeline.containsMessage(withID: "buffered-public-media-a"))
-            vm.resetMediaAndVoiceForIdentityChange()
+            vm.resetMediaAndVoiceForIdentityChange(notificationCenter: NotificationCenter())
             #expect(!vm.publicMessagePipeline.containsMessage(withID: "buffered-public-media-a"))
             vm.publicMessagePipeline.flushIfNeeded()
             #expect(conversations.conversationsByID[ConversationID(channelID: .mesh)]?.messages.isEmpty != false)
+
+            // 5. Hardware `.bluetoothStateUpdated` callbacks queued just before BLE key rotation still deliver.
+            vm.bluetoothState = .poweredOff
+            let btStateOutcomeBox = LockedOutcomeBox()
+            ble._test_emitTransportEvent(
+                .bluetoothStateUpdated(.poweredOn),
+                completion: {},
+                finalization: { btStateOutcomeBox.store($0) }
+            )
+            let staticD = Curve25519.KeyAgreement.PrivateKey()
+            let signD = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(staticD.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signD.rawRepresentation, forKey: "ed25519SigningKey")
+            ble.reloadIdentityFromKeychain()
+
+            let btStateSettled = await TestHelpers.waitUntil(
+                { btStateOutcomeBox.load() != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(btStateSettled)
+            #expect(vm.bluetoothState == .poweredOn)
         }
     }
 }
