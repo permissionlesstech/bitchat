@@ -272,9 +272,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         }
         // Fail closed while alias-bearing stores are still loading or incomplete so
         // an ephemeral timer on a linked alias cannot be missed on cold launch.
-        guard groupStore.isInitialLoadSettled,
-              groupStore.hasCompleteRosterState,
-              nostrPeerRouteStore.isInitialLoadSettled else {
+        guard nostrBindingStoresLoaded else {
             return false
         }
         return !privatePrivacyAliases(
@@ -312,9 +310,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         guard !ephemeralCandidates.isEmpty else {
             return PushWakeupService.EphemeralPushFilter()
         }
-        guard groupStore.isInitialLoadSettled,
-              groupStore.hasCompleteRosterState,
-              nostrPeerRouteStore.isInitialLoadSettled else {
+        guard nostrBindingStoresLoaded else {
             return nil
         }
 
