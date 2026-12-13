@@ -82,6 +82,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
         deps.requestNotificationAuthorization = {}
+        #if os(macOS)
+        deps.isMacApplicationActive = { false }
+        #endif
         return deps
     }
 
@@ -1062,10 +1065,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             )
 
             let transport = MockTransport()
+            let isMacAppActive = Box<Bool>(true)
+            var wakeDeps = makeDeps(locationManager: LocationChannelManager(storage: defaults))
+            wakeDeps.isMacApplicationActive = { isMacAppActive.withLock { $0 } }
             let runtime = AppRuntime(
                 keychain: MockKeychain(),
                 idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-                dependencies: makeDeps(locationManager: LocationChannelManager(storage: defaults)),
+                dependencies: wakeDeps,
                 transport: transport,
                 nostrTransport: dmNostrTransport,
                 userDefaults: defaults
@@ -1097,6 +1103,36 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             )
             #expect(transport.sentReadReceipts.isEmpty)
 
+            // 1b. Focus-preserving macOS wake (NSApp.isActive == true, without NSApplication.didBecomeActiveNotification)
+            // prunes expired disappearing DMs first, then restores isAppActive and receipts unexpired unread rows;
+            // unfocused wakes (NSApp.isActive == false) keep isAppActive false.
+            let wakeNow = Date()
+            _ = runtime.conversations.append(
+                BitchatMessage(
+                    id: "wake-focus-expired-1",
+                    sender: "Alice",
+                    content: "expired during sleep",
+                    timestamp: wakeNow.addingTimeInterval(-(25 * 3_600)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            runtime.chatViewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+            isMacAppActive.withLock { $0 = false }
+            runtime.handleMacSystemWake()
+            #expect(!runtime.chatViewModel.isAppActive)
+            #expect(runtime.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["while-asleep-ble-1"])
+            #expect(transport.sentReadReceipts.isEmpty)
+
+            isMacAppActive.withLock { $0 = true }
+            runtime.handleMacSystemWake()
+            #expect(runtime.chatViewModel.isAppActive)
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["while-asleep-ble-1"])
+            runtime.chatViewModel.encryptedHistoryStore.setTimer(.off, for: peer)
+
             // 2. While panicRecoveryBlocked == true, BLE read receipts must also stay blocked even after macOS focus sets isAppActive == true.
             runtime.chatViewModel.setPanicRecoveryBlocked(true)
             runtime.handleMacDidBecomeActiveNotification()
@@ -1113,7 +1149,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 )
             )
             runtime.chatViewModel.retryPendingReadReceiptsIfViewing(peerIDAliases: [peer])
-            #expect(transport.sentReadReceipts.isEmpty)
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["while-asleep-ble-1"])
 
             // 3. Relay connectivity recovery (`flushNostrConnectivityRecovery`) prunes expired disappearing DMs before scanning for read receipts.
             runtime.chatViewModel.setPanicRecoveryBlocked(false)
@@ -1147,12 +1183,12 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
 
             relaySubject.send(true)
             let receiptedFreshOnly = await TestHelpers.waitUntil(
-                { transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["reconnect-fresh-1"] },
+                { transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["while-asleep-ble-1", "reconnect-fresh-1"] },
                 timeout: TestConstants.settleTimeout
             )
             #expect(receiptedFreshOnly)
             #expect(runtime.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["reconnect-fresh-1"])
-            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["reconnect-fresh-1"])
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["while-asleep-ble-1", "reconnect-fresh-1"])
         }
     }
 

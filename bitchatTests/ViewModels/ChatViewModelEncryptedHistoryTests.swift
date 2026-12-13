@@ -148,7 +148,9 @@ struct ChatViewModelEncryptedHistoryTests {
 
         #expect(selections == [short, stable])
         #expect(vm.disappearingTimer(for: stable) == .hours24)
-        #expect(vm.disappearingTimer(for: short) == .off)
+        #expect(vm.disappearingTimer(for: short) == .hours24)
+        #expect(vm.encryptedHistoryStore.timer(for: stable) == .hours24)
+        #expect(vm.encryptedHistoryStore.timer(for: short) == .off)
         #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
         #expect(vm.conversations.conversationsByID[.directPeer(short)] == nil)
     }
@@ -1681,6 +1683,46 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.isEmpty != false)
         #expect(vm.conversations.conversationsByID[.directPeer(stablePeer)]?.messages.map(\.id) == ["fresh-stable"])
         #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["fresh-stable"])
+
+        // Displayed timer on linked short/nostr aliases must match the enforced `.hours24` timer,
+        // and explicitly choosing `.days7` or `.off` ("Keep history") on an alias reconciles
+        // the linked stable timer so subsequent sweeps do not re-apply `.hours24`.
+        #expect(vm.disappearingTimer(for: shortPeer) == .hours24)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .hours24)
+
+        let threeDayMsg = BitchatMessage(
+            id: "three-day-short-alias",
+            sender: "Alice",
+            content: "3d old msg",
+            timestamp: now.addingTimeInterval(-(3 * 24 * 3_600)),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: shortPeer
+        )
+        vm.setDisappearingTimer(.days7, for: shortPeer)
+        #expect(vm.disappearingTimer(for: shortPeer) == .days7)
+        #expect(vm.disappearingTimer(for: stablePeer) == .days7)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .days7)
+        _ = vm.conversations.append(threeDayMsg, to: .directPeer(shortPeer))
+        vm.pruneAllExpiredPrivateMessages(now: now)
+        #expect(vm.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.map(\.id) == ["three-day-short-alias"])
+
+        let tenDayMsg = BitchatMessage(
+            id: "ten-day-nostr-alias",
+            sender: "Alice",
+            content: "10d old msg",
+            timestamp: now.addingTimeInterval(-(10 * 24 * 3_600)),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: nostrAlias
+        )
+        vm.setDisappearingTimer(.off, for: shortPeer)
+        #expect(vm.disappearingTimer(for: shortPeer) == .off)
+        #expect(vm.disappearingTimer(for: stablePeer) == .off)
+        #expect(vm.disappearingTimer(for: nostrAlias) == .off)
+        _ = vm.conversations.append(tenDayMsg, to: .directPeer(nostrAlias))
+        vm.pruneAllExpiredPrivateMessages(now: now)
+        #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.map(\.id) == ["ten-day-nostr-alias"])
     }
 }
 

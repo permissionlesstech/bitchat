@@ -629,8 +629,17 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed else { return }
+        guard chatViewModel.networkActivationAllowed else {
+            if dependencies.isMacApplicationActive() {
+                chatViewModel.setAppActive(true)
+            }
+            return
+        }
         chatViewModel.pruneAllExpiredPrivateMessages()
+        if dependencies.isMacApplicationActive() {
+            chatViewModel.setAppActive(true)
+            chatViewModel.handleDidBecomeActive()
+        }
         guard dependencies.activationAllowed() else { return }
         cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()

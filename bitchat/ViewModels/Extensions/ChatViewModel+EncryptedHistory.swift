@@ -17,10 +17,13 @@ extension ChatViewModel {
     // MARK: - Encrypted Local History & Disappearing Timers
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
-        encryptedHistoryStore.timer(for: peerID)
+        effectiveDisappearingTimer(for: peerID)
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
+            encryptedHistoryStore.setTimer(.off, for: alias)
+        }
         encryptedHistoryStore.setTimer(timer, for: peerID)
         pruneExpiredPrivateMessages(for: peerID)
         pruneAllExpiredPrivateMessages()
@@ -28,17 +31,18 @@ extension ChatViewModel {
         flushPersistedPrivateHistorySynchronously()
     }
 
-    func effectiveDisappearingTimer(for peerID: PeerID) -> DisappearingTimer {
-        var effective = encryptedHistoryStore.timer(for: peerID)
+    private func linkedDisappearingTimerAliases(for peerID: PeerID) -> [PeerID] {
         guard !peerID.isGroup, !(peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil) else {
-            return effective
+            return [peerID]
         }
         let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
-        var candidates = [
-            aliases.noiseKeyPeerID,
-            aliases.noiseKeyPeerID?.toShort(),
-            aliases.nostrPeerID
-        ].compactMap { $0 }
+        var candidates: [PeerID] = [peerID]
+        for candidate in [aliases.noiseKeyPeerID, aliases.noiseKeyPeerID?.toShort(), aliases.nostrPeerID].compactMap({ $0 }) {
+            if !(candidate.isGeoDM && geoDMGeohashByPeerID[candidate] != nil),
+               !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
         if aliases.noiseKeyPeerID == nil,
            peerID.isGeoDM,
            let mappedPubkey = nostrKeyMapping[peerID]?.lowercased(),
@@ -46,11 +50,17 @@ extension ChatViewModel {
                ?? hybridAccountDMConversationKey(forNostrPubkey: mappedPubkey)?.noiseKey {
             let linkedStable = PeerID(hexData: linkedNoiseKey)
             if peerIdentityCoordinator.peerUnreadAliases(for: linkedStable).nostrPeerID == peerID {
-                candidates.append(linkedStable)
-                candidates.append(linkedStable.toShort())
+                for candidate in [linkedStable, linkedStable.toShort()] where !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
             }
         }
-        for alias in candidates where alias != peerID {
+        return candidates
+    }
+
+    func effectiveDisappearingTimer(for peerID: PeerID) -> DisappearingTimer {
+        var effective = encryptedHistoryStore.timer(for: peerID)
+        for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
             effective = DisappearingTimer.stricter(effective, encryptedHistoryStore.timer(for: alias))
         }
         return effective
@@ -735,7 +745,7 @@ extension ChatViewModel {
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
-            let currentTimer = encryptedHistoryStore.timer(for: peerID)
+            let currentTimer = effectiveDisappearingTimer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
             let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
             let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
