@@ -224,11 +224,14 @@ final class PrivateConversationModel {
     @ObservationIgnored private let pushWakeupService: PushWakeupService
     @ObservationIgnored private let nostrIdentityBridge: NostrIdentityBridge
     @ObservationIgnored private let nostrRelayManager: NostrRelayManager
+    @ObservationIgnored private let geohashPresenceService: GeohashPresenceService
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
+    @ObservationIgnored private var lastObservedPrimaryReplacementGeneration: UInt64
+    @ObservationIgnored private var lastObservedSeedReplacementGeneration: UInt64
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -245,6 +248,7 @@ final class PrivateConversationModel {
         pushWakeupService: PushWakeupService? = nil,
         nostrIdentityBridge: NostrIdentityBridge? = nil,
         nostrRelayManager: NostrRelayManager? = nil,
+        geohashPresenceService: GeohashPresenceService? = nil,
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
@@ -258,8 +262,12 @@ final class PrivateConversationModel {
         self.favoritesService = favoritesService ?? .shared
         self.pttPreferences = pttPreferences ?? .shared
         self.pushWakeupService = pushWakeupService ?? .shared
-        self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
+        let resolvedIdentityBridge = nostrIdentityBridge ?? .shared
+        self.nostrIdentityBridge = resolvedIdentityBridge
         self.nostrRelayManager = nostrRelayManager ?? .shared
+        self.geohashPresenceService = geohashPresenceService ?? .shared
+        self.lastObservedPrimaryReplacementGeneration = resolvedIdentityBridge.currentPrimaryIdentityReplacementGeneration
+        self.lastObservedSeedReplacementGeneration = resolvedIdentityBridge.currentDeviceSeedReplacementGeneration
         self.networkActivationService = networkActivationService ?? .shared
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
@@ -400,7 +408,15 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+        let primaryReplacementGeneration = nostrIdentityBridge.currentPrimaryIdentityReplacementGeneration
+        let seedReplacementGeneration = nostrIdentityBridge.currentDeviceSeedReplacementGeneration
+        let bridgeReplacedPrimaryIdentity = primaryReplacementGeneration != lastObservedPrimaryReplacementGeneration
+        let bridgeReplacedDeviceSeed = seedReplacementGeneration != lastObservedSeedReplacementGeneration
+        lastObservedPrimaryReplacementGeneration = primaryReplacementGeneration
+        lastObservedSeedReplacementGeneration = seedReplacementGeneration
+
+        let primaryIdentityChanged = nostrIdentityChanged || bridgeReplacedPrimaryIdentity || hasNoiseOrSigningKeyChange()
+        if primaryIdentityChanged {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
@@ -409,6 +425,12 @@ final class PrivateConversationModel {
             chatViewModel.endPrivateChat()
             conversations.clearAll()
             BridgeCourierService.shared.wipe()
+            GatewayService.shared.resetSessionForIdentityChange()
+            nostrRelayManager.resetOutboundQueuesAndDerivedIdentitiesForIdentityChange()
+            if let vmRelayManager = chatViewModel.nostrRelayManager,
+               vmRelayManager !== nostrRelayManager {
+                vmRelayManager.resetOutboundQueuesAndDerivedIdentitiesForIdentityChange()
+            }
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
@@ -421,6 +443,24 @@ final class PrivateConversationModel {
             chatViewModel.verificationCoordinator.resetForPanic()
             PTTSettings.clearChatAutoListenPolicies()
             settingsRevision &+= 1
+        }
+        if primaryIdentityChanged || bridgeReplacedDeviceSeed {
+            BridgeService.shared.resetSessionForIdentityChange()
+            geohashPresenceService.resetForIdentityChange()
+            if !primaryIdentityChanged {
+                nostrRelayManager.resetDerivedGeohashStateForSeedChange()
+                if let vmRelayManager = chatViewModel.nostrRelayManager,
+                   vmRelayManager !== nostrRelayManager {
+                    vmRelayManager.resetDerivedGeohashStateForSeedChange()
+                }
+                chatViewModel.clearGeoDeliveryAcksForPanic()
+            }
+            HomeFeedManager.shared.resetForPanic()
+            LocationNotesPool.shared.resetForPanic()
+            LocationNotesDependencies.clearCachedIdentitiesForPanic()
+            chatViewModel.participantTracker.clear()
+            chatViewModel.locationPresenceStore.clearGeoNicknames()
+            chatViewModel.locationPresenceStore.clearTeleportedGeo()
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {

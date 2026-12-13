@@ -748,6 +748,37 @@ final class NostrRelayManager: ObservableObject {
         dependencies.evictSessionForContext?(context)
     }
 
+    /// Clears derived per-geohash identity mappings and drops queued outbound
+    /// geohash/bridge sends bound to the previous device seed, while keeping
+    /// primary account `.nostrDM` sends and sockets intact.
+    func resetDerivedGeohashStateForSeedChange() {
+        for index in messageQueue.indices {
+            messageQueue[index].pendingPools = messageQueue[index].pendingPools.filter {
+                !$0.context.isDynamicGeohash
+            }
+        }
+        messageQueue.removeAll { $0.pendingPools.isEmpty }
+        geohashByDerivedPubkeyHex.removeAll()
+        derivedPubkeyInsertionOrder.removeAll()
+    }
+
+    /// Purges queued outbound events, fails pending confirmed sends, clears
+    /// derived per-geohash identity mappings, and resets pending gift-wrap IDs
+    /// when replacing the active identity, while keeping standing relay
+    /// connections alive for the incoming identity's subscriptions.
+    func resetOutboundQueuesAndDerivedIdentitiesForIdentityChange() {
+        messageQueue.removeAll()
+        pendingSendDropCount = 0
+        let pendingConfirmed = Array(confirmedSends.values)
+        confirmedSends.removeAll()
+        geohashByDerivedPubkeyHex.removeAll()
+        derivedPubkeyInsertionOrder.removeAll()
+        Self.clearPendingGiftWraps()
+        for state in pendingConfirmed {
+            state.completion(false)
+        }
+    }
+
     /// Panic wipe reset: close sockets and drop every user/session-specific
     /// relay intent without invoking old callbacks.
     func resetForPanicWipe() {

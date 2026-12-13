@@ -276,8 +276,7 @@ enum IdentityRecoveryKit {
         // cleanly instead of leaving mixed Noise / Ed25519 / Nostr / prekey keys on next launch.
         let previousNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
         let previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
-        let hadExistingIdentity = previousNoiseKey != nil || previousEd25519Key != nil
-        let previousNostrIdentity: NostrIdentity? = hadExistingIdentity ? (try? idBridge.getCurrentNostrIdentity()) : nil
+        let previousNostrIdentity = idBridge.existingNostrIdentityIfPresent()
         let previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
         let previousPrekeys = keychain.getIdentityKey(forKey: LocalPrekeyStore.keychainKey)
         let isReplacingDifferentIdentity =

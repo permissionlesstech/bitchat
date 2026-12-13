@@ -164,13 +164,20 @@ final class GatewayService: ObservableObject {
         onEnabledChanged?(enabled)
     }
 
+    /// Identity-replacement hook: drops queued uplinks/downlinks, held own
+    /// feed uplinks, and loop-prevention caches while preserving the user's
+    /// `isEnabled` preference.
+    func resetSessionForIdentityChange() {
+        relayEngine.resetForPanic()
+        heldOwnUplinks.removeAll()
+    }
+
     /// Panic-wipe hook: disable gateway mode, clear its persisted toggle, and
     /// drop queued uplinks/downlinks and loop-prevention caches.
     func resetForPanic() {
         isEnabled = false
         defaults.removeObject(forKey: Self.enabledKey)
-        relayEngine.resetForPanic()
-        heldOwnUplinks.removeAll()
+        resetSessionForIdentityChange()
         onEnabledChanged?(false)
     }
 

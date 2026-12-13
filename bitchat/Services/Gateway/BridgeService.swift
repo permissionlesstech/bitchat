@@ -344,16 +344,15 @@ final class BridgeService: ObservableObject {
         onEnabledChanged?(enabled)
     }
 
-    /// Panic-wipe hook: disable bridge mode, clear its persisted toggle, drop
-    /// queued uplinks/downlinks, forget the active cell and remote participants,
-    /// and reset all loop-prevention caches.
-    func resetForPanic() {
+    /// Identity-replacement hook: drops queued uplinks/downlinks, clears
+    /// participant and loop-prevention caches, closes any active rendezvous
+    /// subscription bound to the previous seed, and re-opens rendezvous under
+    /// the new identity/seed when `isEnabled` is true (preserving the user's
+    /// enabled toggle).
+    func resetSessionForIdentityChange() {
         if activeCell != nil || !subscribedCells.isEmpty {
             closeSubscription?()
         }
-        isEnabled = false
-        nearbyOnly = false
-        defaults.removeObject(forKey: Self.enabledKey)
         activeCell = nil
         activeCellFromOwnLocation = false
         subscribedCells = []
@@ -375,6 +374,19 @@ final class BridgeService: ObservableObject {
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+        if isEnabled {
+            refreshRendezvous()
+        }
+    }
+
+    /// Panic-wipe hook: disable bridge mode, clear its persisted toggle, drop
+    /// queued uplinks/downlinks, forget the active cell and remote participants,
+    /// and reset all loop-prevention caches.
+    func resetForPanic() {
+        isEnabled = false
+        nearbyOnly = false
+        defaults.removeObject(forKey: Self.enabledKey)
+        resetSessionForIdentityChange()
         onEnabledChanged?(false)
     }
 
