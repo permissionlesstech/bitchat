@@ -455,4 +455,196 @@ struct VoiceHoldUIOwnershipTests {
         _ = await TestHelpers.waitUntil({ vm.state == .idle }, timeout: TestConstants.settleTimeout)
         #expect(vm.capturedTarget == nil)
     }
+
+    @Test("Owned Walkie-Talkie pad holds finish or cancel cleanly after an in-place DM routing-ID handoff")
+    func ownedWalkiePadHoldFinishesAndCancelsAfterRoutingIDHandoff() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-ui-handoff-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let noteURL = tempDir.appendingPathComponent("handoff.m4a")
+        try Data([0x0A, 0x0B, 0x0C]).write(to: noteURL)
+
+        let shortRoutingID = PeerID(str: "1122334455667788")
+        let stableRoutingID = PeerID(str: "99aabbccddeeff00")
+        var currentTime = Date()
+        let vm = VoiceRecordingViewModel()
+        vm.now = { currentTime }
+
+        // 1. Unlocked hold finishes on touch-up even when selectedPeerID hands off mid-press.
+        let finishSession = ControllableVoiceCaptureSession(outputURL: noteURL)
+        vm.sessionProvider = { finishSession }
+
+        var tracker = WalkiePadGestureTracker()
+        var activeGen: UInt64?
+        var dragOffset: CGSize = .zero
+        var slideCancel = false
+        var approachingLock = false
+
+        WalkieTalkieSheetView.handlePadDragChanged(
+            translation: .zero,
+            layoutDirection: .leftToRight,
+            canTalk: true,
+            currentTarget: .privateChat(shortRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        )
+        _ = await TestHelpers.waitUntil({ Self.isRecording(vm.state) }, timeout: TestConstants.settleTimeout)
+        #expect(activeGen == vm.holdGeneration)
+
+        // Simulate ConversationStore in-place selection handoff from shortRoutingID to stableRoutingID.
+        #expect(
+            WalkieTalkieSheetView.isPadShowingActiveTransmission(
+                for: vm,
+                currentTarget: .privateChat(stableRoutingID),
+                ownedPadHoldGeneration: activeGen
+            )
+        )
+        #expect(
+            WalkieTalkieSheetView.secondaryControl(
+                for: vm,
+                currentTarget: .privateChat(stableRoutingID),
+                ownedPadHoldGeneration: activeGen
+            ) == .activeGestureHint
+        )
+
+        currentTime = currentTime.addingTimeInterval(2)
+        var delivered: [(URL, VoiceNoteTarget?)] = []
+        WalkieTalkieSheetView.handlePadDragEnded(
+            canTalk: true,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        ) { url, target in
+            delivered.append((url, target))
+        }
+
+        let deliveredAfterHandoff = await TestHelpers.waitUntil(
+            { delivered.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(deliveredAfterHandoff)
+        #expect(finishSession.finishCount == 1)
+        #expect(vm.state == .idle)
+        #expect(vm.holdOwner == nil)
+        #expect(vm.capturedTarget == nil)
+        #expect(activeGen == nil)
+
+        // 2. Slide-left-to-cancel after an in-place routing-ID handoff cancels the owned recording.
+        let cancelSession = ControllableVoiceCaptureSession()
+        vm.sessionProvider = { cancelSession }
+        WalkieTalkieSheetView.handlePadDragChanged(
+            translation: .zero,
+            layoutDirection: .leftToRight,
+            canTalk: true,
+            currentTarget: .privateChat(shortRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        )
+        _ = await TestHelpers.waitUntil({ Self.isRecording(vm.state) }, timeout: TestConstants.settleTimeout)
+
+        WalkieTalkieSheetView.handlePadDragChanged(
+            translation: CGSize(width: -96, height: 0),
+            layoutDirection: .leftToRight,
+            canTalk: false,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        )
+        #expect(slideCancel)
+
+        WalkieTalkieSheetView.handlePadDragEnded(
+            canTalk: false,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock,
+            completion: { _, _ in Issue.record("Canceled hold must not deliver") }
+        )
+        _ = await TestHelpers.waitUntil({ cancelSession.cancelCount == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(vm.state == .idle)
+        #expect(vm.holdOwner == nil)
+
+        // 3. Same-sheet locked hold and VoiceOver toggle finish cleanly after routing-ID handoff.
+        let lockSession = ControllableVoiceCaptureSession(outputURL: noteURL)
+        vm.sessionProvider = { lockSession }
+        WalkieTalkieSheetView.handlePadDragChanged(
+            translation: .zero,
+            layoutDirection: .leftToRight,
+            canTalk: true,
+            currentTarget: .privateChat(shortRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        )
+        _ = await TestHelpers.waitUntil({ Self.isRecording(vm.state) }, timeout: TestConstants.settleTimeout)
+
+        WalkieTalkieSheetView.handlePadDragChanged(
+            translation: CGSize(width: 0, height: -80),
+            layoutDirection: .leftToRight,
+            canTalk: true,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock
+        )
+        WalkieTalkieSheetView.handlePadDragEnded(
+            canTalk: true,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            tracker: &tracker,
+            activePadHoldGeneration: &activeGen,
+            padDragOffset: &dragOffset,
+            isSlideCanceling: &slideCancel,
+            isApproachingLock: &approachingLock,
+            completion: { _, _ in }
+        )
+        #expect(vm.isLockedRecording)
+        #expect(
+            WalkieTalkieSheetView.isLockedPadHoldInTarget(
+                for: vm,
+                currentTarget: .privateChat(stableRoutingID),
+                ownedPadHoldGeneration: activeGen
+            )
+        )
+
+        currentTime = currentTime.addingTimeInterval(2)
+        WalkieTalkieSheetView.handlePadAccessibilityAction(
+            canTalk: true,
+            currentTarget: .privateChat(stableRoutingID),
+            voiceRecordingVM: vm,
+            activePadHoldGeneration: &activeGen
+        ) { url, target in
+            delivered.append((url, target))
+        }
+        _ = await TestHelpers.waitUntil({ delivered.count == 2 }, timeout: TestConstants.settleTimeout)
+        #expect(vm.state == .idle)
+        #expect(!vm.isLockedRecording)
+        #expect(activeGen == nil)
+    }
 }

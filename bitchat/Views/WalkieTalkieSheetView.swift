@@ -145,11 +145,54 @@ struct WalkieTalkieSheetView: View {
     }
 
     @MainActor
+    private static func ownsPadGeneration(
+        _ ownedPadHoldGeneration: UInt64?,
+        in voiceRecordingVM: VoiceRecordingViewModel
+    ) -> Bool {
+        guard let ownedPadHoldGeneration else { return false }
+        return voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+            && voiceRecordingVM.holdGeneration == ownedPadHoldGeneration
+    }
+
+    @MainActor
+    private static func matchesOrOwnsActivePadTarget(
+        _ voiceRecordingVM: VoiceRecordingViewModel,
+        currentTarget: VoiceNoteTarget?,
+        ownedPadHoldGeneration: UInt64? = nil
+    ) -> Bool {
+        if ownsPadGeneration(ownedPadHoldGeneration, in: voiceRecordingVM) {
+            return true
+        }
+        return matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget)
+    }
+
+    @MainActor
+    private static func pressOwnsUnlockedPadHold(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        startedByPress: Bool,
+        expectedGeneration: UInt64?
+    ) -> Bool {
+        guard !voiceRecordingVM.isLockedRecording,
+              voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) else {
+            return false
+        }
+        if let expectedGeneration {
+            return voiceRecordingVM.holdGeneration == expectedGeneration
+        }
+        return startedByPress
+    }
+
+    @MainActor
     static func secondaryControl(
         for voiceRecordingVM: VoiceRecordingViewModel,
-        currentTarget: VoiceNoteTarget? = nil
+        currentTarget: VoiceNoteTarget? = nil,
+        ownedPadHoldGeneration: UInt64? = nil
     ) -> WalkiePadSecondaryControl {
-        let matchesTarget = matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget)
+        let matchesTarget = matchesOrOwnsActivePadTarget(
+            voiceRecordingVM,
+            currentTarget: currentTarget,
+            ownedPadHoldGeneration: ownedPadHoldGeneration
+        )
         if matchesTarget && voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
             return .lockedCancel
         }
@@ -175,20 +218,31 @@ struct WalkieTalkieSheetView: View {
     @MainActor
     static func isLockedPadHoldInTarget(
         for voiceRecordingVM: VoiceRecordingViewModel,
-        currentTarget: VoiceNoteTarget
+        currentTarget: VoiceNoteTarget,
+        ownedPadHoldGeneration: UInt64? = nil
     ) -> Bool {
         voiceRecordingVM.isLockedRecording
             && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
-            && matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget)
+            && matchesOrOwnsActivePadTarget(
+                voiceRecordingVM,
+                currentTarget: currentTarget,
+                ownedPadHoldGeneration: ownedPadHoldGeneration
+            )
     }
 
     @MainActor
     static func isPadShowingActiveTransmission(
         for voiceRecordingVM: VoiceRecordingViewModel,
-        currentTarget: VoiceNoteTarget
+        currentTarget: VoiceNoteTarget,
+        ownedPadHoldGeneration: UInt64? = nil
     ) -> Bool {
-        guard voiceRecordingVM.state.isActive,
-              matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
+        guard voiceRecordingVM.state.isActive else {
+            return false
+        }
+        if ownsPadGeneration(ownedPadHoldGeneration, in: voiceRecordingVM) {
+            return true
+        }
+        guard matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
             return false
         }
         return voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
@@ -208,12 +262,22 @@ struct WalkieTalkieSheetView: View {
         isSlideCanceling: inout Bool,
         isApproachingLock: inout Bool
     ) {
-        guard canTalk else { return }
-        if isLockedPadHoldInTarget(for: voiceRecordingVM, currentTarget: currentTarget) {
+        let alreadyOwnsPress = pressOwnsUnlockedPadHold(
+            in: voiceRecordingVM,
+            startedByPress: tracker.pressStartedHold,
+            expectedGeneration: activePadHoldGeneration
+        )
+        guard canTalk || alreadyOwnsPress else { return }
+        if !alreadyOwnsPress,
+           isLockedPadHoldInTarget(
+               for: voiceRecordingVM,
+               currentTarget: currentTarget,
+               ownedPadHoldGeneration: activePadHoldGeneration
+           ) {
             return
         }
         if !tracker.hasEvaluatedCurrentTouch {
-            let canStart = voiceRecordingVM.state == .idle && voiceRecordingVM.holdOwner == nil
+            let canStart = canTalk && voiceRecordingVM.state == .idle && voiceRecordingVM.holdOwner == nil
             if tracker.evaluateTouchStart(canStartHold: canStart) {
                 voiceRecordingVM.start(
                     shouldShow: true,
@@ -225,12 +289,12 @@ struct WalkieTalkieSheetView: View {
                     : nil
             }
         }
-        let ownsThisPress = tracker.pressStartedHold
-            || (activePadHoldGeneration != nil && voiceRecordingVM.holdGeneration == activePadHoldGeneration)
-        if ownsThisPress,
-           voiceRecordingVM.state.isActive,
-           voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad),
-           matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) {
+        if pressOwnsUnlockedPadHold(
+            in: voiceRecordingVM,
+            startedByPress: tracker.pressStartedHold,
+            expectedGeneration: activePadHoldGeneration
+        ),
+           voiceRecordingVM.state.isActive {
             padDragOffset = translation
             let cancelHit = VoiceSlideCancelGesture.shouldCancel(
                 translationWidth: translation.width,
@@ -267,30 +331,41 @@ struct WalkieTalkieSheetView: View {
         isApproachingLock: inout Bool,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        guard canTalk else { return }
         let startedByThisPress = tracker.pressStartedHold
+        let lockedDuringThisPress = tracker.lockedDuringCurrentPress
         let expectedGeneration = activePadHoldGeneration
-        activePadHoldGeneration = nil
+        let ownsUnlockedHold = pressOwnsUnlockedPadHold(
+            in: voiceRecordingVM,
+            startedByPress: startedByThisPress,
+            expectedGeneration: expectedGeneration
+        )
+        let ownsGeneration = ownsPadGeneration(expectedGeneration, in: voiceRecordingVM)
+        guard canTalk || ownsUnlockedHold || ownsGeneration || lockedDuringThisPress else { return }
         if tracker.endNormally() {
             return
         }
-        if isLockedPadHoldInTarget(for: voiceRecordingVM, currentTarget: currentTarget) {
-            voiceRecordingVM.stopLockedRecording(
-                owner: WalkieTalkieOwner.pad,
-                completion: completion
-            )
+        activePadHoldGeneration = nil
+        if !ownsUnlockedHold {
+            isSlideCanceling = false
+            isApproachingLock = false
+            padDragOffset = .zero
+            if (canTalk || ownsGeneration),
+               isLockedPadHoldInTarget(
+                   for: voiceRecordingVM,
+                   currentTarget: currentTarget,
+                   ownedPadHoldGeneration: expectedGeneration
+               ) {
+                voiceRecordingVM.stopLockedRecording(
+                    owner: WalkieTalkieOwner.pad,
+                    completion: completion
+                )
+            }
             return
         }
         let shouldCancel = isSlideCanceling
         isSlideCanceling = false
         isApproachingLock = false
         padDragOffset = .zero
-        let ownsUnlockedHold = startedByThisPress
-            || (expectedGeneration != nil && voiceRecordingVM.holdGeneration == expectedGeneration)
-        guard ownsUnlockedHold,
-              matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
-            return
-        }
         if shouldCancel {
             voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
         } else {
@@ -309,9 +384,10 @@ struct WalkieTalkieSheetView: View {
         activePadHoldGeneration: inout UInt64?,
         completion: ((URL, VoiceNoteTarget?) -> Void)?
     ) {
-        guard canTalk else { return }
+        let ownsActiveGeneration = ownsPadGeneration(activePadHoldGeneration, in: voiceRecordingVM)
+        guard canTalk || ownsActiveGeneration else { return }
         if voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
-            guard matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
+            guard ownsActiveGeneration || matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget) else {
                 return
             }
             activePadHoldGeneration = nil
@@ -326,7 +402,7 @@ struct WalkieTalkieSheetView: View {
                     completion: completion
                 )
             }
-        } else if voiceRecordingVM.state == .idle {
+        } else if canTalk, voiceRecordingVM.state == .idle {
             voiceRecordingVM.start(
                 shouldShow: true,
                 target: currentTarget,
@@ -977,14 +1053,16 @@ struct WalkieTalkieSheetView: View {
     private var isPadActiveInCurrentChannel: Bool {
         Self.isPadShowingActiveTransmission(
             for: voiceRecordingVM,
-            currentTarget: currentTarget
+            currentTarget: currentTarget,
+            ownedPadHoldGeneration: activePadHoldGeneration
         )
     }
 
     private var isLockedPadInCurrentChannel: Bool {
         Self.isLockedPadHoldInTarget(
             for: voiceRecordingVM,
-            currentTarget: currentTarget
+            currentTarget: currentTarget,
+            ownedPadHoldGeneration: activePadHoldGeneration
         )
     }
 
@@ -1007,7 +1085,11 @@ struct WalkieTalkieSheetView: View {
         let isPadActive = isPadActiveInCurrentChannel
         let isForeignHoldActive = voiceRecordingVM.holdOwner != nil
             && !(voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
-                 && Self.matchesActiveTarget(voiceRecordingVM, currentTarget: currentTarget))
+                 && Self.matchesOrOwnsActivePadTarget(
+                     voiceRecordingVM,
+                     currentTarget: currentTarget,
+                     ownedPadHoldGeneration: activePadHoldGeneration
+                 ))
         return VStack(spacing: 12) {
             ZStack {
                 // Voice-reactive outer halo ring isolated in its own view so
@@ -1158,9 +1240,14 @@ struct WalkieTalkieSheetView: View {
             }
 
             // Secondary gesture hint / locked-mode cancel action
-            switch Self.secondaryControl(for: voiceRecordingVM, currentTarget: currentTarget) {
+            switch Self.secondaryControl(
+                for: voiceRecordingVM,
+                currentTarget: currentTarget,
+                ownedPadHoldGeneration: activePadHoldGeneration
+            ) {
             case .lockedCancel:
                 Button(role: .destructive) {
+                    activePadHoldGeneration = nil
                     voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
                 } label: {
                     Label(
