@@ -3497,6 +3497,465 @@ struct PushGatewayTests {
         #expect(capturedExpirations.snapshot == [expectedExpiration, expectedExpiration])
         #expect(expectedExpiration != "0")
     }
+
+    @Test func syncDigestsAreOrderIndependentAndInvalidateOnSectionMutations() {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let storeA = RegistrationStore(now: { baseDate })
+        let storeB = RegistrationStore(now: { baseDate })
+
+        let pubkeys = (1...20).map { String(format: "%064x", $0) }
+        let tokens = (1...20).map { String(repeating: "a", count: 48) + String(format: "%016x", $0) }
+
+        // Insert identical devices (including identical tie timestamps), tombstones, and seen events
+        // in opposite orders into storeA vs storeB.
+        for i in 0..<20 {
+            let pk = pubkeys[i]
+            let dev1 = DeviceRegistration(
+                token: tokens[i],
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            )
+            let dev2 = DeviceRegistration(
+                token: String(repeating: "b", count: 48) + String(format: "%016x", i + 1),
+                platform: "macos",
+                bundleID: "chat.bitchat",
+                sandbox: true,
+                silentOnly: true,
+                updatedAt: baseDate
+            )
+            storeA.register(pubkeyHex: pk, device: dev1, now: baseDate)
+            storeA.register(pubkeyHex: pk, device: dev2, now: baseDate)
+            _ = storeA.markEventSeenIfNew("evt-\(i)", now: baseDate)
+        }
+        storeA.unregister(pubkeyHex: pubkeys[0], token: tokens[0], now: baseDate.addingTimeInterval(1))
+
+        for i in (0..<20).reversed() {
+            let pk = pubkeys[i]
+            let dev1 = DeviceRegistration(
+                token: tokens[i],
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate
+            )
+            let dev2 = DeviceRegistration(
+                token: String(repeating: "b", count: 48) + String(format: "%016x", i + 1),
+                platform: "macos",
+                bundleID: "chat.bitchat",
+                sandbox: true,
+                silentOnly: true,
+                updatedAt: baseDate
+            )
+            // Reverse device insertion order with equal timestamps as well.
+            storeB.register(pubkeyHex: pk, device: dev2, now: baseDate)
+            storeB.register(pubkeyHex: pk, device: dev1, now: baseDate)
+            _ = storeB.markEventSeenIfNew("evt-\(i)", now: baseDate)
+        }
+        storeB.unregister(pubkeyHex: pubkeys[0], token: tokens[0], now: baseDate.addingTimeInterval(1))
+
+        let dA = storeA.syncDigests(now: baseDate.addingTimeInterval(1))
+        let dB = storeB.syncDigests(now: baseDate.addingTimeInterval(1))
+        #expect(dA == dB)
+
+        // Mutating only seen events invalidates only `seenEvents`, leaving `devices` and `tombstones` equal.
+        storeA.markDelivered(eventID: "evt-new", deviceToken: tokens[1], now: baseDate.addingTimeInterval(2))
+        let dAAfterSeen = storeA.syncDigests(now: baseDate.addingTimeInterval(2))
+        #expect(dAAfterSeen.devices == dB.devices)
+        #expect(dAAfterSeen.tombstones == dB.tombstones)
+        #expect(dAAfterSeen.seenEvents != dB.seenEvents)
+
+        // Mutating only devices invalidates `devices`.
+        storeA.register(
+            pubkeyHex: String(format: "%064x", 999),
+            device: DeviceRegistration(
+                token: String(repeating: "c", count: 64),
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: baseDate.addingTimeInterval(2)
+            ),
+            now: baseDate.addingTimeInterval(2)
+        )
+        let dAAfterDev = storeA.syncDigests(now: baseDate.addingTimeInterval(2))
+        #expect(dAAfterDev.devices != dB.devices)
+        #expect(dAAfterDev.tombstones == dB.tombstones)
+    }
+
+    @Test func clusterSyncSkipsUnchangedSectionsAndUsesSeenDeltaWindow() async throws {
+        let clockBox = LockedValue(Date(timeIntervalSince1970: 1_750_000_000))
+        let p256 = P256.Signing.PrivateKey()
+        let secret = "selective-digest-secret-0123456789"
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+
+        let storeA = RegistrationStore(now: { clockBox.value })
+        let storeB = RegistrationStore(now: { clockBox.value })
+        let t0 = clockBox.value
+
+        // Seed 300 pubkeys, 100 tombstones, and 300 seen events on storeA.
+        var seedDevices: [String: [DeviceRegistration]] = [:]
+        for i in 0..<300 {
+            let pk = String(format: "a%063x", i + 1)
+            seedDevices[pk] = [
+                DeviceRegistration(
+                    token: String(format: "%064x", i + 1),
+                    platform: "ios",
+                    bundleID: "chat.bitchat",
+                    sandbox: false,
+                    silentOnly: false,
+                    updatedAt: t0
+                )
+            ]
+        }
+        var seedTombstones: [String: Date] = [:]
+        for i in 0..<100 {
+            seedTombstones[RegistrationStore.tombstoneKey(
+                pubkeyHex: String(format: "d%063x", i + 1),
+                token: String(format: "f%063x", i + 1)
+            )] = t0
+        }
+        var seedSeen: [String: Date] = [:]
+        for i in 0..<300 {
+            seedSeen[String(format: "e%063x", i + 1)] = t0
+        }
+        _ = storeA.merge(
+            snapshot: RegistrationSnapshot(
+                devicesByPubkey: seedDevices,
+                tombstones: seedTombstones,
+                seenEventIDs: seedSeen
+            ),
+            now: t0
+        )
+
+        let peerA = ClusterPeer(nodeID: "fdaa:0:10::1", baseURL: URL(string: "http://[fdaa:0:10::1]:8788")!)
+        let peerB = ClusterPeer(nodeID: "fdaa:0:10::2", baseURL: URL(string: "http://[fdaa:0:10::2]:8788")!)
+        let routerA = PushGatewayRouter(store: storeA, apns: apns, clusterAuthToken: secret, routeScope: .internalOnly)
+        let routerB = PushGatewayRouter(store: storeB, apns: apns, clusterAuthToken: secret, routeScope: .internalOnly)
+        let routers: [String: PushGatewayRouter] = [peerA.nodeID: routerA, peerB.nodeID: routerB]
+
+        struct RecordedExchange: Sendable {
+            let reqBytes: Int
+            let respBytes: Int
+            let pushedDevices: Int
+            let pushedTombstones: Int
+            let pushedSeen: Int
+            let pulledDevices: Int
+            let pulledTombstones: Int
+            let pulledSeen: Int
+        }
+        let exchanges = LockedList<RecordedExchange>()
+
+        let sender: ClusterCoordinator.PeerRequestSender = { request in
+            let reqBody = request.httpBody ?? Data()
+            guard let host = request.url?.host,
+                  let target = routers[ClusterDNS.canonicalizeIPv6(host) ?? host] else {
+                throw URLError(.cannotConnectToHost)
+            }
+            var headers: [String: String] = [:]
+            for (k, v) in request.allHTTPHeaderFields ?? [:] {
+                headers[k.lowercased()] = v
+            }
+            let resp = await target.handle(
+                HTTPRequest(
+                    method: request.httpMethod ?? "POST",
+                    path: request.url?.path ?? "/",
+                    headers: headers,
+                    body: reqBody,
+                    query: request.url?.query
+                ),
+                now: clockBox.value
+            )
+            let decodedReq = try? JSONDecoder().decode(ClusterSyncRequest.self, from: reqBody)
+            let decodedResp = try? JSONDecoder().decode(ClusterSyncResponse.self, from: resp.body)
+            exchanges.append(RecordedExchange(
+                reqBytes: reqBody.count,
+                respBytes: resp.body.count,
+                pushedDevices: decodedReq?.pushSnapshot?.devicesByPubkey.count ?? 0,
+                pushedTombstones: decodedReq?.pushSnapshot?.tombstones.count ?? 0,
+                pushedSeen: decodedReq?.pushSnapshot?.seenEventIDs.count ?? 0,
+                pulledDevices: decodedResp?.devicesByPubkey.count ?? 0,
+                pulledTombstones: decodedResp?.tombstones.count ?? 0,
+                pulledSeen: decodedResp?.seenEventIDs.count ?? 0
+            ))
+            return (resp.body, resp.statusCode)
+        }
+
+        let coordA = ClusterCoordinator(
+            config: ClusterConfiguration(selfPeer: peerA, authToken: secret, peerDiscovery: { [peerA, peerB] }),
+            store: storeA,
+            sendRequest: sender
+        )
+
+        // 1. Initial sync converges all 300 pubkeys, 100 tombstones, and 300 seen events.
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(storeB.pubkeyCount == 300)
+        #expect(storeB.hasSeenEvent(String(format: "e%063x", 300), now: t0))
+
+        // 2. Converged steady-state sync (30 minutes later) completes in 1 tiny digest probe (<512 bytes)
+        //    with zero payloads and advances the peer's delta watermark past the initial seed at `t0`.
+        let tSteady = t0.addingTimeInterval(30 * 60)
+        clockBox.value = tSteady
+        let countBeforeSteady = exchanges.snapshot.count
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        let steadyExchanges = Array(exchanges.snapshot.dropFirst(countBeforeSteady))
+        #expect(steadyExchanges.count == 1)
+        #expect(steadyExchanges[0].reqBytes < 256)
+        #expect(steadyExchanges[0].respBytes < 512)
+        #expect(steadyExchanges[0].pushedDevices == 0 && steadyExchanges[0].pulledDevices == 0)
+
+        // 3. Record 2 new seen events on A and 1 on B (devices/tombstones untouched).
+        //    Because the delta watermark is at `t0 + 30m` (overlap cutoff `t0 + 15m`),
+        //    none of the 300 older `t0` seen events are re-sent.
+        let t1 = tSteady.addingTimeInterval(60)
+        clockBox.value = t1
+        _ = storeA.markEventSeenIfNew("evt-delta-a1", now: t1)
+        _ = storeA.markEventSeenIfNew("evt-delta-a2", now: t1)
+        _ = storeB.markEventSeenIfNew("evt-delta-b1", now: t1)
+
+        let countBeforeSeenDelta = exchanges.snapshot.count
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        let deltaExchanges = Array(exchanges.snapshot.dropFirst(countBeforeSeenDelta))
+        // 1 probe + 1 tiny delta exchange (no devices, no tombstones, and none of the 300 old seen events!).
+        #expect(deltaExchanges.count == 2)
+        #expect(deltaExchanges.allSatisfy { $0.pushedDevices == 0 && $0.pulledDevices == 0 })
+        #expect(deltaExchanges.allSatisfy { $0.pushedTombstones == 0 && $0.pulledTombstones == 0 })
+        #expect(deltaExchanges[1].pushedSeen == 2)
+        // StoreB merged A's 2 recent events before pulling recent seen events >= seenSince (3 total, NOT 303!).
+        #expect(deltaExchanges[1].pulledSeen == 3)
+        #expect(storeB.hasSeenEvent("evt-delta-a1", now: t1))
+        #expect(storeB.hasSeenEvent("evt-delta-a2", now: t1))
+        #expect(storeA.hasSeenEvent("evt-delta-b1", now: t1))
+
+        // Immediately after delta sync, all 3 digests match again -> 1 tiny probe!
+        let countAfterDelta = exchanges.snapshot.count
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(exchanges.snapshot.count - countAfterDelta == 1)
+
+        // 4. Device-only divergence skips tombstones and seen events completely.
+        let extraPK = String(format: "b%063x", 1)
+        storeB.register(
+            pubkeyHex: extraPK,
+            device: DeviceRegistration(
+                token: String(repeating: "d", count: 64),
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: t1
+            ),
+            now: t1
+        )
+        let countBeforeDevOnly = exchanges.snapshot.count
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        let devOnlyExchanges = Array(exchanges.snapshot.dropFirst(countBeforeDevOnly))
+        #expect(devOnlyExchanges.allSatisfy { $0.pushedTombstones == 0 && $0.pulledTombstones == 0 })
+        #expect(devOnlyExchanges.allSatisfy { $0.pushedSeen == 0 && $0.pulledSeen == 0 })
+        #expect(storeA.pubkeyCount == 301)
+    }
+
+    @Test func clusterSyncOverlapGuardDropsConcurrentTicksWhileSyncInFlight() async throws {
+        let store = RegistrationStore()
+        let selfPeer = ClusterPeer(nodeID: "fdaa:0:20::1", baseURL: URL(string: "http://[fdaa:0:20::1]:8788")!)
+        let otherPeer = ClusterPeer(nodeID: "fdaa:0:20::2", baseURL: URL(string: "http://[fdaa:0:20::2]:8788")!)
+
+        let activeRequests = LockedValue(0)
+        let maxConcurrentRequests = LockedValue(0)
+        let totalRequests = LockedValue(0)
+        let gateEntered = LockedValue(false)
+        let releaseGate = LockedValue(false)
+
+        let coord = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: selfPeer,
+                authToken: "overlap-secret",
+                peerDiscovery: { [selfPeer, otherPeer] }
+            ),
+            store: store,
+            sendRequest: { _ in
+                totalRequests.withLock { $0 += 1 }
+                let nowActive = activeRequests.withLock { val -> Int in
+                    val += 1
+                    return val
+                }
+                maxConcurrentRequests.withLock { if nowActive > $0 { $0 = nowActive } }
+                gateEntered.value = true
+                while !releaseGate.value {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                activeRequests.withLock { $0 -= 1 }
+                let ack = ClusterSyncResponse(digests: store.syncDigests())
+                return (try JSONEncoder().encode(ack), 200)
+            }
+        )
+
+        let firstTask = Task { await coord.refreshDiscoveryAndSync(syncAllPeers: false) }
+        try await waitUntil(timeout: 2.0) { gateEntered.value }
+
+        // Fire 3 overlapping ticks while the first sync is suspended in flight; all must return immediately.
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<3 {
+                group.addTask {
+                    await coord.refreshDiscoveryAndSync(syncAllPeers: false)
+                }
+            }
+        }
+        #expect(maxConcurrentRequests.value == 1)
+        #expect(totalRequests.value == 1)
+
+        // Release the first sync and verify a subsequent sync executes cleanly.
+        releaseGate.value = true
+        await firstTask.value
+        await coord.refreshDiscoveryAndSync(syncAllPeers: false)
+        #expect(totalRequests.value == 2)
+        #expect(maxConcurrentRequests.value == 1)
+    }
+
+    @Test func clusterSyncFallsBackAgainstLegacyPeerWithoutDigestsAndResetsDeltaAfterEviction() async throws {
+        let clockBox = LockedValue(Date(timeIntervalSince1970: 1_750_000_000))
+        let p256 = P256.Signing.PrivateKey()
+        let secret = "legacy-and-evict-secret-0123456789"
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+
+        let storeA = RegistrationStore(now: { clockBox.value })
+        let storeB = RegistrationStore(now: { clockBox.value })
+        let t0 = clockBox.value
+
+        let pk1 = String(format: "1%063x", 1)
+        let pk2 = String(format: "2%063x", 2)
+        storeA.register(
+            pubkeyHex: pk1,
+            device: DeviceRegistration(
+                token: String(repeating: "a", count: 64),
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: t0
+            ),
+            now: t0
+        )
+        storeB.register(
+            pubkeyHex: pk2,
+            device: DeviceRegistration(
+                token: String(repeating: "b", count: 64),
+                platform: "ios",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                updatedAt: t0
+            ),
+            now: t0
+        )
+        _ = storeB.markEventSeenIfNew("evt-legacy-b", now: t0)
+
+        let peerA = ClusterPeer(nodeID: "fdaa:0:30::1", baseURL: URL(string: "http://[fdaa:0:30::1]:8788")!)
+        let peerB = ClusterPeer(nodeID: "fdaa:0:30::2", baseURL: URL(string: "http://[fdaa:0:30::2]:8788")!)
+        let routerB = PushGatewayRouter(store: storeB, apns: apns, clusterAuthToken: secret, routeScope: .internalOnly)
+
+        let stripDigests = LockedValue(true)
+        let peerDown = LockedValue(false)
+
+        let coordA = ClusterCoordinator(
+            config: ClusterConfiguration(
+                selfPeer: peerA,
+                authToken: secret,
+                maxConsecutiveFailures: 2,
+                peerDiscovery: { [peerA, peerB] }
+            ),
+            store: storeA,
+            sendRequest: { request in
+                if peerDown.value {
+                    throw URLError(.timedOut)
+                }
+                var headers: [String: String] = [:]
+                for (k, v) in request.allHTTPHeaderFields ?? [:] {
+                    headers[k.lowercased()] = v
+                }
+                let resp = await routerB.handle(
+                    HTTPRequest(
+                        method: request.httpMethod ?? "POST",
+                        path: request.url?.path ?? "/",
+                        headers: headers,
+                        body: request.httpBody ?? Data(),
+                        query: request.url?.query
+                    ),
+                    now: clockBox.value
+                )
+                if stripDigests.value,
+                   let decoded = try? JSONDecoder().decode(ClusterSyncResponse.self, from: resp.body) {
+                    let legacy = ClusterSyncResponse(
+                        devicesByPubkey: decoded.devicesByPubkey,
+                        tombstones: decoded.tombstones,
+                        seenEventIDs: decoded.seenEventIDs,
+                        nextCursor: decoded.nextCursor,
+                        digests: nil
+                    )
+                    return (try JSONEncoder().encode(legacy), resp.statusCode)
+                }
+                return (resp.body, resp.statusCode)
+            }
+        )
+
+        // 1. Talking to a legacy v10 peer (digests == nil) falls back cleanly and converges both ways.
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(storeA.pubkeyCount == 2)
+        #expect(storeB.pubkeyCount == 2)
+        #expect(storeA.hasSeenEvent("evt-legacy-b", now: t0))
+
+        // 2. Modern peer succeeds (establishing delta watermark), then goes down and gets evicted.
+        stripDigests.value = false
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coordA.peerCount == 2)
+
+        peerDown.value = true
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
+        #expect(coordA.peerCount == 1)
+
+        // While peerB was evicted, an older seen event (outside the 15-minute delta window) exists only on peerB.
+        let tLater = t0.addingTimeInterval(3600)
+        clockBox.value = tLater
+        _ = storeB.markEventSeenIfNew("evt-missed-while-down", now: t0.addingTimeInterval(600))
+
+        // When peerB recovers, evicted watermark was cleared so full seen-event catch-up heals storeA.
+        peerDown.value = false
+        await coordA.refreshDiscoveryAndSync(syncAllPeers: false)
+        #expect(coordA.peerCount == 2)
+        #expect(storeA.hasSeenEvent("evt-missed-while-down", now: tLater))
+    }
+
+    @Test func shippedFlyConfigAllocatesSufficientMemorySwapAndSyncInterval() throws {
+        let flyToml = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("fly.toml"),
+            encoding: .utf8
+        )
+        let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(lines.contains(#"CLUSTER_SYNC_INTERVAL_SECONDS = "60""#))
+        #expect(lines.contains(#"swap_size_mb = 256"#))
+        #expect(lines.contains(#"memory = "512mb""#))
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

@@ -574,15 +574,22 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 }
             }
             if !syncReq.pull {
-                return HTTPResponse(
-                    statusCode: 200,
-                    body: Data(#"{"devicesByPubkey":{},"tombstones":{},"seenEventIDs":{}}"#.utf8)
+                let ack = ClusterSyncResponse(
+                    digests: store.syncDigests(now: now)
                 )
+                let body = (try? JSONEncoder().encode(ack))
+                    ?? Data(#"{"devicesByPubkey":{},"tombstones":{},"seenEventIDs":{}}"#.utf8)
+                return HTTPResponse(statusCode: 200, body: body)
             }
             let pageLimit = syncReq.limit ?? RegistrationStore.defaultSyncPageLimit
             let (_, encoded) = store.snapshotPage(
                 cursor: syncReq.cursor,
                 limit: pageLimit,
+                includeDevices: syncReq.includeDevices ?? true,
+                includeTombstones: syncReq.includeTombstones ?? true,
+                includeSeenEvents: syncReq.includeSeenEvents ?? true,
+                seenSince: syncReq.seenSince,
+                includeDigests: syncReq.cursor == nil,
                 now: now
             )
             return HTTPResponse(statusCode: 200, body: encoded)

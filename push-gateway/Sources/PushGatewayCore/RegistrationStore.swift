@@ -113,26 +113,53 @@ public struct ClusterSyncCursor: Codable, Equatable, Sendable {
     }
 }
 
-/// Paginated `/internal/sync` request envelope supporting bounded push chunks and cursor pulls.
+/// Per-section deterministic digests allowing `/internal/sync` peers to skip unchanged
+/// snapshot sections (and turn converged periodic anti-entropy ticks into a single tiny probe).
+public struct ClusterSyncDigests: Codable, Equatable, Sendable {
+    public let devices: String
+    public let tombstones: String
+    public let seenEvents: String
+
+    public init(devices: String, tombstones: String, seenEvents: String) {
+        self.devices = devices
+        self.tombstones = tombstones
+        self.seenEvents = seenEvents
+    }
+}
+
+/// Paginated `/internal/sync` request envelope supporting bounded push chunks,
+/// selective section pulls, and cursor pagination.
 public struct ClusterSyncRequest: Codable, Equatable, Sendable {
     public let paginated: Bool
     public let pushSnapshot: RegistrationSnapshot?
     public let pull: Bool
     public let cursor: ClusterSyncCursor?
     public let limit: Int?
+    public let includeDevices: Bool?
+    public let includeTombstones: Bool?
+    public let includeSeenEvents: Bool?
+    public let seenSince: Date?
 
     public init(
         paginated: Bool = true,
         pushSnapshot: RegistrationSnapshot? = nil,
         pull: Bool = true,
         cursor: ClusterSyncCursor? = nil,
-        limit: Int? = nil
+        limit: Int? = nil,
+        includeDevices: Bool? = nil,
+        includeTombstones: Bool? = nil,
+        includeSeenEvents: Bool? = nil,
+        seenSince: Date? = nil
     ) {
         self.paginated = paginated
         self.pushSnapshot = pushSnapshot
         self.pull = pull
         self.cursor = cursor
         self.limit = limit
+        self.includeDevices = includeDevices
+        self.includeTombstones = includeTombstones
+        self.includeSeenEvents = includeSeenEvents
+        self.seenSince = seenSince
     }
 }
 
@@ -142,24 +169,28 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
     public let tombstones: [String: Date]
     public let seenEventIDs: [String: Date]
     public let nextCursor: ClusterSyncCursor?
+    public let digests: ClusterSyncDigests?
 
     enum CodingKeys: String, CodingKey {
         case devicesByPubkey
         case tombstones
         case seenEventIDs
         case nextCursor
+        case digests
     }
 
     public init(
         devicesByPubkey: [String: [DeviceRegistration]] = [:],
         tombstones: [String: Date] = [:],
         seenEventIDs: [String: Date] = [:],
-        nextCursor: ClusterSyncCursor? = nil
+        nextCursor: ClusterSyncCursor? = nil,
+        digests: ClusterSyncDigests? = nil
     ) {
         self.devicesByPubkey = devicesByPubkey
         self.tombstones = tombstones
         self.seenEventIDs = seenEventIDs
         self.nextCursor = nextCursor
+        self.digests = digests
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,6 +199,7 @@ public struct ClusterSyncResponse: Codable, Equatable, Sendable {
         self.tombstones = try container.decode([String: Date].self, forKey: .tombstones)
         self.seenEventIDs = try container.decodeIfPresent([String: Date].self, forKey: .seenEventIDs) ?? [:]
         self.nextCursor = try container.decodeIfPresent(ClusterSyncCursor.self, forKey: .nextCursor)
+        self.digests = try container.decodeIfPresent(ClusterSyncDigests.self, forKey: .digests)
     }
 
     public var asSnapshot: RegistrationSnapshot {
@@ -187,7 +219,7 @@ public final class RegistrationStore: @unchecked Sendable {
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
     public static let defaultMaxPubkeys = 50_000
     public static let defaultMaxTombstones = 50_000
-    public static let defaultPersistDebounceInterval: TimeInterval = 0.25
+    public static let defaultPersistDebounceInterval: TimeInterval = 5.0
     public static let defaultSyncPageLimit = 1_000
     public static let maxSyncPageLimit = 2_000
     public static let defaultMaxSyncPageBytes = 1_500_000
@@ -209,7 +241,14 @@ public final class RegistrationStore: @unchecked Sendable {
     private var inFlightDeliveries: [String: Date] = [:]
     private var inFlightKeysByEventID: [String: Set<String>] = [:]
     private var pubkeySetGeneration: UInt64 = 1
+    private var devicesStateGeneration: UInt64 = 1
+    private var tombstonesStateGeneration: UInt64 = 1
+    private var seenEventsStateGeneration: UInt64 = 1
+    private var cachedDevicesDigest: (gen: UInt64, digest: String)?
+    private var cachedTombstonesDigest: (gen: UInt64, digest: String)?
+    private var cachedSeenEventsDigest: (gen: UInt64, digest: String)?
     private var lastPruneAt: Date?
+    private var lastSeenPruneAt: Date?
     private var isDirty = false
     private var scheduledPersistWorkItem: DispatchWorkItem?
     private var completedDiskWrites = 0
@@ -238,6 +277,10 @@ public final class RegistrationStore: @unchecked Sendable {
 
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
+    }
+
+    internal func currentTime() -> Date {
+        clock()
     }
 
     /// Synchronously flushes any pending coalesced registration snapshot to disk outside `lock`
@@ -291,7 +334,9 @@ public final class RegistrationStore: @unchecked Sendable {
             } else {
                 effectiveUpdatedAt = device.updatedAt
             }
-            tombstones.removeValue(forKey: pairKey)
+            if tombstones.removeValue(forKey: pairKey) != nil {
+                tombstonesStateGeneration &+= 1
+            }
 
             let effectiveDevice = DeviceRegistration(
                 token: device.token,
@@ -330,9 +375,11 @@ public final class RegistrationStore: @unchecked Sendable {
             if let existingTombstone = tombstones[pairKey] {
                 if current > existingTombstone {
                     tombstones[pairKey] = current
+                    tombstonesStateGeneration &+= 1
                 }
             } else {
                 tombstones[pairKey] = current
+                tombstonesStateGeneration &+= 1
             }
             _ = trimTombstonesLocked()
 
@@ -344,9 +391,13 @@ public final class RegistrationStore: @unchecked Sendable {
             list.removeAll { $0.token.caseInsensitiveCompare(token) == .orderedSame }
             if list.isEmpty {
                 devicesByPubkey.removeValue(forKey: key)
+                devicesStateGeneration &+= 1
                 pubkeySetGeneration &+= 1
             } else {
                 devicesByPubkey[key] = list
+                if list.count != before {
+                    devicesStateGeneration &+= 1
+                }
             }
             persistLocked()
             return list.count != before
@@ -364,19 +415,23 @@ public final class RegistrationStore: @unchecked Sendable {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
-            let beforePubkeys = Set(devicesByPubkey.keys)
-            var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
+            let pruneResult = pruneIfDueLocked(at: current, persistIfChanged: false)
+            var mutated = pruneResult.removedAny
+            var pubkeySetChanged = pruneResult.removedPubkeys > 0
+            let existedBefore = devicesByPubkey[key] != nil
             if mergeDeviceLocked(pubkeyHex: key, device: device, at: current) {
                 mutated = true
+                if !existedBefore && devicesByPubkey[key] != nil {
+                    pubkeySetChanged = true
+                }
             }
             if mutated {
                 persistLocked()
             }
-            let changed = Set(devicesByPubkey.keys) != beforePubkeys
-            if changed {
+            if pubkeySetChanged {
                 pubkeySetGeneration &+= 1
             }
-            return changed
+            return pubkeySetChanged
         }
     }
 
@@ -392,8 +447,10 @@ public final class RegistrationStore: @unchecked Sendable {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
-            let beforePubkeys = Set(devicesByPubkey.keys)
-            var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
+            let pruneResult = pruneIfDueLocked(at: current, persistIfChanged: false)
+            var mutated = pruneResult.removedAny
+            var pubkeySetChanged = pruneResult.removedPubkeys > 0
+            let existedBefore = devicesByPubkey[key] != nil
             if mergeTombstoneLocked(
                 key: Self.tombstoneKey(pubkeyHex: key, token: token),
                 owner: (pubkey: key, token: token),
@@ -401,15 +458,17 @@ public final class RegistrationStore: @unchecked Sendable {
                 at: current
             ) {
                 mutated = true
+                if existedBefore && devicesByPubkey[key] == nil {
+                    pubkeySetChanged = true
+                }
             }
             if mutated {
                 persistLocked()
             }
-            let changed = Set(devicesByPubkey.keys) != beforePubkeys
-            if changed {
+            if pubkeySetChanged {
                 pubkeySetGeneration &+= 1
             }
-            return changed
+            return pubkeySetChanged
         }
     }
 
@@ -433,8 +492,9 @@ public final class RegistrationStore: @unchecked Sendable {
     public func merge(snapshot remote: RegistrationSnapshot, now: Date? = nil) -> Bool {
         let current = now ?? clock()
         return lock.withLock {
-            let beforePubkeys = Set(devicesByPubkey.keys)
-            var mutated = pruneLocked(at: current, persistIfChanged: false) > 0
+            let pruneResult = pruneIfDueLocked(at: current, persistIfChanged: false)
+            var mutated = pruneResult.removedAny
+            var pubkeySetChanged = pruneResult.removedPubkeys > 0
 
             // Apply tombstones first so deletions win deterministically over older devices.
             // A digest does not name its device, so index the current devices once.
@@ -446,17 +506,28 @@ public final class RegistrationStore: @unchecked Sendable {
                 if owners == nil {
                     owners = deviceOwnersByTombstoneKeyLocked()
                 }
-                if mergeTombstoneLocked(key: pairKey, owner: owners?[pairKey], deletedAt: deletedAt, at: current) {
+                let owner = owners?[pairKey]
+                let existedBefore = owner.map { devicesByPubkey[$0.pubkey] != nil } ?? false
+                if mergeTombstoneLocked(key: pairKey, owner: owner, deletedAt: deletedAt, at: current) {
                     mutated = true
+                    if let owner, existedBefore, devicesByPubkey[owner.pubkey] == nil {
+                        pubkeySetChanged = true
+                    }
                 }
             }
 
             for (rawPubkey, devices) in remote.devicesByPubkey {
                 let pubkey = rawPubkey.lowercased()
+                let existedBefore = devicesByPubkey[pubkey] != nil
+                var mergedForPubkey = false
                 for device in devices {
                     if mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current) {
                         mutated = true
+                        mergedForPubkey = true
                     }
+                }
+                if mergedForPubkey && !existedBefore && devicesByPubkey[pubkey] != nil {
+                    pubkeySetChanged = true
                 }
             }
 
@@ -480,20 +551,71 @@ public final class RegistrationStore: @unchecked Sendable {
             if mutated {
                 persistLocked()
             }
-            let changed = Set(devicesByPubkey.keys) != beforePubkeys
-            if changed {
+            if pubkeySetChanged {
                 pubkeySetGeneration &+= 1
             }
-            return changed
+            return pubkeySetChanged
         }
     }
 
+    /// Returns cached order-independent per-section SHA-256 multiset digests.
+    /// Cache misses copy dictionaries in O(1) via Copy-on-Write and hash outside `lock`.
+    public func syncDigests(now: Date? = nil) -> ClusterSyncDigests {
+        let current = now ?? clock()
+        let state: (
+            devGen: UInt64, devCached: String?, devSnapshot: [String: [DeviceRegistration]]?,
+            tombGen: UInt64, tombCached: String?, tombSnapshot: [String: Date]?,
+            seenGen: UInt64, seenCached: String?, seenSnapshot: [String: Date]?
+        ) = lock.withLock {
+            _ = pruneIfDueLocked(at: current, persistIfChanged: true)
+
+            let devCached = cachedDevicesDigest?.gen == devicesStateGeneration ? cachedDevicesDigest?.digest : nil
+            let tombCached = cachedTombstonesDigest?.gen == tombstonesStateGeneration ? cachedTombstonesDigest?.digest : nil
+            let seenCached = cachedSeenEventsDigest?.gen == seenEventsStateGeneration ? cachedSeenEventsDigest?.digest : nil
+
+            return (
+                devicesStateGeneration, devCached, devCached == nil ? devicesByPubkey : nil,
+                tombstonesStateGeneration, tombCached, tombCached == nil ? tombstones : nil,
+                seenEventsStateGeneration, seenCached, seenCached == nil ? seenEventTimestamps : nil
+            )
+        }
+
+        let devicesDigest = state.devCached ?? Self.computeDevicesDigest(state.devSnapshot ?? [:])
+        let tombstonesDigest = state.tombCached ?? Self.computeTombstonesDigest(state.tombSnapshot ?? [:])
+        let seenDigest = state.seenCached ?? Self.computeSeenEventsDigest(state.seenSnapshot ?? [:])
+
+        if state.devCached == nil || state.tombCached == nil || state.seenCached == nil {
+            lock.withLock {
+                if state.devCached == nil && devicesStateGeneration == state.devGen {
+                    cachedDevicesDigest = (gen: state.devGen, digest: devicesDigest)
+                }
+                if state.tombCached == nil && tombstonesStateGeneration == state.tombGen {
+                    cachedTombstonesDigest = (gen: state.tombGen, digest: tombstonesDigest)
+                }
+                if state.seenCached == nil && seenEventsStateGeneration == state.seenGen {
+                    cachedSeenEventsDigest = (gen: state.seenGen, digest: seenDigest)
+                }
+            }
+        }
+
+        return ClusterSyncDigests(
+            devices: devicesDigest,
+            tombstones: tombstonesDigest,
+            seenEvents: seenDigest
+        )
+    }
+
     /// Builds a bounded, cursor-paginated `/internal/sync` response page safely below `maxEncodedBytes`,
-    /// performing JSON serialization outside `lock`.
+    /// performing filtering, sorting, and JSON serialization outside `lock`.
     public func snapshotPage(
         cursor: ClusterSyncCursor? = nil,
         limit: Int = defaultSyncPageLimit,
         maxEncodedBytes: Int = defaultMaxSyncPageBytes,
+        includeDevices: Bool = true,
+        includeTombstones: Bool = true,
+        includeSeenEvents: Bool = true,
+        seenSince: Date? = nil,
+        includeDigests: Bool = false,
         now: Date? = nil
     ) -> (response: ClusterSyncResponse, encoded: Data) {
         let effectiveLimit = max(1, min(limit, Self.maxSyncPageLimit))
@@ -501,70 +623,76 @@ public final class RegistrationStore: @unchecked Sendable {
         let current = now ?? clock()
 
         let afterPub = cursor?.afterPubkey
-        let pubExhausted = cursor?.pubkeysExhausted ?? false
+        let pubExhausted = !includeDevices || (cursor?.pubkeysExhausted ?? false)
         let afterTomb = cursor?.afterTombstone
-        let tombExhausted = cursor?.tombstonesExhausted ?? false
+        let tombExhausted = !includeTombstones || (cursor?.tombstonesExhausted ?? false)
         let afterSeen = cursor?.afterSeenEvent
-        let seenExhausted = cursor?.seenEventsExhausted ?? false
+        let seenExhausted = !includeSeenEvents || (cursor?.seenEventsExhausted ?? false)
 
-        let (pubEntries, hasExtraPub, tombEntries, hasExtraTomb, seenEntries, hasExtraSeen): (
-            [(String, [DeviceRegistration])],
-            Bool,
-            [(String, Date)],
-            Bool,
-            [(String, Date)],
-            Bool
+        // O(1) Copy-on-Write dictionary capture under `lock`; all filtering/sorting runs unlocked.
+        let (devicesCopy, tombstonesCopy, seenCopy): (
+            [String: [DeviceRegistration]],
+            [String: Date],
+            [String: Date]
         ) = lock.withLock {
-            pruneIfDueLocked(at: current, persistIfChanged: true)
-
-            let pSlice: [(String, [DeviceRegistration])]
-            let pMore: Bool
-            if pubExhausted {
-                pSlice = []
-                pMore = false
-            } else {
-                let matchingKeys = devicesByPubkey.keys
-                    .filter { key in afterPub.map { key > $0 } ?? true }
-                    .sorted()
-                pMore = matchingKeys.count > effectiveLimit
-                pSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
-                    devicesByPubkey[k].map { (k, $0) }
-                }
-            }
-
-            let tSlice: [(String, Date)]
-            let tMore: Bool
-            if tombExhausted {
-                tSlice = []
-                tMore = false
-            } else {
-                let matchingKeys = tombstones.keys
-                    .filter { key in afterTomb.map { key > $0 } ?? true }
-                    .sorted()
-                tMore = matchingKeys.count > effectiveLimit
-                tSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
-                    tombstones[k].map { (k, $0) }
-                }
-            }
-
-            let sSlice: [(String, Date)]
-            let sMore: Bool
-            if seenExhausted {
-                sSlice = []
-                sMore = false
-            } else {
-                let matchingKeys = seenEventTimestamps.keys
-                    .filter { key in afterSeen.map { key > $0 } ?? true }
-                    .sorted()
-                sMore = matchingKeys.count > effectiveLimit
-                sSlice = matchingKeys.prefix(effectiveLimit).compactMap { k in
-                    seenEventTimestamps[k].map { (k, $0) }
-                }
-            }
-
-            return (pSlice, pMore, tSlice, tMore, sSlice, sMore)
+            _ = pruneIfDueLocked(at: current, persistIfChanged: true)
+            return (
+                pubExhausted ? [:] : devicesByPubkey,
+                tombExhausted ? [:] : tombstones,
+                seenExhausted ? [:] : seenEventTimestamps
+            )
         }
 
+        let pubEntries: [(String, [DeviceRegistration])]
+        let hasExtraPub: Bool
+        if pubExhausted || devicesCopy.isEmpty {
+            pubEntries = []
+            hasExtraPub = false
+        } else {
+            let matchingKeys = devicesCopy.keys
+                .filter { key in afterPub.map { key > $0 } ?? true }
+                .sorted()
+            hasExtraPub = matchingKeys.count > effectiveLimit
+            pubEntries = matchingKeys.prefix(effectiveLimit).compactMap { k in
+                devicesCopy[k].map { (k, $0) }
+            }
+        }
+
+        let tombEntries: [(String, Date)]
+        let hasExtraTomb: Bool
+        if tombExhausted || tombstonesCopy.isEmpty {
+            tombEntries = []
+            hasExtraTomb = false
+        } else {
+            let matchingKeys = tombstonesCopy.keys
+                .filter { key in afterTomb.map { key > $0 } ?? true }
+                .sorted()
+            hasExtraTomb = matchingKeys.count > effectiveLimit
+            tombEntries = matchingKeys.prefix(effectiveLimit).compactMap { k in
+                tombstonesCopy[k].map { (k, $0) }
+            }
+        }
+
+        let seenEntries: [(String, Date)]
+        let hasExtraSeen: Bool
+        if seenExhausted || seenCopy.isEmpty {
+            seenEntries = []
+            hasExtraSeen = false
+        } else {
+            var filteredKeys: [String] = []
+            for (key, seenAt) in seenCopy {
+                if let afterSeen, key <= afterSeen { continue }
+                if let seenSince, seenAt < seenSince { continue }
+                filteredKeys.append(key)
+            }
+            filteredKeys.sort()
+            hasExtraSeen = filteredKeys.count > effectiveLimit
+            seenEntries = filteredKeys.prefix(effectiveLimit).compactMap { k in
+                seenCopy[k].map { (k, $0) }
+            }
+        }
+
+        let responseDigests = includeDigests ? syncDigests(now: current) : nil
         let encoder = JSONEncoder()
         var currentCap = effectiveLimit
         while true {
@@ -594,7 +722,8 @@ public final class RegistrationStore: @unchecked Sendable {
                 devicesByPubkey: Dictionary(uniqueKeysWithValues: pTake),
                 tombstones: Dictionary(uniqueKeysWithValues: tTake),
                 seenEventIDs: Dictionary(uniqueKeysWithValues: sTake),
-                nextCursor: nextCursor
+                nextCursor: nextCursor,
+                digests: responseDigests
             )
             let encoded = (try? encoder.encode(response)) ?? Data("{}".utf8)
             if encoded.count <= safeMaxBytes || currentCap <= 1 {
@@ -618,9 +747,9 @@ public final class RegistrationStore: @unchecked Sendable {
             return [RegistrationSnapshot()]
         }
 
-        let pubKeys = full.devicesByPubkey.keys.sorted()
-        let tombKeys = full.tombstones.keys.sorted()
-        let seenKeys = full.seenEventIDs.keys.sorted()
+        let pubKeys = Array(full.devicesByPubkey.keys)
+        let tombKeys = Array(full.tombstones.keys)
+        let seenKeys = Array(full.seenEventIDs.keys)
         let encoder = JSONEncoder()
 
         var pages: [RegistrationSnapshot] = []
@@ -671,6 +800,132 @@ public final class RegistrationStore: @unchecked Sendable {
         }
 
         return pages.isEmpty ? [RegistrationSnapshot()] : pages
+    }
+
+    /// Encodes outbound paginated `/internal/sync` `ClusterSyncRequest` bodies directly in a
+    /// single JSON encoding pass (avoiding throwaway size-probe encodes and unnecessary sorting),
+    /// filtered to only the sections that need synchronization.
+    internal func encodedPushSyncRequests(
+        includeDevices: Bool = true,
+        includeTombstones: Bool = true,
+        includeSeenEvents: Bool = true,
+        seenSince: Date? = nil,
+        limit: Int = defaultSyncPageLimit,
+        maxEncodedBytes: Int = defaultMaxSyncPageBytes,
+        now: Date? = nil
+    ) -> [Data] {
+        let effectiveLimit = max(1, min(limit, Self.maxSyncPageLimit))
+        let safeMaxBytes = max(4_096, maxEncodedBytes)
+        let current = now ?? clock()
+
+        let (devicesCopy, tombstonesCopy, seenCopy): (
+            [String: [DeviceRegistration]],
+            [String: Date],
+            [String: Date]
+        ) = lock.withLock {
+            _ = pruneIfDueLocked(at: current, persistIfChanged: true)
+            return (
+                includeDevices ? devicesByPubkey : [:],
+                includeTombstones ? tombstones : [:],
+                includeSeenEvents ? seenEventTimestamps : [:]
+            )
+        }
+
+        let pubKeys = Array(devicesCopy.keys)
+        let tombKeys = Array(tombstonesCopy.keys)
+        let seenKeys: [String]
+        if let seenSince {
+            var recent: [String] = []
+            for (k, ts) in seenCopy where ts >= seenSince {
+                recent.append(k)
+            }
+            seenKeys = recent
+        } else {
+            seenKeys = Array(seenCopy.keys)
+        }
+
+        let encoder = JSONEncoder()
+        let reqIncludeDevices: Bool? = includeDevices ? nil : false
+        let reqIncludeTombstones: Bool? = includeTombstones ? nil : false
+        let reqIncludeSeenEvents: Bool? = includeSeenEvents ? nil : false
+
+        if pubKeys.isEmpty && tombKeys.isEmpty && seenKeys.isEmpty {
+            let emptyPull = ClusterSyncRequest(
+                paginated: true,
+                pushSnapshot: nil,
+                pull: true,
+                cursor: nil,
+                limit: effectiveLimit,
+                includeDevices: reqIncludeDevices,
+                includeTombstones: reqIncludeTombstones,
+                includeSeenEvents: reqIncludeSeenEvents,
+                seenSince: seenSince
+            )
+            return (try? [encoder.encode(emptyPull)]) ?? []
+        }
+
+        var encodedRequests: [Data] = []
+        var pIdx = 0
+        var tIdx = 0
+        var sIdx = 0
+
+        while pIdx < pubKeys.count || tIdx < tombKeys.count || sIdx < seenKeys.count {
+            let isFirstPage = encodedRequests.isEmpty
+            var step = effectiveLimit
+            while true {
+                let pEnd = min(pubKeys.count, pIdx + step)
+                let tEnd = min(tombKeys.count, tIdx + step)
+                let sEnd = min(seenKeys.count, sIdx + step)
+
+                var pDict: [String: [DeviceRegistration]] = [:]
+                pDict.reserveCapacity(pEnd - pIdx)
+                for k in pubKeys[pIdx..<pEnd] {
+                    if let v = devicesCopy[k] { pDict[k] = v }
+                }
+
+                var tDict: [String: Date] = [:]
+                tDict.reserveCapacity(tEnd - tIdx)
+                for k in tombKeys[tIdx..<tEnd] {
+                    if let v = tombstonesCopy[k] { tDict[k] = v }
+                }
+
+                var sDict: [String: Date] = [:]
+                sDict.reserveCapacity(sEnd - sIdx)
+                for k in seenKeys[sIdx..<sEnd] {
+                    if let v = seenCopy[k] { sDict[k] = v }
+                }
+
+                let pageSnapshot = RegistrationSnapshot(
+                    devicesByPubkey: pDict,
+                    tombstones: tDict,
+                    seenEventIDs: sDict
+                )
+                let reqPayload = ClusterSyncRequest(
+                    paginated: true,
+                    pushSnapshot: pageSnapshot,
+                    pull: isFirstPage,
+                    cursor: nil,
+                    limit: effectiveLimit,
+                    includeDevices: isFirstPage ? reqIncludeDevices : nil,
+                    includeTombstones: isFirstPage ? reqIncludeTombstones : nil,
+                    includeSeenEvents: isFirstPage ? reqIncludeSeenEvents : nil,
+                    seenSince: isFirstPage ? seenSince : nil
+                )
+                guard let encoded = try? encoder.encode(reqPayload) else {
+                    return encodedRequests
+                }
+                if encoded.count <= safeMaxBytes || step <= 1 {
+                    encodedRequests.append(encoded)
+                    pIdx = pEnd
+                    tIdx = tEnd
+                    sIdx = sEnd
+                    break
+                }
+                step = max(1, step / 2)
+            }
+        }
+
+        return encodedRequests
     }
 
     /// Removes all registrations and tombstones whose timestamp has exceeded `registrationTTL`.
@@ -763,10 +1018,13 @@ public final class RegistrationStore: @unchecked Sendable {
     private func insertSeenKeyLocked(_ key: String, at timestamp: Date) {
         seenEventTimestamps[key] = timestamp
         seenKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
+        seenEventsStateGeneration &+= 1
     }
 
     private func removeSeenKeyLocked(_ key: String) {
-        seenEventTimestamps.removeValue(forKey: key)
+        if seenEventTimestamps.removeValue(forKey: key) != nil {
+            seenEventsStateGeneration &+= 1
+        }
         let base = Self.baseEventID(fromSeenKey: key)
         if var set = seenKeysByEventID[base] {
             set.remove(key)
@@ -810,7 +1068,11 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     private func pruneInFlightLocked(at date: Date) {
-        for (pairKey, startedAt) in Array(inFlightDeliveries) where isInFlightExpired(startedAt, at: date) {
+        var expired: [String] = []
+        for (pairKey, startedAt) in inFlightDeliveries where isInFlightExpired(startedAt, at: date) {
+            expired.append(pairKey)
+        }
+        for pairKey in expired {
             removeInFlightKeyLocked(pairKey)
         }
         if inFlightDeliveries.count > Self.maxSeenEvents {
@@ -877,7 +1139,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         lock.withLock {
             removeInFlightKeyLocked(pairKey)
-            _ = pruneSeenEventsLocked(at: current)
+            _ = pruneSeenEventsIfDueLocked(at: current)
             insertSeenKeyLocked(pairKey, at: current)
             _ = trimSeenEventsLocked()
             persistLocked()
@@ -928,8 +1190,10 @@ public final class RegistrationStore: @unchecked Sendable {
     public func markEventSeenIfNew(_ eventID: String, now: Date? = nil) -> Bool {
         let current = now ?? clock()
         return lock.withLock {
-            _ = pruneSeenEventsLocked(at: current)
-            guard seenEventTimestamps[eventID] == nil else { return false }
+            _ = pruneSeenEventsIfDueLocked(at: current)
+            if let existing = seenEventTimestamps[eventID], !isSeenEventExpired(existing, at: current) {
+                return false
+            }
             insertSeenKeyLocked(eventID, at: current)
             _ = trimSeenEventsLocked()
             persistLocked()
@@ -1004,13 +1268,24 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     @discardableResult
-    private func pruneSeenEventsLocked(at date: Date) -> Int {
-        var removed = 0
-        for (key, seenAt) in Array(seenEventTimestamps) where isSeenEventExpired(seenAt, at: date) {
-            removeSeenKeyLocked(key)
-            removed += 1
+    private func pruneSeenEventsIfDueLocked(at date: Date) -> Int {
+        if let last = lastSeenPruneAt, abs(date.timeIntervalSince(last)) < Self.readPruneMinIntervalSeconds {
+            return 0
         }
-        return removed
+        return pruneSeenEventsLocked(at: date)
+    }
+
+    @discardableResult
+    private func pruneSeenEventsLocked(at date: Date) -> Int {
+        lastSeenPruneAt = date
+        var expired: [String] = []
+        for (key, seenAt) in seenEventTimestamps where isSeenEventExpired(seenAt, at: date) {
+            expired.append(key)
+        }
+        for key in expired {
+            removeSeenKeyLocked(key)
+        }
+        return expired.count
     }
 
     @discardableResult
@@ -1036,6 +1311,7 @@ public final class RegistrationStore: @unchecked Sendable {
         for (pairKey, _) in oldest {
             tombstones.removeValue(forKey: pairKey)
         }
+        tombstonesStateGeneration &+= 1
         return true
     }
 
@@ -1051,6 +1327,7 @@ public final class RegistrationStore: @unchecked Sendable {
             list.removeFirst(list.count - Self.maxDevicesPerPubkey)
         }
         devicesByPubkey[pubkeyHex] = list
+        devicesStateGeneration &+= 1
     }
 
     private func mergeDeviceLocked(pubkeyHex: String, device: DeviceRegistration, at current: Date) -> Bool {
@@ -1069,7 +1346,9 @@ public final class RegistrationStore: @unchecked Sendable {
         if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
             return false
         }
-        tombstones.removeValue(forKey: pairKey)
+        if tombstones.removeValue(forKey: pairKey) != nil {
+            tombstonesStateGeneration &+= 1
+        }
         upsertDeviceLocked(pubkeyHex: pubkeyHex, device: device)
         return true
     }
@@ -1087,6 +1366,7 @@ public final class RegistrationStore: @unchecked Sendable {
         if let existingTombstone = tombstones[pairKey] {
             if deletedAt > existingTombstone {
                 tombstones[pairKey] = deletedAt
+                tombstonesStateGeneration &+= 1
                 mutated = true
             }
         } else {
@@ -1098,6 +1378,7 @@ public final class RegistrationStore: @unchecked Sendable {
             } ?? false
             if !newerDeviceExists {
                 tombstones[pairKey] = deletedAt
+                tombstonesStateGeneration &+= 1
                 _ = trimTombstonesLocked()
                 mutated = true
             }
@@ -1110,6 +1391,7 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             if list.count != before {
                 mutated = true
+                devicesStateGeneration &+= 1
                 if list.isEmpty {
                     devicesByPubkey.removeValue(forKey: owner.pubkey)
                 } else {
@@ -1121,18 +1403,42 @@ public final class RegistrationStore: @unchecked Sendable {
         return mutated
     }
 
-    private func pruneIfDueLocked(at date: Date, persistIfChanged: Bool) {
-        if let last = lastPruneAt, abs(date.timeIntervalSince(last)) < Self.readPruneMinIntervalSeconds {
-            return
+    private struct PruneResult {
+        let removedDevices: Int
+        let removedPubkeys: Int
+        let removedTombstones: Int
+        let removedSeenEvents: Int
+
+        var removedAny: Bool {
+            removedDevices > 0 || removedTombstones > 0 || removedSeenEvents > 0
         }
-        _ = pruneLocked(at: date, persistIfChanged: persistIfChanged)
+
+        static let none = PruneResult(removedDevices: 0, removedPubkeys: 0, removedTombstones: 0, removedSeenEvents: 0)
+    }
+
+    @discardableResult
+    private func pruneIfDueLocked(at date: Date, persistIfChanged: Bool) -> PruneResult {
+        if let last = lastPruneAt, abs(date.timeIntervalSince(last)) < Self.readPruneMinIntervalSeconds {
+            return .none
+        }
+        return pruneLockedDetailed(at: date, persistIfChanged: persistIfChanged)
     }
 
     private func pruneLocked(at date: Date, persistIfChanged: Bool) -> Int {
+        pruneLockedDetailed(at: date, persistIfChanged: persistIfChanged).removedDevices
+    }
+
+    private func pruneLockedDetailed(at date: Date, persistIfChanged: Bool) -> PruneResult {
         lastPruneAt = date
+        var keysWithExpired: [String] = []
+        for (key, list) in devicesByPubkey {
+            if list.contains(where: { isExpired($0.updatedAt, at: date) }) {
+                keysWithExpired.append(key)
+            }
+        }
         var removedDevices = 0
         var removedPubkeys = 0
-        for key in Array(devicesByPubkey.keys) {
+        for key in keysWithExpired {
             guard var list = devicesByPubkey[key] else { continue }
             let before = list.count
             list.removeAll { isExpired($0.updatedAt, at: date) }
@@ -1144,23 +1450,120 @@ public final class RegistrationStore: @unchecked Sendable {
                 devicesByPubkey[key] = list
             }
         }
+        if removedDevices > 0 {
+            devicesStateGeneration &+= 1
+        }
         if removedPubkeys > 0 {
             pubkeySetGeneration &+= 1
         }
 
-        var removedTombstones = 0
+        var expiredTombstones: [String] = []
         for (pairKey, deletedAt) in tombstones where isExpired(deletedAt, at: date) {
+            expiredTombstones.append(pairKey)
+        }
+        for pairKey in expiredTombstones {
             tombstones.removeValue(forKey: pairKey)
-            removedTombstones += 1
+        }
+        let removedTombstones = expiredTombstones.count
+        if removedTombstones > 0 {
+            tombstonesStateGeneration &+= 1
         }
 
         let removedSeenEvents = pruneSeenEventsLocked(at: date)
         pruneInFlightLocked(at: date)
 
-        if (removedDevices > 0 || removedTombstones > 0 || removedSeenEvents > 0) && persistIfChanged {
+        let result = PruneResult(
+            removedDevices: removedDevices,
+            removedPubkeys: removedPubkeys,
+            removedTombstones: removedTombstones,
+            removedSeenEvents: removedSeenEvents
+        )
+        if result.removedAny && persistIfChanged {
             persistLocked()
         }
-        return removedDevices
+        return result
+    }
+
+    private struct MultisetHash256 {
+        var w0: UInt64 = 0
+        var w1: UInt64 = 0
+        var w2: UInt64 = 0
+        var w3: UInt64 = 0
+
+        mutating func add(_ digest: SHA256.Digest) {
+            digest.withUnsafeBytes { raw in
+                w0 &+= Self.readLE64(raw, offset: 0)
+                w1 &+= Self.readLE64(raw, offset: 8)
+                w2 &+= Self.readLE64(raw, offset: 16)
+                w3 &+= Self.readLE64(raw, offset: 24)
+            }
+        }
+
+        private static func readLE64(_ raw: UnsafeRawBufferPointer, offset: Int) -> UInt64 {
+            var value: UInt64 = 0
+            for i in 0..<8 {
+                value |= UInt64(raw[offset + i]) << (UInt64(i) * 8)
+            }
+            return value
+        }
+
+        var hexString: String {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            for (wordIdx, word) in [w0, w1, w2, w3].enumerated() {
+                let base = wordIdx * 8
+                for i in 0..<8 {
+                    bytes[base + i] = UInt8(truncatingIfNeeded: word >> (UInt64(i) * 8))
+                }
+            }
+            return NIP98Verifier.lowercaseHex(bytes)
+        }
+    }
+
+    private static func canonicalTimestampMicros(_ date: Date) -> Int64 {
+        let micros = (date.timeIntervalSince1970 * 1_000_000.0).rounded()
+        if !micros.isFinite { return 0 }
+        if micros >= Double(Int64.max) { return Int64.max }
+        if micros <= Double(Int64.min) { return Int64.min }
+        return Int64(micros)
+    }
+
+    private static func hashUTF8String(_ s: String) -> SHA256.Digest {
+        var copy = s
+        return copy.withUTF8 { buf in
+            var hasher = SHA256()
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+            return hasher.finalize()
+        }
+    }
+
+    private static func computeDevicesDigest(_ devices: [String: [DeviceRegistration]]) -> String {
+        var acc = MultisetHash256()
+        for (pubkey, list) in devices {
+            let pk = pubkey.lowercased()
+            for d in list {
+                let line = "dev\0\(pk)\0\(d.token.lowercased())\0\(d.platform)\0\(d.bundleID ?? "")\0\(d.sandbox ? 1 : 0)\0\(d.silentOnly ? 1 : 0)\0\(canonicalTimestampMicros(d.updatedAt))"
+                acc.add(hashUTF8String(line))
+            }
+        }
+        return acc.hexString
+    }
+
+    private static func computeTombstonesDigest(_ tombstones: [String: Date]) -> String {
+        var acc = MultisetHash256()
+        for (pairKey, deletedAt) in tombstones {
+            let line = "tomb\0\(pairKey)\0\(canonicalTimestampMicros(deletedAt))"
+            acc.add(hashUTF8String(line))
+        }
+        return acc.hexString
+    }
+
+    private static func computeSeenEventsDigest(_ seen: [String: Date]) -> String {
+        var acc = MultisetHash256()
+        for (seenKey, seenAt) in seen {
+            let line = "seen\0\(seenKey)\0\(canonicalTimestampMicros(seenAt))"
+            acc.add(hashUTF8String(line))
+        }
+        return acc.hexString
     }
 
     private func load() {
@@ -1187,6 +1590,9 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
                 rebuildSeenIndexLocked()
                 pubkeySetGeneration &+= 1
+                devicesStateGeneration &+= 1
+                tombstonesStateGeneration &+= 1
+                seenEventsStateGeneration &+= 1
                 _ = trimSeenEventsLocked()
                 _ = trimTombstonesLocked()
                 _ = pruneLocked(at: current, persistIfChanged: true)
@@ -1199,6 +1605,9 @@ public final class RegistrationStore: @unchecked Sendable {
                 seenEventTimestamps = [:]
                 seenKeysByEventID = [:]
                 pubkeySetGeneration &+= 1
+                devicesStateGeneration &+= 1
+                tombstonesStateGeneration &+= 1
+                seenEventsStateGeneration &+= 1
                 _ = pruneLocked(at: current, persistIfChanged: true)
             }
         }

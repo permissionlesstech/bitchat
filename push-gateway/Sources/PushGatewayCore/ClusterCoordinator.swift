@@ -354,6 +354,11 @@ public final class ClusterCoordinator: @unchecked Sendable {
 
     public static let defaultSyncPageLimit = RegistrationStore.defaultSyncPageLimit
     private static let maxSyncPages = 256
+    /// Overlap window subtracted from `lastSeenSyncAt` during delta `seenEventIDs` syncs
+    /// so clock skew and multi-hop propagation across regions never drop recent dedup keys.
+    private static let seenDeltaOverlapSeconds: TimeInterval = 15 * 60
+    /// Periodically run a full `seenEventIDs` anti-entropy sweep when digests still differ.
+    private static let fullSeenSyncIntervalSeconds: TimeInterval = 6 * 60 * 60
 
     private let config: ClusterConfiguration
     private let store: RegistrationStore
@@ -364,12 +369,15 @@ public final class ClusterCoordinator: @unchecked Sendable {
 
     private var discoveredPeers: [ClusterPeer]
     private var failureCountsByNodeID: [String: Int] = [:]
+    private var lastSeenSyncAtByNodeID: [String: Date] = [:]
+    private var lastFullSeenSyncAtByNodeID: [String: Date] = [:]
     private var activeNodes: [String]
     private var topologyGeneration: UInt64 = 1
     private var cachedCounts: (storeGen: UInt64, topoGen: UInt64, registered: Int, owned: Int)?
     private var roundRobinCursor = 0
     private var syncTimer: DispatchSourceTimer?
     private var isRunning = false
+    private var isSyncInProgress = false
 
     public init(
         config: ClusterConfiguration,
@@ -522,7 +530,19 @@ public final class ClusterCoordinator: @unchecked Sendable {
 
     /// Re-runs peer discovery, updates Rendezvous ownership, and runs bidirectional
     /// snapshot anti-entropy sync with either all peers (on boot) or one round-robin peer.
+    /// Skips overlapping invocations while a prior sync round is still in flight so slow
+    /// high-RTT peers can never stack concurrent full-store copies in memory.
     public func refreshDiscoveryAndSync(syncAllPeers: Bool = false) async {
+        let acquired: Bool = lock.withLock {
+            guard !isSyncInProgress else { return false }
+            isSyncInProgress = true
+            return true
+        }
+        guard acquired else { return }
+        defer {
+            lock.withLock { isSyncInProgress = false }
+        }
+
         let peers = config.peerDiscovery()
         let (topologyChanged, peersToSync) = updateDiscoveredPeers(peers, selectAll: syncAllPeers)
 
@@ -600,9 +620,11 @@ public final class ClusterCoordinator: @unchecked Sendable {
             let sortedPeers = uniqueByID.values.sorted { $0.nodeID < $1.nodeID }
             discoveredPeers = sortedPeers
 
-            // Drop failure tracking for peers no longer present in DNS.
+            // Drop failure and sync tracking for peers no longer present in DNS.
             let knownIDs = Set(uniqueByID.keys)
             failureCountsByNodeID = failureCountsByNodeID.filter { knownIDs.contains($0.key) }
+            lastSeenSyncAtByNodeID = lastSeenSyncAtByNodeID.filter { knownIDs.contains($0.key) }
+            lastFullSeenSyncAtByNodeID = lastFullSeenSyncAtByNodeID.filter { knownIDs.contains($0.key) }
 
             let topologyChanged = recomputeActiveNodesLocked()
             let others = sortedPeers.filter { $0.nodeID != config.selfPeer.nodeID }
@@ -657,9 +679,25 @@ public final class ClusterCoordinator: @unchecked Sendable {
         }
     }
 
+    private func recordSyncSuccess(for peer: ClusterPeer, at syncTime: Date, syncedFullSeen: Bool) {
+        lock.withLock {
+            failureCountsByNodeID[peer.nodeID] = 0
+            lastSeenSyncAtByNodeID[peer.nodeID] = syncTime
+            if syncedFullSeen {
+                lastFullSeenSyncAtByNodeID[peer.nodeID] = syncTime
+            }
+        }
+    }
+
     private func recordFailure(for peer: ClusterPeer) {
         lock.withLock {
-            failureCountsByNodeID[peer.nodeID, default: 0] += 1
+            let failures = (failureCountsByNodeID[peer.nodeID] ?? 0) + 1
+            failureCountsByNodeID[peer.nodeID] = failures
+            if failures >= config.maxConsecutiveFailures {
+                // Force a full anti-entropy sweep once an evicted peer recovers.
+                lastSeenSyncAtByNodeID.removeValue(forKey: peer.nodeID)
+                lastFullSeenSyncAtByNodeID.removeValue(forKey: peer.nodeID)
+            }
         }
     }
 
@@ -690,24 +728,93 @@ public final class ClusterCoordinator: @unchecked Sendable {
     }
 
     private func syncWithPeer(_ peer: ClusterPeer) async -> Bool {
-        let localPages = store.snapshotPagesForPush(limit: syncPageLimit)
+        let syncNow = store.currentTime()
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
-        var mergedAnyChange = false
 
-        // 1. Exchange local page 0 and pull remote page 0 in a single round-trip.
-        let initialReqPayload = ClusterSyncRequest(
+        // 0. Lightweight digest probe (`pull: false`, `pushSnapshot: nil`).
+        //    - Modern peers return per-section SHA-256 multiset digests (~290 bytes), allowing
+        //      converged peers to finish in 1 tiny round-trip and diverged peers to sync ONLY
+        //      the differing section(s) (with timestamp deltas for `seenEventIDs`).
+        //    - Older peers ignore unknown fields and return `digests: nil`, falling back cleanly
+        //      to full paginated sync during rolling deploys.
+        let probePayload = ClusterSyncRequest(
             paginated: true,
-            pushSnapshot: localPages.first,
-            pull: true,
+            pushSnapshot: nil,
+            pull: false,
             cursor: nil,
             limit: syncPageLimit
         )
-        guard let initialBody = try? encoder.encode(initialReqPayload),
+        guard let probeBody = try? encoder.encode(probePayload),
+              let probeReq = makeInternalRequest(path: "/internal/sync", body: probeBody, to: peer) else {
+            return false
+        }
+
+        let remoteDigests: ClusterSyncDigests?
+        do {
+            let (data, status) = try await sendRequest(probeReq)
+            guard (200..<300).contains(status),
+                  let decoded = try? decoder.decode(ClusterSyncResponse.self, from: data) else {
+                recordFailure(for: peer)
+                return false
+            }
+            remoteDigests = decoded.digests
+        } catch {
+            recordFailure(for: peer)
+            return false
+        }
+
+        let syncDevices: Bool
+        let syncTombstones: Bool
+        let syncSeenEvents: Bool
+        if let remoteDigests {
+            let localDigests = store.syncDigests(now: syncNow)
+            syncDevices = remoteDigests.devices != localDigests.devices
+            syncTombstones = remoteDigests.tombstones != localDigests.tombstones
+            syncSeenEvents = remoteDigests.seenEvents != localDigests.seenEvents
+            if !syncDevices && !syncTombstones && !syncSeenEvents {
+                recordSyncSuccess(for: peer, at: syncNow, syncedFullSeen: true)
+                return false
+            }
+        } else {
+            syncDevices = true
+            syncTombstones = true
+            syncSeenEvents = true
+        }
+
+        let seenSince: Date?
+        if syncSeenEvents && remoteDigests != nil {
+            let (lastSeen, lastFull): (Date?, Date?) = lock.withLock {
+                (lastSeenSyncAtByNodeID[peer.nodeID], lastFullSeenSyncAtByNodeID[peer.nodeID])
+            }
+            if let lastSeen,
+               let lastFull,
+               syncNow >= lastSeen,
+               syncNow.timeIntervalSince(lastFull) < Self.fullSeenSyncIntervalSeconds {
+                seenSince = lastSeen.addingTimeInterval(-Self.seenDeltaOverlapSeconds)
+            } else {
+                seenSince = nil
+            }
+        } else {
+            seenSince = nil
+        }
+
+        let encodedPushRequests = store.encodedPushSyncRequests(
+            includeDevices: syncDevices,
+            includeTombstones: syncTombstones,
+            includeSeenEvents: syncSeenEvents,
+            seenSince: seenSince,
+            limit: syncPageLimit,
+            now: syncNow
+        )
+        guard let initialBody = encodedPushRequests.first,
               let initialReq = makeInternalRequest(path: "/internal/sync", body: initialBody, to: peer) else {
             return false
         }
 
+        var mergedAnyChange = false
+
+        // 1. Exchange local page 0 and pull remote page 0 in a single round-trip.
         let firstResponse: ClusterSyncResponse
         do {
             let (data, status) = try await sendRequest(initialReq)
@@ -717,7 +824,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
                 return false
             }
             firstResponse = decoded
-            if store.merge(snapshot: firstResponse.asSnapshot) {
+            if store.merge(snapshot: firstResponse.asSnapshot, now: syncNow) {
                 mergedAnyChange = true
             }
         } catch {
@@ -725,18 +832,10 @@ public final class ClusterCoordinator: @unchecked Sendable {
             return false
         }
 
-        // 2. Push any remaining local snapshot pages (`pull: false` keeps responses tiny).
-        if localPages.count > 1 {
-            for page in localPages.dropFirst() {
-                let pushPayload = ClusterSyncRequest(
-                    paginated: true,
-                    pushSnapshot: page,
-                    pull: false,
-                    cursor: nil,
-                    limit: syncPageLimit
-                )
-                guard let pushBody = try? encoder.encode(pushPayload),
-                      let pushReq = makeInternalRequest(path: "/internal/sync", body: pushBody, to: peer) else {
+        // 2. Push any remaining pre-encoded local snapshot pages (`pull: false` keeps responses tiny).
+        if encodedPushRequests.count > 1 {
+            for pushBody in encodedPushRequests.dropFirst() {
+                guard let pushReq = makeInternalRequest(path: "/internal/sync", body: pushBody, to: peer) else {
                     recordFailure(for: peer)
                     return mergedAnyChange
                 }
@@ -754,6 +853,9 @@ public final class ClusterCoordinator: @unchecked Sendable {
         }
 
         // 3. Pull any remaining remote snapshot pages until `nextCursor == nil`.
+        let reqIncludeDevices: Bool? = syncDevices ? nil : false
+        let reqIncludeTombstones: Bool? = syncTombstones ? nil : false
+        let reqIncludeSeenEvents: Bool? = syncSeenEvents ? nil : false
         var cursor = firstResponse.nextCursor
         var pullCount = 1
         while let activeCursor = cursor, pullCount < Self.maxSyncPages {
@@ -762,7 +864,11 @@ public final class ClusterCoordinator: @unchecked Sendable {
                 pushSnapshot: nil,
                 pull: true,
                 cursor: activeCursor,
-                limit: syncPageLimit
+                limit: syncPageLimit,
+                includeDevices: reqIncludeDevices,
+                includeTombstones: reqIncludeTombstones,
+                includeSeenEvents: reqIncludeSeenEvents,
+                seenSince: seenSince
             )
             guard let pullBody = try? encoder.encode(pullPayload),
                   let pullReq = makeInternalRequest(path: "/internal/sync", body: pullBody, to: peer) else {
@@ -776,7 +882,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
                     recordFailure(for: peer)
                     return mergedAnyChange
                 }
-                if store.merge(snapshot: pageResp.asSnapshot) {
+                if store.merge(snapshot: pageResp.asSnapshot, now: syncNow) {
                     mergedAnyChange = true
                 }
                 if pageResp.nextCursor == activeCursor {
@@ -790,7 +896,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
             }
         }
 
-        recordSuccess(for: peer)
+        recordSyncSuccess(for: peer, at: syncNow, syncedFullSeen: !syncSeenEvents || seenSince == nil)
         return mergedAnyChange
     }
 }

@@ -80,6 +80,7 @@ public final class RelayWatcher: @unchecked Sendable {
     private var isStopped = false
     private var sweepTimer: DispatchSourceTimer?
     private var lastSubscribedPubkeys: [String]?
+    private var lastSubscribedPubkeySet: Set<String> = []
     private let subscriptionIDPrefix = "gw-sub"
     private var subscriptionSequence: UInt64 = 0
     private var logicalActiveSubIDs: [String] = []
@@ -135,6 +136,7 @@ public final class RelayWatcher: @unchecked Sendable {
             // Relays that connect later get this set; after this, only broadcasts change it.
             if lastSubscribedPubkeys == nil {
                 lastSubscribedPubkeys = pubkeys
+                lastSubscribedPubkeySet = Set(pubkeys)
             }
             startExpirySweepTimerLocked()
         }
@@ -191,6 +193,7 @@ public final class RelayWatcher: @unchecked Sendable {
         // The next start must seed its filters from the current registrations.
         // Keep subscriptionSequence monotonic so late frames cannot match a new subscription.
         lastSubscribedPubkeys = nil
+        lastSubscribedPubkeySet.removeAll()
         logicalActiveSubIDs.removeAll()
         subStateByRelay.removeAll()
         simulatedSendersByRelay.removeAll()
@@ -322,6 +325,7 @@ public final class RelayWatcher: @unchecked Sendable {
         lock.withLock {
             guard !isStopped else { return }
             lastSubscribedPubkeys = pubkeys
+            lastSubscribedPubkeySet = Set(pubkeys)
             if pubkeys.isEmpty {
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
@@ -360,6 +364,7 @@ public final class RelayWatcher: @unchecked Sendable {
         lock.withLock {
             guard !isStopped else { return }
             lastSubscribedPubkeys = pubkeys
+            lastSubscribedPubkeySet = Set(pubkeys)
             if pubkeys.isEmpty {
                 for (url, task) in tasksByURL {
                     let key = url.absoluteString
@@ -645,7 +650,7 @@ public final class RelayWatcher: @unchecked Sendable {
         // evict legitimate dedup entries, or force disk rewrites with unregistered pubkeys.
         var deliveries: [(pubkey: String, devices: [DeviceRegistration])] = []
         var prunedPreviouslySubscribed = false
-        let subscribedSnapshot = lock.withLock { Set(lastSubscribedPubkeys ?? []) }
+        let subscribedSnapshot = lock.withLock { lastSubscribedPubkeySet }
         for pubkey in recipientPubkeys {
             let devices = store.devices(forPubkeyHex: pubkey, now: currentNow)
             if devices.isEmpty {
