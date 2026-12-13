@@ -584,6 +584,52 @@ struct ImageUtilsTests {
         #expect(stableID != nil)
     }
 
+    @Test
+    func imagePreviewZoomPolicy_tracksDownwardDismissSmoothlyAcrossLateralDriftAndChecksConeOnEnd() {
+        // Upward or flat drags stay inactive so chrome and image position remain anchored.
+        #expect(!ImagePreviewZoomPolicy.isActiveDismissDrag(translation: .zero))
+        #expect(!ImagePreviewZoomPolicy.isActiveDismissDrag(translation: CGSize(width: 40, height: -12)))
+        #expect(ImagePreviewZoomPolicy.activeDismissOffset(for: CGSize(width: 40, height: -12)) == .zero)
+
+        // Downward pull continues tracking smoothly even when thumb drifts outside the 0.8 angle cone mid-gesture,
+        // avoiding a discontinuous snap to .zero while @GestureState resets `state` before each `.updating` call.
+        let driftedMidDrag = CGSize(width: 140, height: 95)
+        #expect(ImagePreviewZoomPolicy.isActiveDismissDrag(translation: driftedMidDrag))
+        let midOffset = ImagePreviewZoomPolicy.activeDismissOffset(for: driftedMidDrag)
+        #expect(abs(midOffset.width - 49.0) < 0.001)
+        #expect(midOffset.height == 95)
+
+        // Release still enforces the vertical cone (`abs(height) >= abs(width) * 0.8`) and distance threshold.
+        #expect(!ImagePreviewZoomPolicy.shouldDismiss(translation: driftedMidDrag, predictedEndTranslation: CGSize(width: 240, height: 180)))
+        #expect(ImagePreviewZoomPolicy.shouldDismiss(translation: CGSize(width: 50, height: 120), predictedEndTranslation: CGSize(width: 60, height: 150)))
+    }
+
+    @Test
+    func imagePreviewZoomPolicy_detectsSymlinkedAndHardlinkedSelfSaveDestinations() throws {
+        let realDir = makeTemporaryDirectoryURL("image-selfsave-real-\(UUID().uuidString)")
+        let symlinkParent = makeTemporaryDirectoryURL("image-selfsave-linkparent-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: realDir)
+            try? FileManager.default.removeItem(at: symlinkParent)
+        }
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symlinkParent, withIntermediateDirectories: true)
+
+        let sourceURL = try writeSourcePNG(size: CGSize(width: 32, height: 32), to: realDir)
+        let symlinkDir = symlinkParent.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realDir)
+
+        let symlinkedSameFile = symlinkDir.appendingPathComponent(sourceURL.lastPathComponent)
+        let hardlinkedSameFile = realDir.appendingPathComponent("hardlink_\(sourceURL.lastPathComponent)")
+        try FileManager.default.linkItem(at: sourceURL, to: hardlinkedSameFile)
+        let distinctCopyDestination = symlinkDir.appendingPathComponent("copy_\(sourceURL.lastPathComponent)")
+
+        #expect(ImagePreviewZoomPolicy.isSameFile(sourceURL, as: sourceURL))
+        #expect(ImagePreviewZoomPolicy.isSameFile(symlinkedSameFile, as: sourceURL))
+        #expect(ImagePreviewZoomPolicy.isSameFile(hardlinkedSameFile, as: sourceURL))
+        #expect(!ImagePreviewZoomPolicy.isSameFile(distinctCopyDestination, as: sourceURL))
+    }
+
     #if os(iOS)
     @Test
     func processUIImage_usesUTCTimestampInOutgoingFilename() throws {
