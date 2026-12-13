@@ -17,7 +17,7 @@ final class MessageRouter {
     var nostrTransport: NostrTransport? { routes.nostrTransport }
     private let now: () -> Date
     private let courierDirectory: CourierDirectory
-    private let outboxStore: MessageOutboxStore?
+    let outboxStore: MessageOutboxStore?
     private let connectedTransportFailoverDelaySeconds: TimeInterval
 
     /// Invoked whenever a retained private message is dropped without a

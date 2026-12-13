@@ -26,7 +26,7 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         case transientError
     }
 
-    private let fileStore: AppSupportFileStore
+    let fileStore: AppSupportFileStore
     private let saveEventIDs: (([String]) throws -> Void)?
     private let readData: (URL) throws -> Data
     // All file access is serialized here: appends are read-modify-write, and
@@ -40,11 +40,13 @@ final class NostrProcessedEventStore: @unchecked Sendable {
     private var deferredCap = 0
 
     init(
+        persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         saveEventIDs: (([String]) throws -> Void)? = nil,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
     ) {
         self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "nostr",
             fileName: "processed-events.json",

@@ -1110,10 +1110,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 dependencies: deps,
                 transport: transport,
                 nostrTransport: dmNostrTransport,
+                geohashNostrTransport: geoNostrTransport,
                 userDefaults: defaults
             )
             defer { runtime.chatViewModel.groupStore.wipe() }
-            runtime.chatViewModel.geohashNostrTransportStorage = geoNostrTransport
 
             // Drain the initial NostrTransport relayConnectivity startup hop before seeding pending work.
             await Task.yield()
@@ -1289,13 +1289,34 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                     peerInteropStore: NostrPeerInteropStore()
                 )
             )
+            let injectedGeoNostr = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { nil },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { _, completion in completion(false) },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(false).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
             let runtime = AppRuntime(
                 keychain: MockKeychain(),
                 idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
                 dependencies: deps,
-                nostrTransport: injectedNostr
+                nostrTransport: injectedNostr,
+                geohashNostrTransport: injectedGeoNostr
             )
             #expect(runtime.chatViewModel.messageRouter.nostrTransport === injectedNostr)
+            #expect(runtime.chatViewModel.geohashNostrTransportStorage === injectedGeoNostr)
+            #expect(runtime.chatViewModel.messageRouter.outboxStore?.fileURL == nil)
+            #expect(runtime.chatViewModel.deduplicationService.nostrEventStore?.fileStore.fileURL == nil)
             #expect(!runtime.chatViewModel.isNostrActivationAllowed())
             allowNostr.withLock { $0 = true }
             #expect(runtime.chatViewModel.isNostrActivationAllowed())
