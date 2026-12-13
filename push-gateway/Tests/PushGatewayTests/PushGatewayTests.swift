@@ -245,7 +245,7 @@ struct PushGatewayTests {
 
         let regBody = try JSONSerialization.data(withJSONObject: [
             "platform": "ios",
-            "token": "deadbeef01020304",
+            "token": String(repeating: "deadbeef01020304", count: 4),
             "pubkey": pubkeyHex,
             "bundle_id": "chat.bitchat",
             "sandbox": true,
@@ -1628,13 +1628,13 @@ struct PushGatewayTests {
         #expect(badTokenResp.statusCode == 400)
 
         // Disallowed bundle_id -> 400
-        let badBundleBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": pub1, "bundle_id": "com.attacker.evil\r\nX-Inject: 1"])
+        let badBundleBody = try JSONSerialization.data(withJSONObject: ["token": String(repeating: "deadbeef01020304", count: 4), "pubkey": pub1, "bundle_id": "com.attacker.evil\r\nX-Inject: 1"])
         let badBundleAuth = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/register", method: "POST", body: badBundleBody, createdAt: Int(baseNow.timeIntervalSince1970) + 1)
         let badBundleResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": badBundleAuth], body: badBundleBody), now: baseNow)
         #expect(badBundleResp.statusCode == 400)
 
         // Valid registration -> 200
-        let goodBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": pub1, "bundle_id": "chat.bitchat"])
+        let goodBody = try JSONSerialization.data(withJSONObject: ["token": String(repeating: "deadbeef01020304", count: 4), "pubkey": pub1, "bundle_id": "chat.bitchat"])
         let goodAuth = try makeSignedNIP98Header(key: user1, url: "https://push.bitchat.free/v1/register", method: "POST", body: goodBody, createdAt: Int(baseNow.timeIntervalSince1970) + 2)
         let goodResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": goodAuth], body: goodBody), now: baseNow)
         #expect(goodResp.statusCode == 200)
@@ -1646,7 +1646,7 @@ struct PushGatewayTests {
         // Second user exceeds maxPubkeys (1) -> 503
         let user2 = try BitSecp256k1.SchnorrPrivateKey()
         let pub2 = user2.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
-        let user2Body = try JSONSerialization.data(withJSONObject: ["token": "deadbeef090a0b0c", "pubkey": pub2, "bundle_id": "chat.bitchat"])
+        let user2Body = try JSONSerialization.data(withJSONObject: ["token": String(repeating: "deadbeef090a0b0c", count: 4), "pubkey": pub2, "bundle_id": "chat.bitchat"])
         let user2Auth = try makeSignedNIP98Header(key: user2, url: "https://push.bitchat.free/v1/register", method: "POST", body: user2Body, createdAt: Int(baseNow.timeIntervalSince1970) + 3)
         let capResp = await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": user2Auth], body: user2Body), now: baseNow)
         #expect(capResp.statusCode == 503)
@@ -1658,7 +1658,7 @@ struct PushGatewayTests {
         #expect((await router.handle(HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": tp2], body: Data()), now: baseNow)).statusCode == 429)
 
         // Tombstone cap trims oldest entries
-        _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020304", now: baseNow)
+        _ = store.unregister(pubkeyHex: pub1, token: String(repeating: "deadbeef01020304", count: 4), now: baseNow)
         _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020305", now: baseNow.addingTimeInterval(1))
         _ = store.unregister(pubkeyHex: pub1, token: "deadbeef01020306", now: baseNow.addingTimeInterval(2))
         #expect(store.snapshot(now: baseNow.addingTimeInterval(3)).tombstones.count == 2)
@@ -1705,13 +1705,13 @@ struct PushGatewayTests {
         // An oversized free-form value is stored as the default name, not kept.
         let bulky = try await register(
             try BitSecp256k1.SchnorrPrivateKey(),
-            token: "deadbeef01020304",
+            token: String(repeating: "deadbeef01020304", count: 4),
             platform: String(repeating: "x", count: 60_000),
             at: 0
         )
         #expect(store.devices(forPubkeyHex: bulky, now: baseNow).map(\.platform) == ["ios"])
 
-        let mac = try await register(try BitSecp256k1.SchnorrPrivateKey(), token: "deadbeef05060708", platform: " macOS ", at: 1)
+        let mac = try await register(try BitSecp256k1.SchnorrPrivateKey(), token: String(repeating: "deadbeef05060708", count: 4), platform: " macOS ", at: 1)
         #expect(store.devices(forPubkeyHex: mac, now: baseNow).map(\.platform) == ["macos"])
     }
 
@@ -1825,7 +1825,7 @@ struct PushGatewayTests {
             allowedOrigins: ["https://push.bitchat.free"],
             onSubscriptionsChanged: { subRefreshCount.value += 1 }
         )
-        let regBody = try JSONSerialization.data(withJSONObject: ["token": "deadbeef01020304", "pubkey": userPub, "bundle_id": "chat.bitchat"])
+        let regBody = try JSONSerialization.data(withJSONObject: ["token": String(repeating: "deadbeef01020304", count: 4), "pubkey": userPub, "bundle_id": "chat.bitchat"])
         let regAuth = try makeSignedNIP98Header(key: user, url: "https://push.bitchat.free/v1/register", method: "POST", body: regBody, createdAt: Int(baseNow.timeIntervalSince1970))
         #expect((await router.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": regAuth], body: regBody), now: baseNow)).statusCode == 200)
         #expect(subRefreshCount.value == 1)
@@ -2132,6 +2132,60 @@ struct PushGatewayTests {
         #expect(POSIXHTTPServer.bodyLimit(forHeaderText: "POST /internal/sync HTTP/1.1\r\nHost: x\r\n\(ClusterAuth.headerName): \(secret)", router: publicOnly) == 64 * 1024)
         #expect((await internalOnly.handle(HTTPRequest(method: "POST", path: "/v1/register", headers: [:], body: Data()))).statusCode == 404)
         #expect((await internalOnly.handle(HTTPRequest(method: "POST", path: "/internal/sync", headers: [ClusterAuth.headerName: secret], body: Data()))).statusCode == 200)
+    }
+
+    @Test func publicAndInternalRegisterApplyTheSameDeviceTokenCheck() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let secret = "explicit-cluster-secret-0123456789"
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let router = PushGatewayRouter(
+            store: RegistrationStore(now: { now }),
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"],
+            allowedBundleIDs: ["chat.bitchat"],
+            clusterAuthToken: secret
+        )
+
+        // A token that /v1/register accepts must also pass /internal/register on peers.
+        let cases: [(token: String, expected: Int)] = [
+            (String(repeating: "a", count: 16), 400),
+            (String(repeating: "a", count: 63), 400),
+            (String(repeating: "a", count: 64), 200),
+            (String(repeating: "A", count: 64), 200),
+            (String(repeating: "a", count: 256), 200),
+            (String(repeating: "a", count: 257), 400),
+            (String(repeating: "g", count: 64), 400)
+        ]
+        for (idx, testCase) in cases.enumerated() {
+            let key = try BitSecp256k1.SchnorrPrivateKey()
+            let pubkey = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: ["token": testCase.token, "pubkey": pubkey, "bundle_id": "chat.bitchat"])
+            let auth = try makeSignedNIP98Header(key: key, url: "https://push.bitchat.free/v1/register", method: "POST", body: body, createdAt: Int(now.timeIntervalSince1970) + idx)
+            let publicStatus = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": auth], body: body),
+                now: now
+            ).statusCode
+
+            let internalBody = try JSONEncoder().encode(ClusterRegisterPayload(
+                pubkey: pubkey,
+                device: DeviceRegistration(token: testCase.token, platform: "ios", bundleID: "chat.bitchat", sandbox: false, silentOnly: false, updatedAt: now)
+            ))
+            let internalStatus = await router.handle(
+                HTTPRequest(method: "POST", path: "/internal/register", headers: [ClusterAuth.headerName: secret], body: internalBody),
+                now: now
+            ).statusCode
+
+            #expect(publicStatus == testCase.expected, "public route, token length \(testCase.token.count)")
+            #expect(internalStatus == testCase.expected, "internal route, token length \(testCase.token.count)")
+        }
     }
 
     @Test func clusterTransportSecurityAndSecretResolutionEnforceSafeDefaults() throws {

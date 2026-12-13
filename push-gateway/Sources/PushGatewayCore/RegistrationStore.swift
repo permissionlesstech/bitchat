@@ -255,15 +255,6 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    public func canAcceptRegistration(forPubkeyHex pubkeyHex: String, now: Date? = nil) -> Bool {
-        let key = pubkeyHex.lowercased()
-        let current = now ?? clock()
-        return lock.withLock {
-            _ = pruneLocked(at: current, persistIfChanged: false)
-            return devicesByPubkey[key] != nil || devicesByPubkey.count < maxPubkeys
-        }
-    }
-
     public enum RegisterResult: Equatable, Sendable {
         case registered(isNewPubkey: Bool, device: DeviceRegistration)
         case capacityReached

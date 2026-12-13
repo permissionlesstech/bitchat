@@ -399,14 +399,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
     }
 
+    /// One check for public and internal routes, so a peer never rejects a token
+    /// that this node accepted. APNs device tokens are 32 bytes (64 hex) today.
     private static func isValidDeviceToken(_ token: String) -> Bool {
-        guard token.utf8.count >= 16, token.utf8.count <= 256 else { return false }
-        return token.utf8.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
-        }
-    }
-
-    private static func isValidInternalDeviceToken(_ token: String) -> Bool {
         guard token.utf8.count >= 64, token.utf8.count <= 256 else { return false }
         return token.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
@@ -510,7 +505,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid pubkey format."])
         }
         let cleanToken = payload.device.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Self.isValidInternalDeviceToken(cleanToken) else {
+        guard Self.isValidDeviceToken(cleanToken) else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid APNs device token format."])
         }
         let resolvedBundleID: String?
@@ -546,7 +541,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid pubkey format."])
         }
         let cleanToken = payload.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Self.isValidInternalDeviceToken(cleanToken) else {
+        guard Self.isValidDeviceToken(cleanToken) else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid APNs device token format."])
         }
         if store.applyRemoteUnregister(
