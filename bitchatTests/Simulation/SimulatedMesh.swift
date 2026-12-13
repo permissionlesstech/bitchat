@@ -58,7 +58,7 @@ final class SimulatedMesh: @unchecked Sendable {
     }
 
     @discardableResult
-    func addNode(nickname: String) -> Node {
+    func addNode(nickname: String, handshakeTimeout: TimeInterval? = nil) -> Node {
         let keychain = MockKeychain()
         let identityManager = MockIdentityManager(keychain)
         let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
@@ -68,6 +68,8 @@ final class SimulatedMesh: @unchecked Sendable {
             idBridge: idBridge,
             identityManager: identityManager,
             initializeBluetoothManagers: false,
+            noiseHandshakeTimeout: handshakeTimeout ?? NoiseSecurityConstants.ordinaryHandshakeTimeout,
+            noiseResponderHandshakeTimeout: handshakeTimeout ?? NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
             engineScheduler: scheduler
         )
         let index = nodes.count
