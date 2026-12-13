@@ -1,0 +1,149 @@
+import BitFoundation
+import Combine
+import Foundation
+import Tor
+#if os(iOS)
+import UIKit
+#endif
+
+/// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
+/// foreground reconnect, and background dormancy can be tested deterministically
+/// without touching global singletons.
+@MainActor
+struct AppRuntimeDependencies {
+    var locationManager: () -> LocationChannelManager
+    var boardArrivals: () -> AnyPublisher<BoardPostPacket, Never>
+    var boardWipes: () -> AnyPublisher<Void, Never>
+    var prefetchGeoRelays: () -> Void
+    var attachNotificationDelegate: (AppRuntime) -> Void
+    var configureVerification: (Transport) -> Void
+    var buildMyQRString: (_ nickname: String, _ npub: String?) -> String?
+    var startNetworkActivation: () -> Void
+    var startGeohashPresence: () -> Void
+    var activationAllowedPublisher: () -> AnyPublisher<Bool, Never>
+    var nostrIsConnectedPublisher: () -> AnyPublisher<Bool, Never>
+    var torEnforced: () -> Bool
+    var torIsAutoStartAllowed: () -> Bool
+    var performMediaMaintenance: () -> Void
+    var registerNotificationCategories: () -> Void = { NotificationService.shared.registerCategories() }
+    var requestNotificationAuthorization: () -> Void = { NotificationService.shared.requestAuthorization() }
+    var shouldRequestNotificationsAtStart: () -> Bool = { !OnboardingState.shouldPresent() }
+    var clearDeliveredNotifications: (Set<String>) -> Void = {
+        NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: $0)
+    }
+    var clearDeliveredNotificationIDs: ([String]) -> Void = {
+        NotificationService.shared.removeDeliveredNotifications(withIdentifiers: $0)
+    }
+    var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
+        PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: id,
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
+        )
+    }
+    var drainPushAuthenticatedHandoffs: (_ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> [PushAuthenticatedHandoff] = { expectedRecipient, nostrPrivateKey in
+        PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+            expectedRecipientPubkeyHex: expectedRecipient,
+            nostrPrivateKey: nostrPrivateKey
+        )
+    }
+    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
+    var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
+    var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
+    var recoverFailedNostrRelays: () -> Void = { NostrRelayManager.shared.recoverFailedRelays() }
+    var isNostrDMRelayConnected: () -> Bool = { NostrRelayManager.shared.isDMRelayConnected }
+    var resetAllNostrConnections: () -> Void = { NostrRelayManager.shared.resetAllConnections() }
+    var rebuildTorURLSession: () -> Void = { TorURLSession.shared.rebuild() }
+    var configurePushExtensionSyncProviders: (
+        _ blockedNostrPubkeys: @escaping () -> Set<String>,
+        _ isFingerprintBlocked: @escaping (String) -> Bool,
+        _ nostrKeyMapping: @escaping () -> [PeerID: String]
+    ) -> Void = { blocked, fpBlocked, keyMap in
+        PushWakeupService.shared.configureExtensionSyncProviders(
+            blockedNostrPubkeys: blocked,
+            isFingerprintBlocked: fpBlocked,
+            nostrKeyMapping: keyMap
+        )
+    }
+    var refreshPushRegistrationIfNeeded: () async -> Void = {
+        await PushWakeupService.shared.refreshRegistrationIfNeeded()
+    }
+    var addCrewInviteFavorite: (_ noiseKey: Data, _ nostrNpub: String?, _ nickname: String) -> Void = { noiseKey, npub, nickname in
+        FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: npub,
+            peerNickname: nickname
+        )
+    }
+    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var syncPendingCashuWithMints: () async -> Void = {
+        await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
+    }
+    var performPushBackgroundWakeFetch: (_ budgetSeconds: TimeInterval, _ work: @escaping @MainActor @Sendable () async -> Int?) async -> PushWakeupFetchOutcome = { budget, work in
+        await PushWakeupService.shared.performBackgroundWakeFetch(budgetSeconds: budget, fetchAction: work)
+    }
+    var torIsReady: () -> Bool = { TorManager.shared.isReady }
+    var torIsReadyOrStarting: () -> Bool = { TorManager.shared.isReadyOrStarting }
+    var setTorAppForeground: (Bool) -> Void = { TorManager.shared.setAppForeground($0) }
+    var torGoDormantOnBackground: () -> Void = { TorManager.shared.goDormantOnBackground() }
+    var torEnsureRunningOnForeground: () -> Void = { TorManager.shared.ensureRunningOnForeground() }
+    var notificationCenter: NotificationCenter = .default
+    var torAwaitReady: (_ timeout: TimeInterval) async -> Bool = { timeout in
+        await TorManager.shared.awaitReady(timeout: timeout)
+    }
+    #if os(iOS)
+    var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    #endif
+    var isApplicationBackgrounded: () -> Bool = {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+    var isPushWakeupEnabled: () -> Bool = {
+        PushWakeupSettings.isEnabled() && PrivacyModeSettings.mode != .stealth
+    }
+    var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
+    var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
+    var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
+        guard duration > 0 else { return }
+        try? await Task.sleep(for: .seconds(duration))
+    }
+
+    static func live() -> AppRuntimeDependencies {
+        AppRuntimeDependencies(
+            locationManager: { .shared },
+            boardArrivals: { BoardStore.shared.postArrivals.eraseToAnyPublisher() },
+            boardWipes: { BoardStore.shared.didWipe.eraseToAnyPublisher() },
+            prefetchGeoRelays: { GeoRelayDirectory.shared.prefetchIfNeeded() },
+            attachNotificationDelegate: { runtime in
+                NotificationDelegate.shared.runtime = runtime
+            },
+            configureVerification: { transport in
+                VerificationService.shared.configure(with: transport)
+            },
+            buildMyQRString: { nickname, npub in
+                VerificationService.shared.buildMyQRString(nickname: nickname, npub: npub)
+            },
+            startNetworkActivation: { NetworkActivationService.shared.start() },
+            startGeohashPresence: { GeohashPresenceService.shared.start() },
+            activationAllowedPublisher: {
+                NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+            },
+            nostrIsConnectedPublisher: {
+                NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
+            },
+            torEnforced: { TorManager.shared.torEnforced },
+            torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
+            performMediaMaintenance: {
+                Task.detached(priority: .utility) {
+                    let store = BLEIncomingFileStore.shared
+                    store.expireAgedMedia()
+                    store.migrateFileProtectionIfNeeded()
+                }
+            }
+        )
+    }
+}

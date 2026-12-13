@@ -518,6 +518,85 @@ struct PushGatewayTests {
         #expect(!refreshReq.contains(expiringKey))
     }
 
+    @Test func restartingRelayWatcherResubscribesToCurrentRecipientsAndWakesOnce() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(now: { now })
+        let requests = LockedList<URLRequest>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
+            ),
+            sendRequest: { request in
+                requests.append(request)
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let watcher = RelayWatcher(relayURLs: [], store: store, apns: apns, transientRetryDelays: [], now: { now })
+        let relay = "wss://relay.example"
+        let sibling = "wss://sibling.example"
+        let oldKey = String(repeating: "a", count: 64)
+        let newKey = String(repeating: "b", count: 64)
+        let token = Self.hashToken
+        let device = Self.hashDevice(token, updatedAt: now)
+        store.register(pubkeyHex: oldKey, device: device)
+        watcher.start()
+        defer { watcher.stop() }
+        let oldFrames = LockedList<String>()
+        let retired = try #require(watcher.attachSimulatedRelay(key: relay) { oldFrames.append($0) })
+        watcher.handleRelayMessage(#"["EOSE","\#(retired)"]"#, fromRelay: relay)
+        watcher.stop()
+
+        // A late refresh must not send to the detached relay or seed the next run.
+        watcher.refreshSubscriptions()
+        #expect(oldFrames.snapshot.count == 1)
+        store.unregister(pubkeyHex: oldKey, token: token)
+        store.register(pubkeyHex: newKey, device: device)
+        watcher.start()
+
+        let frames = LockedList<String>()
+        let first = try #require(watcher.attachSimulatedRelay(key: relay) { frames.append($0) })
+        let second = try #require(watcher.attachSimulatedRelay(key: sibling) { frames.append($0) })
+        #expect(first != retired)
+        #expect(frames.snapshot.count == 2)
+        for frame in frames.snapshot {
+            let req = try #require(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any])
+            try #require(req.count == 3)
+            #expect(req[0] as? String == "REQ")
+            let filter = try #require(req[2] as? [String: Any])
+            #expect(filter["#p"] as? [String] == [newKey])
+        }
+
+        let (frame, eventID) = try makeSignedGiftWrapFrame(
+            subID: first,
+            recipientPubkeys: [newKey],
+            createdAt: Int(now.timeIntervalSince1970)
+        )
+        let event = try #require(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any])
+        func onSubscription(_ id: String) throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: ["EVENT", id, event[2]])
+            return try #require(String(bytes: data, encoding: .utf8))
+        }
+
+        watcher.handleRelayMessage(frame, fromRelay: relay)
+        #expect(!store.hasSeenEvent(eventID))
+        watcher.handleRelayMessage(#"["EOSE","\#(first)"]"#, fromRelay: relay)
+        watcher.handleRelayMessage(#"["EOSE","\#(second)"]"#, fromRelay: sibling)
+        watcher.handleRelayMessage(try onSubscription(retired), fromRelay: relay)
+        #expect(!store.hasSeenEvent(eventID))
+
+        watcher.handleRelayMessage(frame, fromRelay: relay)
+        watcher.handleRelayMessage(try onSubscription(second), fromRelay: sibling)
+        try await waitUntil { store.hasDelivered(eventID: eventID, deviceToken: token) }
+        try #require(store.hasDelivered(eventID: eventID, deviceToken: token))
+        let sent = requests.snapshot
+        #expect(sent.count == 1)
+        #expect(sent.first?.url?.lastPathComponent == token)
+        #expect(sent.first?.value(forHTTPHeaderField: "apns-collapse-id") == eventID)
+    }
+
     @Test func relayWatcherDropsPreEOSEBacklogAndStaleGiftWrapsWithMakeBeforeBreakRefresh() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
         let clock = LockedValue(baseDate)
