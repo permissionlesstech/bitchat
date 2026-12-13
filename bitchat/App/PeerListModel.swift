@@ -1293,9 +1293,22 @@ private struct ContactBlockLookup {
             }
         }
 
+        var cachedMyFingerprint: String?
         for group in chatViewModel.groupStore.groups {
             for member in group.members {
-                guard let verified = chatViewModel.verifiedGroupMemberNostrBinding(for: member, in: group),
+                guard chatViewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != nil else {
+                    continue
+                }
+                let localFP = cachedMyFingerprint ?? {
+                    let fp = chatViewModel.myNoiseFingerprint()
+                    cachedMyFingerprint = fp
+                    return fp
+                }()
+                guard let verified = chatViewModel.verifiedGroupMemberNostrBinding(
+                    for: member,
+                    in: group,
+                    myFingerprint: localFP
+                ),
                       verified.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
                     continue
                 }

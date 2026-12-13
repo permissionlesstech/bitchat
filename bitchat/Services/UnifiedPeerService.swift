@@ -27,10 +27,34 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     private var peerIndex: [PeerID: BitchatPeer] = [:]
     private var fingerprintCache: [PeerID: String] = [:]
     private var noiseKeyFingerprintCache: [Data: String] = [:]
+    @MainActor
+    struct VerifiedNostrBindingSnapshot {
+        static let empty = VerifiedNostrBindingSnapshot(byFingerprint: [:], byShortPeerID: [:])
+
+        let byFingerprint: [String: [String]]
+        let byShortPeerID: [PeerID: [String]]
+
+        func pubkeys(for peerID: PeerID?, fingerprint: String?) -> [String] {
+            if let fingerprint {
+                return byFingerprint[fingerprint] ?? []
+            }
+            guard let peerID, peerID.prefix == .empty || peerID.prefix == .noise else {
+                return []
+            }
+            if peerID.isNoiseKeyHex,
+               let noiseKey = peerID.noiseKey,
+               noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return byFingerprint[noiseKey.sha256Fingerprint()] ?? []
+            }
+            return byShortPeerID[peerID.toShort()] ?? []
+        }
+    }
+
     private let meshService: Transport
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
     var additionalVerifiedNostrPubkeys: ((PeerID, String?) -> [String])?
+    var verifiedNostrBindingSnapshotProvider: (() -> VerifiedNostrBindingSnapshot)?
     private let favoritesService: FavoritesPersistenceService
     private weak var nostrPeerRouteStore: NostrPeerRouteStore?
     private var routeCancellable: AnyCancellable?
@@ -112,7 +136,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         noiseKeyFingerprintCache.removeAll(keepingCapacity: false)
     }
 
-    private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+    func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
         if let cached = noiseKeyFingerprintCache[noiseKey] {
             return cached
         }
@@ -133,6 +157,10 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         let hasAnyConnected = meshPeers.contains { $0.isConnected }
         let favorites = favoritesService.favorites
         let contactRoutes = nostrPeerRouteStore?.routes ?? [:]
+        let blockedNostrPubkeys = identityManager.getBlockedNostrPubkeys()
+        let verifiedNostrBindings: VerifiedNostrBindingSnapshot? = blockedNostrPubkeys.isEmpty
+            ? .empty
+            : verifiedNostrBindingSnapshotProvider?()
         
         let now = Date()
         var enrichedPeers: [BitchatPeer] = []
@@ -161,6 +189,8 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 now: now,
                 favorites: favorites,
                 contactRoutes: contactRoutes,
+                blockedNostrPubkeys: blockedNostrPubkeys,
+                verifiedNostrBindings: verifiedNostrBindings,
                 meshAttached: hasAnyConnected
             )
 
@@ -200,7 +230,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 peerID: peerID,
                 fingerprint: fingerprint,
                 favorite: favorite,
-                contactRoute: contactRoute
+                contactRoute: contactRoute,
+                blockedNostrPubkeys: blockedNostrPubkeys,
+                verifiedNostrBindings: verifiedNostrBindings
             ) else { continue }
 
             let peer = buildPeerFromFavorite(
@@ -229,7 +261,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 peerID: peerID,
                 fingerprint: fingerprint,
                 favorite: favorites[noiseKey],
-                contactRoute: route
+                contactRoute: route,
+                blockedNostrPubkeys: blockedNostrPubkeys,
+                verifiedNostrBindings: verifiedNostrBindings
             ) else { continue }
             let peer = buildPeerFromContactRoute(route: route, peerID: peerID, fingerprint: fingerprint)
             enrichedPeers.append(peer)
@@ -318,6 +352,8 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         now: Date,
         favorites: [Data: FavoritesPersistenceService.FavoriteRelationship],
         contactRoutes: [Data: NostrPeerRouteStore.Route],
+        blockedNostrPubkeys: Set<String>,
+        verifiedNostrBindings: VerifiedNostrBindingSnapshot?,
         meshAttached: Bool
     ) -> BitchatPeer {
         let validNoiseKey = peerInfo.noisePublicKey.flatMap {
@@ -329,7 +365,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             peerID: peerInfo.peerID,
             fingerprint: fingerprint,
             favorite: favoriteStatus,
-            contactRoute: route
+            contactRoute: route,
+            blockedNostrPubkeys: blockedNostrPubkeys,
+            verifiedNostrBindings: verifiedNostrBindings
         )
 
         // Determine reachability based on lastSeen and identity trust
@@ -450,30 +488,42 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             || identityManager.getSocialIdentity(for: fingerprint)?.isBlocked == true
     }
 
-    private func isNostrBlocked(_ rawPubkey: String?) -> Bool {
+    private static func isNostrBlocked(_ rawPubkey: String?, in blockedNostrPubkeys: Set<String>) -> Bool {
         guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey) else {
             return false
         }
-        return identityManager.isNostrBlocked(pubkeyHexLowercased: hex)
+        return blockedNostrPubkeys.contains(hex)
     }
 
     private func isContactBlocked(
         peerID: PeerID? = nil,
         fingerprint: String?,
         favorite: FavoritesPersistenceService.FavoriteRelationship?,
-        contactRoute: NostrPeerRouteStore.Route?
+        contactRoute: NostrPeerRouteStore.Route?,
+        blockedNostrPubkeys: Set<String>,
+        verifiedNostrBindings: VerifiedNostrBindingSnapshot?
     ) -> Bool {
         if let fingerprint, isFingerprintBlocked(fingerprint) {
             return true
         }
-        if isNostrBlocked(favorite?.peerNostrPublicKey) {
+        guard !blockedNostrPubkeys.isEmpty else {
+            return false
+        }
+        if Self.isNostrBlocked(favorite?.peerNostrPublicKey, in: blockedNostrPubkeys) {
             return true
         }
-        if isNostrBlocked(contactRoute?.nostrPubkeyHex) {
+        if Self.isNostrBlocked(contactRoute?.nostrPubkeyHex, in: blockedNostrPubkeys) {
             return true
         }
-        if let peerID,
-           (additionalVerifiedNostrPubkeys?(peerID, fingerprint) ?? []).contains(where: { isNostrBlocked($0) }) {
+        let groupPubkeys: [String]
+        if let verifiedNostrBindings {
+            groupPubkeys = verifiedNostrBindings.pubkeys(for: peerID, fingerprint: fingerprint)
+        } else if let peerID {
+            groupPubkeys = additionalVerifiedNostrPubkeys?(peerID, fingerprint) ?? []
+        } else {
+            groupPubkeys = []
+        }
+        if groupPubkeys.contains(where: { Self.isNostrBlocked($0, in: blockedNostrPubkeys) }) {
             return true
         }
         return false
