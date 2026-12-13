@@ -290,8 +290,12 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         closedDeps.notificationCenter = closedCenter
         closedDeps.activationAllowed = { closedActivation.value }
         closedDeps.activationAllowedPublisher = { closedActivation.eraseToAnyPublisher() }
+        closedDeps.setTorAppForeground = { _ in }
         closedDeps.torIsReadyOrStarting = { closedTorStarting.withLock { $0 } }
         closedDeps.torBootstrapDidStall = { closedTorStalled.withLock { $0 } }
+        closedDeps.connectNostrRelays = {}
+        closedDeps.recoverFailedNostrRelays = {}
+        closedDeps.isNostrDMRelayConnected = { false }
 
         let closedRuntime = AppRuntime(
             keychain: MockKeychain(),
@@ -369,10 +373,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torAutoStartAllowed: true,
             torIsReady: false
         )
+        let bgTorForeground = Box<Bool?>(nil)
         bgDeps.notificationCenter = bgCenter
         bgDeps.isApplicationBackgrounded = { isBackgrounded.withLock { $0 } }
+        bgDeps.setTorAppForeground = { flag in bgTorForeground.withLock { $0 = flag } }
         bgDeps.torIsReady = { torReady.withLock { $0 } }
         bgDeps.torIsReadyOrStarting = { true }
+        bgDeps.torBootstrapDidStall = { false }
+        bgDeps.connectNostrRelays = {}
+        bgDeps.recoverFailedNostrRelays = {}
+        bgDeps.isNostrDMRelayConnected = { false }
 
         let bgRuntime = AppRuntime(
             keychain: MockKeychain(),
@@ -393,9 +403,12 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(bgRuntime.chatViewModel.torPendingActivity == nil)
         #expect(bgRuntime.chatViewModel.torTransientStatus == nil)
 
+        #expect(bgTorForeground.withLock { $0 } == false)
+
         // Entering foreground while Tor is still bootstrapping arms the transient `.starting` banner.
         isBackgrounded.withLock { $0 = false }
         bgRuntime.handleDidBecomeActiveNotification()
+        #expect(bgTorForeground.withLock { $0 } == true)
         #expect(bgRuntime.chatViewModel.torPendingActivity == .starting)
         #expect(bgRuntime.chatViewModel.torTransientStatus == .starting)
 
@@ -422,7 +435,12 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         )
         stalledBgDeps.notificationCenter = stalledBgCenter
         stalledBgDeps.isApplicationBackgrounded = { stalledIsBackgrounded.withLock { $0 } }
+        stalledBgDeps.setTorAppForeground = { _ in }
         stalledBgDeps.torIsReadyOrStarting = { true }
+        stalledBgDeps.torBootstrapDidStall = { false }
+        stalledBgDeps.connectNostrRelays = {}
+        stalledBgDeps.recoverFailedNostrRelays = {}
+        stalledBgDeps.isNostrDMRelayConnected = { false }
 
         let stalledBgRuntime = AppRuntime(
             keychain: MockKeychain(),
