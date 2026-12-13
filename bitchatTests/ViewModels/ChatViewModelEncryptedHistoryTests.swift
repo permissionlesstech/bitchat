@@ -1729,10 +1729,57 @@ struct ChatViewModelEncryptedHistoryTests {
         vm.pruneAllExpiredPrivateMessages(now: now)
         #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.map(\.id) == ["ten-day-nostr-alias"])
 
-        // Selecting `.ephemeral` on one alias must never leak unconsolidated sibling alias buckets
-        // onto disk when `flushPersistedPrivateHistorySynchronously()` builds the encrypted snapshot.
-        vm.setDisappearingTimer(.ephemeral, for: stablePeer)
-        vm.setDisappearingTimer(.ephemeral, for: shortPeer)
+        // Selecting `.ephemeral` on one alias must purge cached Blossom media across
+        // unconsolidated sibling aliases (while leaving unrelated chats' cached media intact)
+        // and never leak sibling buckets onto disk when building the encrypted snapshot.
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-alias-eph-blossom-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (siblingDesc, siblingPlain) = try makeRemoteDescriptor(filename: "sibling-alias-ephemeral.jpg")
+            let (unrelatedDesc, unrelatedPlain) = try makeRemoteDescriptor(filename: "unrelated-persisted.jpg")
+            defer {
+                BlossomMediaService.removeCachedDecryptedFile(for: siblingDesc)
+                BlossomMediaService.removeCachedDecryptedFile(for: unrelatedDesc)
+            }
+
+            let unrelatedPeer = PeerID(str: "7788990011223344")
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "sibling-blossom-msg",
+                    sender: "Alice",
+                    content: try EncryptedRemoteMedia.encodeMarker(siblingDesc),
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: nostrAlias
+                ),
+                to: .directPeer(nostrAlias)
+            )
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "unrelated-blossom-msg",
+                    sender: "Bob",
+                    content: try EncryptedRemoteMedia.encodeMarker(unrelatedDesc),
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: unrelatedPeer
+                ),
+                to: .directPeer(unrelatedPeer)
+            )
+            _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: siblingPlain, descriptor: siblingDesc, defaults: defaults))
+            _ = try #require(BlossomMediaService.precacheDecryptedFile(plaintext: unrelatedPlain, descriptor: unrelatedDesc, defaults: defaults))
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: siblingDesc) != nil)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: unrelatedDesc) != nil)
+
+            vm.setDisappearingTimer(.ephemeral, for: stablePeer)
+
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: siblingDesc) == nil)
+            #expect(BlossomMediaService.cachedDecryptedFileURL(for: unrelatedDesc) != nil)
+        }
+
         let reader = EncryptedHistoryStore(
             keychain: keychain,
             fileURL: url,

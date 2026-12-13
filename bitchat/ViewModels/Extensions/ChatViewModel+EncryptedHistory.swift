@@ -127,19 +127,22 @@ extension ChatViewModel {
     /// Invalidates cached Blossom media belonging to ephemeral or already-expired
     /// direct chats that will not be persisted across app termination. When
     /// `targetPeerID` is provided, only unpersisted media from that conversation
-    /// is invalidated so live RAM media in other ephemeral chats stays intact.
+    /// (and its linked unconsolidated aliases) is invalidated so live RAM media
+    /// in other ephemeral chats stays intact.
     func invalidateUnpersistedEncryptedRemoteMedia(for targetPeerID: PeerID? = nil, now: Date = Date()) {
         var unpersistedCandidates: [EncryptedRemoteMediaDescriptor] = []
         var persistingFileNames = Set<String>()
         var persistingCacheKeys = Set<String>()
-        let targetConversationID = targetPeerID.map { ConversationID.directPeer($0) }
+        let targetConversationIDs = targetPeerID.map {
+            Set(linkedDisappearingTimerAliases(for: $0).map(ConversationID.directPeer))
+        }
 
         for (id, conversation) in conversations.conversationsByID {
             guard let persistedMessages = persistedDirectMessages(for: id, in: conversation, now: now) else {
                 continue
             }
             let persistedIDs = Set(persistedMessages.map(\.id))
-            let collectUnpersisted = targetConversationID == nil || id == targetConversationID
+            let collectUnpersisted = targetConversationIDs?.contains(id) ?? true
 
             for message in conversation.messages {
                 guard let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) else {
