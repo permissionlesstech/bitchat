@@ -194,6 +194,7 @@ final class GroupStore: ObservableObject {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.retryKeyScrubIfPending()
+                    self?.retryLoadIfUnavailable()
                 }
             }
         }
@@ -793,6 +794,14 @@ final class GroupStore: ObservableObject {
         guard keyScrubPending,
               !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
         scrubDurableKeys()
+    }
+
+    /// A launch before first unlock cannot read the roster. Without this, only
+    /// a group event or a group change loads it again, and callers that need a
+    /// complete roster fail closed until then.
+    private func retryLoadIfUnavailable() {
+        guard loadUnavailable, !isInitialLoadPending else { return }
+        loadFromDiskAsync()
     }
 
     private func reconcileVerifiedBindings(for group: inout BitchatGroup) {

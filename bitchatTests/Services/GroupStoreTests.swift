@@ -828,6 +828,100 @@ struct GroupStoreTests {
         #expect(verified.groups.map(\.groupID) == [saved.groupID])
     }
 
+    @Test func protectedDataRetriesAnUnavailableLoadUntilTheRosterLoads() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let saved = try #require(initial.createGroup(named: "unlock", creator: makeMember(seed: 0x71)))
+        AppSupportFileStore.drainPendingWrites()
+        let roster = try Data(contentsOf: fileURL)
+
+        // Launch before first unlock: the store key cannot be read.
+        keychain.simulatedReadError = .deviceLocked
+        var reads = 0
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: false,
+            readRosterAsync: { reads += 1; pendingRead = $0 }
+        )
+        defer { store.wipe() }
+        try #require(reads == 1)
+        pendingRead?(.success(roster))
+        try #require(await TestHelpers.waitUntil { store.isInitialLoadSettled })
+        try #require(!store.hasCompleteRosterState)
+
+        // Protected data arrives while the key is still locked: the retry fails.
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        try #require(await TestHelpers.waitUntil { reads == 2 })
+        pendingRead?(.success(roster))
+        try #require(await TestHelpers.waitUntil { store.isInitialLoadSettled })
+        #expect(!store.hasCompleteRosterState)
+        #expect(store.groups.isEmpty)
+
+        // After unlock the next notification loads the roster, with no group event.
+        keychain.simulatedReadError = nil
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        try #require(await TestHelpers.waitUntil { reads == 3 })
+        pendingRead?(.success(roster))
+        #expect(await TestHelpers.waitUntil { store.hasCompleteRosterState })
+        #expect(store.groups.map(\.groupID) == [saved.groupID])
+    }
+
+    @Test func protectedDataDoesNotStartASecondLoadWhileOneIsPending() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let saved = try #require(initial.createGroup(named: "pending", creator: makeMember(seed: 0x72)))
+        AppSupportFileStore.drainPendingWrites()
+        let roster = try Data(contentsOf: fileURL)
+
+        keychain.simulatedReadError = .deviceLocked
+        var reads = 0
+        var pendingRead: GroupStore.RosterReadCompletion?
+        let store = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            readRosterAsync: { reads += 1; pendingRead = $0 }
+        )
+        defer { store.wipe() }
+        try #require(!store.hasCompleteRosterState)
+
+        // A group event starts a load, which still waits for the disk.
+        keychain.simulatedReadError = nil
+        var inboundReady: Bool?
+        Task { @MainActor in inboundReady = await store.waitForInboundState() }
+        try #require(await TestHelpers.waitUntil { reads == 1 })
+
+        // Protected data arrives meanwhile: no second read starts.
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        #expect(!(await TestHelpers.waitUntil({ reads > 1 }, timeout: TestConstants.negativeWaitWindow)))
+
+        pendingRead?(.success(roster))
+        try #require(await TestHelpers.waitUntil { inboundReady != nil })
+        #expect(inboundReady == true)
+        #expect(store.hasCompleteRosterState)
+        #expect(store.groups.map(\.groupID) == [saved.groupID])
+        #expect(reads == 1)
+    }
+
     @Test func synchronousLoadDuringPendingAsyncRetrySettlesWaiters() async throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()
