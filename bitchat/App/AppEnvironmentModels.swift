@@ -34,6 +34,25 @@ struct AppEnvironmentModels: Equatable {
             && lhs.boardAlertsModel === rhs.boardAlertsModel
             && lhs.sharedContentImportModel === rhs.sharedContentImportModel
     }
+
+    /// Routes an in-app `bitchat://geohash/<gh>` link tap to the Place room,
+    /// closing any active DM or Walkie-Talkie overlay and landing at the newest
+    /// messages even when `selectedChannel` already matches the target geohash.
+    func openInAppGeohashURL(_ url: URL) {
+        guard !appChromeModel.panicWipeBlocked,
+              url.scheme?.lowercased() == "bitchat",
+              url.host?.lowercased() == "geohash" else {
+            return
+        }
+        let geohash = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let channel = locationChannelsModel.openLocationChannel(for: geohash) else {
+            return
+        }
+        appChromeModel.dismissWalkieTalkie()
+        privateConversationModel.endConversation()
+        appChromeModel.requestPlaceChatMode(for: channel)
+        publicChatModel.requestLanding()
+    }
 }
 
 private struct AppEnvironmentModelsKey: EnvironmentKey {
