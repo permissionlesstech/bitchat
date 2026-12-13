@@ -266,6 +266,36 @@ enum MessageListScrollPolicy {
         return min(messages.count, effectiveCurrent + max(0, step))
     }
 
+    /// Window size to render and record for the current timeline state.
+    /// When scrolled up (`!isAtBottom`), preserves `mark`'s first visible row
+    /// against `storedCount` *before* applying any active unread-boundary floor,
+    /// so incoming traffic does not double-count `appendedCount` on top of an
+    /// unread floor that already grew with `messages.count`.
+    static func renderedWindowCount(
+        storedCount: Int,
+        unreadAnchorMessageID: String?,
+        contextAbove: Int = 5,
+        isAtBottom: Bool,
+        mark: TimelineMark?,
+        appendedCount: Int,
+        in messages: [BitchatMessage]
+    ) -> Int {
+        let preservedCount = isAtBottom
+            ? storedCount
+            : windowCountKeepingFirstRow(
+                current: storedCount,
+                mark: mark,
+                appendedCount: appendedCount,
+                in: messages
+            )
+        return windowCountIncludingMessage(
+            current: preservedCount,
+            messageID: unreadAnchorMessageID,
+            contextAbove: contextAbove,
+            in: messages
+        )
+    }
+
     /// The newest message that actually renders a row (excluding whitespace-only
     /// messages and consumed reaction control messages).
     static func newestRenderedMessage(

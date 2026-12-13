@@ -827,4 +827,70 @@ struct MessageListScrollPolicyTests {
             in: messages
         ) == 365)
     }
+
+    @Test
+    func renderedWindowCount_preservesMarkedFirstRowWithoutDoubleCountingUnreadFloorGrowth() {
+        let initial = timeline(0..<400)
+        // Unread anchor `m80` + 5 context rows => 325-row window starting at `m75`.
+        let initialWindow = Policy.windowCountIncludingMessage(
+            current: 150,
+            messageID: "m80",
+            contextAbove: 5,
+            in: initial
+        )
+        #expect(initialWindow == 325)
+        let mark = Policy.TimelineMark(contextKey: "dm:peer", messages: initial, windowCount: initialWindow)
+        #expect(mark.windowFirstMessageID == "m75")
+
+        // Appending 20 messages while scrolled up must keep `m75` first (345 rows),
+        // not double-add 20 on top of the grown unread floor (365 rows / `m55`).
+        let grown = timeline(0..<420)
+        let bodyCount = Policy.renderedWindowCount(
+            storedCount: initialWindow,
+            unreadAnchorMessageID: "m80",
+            contextAbove: 5,
+            isAtBottom: false,
+            mark: mark,
+            appendedCount: 0,
+            in: grown
+        )
+        let changeCount = Policy.renderedWindowCount(
+            storedCount: initialWindow,
+            unreadAnchorMessageID: "m80",
+            contextAbove: 5,
+            isAtBottom: false,
+            mark: mark,
+            appendedCount: 20,
+            in: grown
+        )
+        #expect(bodyCount == 345)
+        #expect(changeCount == 345)
+        #expect(grown.suffix(changeCount).first?.id == "m75")
+
+        // If the reader had expanded further up to `m65` (335 rows), incoming
+        // messages preserve `m65` (355 rows) in both `body` and `onTimelineChange`.
+        let expandedMark = Policy.TimelineMark(contextKey: "dm:peer", messages: initial, windowCount: 335)
+        #expect(expandedMark.windowFirstMessageID == "m65")
+        let expandedBodyCount = Policy.renderedWindowCount(
+            storedCount: 335,
+            unreadAnchorMessageID: "m80",
+            contextAbove: 5,
+            isAtBottom: false,
+            mark: expandedMark,
+            appendedCount: 0,
+            in: grown
+        )
+        let expandedChangeCount = Policy.renderedWindowCount(
+            storedCount: 335,
+            unreadAnchorMessageID: "m80",
+            contextAbove: 5,
+            isAtBottom: false,
+            mark: expandedMark,
+            appendedCount: 20,
+            in: grown
+        )
+        #expect(expandedBodyCount == 355)
+        #expect(expandedChangeCount == 355)
+        #expect(grown.suffix(expandedChangeCount).first?.id == "m65")
+    }
 }
