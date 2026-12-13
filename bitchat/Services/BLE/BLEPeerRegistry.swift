@@ -200,11 +200,19 @@ struct BLEPeerRegistry {
         peers[peerID] = peer
     }
 
-    /// Replaces the announcement signing key only after the surrounding Noise
-    /// session proved possession of this peer's static key.
-    mutating func bindAuthenticatedSigningPublicKey(_ key: Data, for peerID: PeerID) {
+    /// Replaces the announcement signing key (and optional authenticated
+    /// capabilities) only after the surrounding Noise session proved
+    /// possession of this peer's static key.
+    mutating func bindAuthenticatedSigningPublicKey(
+        _ key: Data,
+        capabilities: PeerCapabilities? = nil,
+        for peerID: PeerID
+    ) {
         guard var peer = peers[peerID.toShort()] else { return }
         peer.signingPublicKey = key
+        if let capabilities {
+            peer.capabilities = capabilities
+        }
         peers[peer.peerID] = peer
     }
 

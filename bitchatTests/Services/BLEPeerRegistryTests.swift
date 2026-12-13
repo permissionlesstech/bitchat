@@ -295,4 +295,62 @@ struct BLEPeerRegistryTests {
         ))
         #expect(registry.advertisedBridgeGeohash(now: later) == "u4pruz")
     }
+
+    @Test("bindAuthenticatedSigningPublicKey overwrites spoofed pre-handshake TOFU capabilities while allowing subsequent signed updates")
+    func bindAuthenticatedSigningPublicKeyOverwritesSpoofedPreHandshakeCapabilities() {
+        var registry = BLEPeerRegistry()
+        let victimID = PeerID(str: "1122334455667788")
+        let victimNoiseKey = Data(repeating: 0x11, count: 32)
+        let attackerSigningKey = Data(repeating: 0xEE, count: 32)
+        let genuineSigningKey = Data(repeating: 0xAA, count: 32)
+        let now = Date()
+
+        // Pre-handshake TOFU announce from an attacker advertising fake Tri-Band capabilities.
+        _ = registry.upsertVerifiedAnnounce(
+            peerID: victimID,
+            nickname: "spoofed",
+            noisePublicKey: victimNoiseKey,
+            signingPublicKey: attackerSigningKey,
+            isConnected: true,
+            now: now,
+            capabilities: [.wifiBulk, .uwbRanging, .loraBridge]
+        )
+        #expect(registry.info(for: victimID)?.capabilities.contains(.wifiBulk) == true)
+
+        // Noise XX handshake completes and 0x21 AuthenticatedPeerStatePacket binds the genuine
+        // signing key and authenticated capability set -> spoofed capabilities MUST be cleared.
+        registry.bindAuthenticatedSigningPublicKey(
+            genuineSigningKey,
+            capabilities: [.privateMedia, .privateMediaReceipts],
+            for: victimID
+        )
+        #expect(registry.info(for: victimID)?.signingPublicKey == genuineSigningKey)
+        #expect(registry.info(for: victimID)?.capabilities == [.privateMedia, .privateMediaReceipts])
+
+        // Attacker's follow-up announce is now rejected by signing-key pinning.
+        let rejected = registry.upsertVerifiedAnnounce(
+            peerID: victimID,
+            nickname: "spoofed-again",
+            noisePublicKey: victimNoiseKey,
+            signingPublicKey: attackerSigningKey,
+            isConnected: true,
+            now: now.addingTimeInterval(1),
+            capabilities: [.wifiBulk]
+        )
+        #expect(rejected == nil)
+        #expect(registry.info(for: victimID)?.capabilities == [.privateMedia, .privateMediaReceipts])
+
+        // Genuine peer toggling UWB mid-session broadcasts a signed announce under genuineSigningKey -> accepted.
+        let accepted = registry.upsertVerifiedAnnounce(
+            peerID: victimID,
+            nickname: "alice",
+            noisePublicKey: victimNoiseKey,
+            signingPublicKey: genuineSigningKey,
+            isConnected: true,
+            now: now.addingTimeInterval(2),
+            capabilities: [.privateMedia, .privateMediaReceipts, .uwbRanging]
+        )
+        #expect(accepted != nil)
+        #expect(registry.info(for: victimID)?.capabilities.contains(.uwbRanging) == true)
+    }
 }
