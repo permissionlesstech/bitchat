@@ -1507,21 +1507,9 @@ struct PushWakeupServiceTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let artiState = FakeArtiRuntimeState()
-        let torManager = TorManager(
-            runtime: ArtiRuntime(
-                start: { path, _ in artiState.start(at: path) },
-                stop: { artiState.stop() },
-                isRunning: { artiState.isRunning() },
-                bootstrapProgress: { artiState.progress() },
-                bootstrapSummary: { "" },
-                probeSocks: { _ in artiState.isRunning() != 0 },
-                dataDirectoryURL: { tempDir },
-                bootstrapTimeout: 5.0,
-                socksProbeTimeout: 5.0,
-                pollIntervalNanoseconds: 5_000_000,
-                stopPollIntervalNanoseconds: 5_000_000
-            )
-        )
+        let center = NotificationCenter()
+        let torManager = artiState.makeManager(in: tempDir, notificationCenter: center)
+        defaults.set(true, forKey: NetworkActivationService.torPreferenceKey)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x01, count: 32)])
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
         let relayController = MockPushActivationRelayController()
@@ -1537,7 +1525,7 @@ struct PushWakeupServiceTests {
             torController: torManager,
             relayController: relayController,
             proxyController: proxyController,
-            notificationCenter: NotificationCenter()
+            notificationCenter: center
         )
 
         let keychain = PreviewKeychainManager()
@@ -1558,11 +1546,11 @@ struct PushWakeupServiceTests {
                     NetworkActivationService.persistedTorPreference(in: defaultsBox.value)
                 },
                 awaitTorReady: {
-                    await torManager.awaitReady(timeout: 5.0)
+                    await torManager.awaitReady(timeout: TestConstants.settleTimeout)
                 },
                 awaitTorReadyForPanic: {
                     await PushWakeupService.Dependencies.awaitPanicTorReady(
-                        timeout: 5.0,
+                        timeout: TestConstants.settleTimeout,
                         isTorBootstrapActive: {
                             await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
                         },
@@ -1607,8 +1595,8 @@ struct PushWakeupServiceTests {
 
         // 1. Register push while a mutual favorite enables network without Location permission.
         networkActivation.start()
-        let initialTorReady = await TestHelpers.waitUntil { torManager.isReady }
-        #expect(initialTorReady)
+        try #require(torManager.isReadyOrStarting)
+        try #require(await TestHelpers.waitUntil { torManager.isReady })
         service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
         await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
         #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
@@ -1662,21 +1650,9 @@ struct PushWakeupServiceTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let artiState = FakeArtiRuntimeState()
-        let torManager = TorManager(
-            runtime: ArtiRuntime(
-                start: { path, _ in artiState.start(at: path) },
-                stop: { artiState.stop() },
-                isRunning: { artiState.isRunning() },
-                bootstrapProgress: { artiState.progress() },
-                bootstrapSummary: { "" },
-                probeSocks: { _ in artiState.isRunning() != 0 },
-                dataDirectoryURL: { tempDir },
-                bootstrapTimeout: 5.0,
-                socksProbeTimeout: 5.0,
-                pollIntervalNanoseconds: 5_000_000,
-                stopPollIntervalNanoseconds: 5_000_000
-            )
-        )
+        let center = NotificationCenter()
+        let torManager = artiState.makeManager(in: tempDir, notificationCenter: center)
+        defaults.set(true, forKey: NetworkActivationService.torPreferenceKey)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x02, count: 32)])
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
         let networkActivation = NetworkActivationService(
@@ -1689,7 +1665,7 @@ struct PushWakeupServiceTests {
             torController: torManager,
             relayController: MockPushActivationRelayController(),
             proxyController: MockPushActivationProxyController(),
-            notificationCenter: NotificationCenter()
+            notificationCenter: center
         )
         let keychain = PreviewKeychainManager()
         let defaultsBox = MutableBox(defaults)
@@ -1705,11 +1681,11 @@ struct PushWakeupServiceTests {
                     await MainActor.run { networkActivation.activationAllowed }
                 },
                 isTorEnabled: { NetworkActivationService.persistedTorPreference(in: defaultsBox.value) },
-                awaitTorReady: { await torManager.awaitReady(timeout: 5.0) },
+                awaitTorReady: { await torManager.awaitReady(timeout: TestConstants.settleTimeout) },
                 awaitTorReadyForPanic: {
                     awaitTorReadyCalled.value = true
                     return await PushWakeupService.Dependencies.awaitPanicTorReady(
-                        timeout: 5.0,
+                        timeout: TestConstants.settleTimeout,
                         isTorBootstrapActive: {
                             await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
                         },
@@ -1752,7 +1728,8 @@ struct PushWakeupServiceTests {
         )
 
         networkActivation.start()
-        #expect(await TestHelpers.waitUntil { torManager.isReady })
+        try #require(torManager.isReadyOrStarting)
+        try #require(await TestHelpers.waitUntil { torManager.isReady })
         service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
         await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
 
@@ -2363,6 +2340,29 @@ struct PushWakeupServiceTests {
 }
 
 private final class FakeArtiRuntimeState: @unchecked Sendable {
+    /// Keep synthetic lifecycle events local to one activation service. This
+    /// fixture tests ordering, so use the suite's normal scheduling budget
+    /// for the fake runtime and its callers, including under simulator load.
+    @MainActor
+    func makeManager(in directory: URL, notificationCenter: NotificationCenter) -> TorManager {
+        TorManager(
+            runtime: ArtiRuntime(
+                start: { path, _ in self.start(at: path) },
+                stop: { self.stop() },
+                isRunning: { self.isRunning() },
+                bootstrapProgress: { self.progress() },
+                bootstrapSummary: { "" },
+                probeSocks: { _ in self.isRunning() != 0 },
+                dataDirectoryURL: { directory },
+                bootstrapTimeout: TestConstants.settleTimeout,
+                socksProbeTimeout: TestConstants.settleTimeout,
+                pollIntervalNanoseconds: 5_000_000,
+                stopPollIntervalNanoseconds: 5_000_000
+            ),
+            notificationCenter: notificationCenter
+        )
+    }
+
     private let lock = NSLock()
     private var running = false
     private var startCount = 0
