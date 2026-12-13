@@ -167,32 +167,32 @@ final class BLEConnectionScheduler<Peripheral> {
         // Sort once by descending score only when actually selecting a connection target.
         let ordered = candidatesByID.values.sorted { score($0, now: now) > score($1, now: now) }
 
+        var earliestRetry: TimeInterval?
         for candidate in ordered {
-            candidatesByID.removeValue(forKey: candidate.peripheralID)
-            guard candidate.isConnectable else { continue }
-
-            if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
-               now < cooldownUntil {
+            let id = candidate.peripheralID
+            guard candidate.isConnectable,
+                  redundantLinkCooldownUntil[id].map({ now >= $0 }) ?? true,
+                  !isAlreadyConnectingOrConnected(id) else {
+                candidatesByID.removeValue(forKey: id)
                 continue
             }
 
-            if let delay = weakLinkRetryDelay(for: candidate, now: now) {
-                enqueue(candidate)
-                return .retryAfter(delay)
-            }
-
-            if let delay = disconnectSettleDelay(for: candidate, now: now) {
-                enqueue(candidate)
-                return .retryAfter(delay)
-            }
-
-            if isAlreadyConnectingOrConnected(candidate.peripheralID) {
+            // Both windows apply to one peripheral. Keep it queued while
+            // looking for another peer that can use the open slot now.
+            let delay = max(
+                weakLinkRetryDelay(for: candidate, now: now) ?? 0,
+                disconnectSettleDelay(for: candidate, now: now) ?? 0
+            )
+            if delay > 0 {
+                earliestRetry = min(earliestRetry ?? delay, delay)
                 continue
             }
 
+            candidatesByID.removeValue(forKey: id)
             return .connect(candidate)
         }
 
+        if let earliestRetry { return .retryAfter(earliestRetry) }
         return .none
     }
 

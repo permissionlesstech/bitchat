@@ -110,6 +110,77 @@ struct BLEConnectionSchedulerTests {
     }
 
     @Test
+    func coolingPeerLeavesTheSlotOpenForTheBestReadyCandidate() {
+        let scheduler = BLEConnectionScheduler<String>()
+        let now = Date()
+        scheduler.recordConnectionTimeout(peripheralID: "cooling", at: now)
+        scheduler.enqueue(makeCandidate(id: "cooling", rssi: -90, now: now))
+        scheduler.enqueue(makeCandidate(id: "ready", rssi: -98, now: now))
+        scheduler.enqueue(makeCandidate(id: "weaker", rssi: -99, now: now))
+
+        func next(at date: Date) -> BLEConnectionQueueDecision<String> {
+            scheduler.nextCandidate(
+                connectedOrConnectingCount: 0, isAlreadyConnectingOrConnected: { _ in false }, now: date
+            )
+        }
+        guard case .connect(let first) = next(at: now) else {
+            Issue.record("An eligible peer should connect immediately")
+            return
+        }
+        #expect(first.peripheralID == "ready")
+        #expect(scheduler.candidateCount == 2)
+        guard case .connect(let second) = next(at: now.addingTimeInterval(30)) else {
+            Issue.record("The timed-out peer should remain in the queue")
+            return
+        }
+        #expect(second.peripheralID == "cooling")
+    }
+
+    @Test
+    func allWaitingPeersUseTheEarliestApplicableRetry() {
+        let scheduler = BLEConnectionScheduler<String>()
+        let now = Date()
+        scheduler.enqueue(makeCandidate(id: "cooling", rssi: -90, now: now))
+        scheduler.enqueue(makeCandidate(id: "settling", rssi: -99, now: now))
+        scheduler.recordConnectionTimeout(peripheralID: "cooling", at: now)
+        scheduler.recordDisconnectError(peripheralID: "settling", at: now)
+        let result = scheduler.nextCandidate(
+            connectedOrConnectingCount: 0, isAlreadyConnectingOrConnected: { _ in false }, now: now
+        )
+        guard case .retryAfter(let delay) = result else {
+            Issue.record("Expected both peers to keep waiting")
+            return
+        }
+        #expect(delay == TransportConfig.bleDisconnectDiscoveryIgnoreSeconds + 0.05)
+        #expect(scheduler.candidateCount == 2)
+    }
+
+    @Test
+    func settlingPeerDoesNotBlockReadyPeerOrRescheduleAnActiveLink() {
+        let scheduler = BLEConnectionScheduler<String>()
+        let now = Date()
+        scheduler.enqueue(makeCandidate(id: "settling", rssi: -50, now: now))
+        scheduler.enqueue(makeCandidate(id: "ready", rssi: -75, now: now))
+        scheduler.recordDisconnectError(peripheralID: "settling", at: now)
+        let first = scheduler.nextCandidate(
+            connectedOrConnectingCount: 0, isAlreadyConnectingOrConnected: { _ in false }, now: now
+        )
+        guard case .connect(let peer) = first else {
+            Issue.record("Expected a ready peer during the settle window")
+            return
+        }
+        #expect(peer.peripheralID == "ready")
+        let second = scheduler.nextCandidate(
+            connectedOrConnectingCount: 1, isAlreadyConnectingOrConnected: { $0 == "settling" }, now: now
+        )
+        guard case .none = second else {
+            Issue.record("An already active link should not schedule another attempt")
+            return
+        }
+        #expect(scheduler.candidateCount == 0)
+    }
+
+    @Test
     func disconnectErrorOnlyBrieflyBlocksRediscovery() {
         // A dropped established connection (walked out of range) gets a short
         // settle window, not the full connect-timeout backoff.
