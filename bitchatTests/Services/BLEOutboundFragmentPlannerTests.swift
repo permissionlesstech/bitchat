@@ -37,14 +37,14 @@ struct BLEOutboundFragmentPlannerTests {
         #expect(plan.fragmentPackets.allSatisfy { $0.recipientID == nil })
     }
 
-    @Test("directed fragments target the directed peer and use directed pacing")
-    func directedFragmentsUseDirectedRecipientAndSpacing() throws {
+    @Test("directed v1 fragments fit the link and use directed addressing and pacing", arguments: [182, 524])
+    func directedFragmentsUseDirectedRecipientAndSpacing(linkLimit: Int) throws {
         let directedPeer = PeerID(str: "8877665544332211")
-        let packet = makePacket(payload: makePayload(count: 256))
+        let packet = makePacket(payload: makePayload(count: 1024))
         let request = BLEOutboundFragmentTransferRequest(
             packet: packet,
             pad: false,
-            maxChunk: 96,
+            maxChunk: BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: linkLimit),
             directedPeer: directedPeer,
             transferId: nil
         )
@@ -56,8 +56,15 @@ struct BLEOutboundFragmentPlannerTests {
             fragmentID: Data(repeating: 0xB2, count: 8)
         ))
 
+        #expect(plan.fragmentVersion == 1)
+        #expect(plan.totalFragments > 1)
         #expect(plan.spacingMs == TransportConfig.bleFragmentSpacingDirectedMs)
-        #expect(plan.fragmentPackets.allSatisfy { $0.recipientID == Data(hexString: directedPeer.id) })
+        let recipientID = try #require(Data(hexString: directedPeer.id))
+        for fragment in plan.fragmentPackets {
+            #expect(fragment.recipientID == recipientID)
+            let frame = try #require(fragment.toBinaryData(padding: false))
+            #expect(frame.count <= linkLimit)
+        }
     }
 
     @Test("route-aware fragments use version two and route-sized chunking")
