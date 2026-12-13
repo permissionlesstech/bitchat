@@ -399,6 +399,13 @@ final class PrivateConversationModel {
             && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
+    func bindVoiceRecording(_ voiceRecordingVM: VoiceRecordingViewModel) {
+        voiceRecordingVM.bindIdentityAbort(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(
         previousNostrIdentity: NostrIdentity? = nil,
         didReplaceIdentity: Bool? = nil

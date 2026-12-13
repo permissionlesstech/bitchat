@@ -144,6 +144,7 @@ struct ContentView: View {
                 uiModel?.setVoiceCapturePanicHandler({ [weak voiceRecordingVM] in
                     voiceRecordingVM?.panicWipe()
                 }, id: draftModel.id)
+                privateConversationModel.bindVoiceRecording(voiceRecordingVM)
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
