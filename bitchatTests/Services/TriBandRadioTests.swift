@@ -2527,6 +2527,94 @@ struct LoRaBridgeServiceTests {
         // Zero evictions => exact frame count transmitted with not a single wasted chunk!
         #expect(backendGateway.transmittedFrames.count == expectedTotalFrames)
     }
+
+    @Test func misdirectedOrSignedRFCourierWrapperNormalizesToTagRoutedBroadcastWithoutBlackholingDelivery() async throws {
+        final class NoiseCapture: TransportEventDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var payloads: [Data] = []
+            @MainActor
+            func didReceiveTransportEvent(_ event: TransportEvent) {
+                guard case let .noisePayloadReceived(_, type, payload, _) = event,
+                      type == .privateMessage else { return }
+                lock.withLock { payloads.append(payload) }
+            }
+            func messages() -> [PrivateMessagePacket] {
+                lock.withLock { payloads.compactMap(PrivateMessagePacket.decode(from:)) }
+            }
+        }
+
+        func makeIsolatedBLEService() -> BLEService {
+            let keychain = MockKeychain()
+            let identityManager = MockIdentityManager(keychain)
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let service = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            service.courierStore = CourierStore(persistsToDisk: false)
+            return service
+        }
+
+        let aliceBLE = makeIsolatedBLEService()
+        let attackerBLE = makeIsolatedBLEService()
+        let bobBLE = makeIsolatedBLEService()
+        let bobCapture = NoiseCapture()
+        bobBLE.eventDelegate = bobCapture
+        bobBLE.courierDepositPolicy = { _, _ in .favorite }
+
+        let legitimateEnvelope = try #require(
+            aliceBLE.sealBridgeCourierEnvelope(
+                "survives-misdirected-rf-wrapper",
+                messageID: "pm-rf-norm-1",
+                recipientNoiseKey: bobBLE.noiseStaticPublicKeyData()
+            )
+        )
+
+        // RF attacker wraps Alice's copied envelope in a bogus nonexistent directed
+        // `recipientID` (and signs it!) hoping to poison `seenPacketIDSet` before
+        // Alice's legitimate broadcast arrives.
+        let misdirectedRaw = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: attackerBLE.myPeerID.routingData ?? Data(repeating: 0xAA, count: 8),
+            recipientID: Data(repeating: 0xEE, count: 8), // nonexistent recipient!
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: try #require(legitimateEnvelope.withCopies(8).encode()),
+            signature: nil,
+            ttl: 6
+        )
+        let signedMisdirected = try #require(attackerBLE.noiseService.signPacket(misdirectedRaw))
+        let misdirectedChunks = try #require(LoRaFrameCodec.encodePacket(signedMisdirected, preset: .longFast))
+
+        var injectedOnBob: [BitchatPacket] = []
+        let bridgeBob = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: makeIsolatedDefaults())
+        bridgeBob.onInboundMeshPacket = { [weak bobBLE] packet in
+            injectedOnBob.append(packet)
+            bobBLE?.injectExternalMeshPacket(packet)
+        }
+        bridgeBob.setEnabled(true)
+
+        for chunk in misdirectedChunks {
+            bridgeBob.handleInboundAirPayload(try #require(chunk.encode()))
+        }
+        #expect(bridgeBob.packetsBridgedInbound == 1)
+        let normalizedPacket = try #require(injectedOnBob.first)
+        #expect(normalizedPacket.recipientID == nil)
+        #expect(normalizedPacket.signature == nil)
+
+        // Because `LoRaBridgeService` normalized the RF packet to an unsigned tag-routed
+        // broadcast, Bob opens and delivers Alice's genuine DM instead of dropping it,
+        // and Bob's `courierStore` stays completely empty!
+        let delivered = await TestHelpers.waitUntil(
+            { !bobCapture.messages().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(delivered)
+        #expect(bobCapture.messages().count == 1)
+        #expect(bobCapture.messages().first?.content == "survives-misdirected-rf-wrapper")
+        #expect(bobBLE.courierStore.isEmpty)
+    }
 }
 
 // MARK: - Coordinator & Panic Wipe Tests

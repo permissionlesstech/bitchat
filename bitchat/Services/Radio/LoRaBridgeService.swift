@@ -866,13 +866,19 @@ final class LoRaBridgeService: ObservableObject {
         guard isEnabled, connectionState.isConnected else {
             return .queueFullOrUnavailable
         }
-        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet),
-              let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
+        let currentNow = now()
+        guard let bridgePacket = Self.normalizePacketForLoRaBridge(
+            packet,
+            now: currentNow,
+            refreshStaleTimestamp: true
+        ),
+              let priority = LoRaRelayPolicy.admissionPriority(for: bridgePacket),
+              let frames = LoRaFrameCodec.encodePacket(bridgePacket, preset: regionPreset),
               let firstFrame = frames.first else {
             return .alreadyHandledOrIneligible
         }
 
-        let dedupPacketID = LoRaFrameCodec.stablePacketID(for: packet)
+        let dedupPacketID = LoRaFrameCodec.stablePacketID(for: bridgePacket)
         let wirePacketID = firstFrame.packetID
         // Loop prevention: never re-transmit a packet/envelope we already bridged in or out.
         if seenPacketIDSet.contains(dedupPacketID) {
@@ -886,7 +892,7 @@ final class LoRaBridgeService: ObservableObject {
             dedupPacketID: dedupPacketID,
             wirePacketID: wirePacketID,
             priority: priority,
-            enqueuedAt: now(),
+            enqueuedAt: currentNow,
             totalChunks: frames.count,
             remainingChunks: frames,
             onCompletion: onCompletion
@@ -1013,38 +1019,17 @@ final class LoRaBridgeService: ObservableObject {
             return
         }
         recordSeenWireFrameID(chunk.packetID)
-        guard var packet = BitchatPacket.from(rawPacketBytes) else {
+        guard let decodedPacket = BitchatPacket.from(rawPacketBytes) else {
             SecureLogger.warning("LoRa: reassembled frame failed BitchatPacket decode", category: .ble)
             return
         }
-        // Reject ineligible packet types from entering the mesh over LoRa.
-        guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+        guard var packet = Self.normalizePacketForLoRaBridge(
+            decodedPacket,
+            now: currentNow,
+            refreshStaleTimestamp: true
+        ),
+              LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return
-        }
-        if packet.type == MessageType.courierEnvelope.rawValue,
-           BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID) {
-            guard let envelope = CourierEnvelope.decode(packet.payload),
-                  !envelope.isExpired(at: currentNow) else {
-                return
-            }
-            if packet.signature == nil {
-                let nowMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
-                let skewMs = packet.timestamp > nowMs ? (packet.timestamp - nowMs) : (nowMs - packet.timestamp)
-                if skewMs > TransportConfig.bleMaxTimestampSkewMs / 2 {
-                    packet = BitchatPacket(
-                        type: packet.type,
-                        senderID: packet.senderID,
-                        recipientID: packet.recipientID,
-                        timestamp: nowMs,
-                        payload: packet.payload,
-                        signature: nil,
-                        ttl: packet.ttl,
-                        version: packet.version,
-                        route: packet.route,
-                        isRSR: packet.isRSR
-                    )
-                }
-            }
         }
 
         let canonicalPacketID = LoRaFrameCodec.stablePacketID(for: packet)
@@ -1082,6 +1067,43 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     // MARK: - Internals
+
+    /// Canonicalizes any `.courierEnvelope` crossing the LoRa bridge into an
+    /// unsigned, carry-only (`copies = 1`), tag-routed broadcast (`recipientID = nil`,
+    /// `signature = nil`, `route = nil`) and rejects malformed or expired envelopes.
+    /// Ensures misdirected RF wrappers or replayed signed BLE deposits can never
+    /// blackhole envelope deduplication or consume carry quotas on the receiving island.
+    private static func normalizePacketForLoRaBridge(
+        _ packet: BitchatPacket,
+        now currentNow: Date,
+        refreshStaleTimestamp: Bool
+    ) -> BitchatPacket? {
+        guard packet.type == MessageType.courierEnvelope.rawValue else {
+            return packet
+        }
+        guard let envelope = CourierEnvelope.decode(packet.payload),
+              !envelope.isExpired(at: currentNow),
+              let canonicalPayload = envelope.withCopies(1).encode() else {
+            return nil
+        }
+        let nowMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
+        let skewMs = packet.timestamp > nowMs ? (packet.timestamp - nowMs) : (nowMs - packet.timestamp)
+        let effectiveTimestamp = (refreshStaleTimestamp && skewMs > TransportConfig.bleMaxTimestampSkewMs / 2)
+            ? nowMs
+            : packet.timestamp
+        return BitchatPacket(
+            type: packet.type,
+            senderID: packet.senderID,
+            recipientID: nil,
+            timestamp: effectiveTimestamp,
+            payload: canonicalPayload,
+            signature: nil,
+            ttl: packet.ttl,
+            version: packet.version,
+            route: nil,
+            isRSR: false
+        )
+    }
 
     private func recordDiscoveredDevice(_ device: LoRaHardwareDevice) {
         if let idx = discoveredDevices.firstIndex(where: { $0.id == device.id }) {
