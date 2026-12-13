@@ -236,6 +236,36 @@ struct SharedContentHandoffTests {
         #expect(config.contains("SHARE_KEYCHAIN_GROUP = chat.bitchat.share\n"))
     }
 
+    @Test("A key read outside the expected group takes the share group before an old push-group key")
+    func keyReadPrefersShareGroupOverPushGroup() {
+        let name = SystemSharedContentKeyStore.shareGroupName(
+            mainBundleID: "chat.bitchat",
+            shareKeychainGroup: "chat.bitchat.share"
+        )
+        #expect(name == "chat.bitchat.share")
+        #expect(SystemSharedContentKeyStore.shareGroupName(
+            mainBundleID: "chat.bitchat",
+            shareKeychainGroup: "$(SHARE_KEYCHAIN_GROUP)"
+        ) == "chat.bitchat.share")
+
+        // A signed prefix that is not `DEVELOPMENT_TEAM`, with an old share's
+        // key still in the push group: the newer share-group key wins.
+        #expect(SystemSharedContentKeyStore.preferredKeyGroup(
+            among: ["OLDPREFIX1.chat.bitchat.push", "OLDPREFIX1.chat.bitchat.share"],
+            shareGroupName: name
+        ) == "OLDPREFIX1.chat.bitchat.share")
+        // Only the old push-group key: the app still reads it.
+        #expect(SystemSharedContentKeyStore.preferredKeyGroup(
+            among: ["OLDPREFIX1.chat.bitchat.push"],
+            shareGroupName: name
+        ) == "OLDPREFIX1.chat.bitchat.push")
+        #expect(SystemSharedContentKeyStore.preferredKeyGroup(
+            among: ["OLDPREFIX1.chat.bitchat.sharelegacy", "OLDPREFIX1.chat.bitchat.share"],
+            shareGroupName: name
+        ) == "OLDPREFIX1.chat.bitchat.share")
+        #expect(SystemSharedContentKeyStore.preferredKeyGroup(among: [], shareGroupName: name) == nil)
+    }
+
     @Test("A failed Keychain save fails the stage instead of keeping the key in memory")
     func failedKeychainSaveFailsTheStage() {
         let context = makeStore()

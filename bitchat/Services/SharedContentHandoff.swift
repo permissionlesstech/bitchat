@@ -448,12 +448,46 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             return nil
         }()
         guard let prefix else { return nil }
+        return "\(prefix)\(shareGroupName(mainBundleID: mainBundleID, shareKeychainGroup: shareKeychainGroup))"
+    }
+
+    /// The share group without its prefix: `SHARE_KEYCHAIN_GROUP`, or
+    /// `<main bundle ID>.share` when the Info.plist key is missing.
+    static func shareGroupName(
+        mainBundleID: String,
+        shareKeychainGroup: String? = Bundle.main.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String
+    ) -> String {
         if let rawGroup = shareKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawGroup.isEmpty,
            !rawGroup.contains("$(") {
-            return "\(prefix)\(rawGroup)"
+            return rawGroup
         }
-        return "\(prefix)\(mainBundleID).share"
+        return "\(mainBundleID).share"
+    }
+
+    /// Picks the group to read the key from when the expected group has none.
+    /// The share group comes first, with any signed prefix: a key that an
+    /// older extension wrote to the push group can belong to an older share.
+    static func preferredKeyGroup(among groups: [String], shareGroupName: String) -> String? {
+        groups.first { $0 == shareGroupName || $0.hasSuffix(".\(shareGroupName)") } ?? groups.first
+    }
+
+    /// The access groups of all stored keys for `service`, as the Keychain
+    /// reports them (with the real signed prefix).
+    private static func storedKeyGroups(service: String) -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountName,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { $0[kSecAttrAccessGroup as String] as? String }
     }
 
     func loadKey() -> SymmetricKey? {
@@ -476,12 +510,19 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             }
             var result: AnyObject?
             var status = SecItemCopyMatching(query as CFDictionary, &result)
-            // Without a group the query matches every group this process holds,
-            // so the app still finds a key that an older extension wrote to
-            // the push group.
+            // The expected group fails when the signed prefix is not
+            // `DEVELOPMENT_TEAM`, or when an older extension wrote the key to
+            // the push group. Read from a group that holds a key, the share
+            // group first, so a stale push-group key never hides a newer one.
             if (status == errSecMissingEntitlement || status == errSecItemNotFound),
                query[kSecAttrAccessGroup as String] != nil {
                 query.removeValue(forKey: kSecAttrAccessGroup as String)
+                if let storedGroup = Self.preferredKeyGroup(
+                    among: Self.storedKeyGroups(service: service),
+                    shareGroupName: Self.shareGroupName(mainBundleID: bundleID)
+                ) {
+                    query[kSecAttrAccessGroup as String] = storedGroup
+                }
                 status = SecItemCopyMatching(query as CFDictionary, &result)
             }
             if status == errSecSuccess, let data = result as? Data, data.count == 32 {
