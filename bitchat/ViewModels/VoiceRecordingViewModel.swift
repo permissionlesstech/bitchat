@@ -122,10 +122,12 @@ final class VoiceRecordingViewModel {
     /// synchronously before media deletion proceeds.
     @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var identityAbortObserver: NSObjectProtocol?
 
-    init() {
-        identityAbortObserver = NotificationCenter.default.addObserver(
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+        identityAbortObserver = notificationCenter.addObserver(
             forName: Self.abortForIdentityChangeNotification,
             object: nil,
             queue: .main
@@ -138,7 +140,7 @@ final class VoiceRecordingViewModel {
 
     deinit {
         if let identityAbortObserver {
-            NotificationCenter.default.removeObserver(identityAbortObserver)
+            notificationCenter.removeObserver(identityAbortObserver)
         }
         hintDismissTask?.cancel()
     }

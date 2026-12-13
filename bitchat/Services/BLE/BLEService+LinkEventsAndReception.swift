@@ -50,11 +50,19 @@ extension BLEService {
             }
             return
         }
+        let isIdentityIndependentHardwareState: Bool
+        if case .bluetoothStateUpdated = event {
+            isIdentityIndependentHardwareState = true
+        } else {
+            isIdentityIndependentHardwareState = false
+        }
         Task { @MainActor [weak self] in
             var outcome = TransportEventDeliveryOutcome.rejected
             defer { finalization?(outcome) }
             guard let self,
-                  self.isCurrentTransportDeliveryGeneration(generation),
+                  isIdentityIndependentHardwareState
+                    ? self.isCurrentPanicLifecycleGeneration(generation.panic)
+                    : self.isCurrentTransportDeliveryGeneration(generation),
                   shouldDeliver?() ?? true else {
                 return
             }
@@ -67,7 +75,9 @@ extension BLEService {
             case .accepted:
                 break
             }
-            guard self.isCurrentTransportDeliveryGeneration(generation),
+            guard isIdentityIndependentHardwareState
+                    ? self.isCurrentPanicLifecycleGeneration(generation.panic)
+                    : self.isCurrentTransportDeliveryGeneration(generation),
                   shouldDeliver?() ?? true else {
                 return
             }

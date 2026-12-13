@@ -24,11 +24,11 @@ extension ChatViewModel {
     /// live/note voice playback, P2P Wi-Fi bulk bursts, and decrypted/decoded
     /// media caches when replacing the active identity.
     @MainActor
-    func resetMediaAndVoiceForIdentityChange() {
+    func resetMediaAndVoiceForIdentityChange(notificationCenter: NotificationCenter = .default) {
         // Abort active or finalizing outgoing voice capture synchronously first:
         // `liveVoiceCoordinator.resetForPanic()` leaves the iOS system PTT channel,
         // which synchronously invokes `onSystemTransmitEnded -> voiceRecordingVM.finish(...)`.
-        NotificationCenter.default.post(
+        notificationCenter.post(
             name: VoiceRecordingViewModel.abortForIdentityChangeNotification,
             object: nil
         )
