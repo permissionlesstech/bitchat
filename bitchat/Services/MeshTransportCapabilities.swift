@@ -77,13 +77,23 @@ protocol MeshCourierTransporting: AnyObject {
     /// external radio bridge actually accepts the packet into its queue.
     @MainActor
     @discardableResult
-    func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool
 }
 
 extension MeshCourierTransporting {
     @MainActor
     @discardableResult
-    func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool {
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool {
         false
     }
 }
@@ -192,6 +202,8 @@ protocol MeshTriBandTransporting: AnyObject {
 
     /// Invoked on the main actor when an eligible local/relayed packet leaves
     /// the mesh so an attached LoRa bridge can forward it long-range. Returns
-    /// true when the radio bridge accepts the packet into its outbound queue.
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Bool)? { get set }
+    /// true when the radio bridge accepts the packet into its outbound queue,
+    /// and invokes `onCompletion` with `true` on full transmission or `false`
+    /// if evicted/cleared before leaving the radio.
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket, _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?) -> Bool)? { get set }
 }

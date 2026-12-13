@@ -197,18 +197,26 @@ final class CourierStore: @unchecked Sendable {
     /// resource bounds.
     @discardableResult
     func deposit(_ envelope: CourierEnvelope, from depositorNoiseKey: Data, tier: CourierDepositTier = .favorite) -> Bool {
+        depositReportingInsertion(envelope, from: depositorNoiseKey, tier: tier).accepted
+    }
+
+    func depositReportingInsertion(
+        _ envelope: CourierEnvelope,
+        from depositorNoiseKey: Data,
+        tier: CourierDepositTier = .favorite
+    ) -> (accepted: Bool, insertedNew: Bool) {
         let date = now()
         guard envelope.recipientTag.count == CourierEnvelope.tagLength,
               !envelope.ciphertext.isEmpty,
               envelope.ciphertext.count <= CourierEnvelope.maxCiphertextBytes,
               !envelope.isExpired(at: date) else {
-            return false
+            return (false, false)
         }
         // Reject expiries beyond the policy lifetime so depositors can't pin
         // storage longer than the outbox would retain the message itself.
         let maxExpiry = date.addingTimeInterval(CourierEnvelope.maxLifetimeSeconds + Limits.maxExpirySlack)
         guard envelope.expiry <= UInt64(maxExpiry.timeIntervalSince1970 * 1000) else {
-            return false
+            return (false, false)
         }
 
         return queue.sync {
@@ -228,18 +236,18 @@ final class CourierStore: @unchecked Sendable {
                 if pruned || envelopes[existing].copies != previousCopies {
                     persistLocked()
                 }
-                return true
+                return (true, false)
             }
 
             let perDepositorLimit = tier == .favorite ? Limits.maxPerFavoriteDepositor : Limits.maxPerVerifiedDepositor
             guard envelopes.filter({ $0.depositorNoiseKey == depositorNoiseKey }).count < perDepositorLimit else {
                 SecureLogger.debug("📦 Courier deposit rejected: per-depositor quota reached (\(tier.rawValue))", category: .courier)
-                return false
+                return (false, false)
             }
             if tier == .verified,
                envelopes.filter({ $0.tier == .verified }).count >= Limits.maxVerifiedEnvelopes {
                 SecureLogger.debug("📦 Courier deposit rejected: verified-tier pool full", category: .courier)
-                return false
+                return (false, false)
             }
             if envelopes.count >= Limits.maxEnvelopes {
                 // Shed already-handed-over retained prekey copies first, then
@@ -260,7 +268,7 @@ final class CourierStore: @unchecked Sendable {
                     SecureLogger.debug("📦 Courier store full - evicted favorite envelope stored at \(evicted.storedAt)", category: .courier)
                 } else {
                     SecureLogger.debug("📦 Courier deposit rejected: store full of favorite-tier mail", category: .courier)
-                    return false
+                    return (false, false)
                 }
             }
 
@@ -275,7 +283,7 @@ final class CourierStore: @unchecked Sendable {
                 prekeyID: envelope.prekeyID
             ))
             persistLocked()
-            return true
+            return (true, true)
         }
     }
 

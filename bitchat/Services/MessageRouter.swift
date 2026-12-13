@@ -276,49 +276,55 @@ final class MessageRouter {
         // The bridge drop needs no connected courier — only the recipient
         // key — so it runs before the courier-slot bookkeeping.
         requestBridgeCourierDeposit(entry, for: peerID, recipientKey: recipientKey)
+        let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
+        if remainingSlots > 0 {
+            for transport in routes.transports {
+                guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+                let couriers = courierDirectory.eligibleCouriers(
+                    on: transport,
+                    recipientKey: recipientKey,
+                    excluding: entry.depositedCourierKeys,
+                    limit: remainingSlots
+                )
+                guard !couriers.isEmpty else { continue }
+                if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
+                    SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
+                    recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
+                    onMessageCarried?(messageID, peerID)
+                    break
+                }
+            }
+        }
+
         let attemptKey = PeerMessageKey(peerID: peerID, messageID: messageID)
-        var bridgedOverExternalRadio = false
-        if attempts[attemptKey]?.externalRadioBridged != true {
+        if let token = attempts[attemptKey, default: .init()].beginExternalRadioBridge() {
+            var acceptedByRadio = false
             for transport in routes.transports {
                 guard let courierTransport = transport as? MeshCourierTransporting else { continue }
                 if courierTransport.bridgeCourierMessageOverExternalRadio(
                     entry.content,
                     messageID: messageID,
-                    recipientNoiseKey: recipientKey
+                    recipientNoiseKey: recipientKey,
+                    onCompletion: { [weak self] transmitted in
+                        guard let self,
+                              self.attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: transmitted) == true else {
+                            return
+                        }
+                        guard transmitted,
+                              let current = self.outbox.message(messageID, for: peerID),
+                              current.depositedCourierKeys.isEmpty else {
+                            return
+                        }
+                        self.onMessageCarried?(messageID, peerID)
+                    }
                 ) {
-                    bridgedOverExternalRadio = true
+                    acceptedByRadio = true
+                    break
                 }
             }
-            if bridgedOverExternalRadio {
-                attempts[attemptKey, default: .init()].externalRadioBridged = true
+            if !acceptedByRadio {
+                _ = attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: false)
             }
-        }
-        let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
-        guard remainingSlots > 0 else {
-            if bridgedOverExternalRadio {
-                onMessageCarried?(messageID, peerID)
-            }
-            return
-        }
-
-        for transport in routes.transports {
-            guard let courierTransport = transport as? MeshCourierTransporting else { continue }
-            let couriers = courierDirectory.eligibleCouriers(
-                on: transport,
-                recipientKey: recipientKey,
-                excluding: entry.depositedCourierKeys,
-                limit: remainingSlots
-            )
-            guard !couriers.isEmpty else { continue }
-            if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
-                SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
-                recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
-                onMessageCarried?(messageID, peerID)
-                return
-            }
-        }
-        if bridgedOverExternalRadio {
-            onMessageCarried?(messageID, peerID)
         }
     }
 

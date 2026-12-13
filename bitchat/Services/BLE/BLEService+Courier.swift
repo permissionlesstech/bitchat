@@ -82,7 +82,8 @@ extension BLEService {
     func bridgeCourierMessageOverExternalRadio(
         _ content: String,
         messageID: String,
-        recipientNoiseKey: Data
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool {
         guard !isPanicSuspended,
               localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
@@ -96,7 +97,7 @@ extension BLEService {
               LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return false
         }
-        return sink(packet)
+        return sink(packet, onCompletion)
     }
 
     // MARK: Courier over the bridge
@@ -171,11 +172,15 @@ extension BLEService {
 
     func makeExternalLoRaCourierPacket(_ envelope: CourierEnvelope) -> BitchatPacket? {
         guard let payload = envelope.withCopies(1).encode() else { return nil }
+        // Derive a deterministic timestamp from the envelope's expiry so repeated
+        // bridging attempts of the same envelope bytes produce one stable LoRa packetID.
+        let lifetimeMs = UInt64(CourierEnvelope.maxLifetimeSeconds * 1000)
+        let stableTimestamp = envelope.expiry > lifetimeMs ? (envelope.expiry - lifetimeMs) : envelope.expiry
         return BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
             senderID: myPeerIDData,
             recipientID: nil,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            timestamp: stableTimestamp,
             payload: payload,
             signature: nil,
             ttl: LoRaRelayPolicy.maxBridgedInboundTTL
@@ -228,7 +233,11 @@ extension BLEService {
                     deliveredToLocalNeighbor = true
                 }
             }
-            return !deliveredToLocalNeighbor
+            // Prekey-sealed envelopes (v2) target one linked device's one-time
+            // prekey: a nearby sibling sharing the static identity matches
+            // `recipientTag` and accepts the link write without holding
+            // `prekeyID`, so keep TTL-bounded broadcast relay active for prekey mail.
+            return envelope.prekeyID != nil || !deliveredToLocalNeighbor
         }
 
         // Directed packets only; envelopes addressed elsewhere ride the
@@ -360,9 +369,11 @@ extension BLEService {
             self.messageQueue.async { [weak self] in
                 guard let self,
                       self.isCurrentPanicLifecycleGeneration(generation) else { return }
-                if store.deposit(envelope, from: depositorKey, tier: tier) {
+                let outcome = store.depositReportingInsertion(envelope, from: depositorKey, tier: tier)
+                if outcome.accepted {
                     SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
-                    if self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
+                    if outcome.insertedNew,
+                       self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
                        let bridgedPacket = self.makeExternalLoRaCourierPacket(envelope) {
                         self.forwardPacketToLoRaBridgeIfEligible(bridgedPacket)
                     }

@@ -298,7 +298,7 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
     var sentWiFiAccepts: [(Data, PeerID)] = []
     var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
     var injectedPackets: [BitchatPacket] = []
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket) -> Bool)?
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket, (@MainActor @Sendable (Bool) -> Void)?) -> Bool)?
 
     func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {
         if enabled {
@@ -1585,8 +1585,8 @@ struct LoRaBridgeServiceTests {
         bridgeB.onAvailabilityChanged = { enabled in
             bobBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet in
-            bridgeA?.enqueueForLoRaBridge(packet) ?? false
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, onCompletion in
+            bridgeA?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
         }
         bridgeB.onInboundMeshPacket = { [weak bobBLE] packet in
             bobBLE?.injectExternalMeshPacket(packet)
@@ -1696,8 +1696,8 @@ struct LoRaBridgeServiceTests {
         bridgeA.onAvailabilityChanged = { enabled in
             aliceBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
-        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet in
-            bridgeA?.enqueueForLoRaBridge(packet) ?? false
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet, onCompletion in
+            bridgeA?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
         }
         bridgeA.setEnabled(true)
         bridgeA.connectToRadio(deviceID: "lora-queue-gate")
@@ -1865,6 +1865,90 @@ struct LoRaBridgeServiceTests {
         )
         #expect(bobReceivedValid)
         #expect(bobBLE.courierStore.isEmpty)
+
+        // 3. Accepted-then-evicted radio packet becomes retryable on subsequent sweeps:
+        let defaultsEvict = makeIsolatedDefaults()
+        let backendEvict = MockLoRaBackend()
+        backendEvict.transmitSucceeds = false
+        let bridgeEvict = LoRaBridgeService(backend: backendEvict, userDefaults: defaultsEvict)
+        let senderEvict = makeIsolatedBLEService()
+        bridgeEvict.onAvailabilityChanged = { enabled in
+            senderEvict.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        senderEvict.onOutboundMeshPacketForBridge = { [weak bridgeEvict] packet, onCompletion in
+            bridgeEvict?.enqueueForLoRaBridge(packet, onCompletion: onCompletion) ?? false
+        }
+        bridgeEvict.setEnabled(true)
+        bridgeEvict.connectToRadio(deviceID: "lora-evict")
+
+        let evictRouter = MessageRouter(
+            transports: [senderEvict],
+            courierDirectory: CourierDirectory(
+                noiseKey: { $0 == bobShortID ? bobKey : nil },
+                isTrustedCourier: { _ in false }
+            )
+        )
+        var evictCarried: [String] = []
+        evictRouter.onMessageCarried = { id, _ in evictCarried.append(id) }
+
+        // Accepted into queue while TX stalled -> not yet transmitted over air.
+        evictRouter.sendPrivate("evictable dm", to: bobShortID, recipientNickname: "bob", messageID: "pm-evict-1")
+        #expect(bridgeEvict.pendingOutboundCount == 1)
+        #expect(evictCarried.isEmpty)
+
+        // 24 critical SOS packets evict the queued courier packet before transmission.
+        for idx in 0..<LoRaBridgeService.Limits.maxPendingOutboundPackets {
+            let sos = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data(repeating: 0x22, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(1_800_500_000_000 + idx),
+                payload: Data("urgent-\(idx)".utf8),
+                signature: nil,
+                ttl: 4
+            )
+            #expect(bridgeEvict.enqueueForLoRaBridge(sos))
+        }
+
+        // Clear queue & restore TX -> next courier sweep MUST retry and transmit `pm-evict-1`!
+        bridgeEvict.setEnabled(false)
+        backendEvict.transmitSucceeds = true
+        bridgeEvict.setEnabled(true)
+        bridgeEvict.connectToRadio(deviceID: "lora-evict")
+        evictRouter.retryBridgeCourierDeposits()
+        #expect(bridgeEvict.packetsBridgedOutbound == 1)
+        #expect(evictCarried == ["pm-evict-1"])
+
+        // 4. Duplicate store deposit dedup & prekey broadcast relay preservation:
+        let storeCheck = CourierStore(persistsToDisk: false)
+        let firstInsert = storeCheck.depositReportingInsertion(validEnvelope, from: aliceBLE.noiseStaticPublicKeyData(), tier: .verified)
+        let replayInsert = storeCheck.depositReportingInsertion(validEnvelope, from: aliceBLE.noiseStaticPublicKeyData(), tier: .verified)
+        #expect(firstInsert.accepted && firstInsert.insertedNew)
+        #expect(replayInsert.accepted && !replayInsert.insertedNew)
+
+        let pkt1 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
+        let pkt2 = try #require(aliceBLE.makeExternalLoRaCourierPacket(validEnvelope))
+        let id1 = try #require(LoRaFrameCodec.encodePacket(pkt1, preset: .longFast)?.first?.packetID)
+        let id2 = try #require(LoRaFrameCodec.encodePacket(pkt2, preset: .longFast)?.first?.packetID)
+        #expect(id1 == id2)
+
+        let prekeyEnvelope = CourierEnvelope(
+            recipientTag: matchingTag,
+            expiry: UInt64(Date().addingTimeInterval(3600).timeIntervalSince1970 * 1000),
+            ciphertext: Data(repeating: 0xAB, count: 140),
+            copies: 1,
+            prekeyID: 42
+        )
+        let prekeyBroadcast = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data(repeating: 0x55, count: 8),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000) + 5,
+            payload: try #require(prekeyEnvelope.encode()),
+            signature: nil,
+            ttl: 3
+        )
+        #expect(gatewayBLE.handleCourierEnvelope(prekeyBroadcast, from: PeerID(str: "5555555555555555")))
     }
 }
 

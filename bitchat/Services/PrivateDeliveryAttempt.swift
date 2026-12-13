@@ -10,15 +10,19 @@ struct PrivateDeliveryAttempt {
         case unconfirmed
     }
 
+    private enum ExternalRadioState: Equatable {
+        case idle
+        case queued(UUID)
+        case transmitted
+    }
+
     private var relay: RelayState = .idle
     private var bridgeToken: UUID?
+    private var externalRadio: ExternalRadioState = .idle
 
     /// Only a router-owned secure transmission needs another attempt after
     /// authentication. BLE drains its own pre-handshake queue.
     var sentOverSecureSession = false
-    /// Set once an attached external radio bridge (e.g. LoRa) accepts a sealed
-    /// courier copy so periodic sweeps retry only rejected/unbridged messages.
-    var externalRadioBridged = false
     var failover: Task<Void, Never>?
 
     var isPublishing: Bool {
@@ -51,6 +55,19 @@ struct PrivateDeliveryAttempt {
     mutating func finishBridgeDeposit(_ token: UUID) -> Bool {
         guard bridgeToken == token else { return false }
         bridgeToken = nil
+        return true
+    }
+
+    mutating func beginExternalRadioBridge() -> UUID? {
+        guard externalRadio == .idle else { return nil }
+        let token = UUID()
+        externalRadio = .queued(token)
+        return token
+    }
+
+    mutating func finishExternalRadioBridge(_ token: UUID, transmitted: Bool) -> Bool {
+        guard externalRadio == .queued(token) else { return false }
+        externalRadio = transmitted ? .transmitted : .idle
         return true
     }
 

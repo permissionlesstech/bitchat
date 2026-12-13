@@ -692,9 +692,11 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     private struct OutboundQueueEntry {
+        let packetID: UInt32
         let priority: LoRaTrafficPriority
         let enqueuedAt: Date
         var remainingChunks: [LoRaChunkFrame]
+        let onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     }
 
     @Published private(set) var isEnabled: Bool
@@ -828,7 +830,10 @@ final class LoRaBridgeService: ObservableObject {
     /// long-range transmission if the bridge is active, the packet passes
     /// `LoRaRelayPolicy`, and it hasn't already crossed the LoRa bridge.
     @discardableResult
-    func enqueueForLoRaBridge(_ packet: BitchatPacket) -> Bool {
+    func enqueueForLoRaBridge(
+        _ packet: BitchatPacket,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
         guard isEnabled, connectionState.isConnected else { return false }
         guard let priority = LoRaRelayPolicy.admissionPriority(for: packet) else {
             return false
@@ -841,12 +846,13 @@ final class LoRaBridgeService: ObservableObject {
         let packetID = firstFrame.packetID
         // Loop prevention: never re-transmit a packet we already bridged in or out.
         guard !seenPacketIDSet.contains(packetID) else { return false }
-        recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
+            packetID: packetID,
             priority: priority,
             enqueuedAt: now(),
-            remainingChunks: frames
+            remainingChunks: frames,
+            onCompletion: onCompletion
         )
 
         if outboundQueue.count >= Limits.maxPendingOutboundPackets {
@@ -858,12 +864,15 @@ final class LoRaBridgeService: ObservableObject {
                 if a.priority != b.priority { return a.priority < b.priority }
                 return a.enqueuedAt > b.enqueuedAt
             }), outboundQueue[victimIndex].priority >= priority {
-                outboundQueue.remove(at: victimIndex)
+                let evicted = outboundQueue.remove(at: victimIndex)
+                forgetSeenPacketID(evicted.packetID)
+                evicted.onCompletion?(false)
             } else {
                 return false
             }
         }
 
+        recordSeenPacketID(packetID)
         outboundQueue.append(entry)
         outboundQueue.sort { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
@@ -888,7 +897,9 @@ final class LoRaBridgeService: ObservableObject {
             var head = outboundQueue[0]
             guard let chunk = head.remainingChunks.first,
                   let encodedChunk = chunk.encode() else {
-                outboundQueue.removeFirst()
+                let dropped = outboundQueue.removeFirst()
+                forgetSeenPacketID(dropped.packetID)
+                dropped.onCompletion?(false)
                 continue
             }
 
@@ -910,6 +921,7 @@ final class LoRaBridgeService: ObservableObject {
             if head.remainingChunks.isEmpty {
                 outboundQueue.removeFirst()
                 packetsBridgedOutbound += 1
+                head.onCompletion?(true)
             } else {
                 outboundQueue[0] = head
             }
@@ -1036,6 +1048,12 @@ final class LoRaBridgeService: ObservableObject {
         }
     }
 
+    private func forgetSeenPacketID(_ id: UInt32) {
+        if seenPacketIDSet.remove(id) != nil {
+            seenPacketIDs.removeAll { $0 == id }
+        }
+    }
+
     private func pruneAirtimeWindow() {
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         sentFrameTimestamps.removeAll { $0 < cutoff }
@@ -1071,8 +1089,13 @@ final class LoRaBridgeService: ObservableObject {
     private func clearQueues() {
         drainTask?.cancel()
         drainTask = nil
+        let cancelled = outboundQueue
         outboundQueue.removeAll()
         pendingOutboundCount = 0
         reassembler.reset()
+        for entry in cancelled {
+            forgetSeenPacketID(entry.packetID)
+            entry.onCompletion?(false)
+        }
     }
 }
