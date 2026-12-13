@@ -20,6 +20,7 @@ private func makeTestableViewModel(
     panicMediaWipe: (() throws -> Void)? = {},
     panicRecoveryOperations: PanicRecoveryOperations? = nil,
     panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
+    panicNotificationOperations: PanicNotificationOperations = .live,
     locationManager: LocationChannelManager? = nil,
     userDefaults: UserDefaults? = nil,
     encryptedHistoryStore: EncryptedHistoryStore? = nil
@@ -48,7 +49,8 @@ private func makeTestableViewModel(
         encryptedHistoryStore: encryptedHistoryStore,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
-        panicNetworkLifecycle: panicNetworkLifecycle
+        panicNetworkLifecycle: panicNetworkLifecycle,
+        panicNotificationOperations: panicNotificationOperations
     )
 
     return (viewModel, transport)
@@ -2794,6 +2796,28 @@ struct ChatViewModelPanicTests {
             #expect(completed)
             #expect(events == ["stop", "wipe", "restart"])
             #expect(viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_fencesNotificationExtensionBeforeClearingNotifications() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let notifications = PanicNotificationOperations(
+                fenceExtension: { events.append("fence") },
+                clear: { events.append("clear") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicMediaWipe: { events.append("wipe") },
+                panicNotificationOperations: notifications
+            )
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(completed)
+            // The second sweep catches a banner from an extension run that
+            // committed just before the fence.
+            #expect(events == ["fence", "clear", "wipe", "clear"])
         }
     }
 
