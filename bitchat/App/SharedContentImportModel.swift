@@ -53,7 +53,8 @@ struct SharedContentOffer: Identifiable, Sendable, Equatable {
 @Observable
 @MainActor
 final class SharedContentImportModel {
-    static let resetForIdentityChangeNotification = Notification.Name("bitchat.sharedContentResetForIdentityChange")
+    nonisolated static let resetForIdentityChangeNotification = Notification.Name("bitchat.sharedContentResetForIdentityChange")
+    nonisolated static let ephemeralPrivacyModeUserInfoKey = "ephemeralPrivacyMode"
 
     private(set) var offer: SharedContentOffer?
 
@@ -66,9 +67,13 @@ final class SharedContentImportModel {
             forName: Self.resetForIdentityChangeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let ephemeralMode = notification.userInfo?[Self.ephemeralPrivacyModeUserInfoKey] as? Bool
             MainActor.assumeIsolated {
                 self?.discardAll()
+                if let ephemeralMode {
+                    self?.store?.setEphemeralPrivacyMode(ephemeralMode)
+                }
             }
         }
     }

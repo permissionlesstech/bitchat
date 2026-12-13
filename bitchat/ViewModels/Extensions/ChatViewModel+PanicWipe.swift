@@ -379,7 +379,9 @@ extension ChatViewModel {
     /// before the restored identity re-syncs its own extension bridge payload.
     @MainActor
     func resetLocalUIAndNotificationsForIdentityChange() {
+        let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
         panicNotificationOperations.clear()
 
         cancelPendingHistoryAndExpirationTasks()
@@ -400,10 +402,13 @@ extension ChatViewModel {
 
         NotificationCenter.default.post(
             name: SharedContentImportModel.resetForIdentityChangeNotification,
-            object: nil
+            object: nil,
+            userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
         )
         if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
-            SharedContentStore(defaults: sharedDefaults).discardAll()
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            sharedStore.setEphemeralPrivacyMode(!shouldPersistHistory)
         }
     }
 

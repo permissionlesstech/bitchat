@@ -340,4 +340,126 @@ struct IdentityRestoreLocalAndPushCleanupTests {
             #expect(vm.expirationSweepTask == nil)
         }
     }
+
+    @Test("Stealth or RAM-only identity replacement with Push Wakeup disabled fences NSE and preserves 5-minute ephemeral share retention policy")
+    func stealthOrRamOnlyIdentityReplacementPreservesEphemeralShareRetentionPolicy() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bitchat-restore-stealth-share-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let lockURL = tempDir.appendingPathComponent("nse.lock")
+
+            let appGroupSuite = "restore-stealth-appgroup-\(UUID().uuidString)"
+            let appGroupDefaults = try #require(UserDefaults(suiteName: appGroupSuite))
+            appGroupDefaults.removePersistentDomain(forName: appGroupSuite)
+            defer { appGroupDefaults.removePersistentDomain(forName: appGroupSuite) }
+
+            let mainSuite = "restore-stealth-main-\(UUID().uuidString)"
+            let mainDefaults = try #require(UserDefaults(suiteName: mainSuite))
+            mainDefaults.removePersistentDomain(forName: mainSuite)
+            defer { mainDefaults.removePersistentDomain(forName: mainSuite) }
+
+            // Configure Stealth Mode (`persistPrivateHistory == false`) with Push Wakeup disabled.
+            PrivacyModeSettings.setMode(.stealth, in: mainDefaults)
+            PushWakeupSettings.setEnabled(false, in: mainDefaults)
+            PushNotificationExtensionBridge.syncPersistPrivateHistory(
+                false,
+                in: appGroupDefaults,
+                lockFileURL: lockURL
+            )
+
+            let appGroupShareStore = SharedContentStore(
+                defaults: appGroupDefaults,
+                keyStore: InMemorySharedContentKeyStore()
+            )
+            #expect(appGroupShareStore.isEphemeralPrivacyModeActive)
+            #expect(appGroupShareStore.effectiveRetentionSeconds == SharedContentPayload.ephemeralRetentionSeconds)
+
+            let keychain = PreviewKeychainManager()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+
+            var bridgeSyncCount = 0
+            let pushService = PushWakeupService(
+                keychain: keychain,
+                defaults: mainDefaults,
+                dependencies: .init(
+                    isNetworkActivationAllowed: { false },
+                    isTorEnabled: { true },
+                    awaitTorReady: { false },
+                    isStealthMode: { true },
+                    performRequest: { req in
+                        let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                        return (Data(), resp)
+                    },
+                    currentNostrIdentity: { try? idBridge.getCurrentNostrIdentity() },
+                    requestSystemPushRegistration: {},
+                    favorites: { [:] },
+                    blockedNostrPubkeys: { [] },
+                    syncExtensionBridge: { _ in
+                        bridgeSyncCount += 1
+                    },
+                    now: { Date() }
+                )
+            )
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: mainDefaults),
+                userDefaults: mainDefaults,
+                panicMediaWipe: {},
+                panicNotificationOperations: PanicNotificationOperations(
+                    fenceExtension: {
+                        PushNotificationExtensionBridge.clearAll(
+                            in: appGroupDefaults,
+                            lockFileURL: lockURL
+                        )
+                    },
+                    clear: {},
+                    syncPersistPrivateHistory: { persist in
+                        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+                            persist,
+                            in: appGroupDefaults,
+                            lockFileURL: lockURL
+                        )
+                    }
+                )
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                pushWakeupService: pushService,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            appGroupDefaults.set(Data([0x01, 0x02]), forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+            _ = try idBridge.importNostrIdentity(identityB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            // PushWakeupService.syncExtensionBridgeIfAvailable() returns early in Stealth Mode,
+            // yet NSE handoffs are wiped AND the 5-minute ephemeral share-retention policy survives.
+            #expect(bridgeSyncCount == 0)
+            #expect(appGroupDefaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+            #expect(appGroupDefaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
+            #expect(appGroupShareStore.isEphemeralPrivacyModeActive)
+            #expect(appGroupShareStore.effectiveRetentionSeconds == SharedContentPayload.ephemeralRetentionSeconds)
+        }
+    }
 }
