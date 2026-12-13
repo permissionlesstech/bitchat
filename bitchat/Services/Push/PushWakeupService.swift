@@ -47,13 +47,16 @@ final class PushWakeupService: ObservableObject {
     struct EphemeralPushFilter: Equatable, Sendable {
         var nostrPubkeys: Set<String>
         var noiseFingerprintsAndPeerIDs: Set<String>
+        var unresolvedAccountNostrPeerIDs: Set<String>
 
         init(
             nostrPubkeys: Set<String> = [],
-            noiseFingerprintsAndPeerIDs: Set<String> = []
+            noiseFingerprintsAndPeerIDs: Set<String> = [],
+            unresolvedAccountNostrPeerIDs: Set<String> = []
         ) {
             self.nostrPubkeys = nostrPubkeys
             self.noiseFingerprintsAndPeerIDs = noiseFingerprintsAndPeerIDs
+            self.unresolvedAccountNostrPeerIDs = unresolvedAccountNostrPeerIDs
         }
     }
 
@@ -680,6 +683,19 @@ final class PushWakeupService: ObservableObject {
                    filter.noiseFingerprintsAndPeerIDs.contains(peerID.id)
                     || peerID.noiseKey.map({ filter.noiseFingerprintsAndPeerIDs.contains($0.sha256Fingerprint()) }) == true {
                     ephemeralPubkeys?.insert(normalized)
+                }
+            }
+        }
+        if let filter = ephemeralFilter {
+            for unresolvedPeerID in filter.unresolvedAccountNostrPeerIDs {
+                let normalizedPeerID = unresolvedPeerID.lowercased()
+                guard normalizedPeerID.hasPrefix("nostr_"),
+                      normalizedPeerID.count == 22 else { continue }
+                let alreadyResolved = ephemeralPubkeys?.contains { hex in
+                    hex.count == 64 && "nostr_" + hex.prefix(16) == normalizedPeerID
+                } ?? false
+                if !alreadyResolved {
+                    ephemeralPubkeys?.insert(normalizedPeerID)
                 }
             }
         }

@@ -1589,6 +1589,19 @@ struct PushWakeupServiceTests {
         let sealed2 = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
         #expect(Set(sealed2.ephemeralPubkeys) == expectedSet)
 
+        // Post-restore cold launch where Charlie's `nostr_<16hex>` timer is restored without `nostrKeyMapping`
+        // preserves Charlie's previously sealed 64-hex pubkey rather than clobbering it.
+        let charliePeerID = PeerID(nostr_: charlieIdentity.publicKeyHex)
+        filterBox.value = PushWakeupService.EphemeralPushFilter(
+            unresolvedAccountNostrPeerIDs: [charliePeerID.id]
+        )
+        service.syncExtensionBridgeIfAvailable()
+        let payloadColdLaunch = try #require(syncedPayloads.value.last)
+        #expect(payloadColdLaunch.ephemeralPubkeys == [charliePeerID.id])
+        let sealedColdLaunch = NotificationServiceProcessor.loadMetadata(from: defaults, nostrPrivateKey: localIdentity.privateKey)
+        #expect(sealedColdLaunch.ephemeralPubkeys == [charlieIdentity.publicKeyHex.lowercased()])
+        #expect(sealedColdLaunch.isEphemeralSender(charlieIdentity.publicKeyHex))
+
         // Once timers settle with zero `.ephemeral` chats, `ephemeralPubkeys` clears to `[]`.
         filterBox.value = PushWakeupService.EphemeralPushFilter()
         service.syncExtensionBridgeIfAvailable()

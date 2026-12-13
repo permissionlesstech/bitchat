@@ -87,7 +87,20 @@ enum NotificationServiceProcessor {
         }
 
         func isEphemeralSender(_ senderHex: String) -> Bool {
-            ephemeralPubkeys.contains { $0.caseInsensitiveCompare(senderHex) == .orderedSame }
+            Self.matchesEphemeralEntry(senderPubkeyHex: senderHex, ephemeralEntries: ephemeralPubkeys)
+        }
+
+        static func matchesEphemeralEntry(
+            senderPubkeyHex: String,
+            ephemeralEntries: some Sequence<String>
+        ) -> Bool {
+            let normalized = senderPubkeyHex.lowercased()
+            guard !normalized.isEmpty else { return false }
+            let prefixToken = normalized.count == 64 ? "nostr_" + normalized.prefix(16) : nil
+            return ephemeralEntries.contains { raw in
+                let entry = raw.lowercased()
+                return entry == normalized || (prefixToken != nil && entry == prefixToken)
+            }
         }
     }
 

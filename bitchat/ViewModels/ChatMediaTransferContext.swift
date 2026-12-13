@@ -320,7 +320,9 @@ extension ChatViewModel: ChatMediaTransferContext {
 
         var nostrPubkeys: Set<String> = []
         var peerKeys: Set<String> = []
+        var unresolvedAccountNostrPeerIDs: Set<String> = []
         for candidate in ephemeralCandidates {
+            var candidateNostrPubkeys: Set<String> = []
             let aliases = privatePrivacyAliases(for: candidate, ephemeralCandidates: ephemeralCandidates)
             for alias in aliases {
                 guard !(alias.isGeoDM && geoDMGeohashByPeerID[alias] != nil) else { continue }
@@ -330,7 +332,7 @@ extension ChatViewModel: ChatMediaTransferContext {
                 }
                 if let mapped = nostrKeyMapping[alias],
                    let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
-                    nostrPubkeys.insert(hex)
+                    candidateNostrPubkeys.insert(hex)
                 }
             }
             let resolvedNoiseKey = resolveNoiseKeyForPrivacyAliases(
@@ -342,7 +344,7 @@ extension ChatViewModel: ChatMediaTransferContext {
                 ?? storedFingerprint(for: candidate)
                 ?? resolvedNoiseKey?.sha256Fingerprint()
             var aliasSet = Set(aliases)
-            nostrPubkeys.formUnion(
+            candidateNostrPubkeys.formUnion(
                 addLinkedNostrAliases(
                     resolvedNoiseKey: resolvedNoiseKey,
                     fingerprint: fingerprint,
@@ -362,14 +364,24 @@ extension ChatViewModel: ChatMediaTransferContext {
                     guard !(mappedPeer.isGeoDM && geoDMGeohashByPeerID[mappedPeer] != nil) else { continue }
                     if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
                        PeerID(nostr_: hex) == candidate {
-                        nostrPubkeys.insert(hex)
+                        candidateNostrPubkeys.insert(hex)
                     }
                 }
+            }
+            nostrPubkeys.formUnion(candidateNostrPubkeys)
+            if candidate.isGeoDM,
+               geoDMGeohashByPeerID[candidate] == nil,
+               candidateNostrPubkeys.isEmpty,
+               resolvedNoiseKey == nil,
+               candidate.bare.count == 16,
+               candidate.bare.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) {
+                unresolvedAccountNostrPeerIDs.insert(candidate.id)
             }
         }
         return PushWakeupService.EphemeralPushFilter(
             nostrPubkeys: nostrPubkeys,
-            noiseFingerprintsAndPeerIDs: peerKeys
+            noiseFingerprintsAndPeerIDs: peerKeys,
+            unresolvedAccountNostrPeerIDs: unresolvedAccountNostrPeerIDs
         )
     }
 

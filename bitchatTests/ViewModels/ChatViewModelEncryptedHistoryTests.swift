@@ -1683,6 +1683,144 @@ struct ChatViewModelEncryptedHistoryTests {
             #expect(lockedVM.ephemeralPushFilterForBridge() == nil)
         }
     }
+
+    @Test("Cold-launching after marking a standard NIP-17 contact RAM-only preserves push redaction and plaintext omission")
+    func ephemeralStandardNIP17AccountChatPreservesPushProtectionAcrossColdLaunch() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let historyURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-ephemeral-cold-launch-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            defer { try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent()) }
+
+            let bridgeSuite = "test.cvm.ephemeral.bridge.\(UUID().uuidString)"
+            let bridgeDefaults = try #require(UserDefaults(suiteName: bridgeSuite))
+            let bridgeLockDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-ephemeral-bridge-lock-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: bridgeLockDir, withIntermediateDirectories: true)
+            let bridgeLockURL = bridgeLockDir.appendingPathComponent(".pushExt.state.lock")
+            defer {
+                bridgeDefaults.removePersistentDomain(forName: bridgeSuite)
+                try? FileManager.default.removeItem(at: bridgeLockDir)
+            }
+
+            let recipient = try NostrIdentity.generate()
+            let bob = try NostrIdentity.generate()
+            let bobHex = bob.publicKeyHex.lowercased()
+            let bobPeer = PeerID(nostr_: bobHex)
+
+            // Session 1: user marks pure standard NIP-17 contact Bob (`nostr_<16hex>`) as `.ephemeral`.
+            let (vm1, _, _, d1, s1) = makeViewModel(
+                keychain: keychain,
+                historyURL: historyURL,
+                identityManager: identityManager
+            )
+            defer { d1.removePersistentDomain(forName: s1) }
+            let settlePeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm1.allowsEncryptedMediaDiskCache(for: settlePeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+            vm1.registerNostrKeyMapping(bobHex, for: bobPeer)
+            vm1.setDisappearingTimer(.ephemeral, for: bobPeer)
+
+            let filter1 = try #require(vm1.ephemeralPushFilterForBridge())
+            #expect(filter1.nostrPubkeys == [bobHex])
+            #expect(filter1.unresolvedAccountNostrPeerIDs.isEmpty)
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                ephemeralPubkeys: Array(filter1.nostrPubkeys),
+                in: bridgeDefaults,
+                lockFileURL: bridgeLockURL
+            )
+            let sealedSession1 = NotificationServiceProcessor.loadMetadata(
+                from: bridgeDefaults,
+                nostrPrivateKey: recipient.privateKey
+            )
+            #expect(sealedSession1.ephemeralPubkeys == [bobHex])
+
+            #expect(await TestHelpers.waitUntil({
+                vm1.flushPersistedPrivateHistorySynchronously()
+                return FileManager.default.fileExists(atPath: historyURL.path)
+            }, timeout: TestConstants.settleTimeout))
+
+            // Session 2: cold launch restores `.ephemeral` timer without `nostrKeyMapping[bobPeer]`.
+            let (vm2, _, _, d2, s2) = makeViewModel(
+                keychain: keychain,
+                historyURL: historyURL,
+                identityManager: identityManager
+            )
+            defer { d2.removePersistentDomain(forName: s2) }
+            #expect(await TestHelpers.waitUntil(
+                { vm2.disappearingTimer(for: bobPeer) == .ephemeral && vm2.ephemeralPushFilterForBridge() != nil },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(vm2.nostrKeyMapping[bobPeer] == nil)
+
+            let filter2 = try #require(vm2.ephemeralPushFilterForBridge())
+            #expect(filter2.nostrPubkeys.isEmpty)
+            #expect(filter2.unresolvedAccountNostrPeerIDs == [bobPeer.id])
+
+            // Post-restore bridge sync preserves the previously sealed 64-hex pubkey for Bob.
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                ephemeralPubkeys: Array(filter2.unresolvedAccountNostrPeerIDs),
+                in: bridgeDefaults,
+                lockFileURL: bridgeLockURL
+            )
+            let sealedAfterColdLaunch = NotificationServiceProcessor.loadMetadata(
+                from: bridgeDefaults,
+                nostrPrivateKey: recipient.privateKey
+            )
+            #expect(sealedAfterColdLaunch.ephemeralPubkeys == [bobHex])
+            #expect(sealedAfterColdLaunch.isEphemeralSender(bobHex))
+
+            // Even if push wake-ups are enabled for the first time after cold launch (no prior 64-hex sealed entry),
+            // the `nostr_<16hex>` token still matches Bob in NSE and handoff scrubbing, and clears when set to `.off`.
+            let freshSuite = "test.cvm.ephemeral.fresh.\(UUID().uuidString)"
+            let freshDefaults = try #require(UserDefaults(suiteName: freshSuite))
+            defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                ephemeralPubkeys: Array(filter2.unresolvedAccountNostrPeerIDs),
+                in: freshDefaults,
+                lockFileURL: bridgeLockURL
+            )
+            let freshMetadata = NotificationServiceProcessor.loadMetadata(
+                from: freshDefaults,
+                nostrPrivateKey: recipient.privateKey
+            )
+            #expect(freshMetadata.ephemeralPubkeys == [bobPeer.id])
+            #expect(freshMetadata.isEphemeralSender(bobHex))
+
+            vm2.setDisappearingTimer(.off, for: bobPeer)
+            let clearedFilter = try #require(vm2.ephemeralPushFilterForBridge())
+            #expect(clearedFilter.nostrPubkeys.isEmpty)
+            #expect(clearedFilter.unresolvedAccountNostrPeerIDs.isEmpty)
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                ephemeralPubkeys: [],
+                in: bridgeDefaults,
+                lockFileURL: bridgeLockURL
+            )
+            let clearedMetadata = NotificationServiceProcessor.loadMetadata(
+                from: bridgeDefaults,
+                nostrPrivateKey: recipient.privateKey
+            )
+            #expect(clearedMetadata.ephemeralPubkeys.isEmpty)
+            #expect(!clearedMetadata.isEphemeralSender(bobHex))
+        }
+    }
 }
 
 private actor AsyncSignalGate {
