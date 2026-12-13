@@ -1242,6 +1242,216 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             #expect(observedCells == ["u4pruy", nil])
         }
     }
+
+    @Test("Same-primary seed-only restore preserves offline and relay-queued peer .toBridge uplinks while dropping retired-seed own bridge events")
+    func seedOnlyRestorePreservesPeerBridgeUplinksAndDropsRetiredSeedOwnBridgeEvents() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                BridgeService.shared.resetForPanic()
+                GatewayService.shared.resetForPanic()
+                NostrRelayManager.clearPendingGiftWraps()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let torReady = FlagBox(false)
+            let relayManager = makeIsolatedRelayManager(torIsReady: torReady)
+            defer { relayManager.resetForPanicWipe() }
+
+            let keychain = PreviewKeychainManager()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let favorites = FavoritesPersistenceService(keychain: keychain)
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey()
+            let signingKey = Curve25519.Signing.PrivateKey()
+            let sharedNostr = try NostrIdentity.generate()
+            let fullReplacementNostr = try NostrIdentity.generate()
+            let seedA = Data(repeating: 0x91, count: 32)
+            let seedB = Data(repeating: 0x92, count: 32)
+            let seedC = Data(repeating: 0x93, count: 32)
+
+            _ = keychain.saveIdentityKey(noiseKey.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signingKey.rawRepresentation, forKey: "ed25519SigningKey")
+            _ = try idBridge.importNostrIdentity(sharedNostr, deviceSeed: seedA)
+
+            let suite = "restore-seed-bridge-uplinks-\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suite))
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let conversations = ConversationStore()
+            let transport = MockTransport()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            vm.nostrRelayManager = relayManager
+
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                favoritesService: favorites,
+                nostrIdentityBridge: idBridge,
+                nostrRelayManager: relayManager,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            let cell = "u4pruy"
+            var relaysConnected = true
+            var publishedBridgeEvents: [(event: NostrEvent, cell: String)] = []
+            let bridge = BridgeService.shared
+            bridge.resetForPanic()
+            bridge.locationCell = { cell }
+            bridge.relaysConnected = { relaysConnected }
+            bridge.deriveIdentity = { targetCell in
+                try idBridge.deriveIdentity(forGeohash: "bridge:\(targetCell)")
+            }
+            bridge.openSubscription = { _ in }
+            bridge.closeSubscription = {}
+            bridge.scheduleTimer = { _, _ in }
+            bridge.publishToRelays = { event, targetCell, _ in
+                publishedBridgeEvents.append((event, targetCell))
+                let isPresence = event.kind == NostrProtocol.EventKind.geohashPresence.rawValue
+                relayManager.sendEvent(
+                    event,
+                    to: ["wss://relay.damus.io"],
+                    isolationContext: .nostrGeo(targetCell),
+                    queueIfDisconnected: !isPresence
+                )
+            }
+            bridge.setEnabled(true)
+
+            // 1. While `relaysConnected == true` (e.g. DM relays connected) and `.nostrGeo(cell)` Tor pool
+            // is still pending (`torReady == false`), accept one neighbor `.toBridge` deposit AND send one
+            // own `bridgeOutgoing` message signed by `seedA`. Both enter `relayManager.messageQueue`.
+            let peerSigner1 = try NostrIdentity.generate()
+            let handedOffPeerDeposit = try NostrProtocol.createBridgeMeshEvent(
+                content: "neighbor-bridge-handed-to-relay-queue",
+                cell: cell,
+                senderIdentity: peerSigner1,
+                nickname: "Neighbor1",
+                meshSenderID: "0102030405060708",
+                meshTimestampMs: UInt64(Date().timeIntervalSince1970 * 1000)
+            )
+            let handedOffCarrier = try #require(
+                NostrCarrierPacket(direction: .toBridge, geohash: cell, event: handedOffPeerDeposit)
+            )
+            bridge.handleMeshCarrier(
+                handedOffCarrier,
+                from: PeerID(str: "0102030405060708"),
+                directedToUs: true
+            )
+            #expect(bridge.hasPublishedPeerCarriedUplink(eventID: handedOffPeerDeposit.id))
+
+            bridge.bridgeOutgoing(
+                content: "own-retired-seed-a-bridge-outgoing",
+                senderPeerID: PeerID(str: "aabbccddeeff0011"),
+                timestamp: Date()
+            )
+            let seedADerivedBridgePubkey = try idBridge.deriveIdentity(forGeohash: "bridge:\(cell)").publicKeyHex.lowercased()
+            #expect(
+                relayManager.messageQueue.contains(where: { $0.event.id == handedOffPeerDeposit.id })
+            )
+            #expect(
+                relayManager.messageQueue.contains(where: { $0.event.pubkey.lowercased() == seedADerivedBridgePubkey })
+            )
+
+            // 2. Drop `relaysConnected = false` and accept a second neighbor `.toBridge` deposit offline
+            // into `BridgeService.queuedUplinks`.
+            relaysConnected = false
+            let peerSigner2 = try NostrIdentity.generate()
+            let offlinePeerDeposit = try NostrProtocol.createBridgeMeshEvent(
+                content: "neighbor-bridge-queued-offline",
+                cell: cell,
+                senderIdentity: peerSigner2,
+                nickname: "Neighbor2",
+                meshSenderID: "1112131415161718",
+                meshTimestampMs: UInt64(Date().timeIntervalSince1970 * 1000) + 1
+            )
+            let offlineCarrier = try #require(
+                NostrCarrierPacket(direction: .toBridge, geohash: cell, event: offlinePeerDeposit)
+            )
+            bridge.handleMeshCarrier(
+                offlineCarrier,
+                from: PeerID(str: "1112131415161718"),
+                directedToUs: true
+            )
+            #expect(bridge.queuedUplinks.map(\.event.id) == [offlinePeerDeposit.id])
+
+            // 3. Perform a same-primary restore rotating ONLY `nostrDeviceSeed` (`seedA -> seedB`).
+            let rotatedSeedPayload = IdentityBackupPayload(
+                nickname: "samePrimarySeedRotate",
+                noiseStaticPrivateKey: noiseKey.rawRepresentation,
+                ed25519SigningPrivateKey: signingKey.rawRepresentation,
+                nostrPrivateKey: sharedNostr.privateKey,
+                nostrDeviceSeed: seedB,
+                favorites: [],
+                groups: []
+            )
+            let previous = try IdentityRecoveryKit.restore(
+                payload: rotatedSeedPayload,
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previous)
+
+            // Offline peer `.toBridge` deposit survived in `BridgeService.queuedUplinks`,
+            // already-handed-off peer `.toBridge` deposit survived in `NostrRelayManager.messageQueue`,
+            // AND our own retired-seed `bridgeOutgoing` event was dropped from `NostrRelayManager.messageQueue`.
+            #expect(bridge.queuedUplinks.map(\.event.id) == [offlinePeerDeposit.id])
+            #expect(relayManager.messageQueue.map(\.event.id) == [handedOffPeerDeposit.id])
+
+            // When relays reconnect, the preserved offline peer `.toBridge` deposit flushes and publishes!
+            publishedBridgeEvents.removeAll()
+            relaysConnected = true
+            bridge.flushQueuedUplinks()
+            #expect(bridge.queuedUplinks.isEmpty)
+            #expect(publishedBridgeEvents.map(\.event.id) == [offlinePeerDeposit.id])
+            #expect(
+                Set(relayManager.messageQueue.map(\.event.id))
+                    == Set([handedOffPeerDeposit.id, offlinePeerDeposit.id])
+            )
+
+            // 4. Full primary identity replacement (`sharedNostr -> fullReplacementNostr`) still wipes
+            // both `BridgeService.queuedUplinks` and `NostrRelayManager.messageQueue`.
+            relaysConnected = false
+            let peerSigner3 = try NostrIdentity.generate()
+            let prePersonaChangeDeposit = try NostrProtocol.createBridgeMeshEvent(
+                content: "wiped-on-full-persona-change",
+                cell: cell,
+                senderIdentity: peerSigner3,
+                nickname: "Neighbor3",
+                meshSenderID: "2122232425262728",
+                meshTimestampMs: UInt64(Date().timeIntervalSince1970 * 1000) + 2
+            )
+            let prePersonaChangeCarrier = try #require(
+                NostrCarrierPacket(direction: .toBridge, geohash: cell, event: prePersonaChangeDeposit)
+            )
+            bridge.handleMeshCarrier(
+                prePersonaChangeCarrier,
+                from: PeerID(str: "2122232425262728"),
+                directedToUs: true
+            )
+            #expect(bridge.queuedUplinks.count == 1)
+
+            _ = try idBridge.importNostrIdentity(fullReplacementNostr, deviceSeed: seedC)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: sharedNostr)
+
+            #expect(bridge.queuedUplinks.isEmpty)
+            #expect(!bridge.hasPublishedPeerCarriedUplink(eventID: handedOffPeerDeposit.id))
+            #expect(!bridge.hasPublishedPeerCarriedUplink(eventID: offlinePeerDeposit.id))
+            #expect(relayManager.messageQueue.isEmpty)
+        }
+    }
 }
 
 private final class PrekeySaveFailingKeychain: KeychainManagerProtocol, @unchecked Sendable {

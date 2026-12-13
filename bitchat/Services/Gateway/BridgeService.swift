@@ -254,8 +254,17 @@ final class BridgeService: ObservableObject {
     private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
+    /// Verified third-party mesh peer `.toBridge` uplink event IDs handed to the
+    /// relay layer, tracked so seed-only device rotation preserves neighbor
+    /// uplinks queued behind disconnected `.nostrGeo` sockets.
+    private var peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
         relayEngine.queuedUplinks
+    }
+
+    func hasPublishedPeerCarriedUplink(eventID: String) -> Bool {
+        peerCarriedUplinkEventIDs.contains(eventID)
     }
 
     private static func effectiveEnabled(in defaults: UserDefaults) -> Bool {
@@ -344,12 +353,15 @@ final class BridgeService: ObservableObject {
         onEnabledChanged?(enabled)
     }
 
-    /// Identity-replacement hook: drops queued uplinks/downlinks, clears
-    /// participant and loop-prevention caches, closes any active rendezvous
-    /// subscription bound to the previous seed, and re-opens rendezvous under
-    /// the new identity/seed when `isEnabled` is true (preserving the user's
-    /// enabled toggle).
-    func resetSessionForIdentityChange(preserveTimelineReconciliationState: Bool = false) {
+    /// Identity-replacement hook: drops pending downlinks (and on full persona
+    /// replacement, queued uplinks and loop-prevention caches), clears
+    /// participant caches, closes any active rendezvous subscription bound to
+    /// the previous seed, and re-opens rendezvous under the new identity/seed
+    /// when `isEnabled` is true (preserving the user's enabled toggle).
+    func resetSessionForIdentityChange(
+        preserveTimelineReconciliationState: Bool = false,
+        preservePeerUplinks: Bool = false
+    ) {
         let hadActiveCell = activeCell != nil
         if hadActiveCell || !subscribedCells.isEmpty {
             closeSubscription?()
@@ -357,7 +369,12 @@ final class BridgeService: ObservableObject {
         activeCell = nil
         activeCellFromOwnLocation = false
         subscribedCells = []
-        relayEngine.resetForPanic()
+        if preservePeerUplinks {
+            relayEngine.resetDownlinksForSeedChange()
+        } else {
+            relayEngine.resetForPanic()
+            peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        }
         presenceTimerTask?.cancel()
         presenceTimerTask = nil
         presenceTimerArmed = false
@@ -717,6 +734,7 @@ final class BridgeService: ObservableObject {
     }
 
     private func publish(_ event: NostrEvent, cell: String) {
+        peerCarriedUplinkEventIDs.insert(event.id)
         relayEngine.publishedEventIDs.insert(event.id)
         // A carried event is a peer's, for the peer's cell. It says nothing
         // about this device's location, so revocation must not drop it.

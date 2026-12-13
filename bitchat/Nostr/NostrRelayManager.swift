@@ -751,7 +751,8 @@ final class NostrRelayManager: ObservableObject {
     /// Clears derived per-geohash identity mappings and drops queued outbound
     /// geohash/bridge sends bound to the previous device seed, while keeping
     /// primary account `.nostrDM` sends, unchanged-primary-signed `.publicHandle`
-    /// place sends, and third-party mesh peer uplinks accepted by `GatewayService`.
+    /// place sends, and third-party mesh peer uplinks accepted by `GatewayService`
+    /// or `BridgeService`.
     func resetDerivedGeohashStateForSeedChange(
         retainedPrimaryPublicKeyHex: String? = nil,
         isPreservedPeerCarriedEventID: (String) -> Bool = { _ in false }

@@ -477,7 +477,8 @@ final class PrivateConversationModel {
         }
         if primaryIdentityChanged || bridgeReplacedDeviceSeed {
             BridgeService.shared.resetSessionForIdentityChange(
-                preserveTimelineReconciliationState: !primaryIdentityChanged
+                preserveTimelineReconciliationState: !primaryIdentityChanged,
+                preservePeerUplinks: !primaryIdentityChanged
             )
             geohashPresenceService.resetForIdentityChange()
             if !primaryIdentityChanged {
@@ -486,6 +487,7 @@ final class PrivateConversationModel {
                 )
                 let isPreservedPeerUplink: (String) -> Bool = {
                     GatewayService.shared.hasPublishedPeerCarriedUplink(eventID: $0)
+                        || BridgeService.shared.hasPublishedPeerCarriedUplink(eventID: $0)
                 }
                 nostrRelayManager.resetDerivedGeohashStateForSeedChange(
                     retainedPrimaryPublicKeyHex: currentPrimaryKeyHex,
