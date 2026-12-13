@@ -308,6 +308,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         initialTorAutoStartAllowed: Bool = true,
         pushWakeupEnabled: Bool = true,
         torAwaitResult: Bool = true,
+        ackDrainTimeoutSeconds: TimeInterval = 2.5,
+        recordSleepAndDrainEvents: Bool = false,
         onSleep: (@Sendable () async -> Void)? = nil
     ) throws -> PushWakeTestHarness {
         let suiteName = "runtime-push-wake-\(UUID().uuidString)"
@@ -385,9 +387,18 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         deps.isApplicationBackgrounded = { backgroundedAtLaunch }
         deps.isPushWakeupEnabled = { pushWakeupEnabled }
         deps.pushWakeupSyncDurationSeconds = 0
+        deps.pushWakeupAckDrainTimeoutSeconds = ackDrainTimeoutSeconds
         deps.sleepForPushWakeup = { _ in
+            if recordSleepAndDrainEvents {
+                events.withLock { $0.append("sleepForPushWakeup") }
+            }
             if let onSleep {
                 await onSleep()
+            }
+        }
+        deps.drainPendingNostrAcks = { timeout in
+            if recordSleepAndDrainEvents {
+                events.withLock { $0.append("drainPendingNostrAcks(\(timeout))") }
             }
         }
 
@@ -436,6 +447,27 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             userTorEnabled: true,
             torAutoStartAllowed: true
         ) == .awaitTorAndReconnect)
+    }
+
+    @Test("Silent push wake drains pending Nostr ACKs after sync sleep and before disconnecting relays")
+    func silentPushWakeDrainsPendingNostrAcksBeforeDisconnectingRelays() async throws {
+        let harness = try makePushWakeHarness(
+            ackDrainTimeoutSeconds: 1.75,
+            recordSleepAndDrainEvents: true
+        )
+        defer { harness.defaults.removePersistentDomain(forName: harness.suiteName) }
+
+        harness.runtime.chatViewModel.setAppActive(false)
+        harness.torForeground.withLock { $0 = false }
+
+        _ = await harness.runtime.handleSilentPushWakeup(userInfo: [:])
+
+        let snapshot = harness.events.withLock { $0 }
+        let sleepIdx = try #require(snapshot.firstIndex(of: "sleepForPushWakeup"))
+        let drainIdx = try #require(snapshot.firstIndex(of: "drainPendingNostrAcks(1.75)"))
+        let disconnectIdx = try #require(snapshot.firstIndex(of: "disconnectNostrRelays"))
+        #expect(sleepIdx < drainIdx)
+        #expect(drainIdx < disconnectIdx)
     }
 
     @Test("Warm background silent push fails without connecting relays when Tor readiness fails")

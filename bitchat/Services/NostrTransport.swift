@@ -242,8 +242,30 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Lane of acks sent from the account identity over direct routes.
         static let directLane = "direct"
 
+        final class DispatchCompletionToken: @unchecked Sendable {
+            private let lock = NSLock()
+            private var onComplete: (@Sendable () -> Void)?
+
+            init(onComplete: @escaping @Sendable () -> Void) {
+                self.onComplete = onComplete
+            }
+
+            func complete() {
+                let action: (@Sendable () -> Void)? = lock.withLock {
+                    let pending = onComplete
+                    onComplete = nil
+                    return pending
+                }
+                action?()
+            }
+
+            deinit {
+                complete()
+            }
+        }
+
         private struct PendingAck {
-            let send: () -> Void
+            let send: (DispatchCompletionToken) -> Void
             let evictable: Bool
         }
 
@@ -258,13 +280,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private static let maxPendingReadAcks = 2048
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var lanes: [String: Lane] = [:]
+        private var inFlightTokens: Set<UUID> = []
+        private var idleWaiters: [UUID: @Sendable (Bool) -> Void] = [:]
         private var generation: UInt64 = 0
-        private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
+        private let interval: TimeInterval
         private let scheduleAfter: Scheduler
 
-        init(scheduleAfter: @escaping Scheduler = { delay, action in
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: action)
-        }) {
+        init(
+            interval: TimeInterval = TransportConfig.nostrReadAckInterval,
+            scheduleAfter: @escaping Scheduler = { delay, action in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: action)
+            }
+        ) {
+            self.interval = interval
             self.scheduleAfter = scheduleAfter
         }
 
@@ -272,6 +300,17 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// none queued, a new evictable ack is dropped, and READs wait up to a
         /// higher limit.
         func enqueue(lane laneKey: String = directLane, evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
+            enqueueTracked(lane: laneKey, evictable: evictable) { token in
+                send()
+                token.complete()
+            }
+        }
+
+        func enqueueTracked(
+            lane laneKey: String = directLane,
+            evictable: Bool = true,
+            _ send: @escaping @Sendable (DispatchCompletionToken) -> Void
+        ) {
             queue.async {
                 var lane = self.lanes[laneKey] ?? Lane()
                 let waiting = lane.pending.count - lane.pendingHead
@@ -290,6 +329,70 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
         }
 
+        /// Tracks an asynchronous crypto/relay dispatch handed off from a popped
+        /// ACK so `awaitIdle(timeout:)` waits until the gift-wrap is actually
+        /// written to the relay pool before background teardown disconnects.
+        func trackAsyncDispatch() -> DispatchCompletionToken {
+            let tokenID = UUID()
+            queue.async {
+                self.inFlightTokens.insert(tokenID)
+            }
+            return DispatchCompletionToken { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    self.inFlightTokens.remove(tokenID)
+                    self.notifyIdleWaitersIfDrained()
+                }
+            }
+        }
+
+        /// Suspends until all queued ACKs across all lanes have popped and their
+        /// detached gift-wrap dispatches have handed off to the relay manager,
+        /// or `timeout` elapses. Returns `true` when fully drained.
+        @discardableResult
+        func awaitIdle(timeout: TimeInterval) async -> Bool {
+            guard timeout > 0 else {
+                return queue.sync { isDrainedLocked }
+            }
+            let waiterID = UUID()
+            return await withCheckedContinuation { continuation in
+                self.queue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    if self.isDrainedLocked {
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    self.idleWaiters[waiterID] = { drained in
+                        continuation.resume(returning: drained)
+                    }
+                    self.scheduleAfter(timeout) { [weak self] in
+                        guard let self else { return }
+                        self.queue.async {
+                            if let resume = self.idleWaiters.removeValue(forKey: waiterID) {
+                                resume(false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private var isDrainedLocked: Bool {
+            inFlightTokens.isEmpty && lanes.values.allSatisfy { $0.pendingHead >= $0.pending.count }
+        }
+
+        private func notifyIdleWaitersIfDrained() {
+            guard isDrainedLocked, !idleWaiters.isEmpty else { return }
+            let waiters = Array(idleWaiters.values)
+            idleWaiters.removeAll(keepingCapacity: false)
+            for resume in waiters {
+                resume(true)
+            }
+        }
+
         /// Returns the current panic-wipe generation so in-flight `@MainActor`
         /// ACK tasks can reject stale pre-panic work before signing/publishing.
         func currentGeneration() -> UInt64 {
@@ -303,6 +406,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             queue.sync {
                 self.generation &+= 1
                 self.lanes.removeAll(keepingCapacity: false)
+                self.inFlightTokens.removeAll(keepingCapacity: false)
+                self.notifyIdleWaitersIfDrained()
             }
         }
 
@@ -321,6 +426,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             guard var lane = lanes[laneKey], !lane.isSending else { return }
             guard lane.pendingHead < lane.pending.count else {
                 lanes.removeValue(forKey: laneKey)
+                notifyIdleWaitersIfDrained()
                 return
             }
             lane.isSending = true
@@ -329,7 +435,16 @@ final class NostrTransport: Transport, @unchecked Sendable {
             lane.pendingHead += 1
             Self.compactIfNeeded(&lane)
             lanes[laneKey] = lane
-            send()
+            let tokenID = UUID()
+            inFlightTokens.insert(tokenID)
+            let token = DispatchCompletionToken { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    self.inFlightTokens.remove(tokenID)
+                    self.notifyIdleWaitersIfDrained()
+                }
+            }
+            send(token)
             scheduleAfter(interval) { [weak self] in
                 guard let self else { return }
                 self.queue.async {
@@ -651,8 +766,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue(lane: ack.paceLane, evictable: ack.isEvictable) {
-            self.sendAckItem(ack, generation: generation)
+        dependencies.ackPacer.enqueueTracked(lane: ack.paceLane, evictable: ack.isEvictable) { token in
+            self.sendAckItem(ack, generation: generation, completionToken: token)
         }
     }
 
@@ -1042,7 +1157,9 @@ extension NostrTransport {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
         let dependencies = self.dependencies
+        let wrapToken = dependencies.ackPacer.trackAsyncDispatch()
         Task.detached(priority: .userInitiated) {
+            defer { wrapToken.complete() }
             guard let event = try? NostrProtocol.createPrivateMessage(
                 content: content,
                 recipientPubkey: recipientHex,
@@ -1187,8 +1304,13 @@ extension NostrTransport {
 
 
     /// Sends a single ack item (invoked by the pacer, one per interval)
-    private func sendAckItem(_ item: QueuedAck, generation: UInt64) {
+    private func sendAckItem(
+        _ item: QueuedAck,
+        generation: UInt64,
+        completionToken: AckPacer.DispatchCompletionToken? = nil
+    ) {
         Task { @MainActor in
+            defer { completionToken?.complete() }
             // Reject ACKs that were already handed off to MainActor before a
             // panic wipe so they cannot sign or publish with pre-panic keys.
             guard dependencies.ackPacer.currentGeneration() == generation else { return }

@@ -111,6 +111,10 @@ struct AppRuntimeDependencies {
         guard duration > 0 else { return }
         try? await Task.sleep(for: .seconds(duration))
     }
+    var pushWakeupAckDrainTimeoutSeconds: TimeInterval = 2.5
+    var drainPendingNostrAcks: (_ timeout: TimeInterval) async -> Void = { timeout in
+        _ = await NostrTransport.sharedAckPacer.awaitIdle(timeout: timeout)
+    }
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(

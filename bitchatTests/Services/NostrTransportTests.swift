@@ -744,6 +744,135 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("AckPacer.awaitIdle drains real-cadence paced DELIVERED burst onto connected .nostrDM pool before silent-push disconnect")
+    @MainActor
+    func ackPacerAwaitIdleDrainsPacedBurstBeforeSilentPushDisconnect() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(accountIdentity)
+        let peerIdentity = try NostrIdentity.generate()
+        let peerNoiseKey = Data((10..<42).map(UInt8.init))
+        let favoritePeerID = PeerID(hexData: peerNoiseKey)
+        let favoriteRel = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: peerIdentity.npub,
+            peerNickname: "Peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+
+        let registry = AccountDMRelaySessionRegistry()
+        let relayManager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { registry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    registry.session(for: context)
+                }
+            )
+        )
+
+        relayManager.connect()
+        let standingConnected = await TestHelpers.waitUntil(
+            {
+                relayManager.isDMRelayConnected
+                    && NostrRelayManager.builtInRelays.allSatisfy {
+                        registry.connection(context: .nostrDM, url: $0) != nil
+                    }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(standingConnected)
+
+        // Use real async timer pacing (30ms interval so multi-ACK bursts queue asynchronously
+        // instead of executing inline via `{ _, action in action() }`, while keeping real wall-clock
+        // `awaitIdle(timeout:)` deadlines intact) and resolve identity via `idBridge`.
+        let pacer = NostrTransport.AckPacer(interval: 0.03)
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [peerNoiseKey: favoriteRel] },
+                favoriteStatusForNoiseKey: { $0 == peerNoiseKey ? favoriteRel : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + min(delay, 0.03), execute: action)
+                },
+                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                ackPacer: pacer,
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    relayManager.sendEvent(event, isolationContext: ctx)
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                },
+                geohashForIdentity: { id in
+                    relayManager.geohash(forDerivedPubkeyHex: id.publicKeyHex)
+                }
+            )
+        )
+
+        // Enqueue a late burst of 5 DELIVERED ACKs right before silent-push teardown:
+        let expectedIDs = (0..<5).map { "wake-burst-\($0)" }
+        for mid in expectedIDs {
+            transport.sendDeliveryAck(for: mid, to: favoritePeerID)
+        }
+
+        // Drain pending ACKs + detached NIP-17 crypto tasks BEFORE disconnecting `.nostrDM`:
+        let drained = await pacer.awaitIdle(timeout: 2.5)
+        #expect(drained)
+        relayManager.disconnect()
+
+        let expectedRelay = try #require(NostrRelayManager.builtInRelays.first)
+        let dmConn = try #require(registry.connection(context: .nostrDM, url: expectedRelay))
+        #expect(relayManager.debugPendingMessageQueueCount == 0)
+        #expect(registry.requestedContexts == [.nostrDM])
+
+        let sentMessageIDs = try Set(dmConn.sentEvents().map { event -> String in
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: peerIdentity)
+            #expect(decoded.payload.type == .delivered)
+            return try #require(String(data: decoded.payload.data, encoding: .utf8))
+        })
+        #expect(sentMessageIDs == Set(expectedIDs))
+
+        // Bounded timeout returns false when queued ACKs exceed budget, and panic reset unblocks waiters immediately:
+        let slowPacer = NostrTransport.AckPacer(interval: 5.0)
+        slowPacer.enqueue {}
+        slowPacer.enqueue {}
+        let timedOut = await slowPacer.awaitIdle(timeout: 0.03)
+        #expect(!timedOut)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.02) {
+            slowPacer.resetForPanic()
+        }
+        let unblockedOnPanic = await slowPacer.awaitIdle(timeout: 2.0)
+        #expect(unblockedOnPanic)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Ack pacer drops the oldest DELIVERED ack at the cap and keeps READ receipts")
     func ackPacerEvictsDeliveredAcksBeforeReadReceipts() {
         let order = ackSendOrder { enqueue in
