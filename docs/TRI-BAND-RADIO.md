@@ -47,8 +47,9 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
   - 11-byte header (`"BC"`, version/compressed flags, 4-byte packet ID, chunk index/total, CRC-16/CCITT-FALSE), opportunistic zlib compression, and bounded 24-slot / 240-second `LoRaReassemblyBuffer` (surviving multi-window `LongFast` airtime schedules up to 12 chunks).
 - **Priority Admission & Fair-Use Duty Cycle (`LoRaRelayPolicy`)**:
   - Priority 0 (Critical): Encrypted Group messages (`groupMessage` — Crew SOS, Check-Ins, Radar pins, `<= 1200 B`).
-  - Priority 1 (High): Noise-sealed offline `courierEnvelope` (`<= 1536 B`) and compact `noiseEncrypted` (`<= 768 B`).
-  - Priority 2 (Normal): Compact public `message` and `boardPost` (`<= 768 B`).
-  - Explicitly blocks `voiceFrame`, `fileTransfer`, `fragment`, `requestSync`, `announce`, `prekeyBundle`, and `nostrCarrier` from choking LoRa airtime.
+  - Priority 1 (High): Noise-sealed offline `courierEnvelope` (`<= 1536 B`), bridged as tag-routed carry-only envelopes (`recipientTag` matched on the receiving island without admitting unauthenticated RF frames into local depositor carry quotas).
+  - Priority 2 (Normal): Self-authenticated bulletin `boardPost` and compact public `message` (`<= 768 B`; public `message` packets authenticate for recipients that already hold the sender's Ed25519 signing key).
+  - Explicitly blocks `voiceFrame`, `fileTransfer`, `fragment`, `requestSync`, `announce`, `noiseHandshake`, `noiseEncrypted` (cross-island 1:1 DMs travel via `courierEnvelope`), `prekeyBundle`, and `nostrCarrier` from consuming LoRa airtime.
+  - External LoRa packet injection (`BLEService.injectExternalMeshPacket`) is isolated from local BLE `lastSeen` reachability and source-routing hop tracking so distant LoRa senders do not appear directly reachable over BLE.
   - Rolling 60-second frame budget (`LongFast: 6/min`, `MediumFast: 14/min`, `ShortFast: 24/min`) and 512-entry packet-ID deduplication prevent both ISM band saturation and BLE↔LoRa echo loops.
 - **Privacy & Safety**: Dedicated `CBCentralManager` isolated from `BLEService`; disconnected, drained, and wiped synchronously on panic wipe.

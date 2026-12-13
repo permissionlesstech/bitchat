@@ -276,6 +276,20 @@ final class MessageRouter {
         // The bridge drop needs no connected courier — only the recipient
         // key — so it runs before the courier-slot bookkeeping.
         requestBridgeCourierDeposit(entry, for: peerID, recipientKey: recipientKey)
+        var bridgedOverExternalRadio = false
+        for transport in routes.transports {
+            guard let courierTransport = transport as? MeshCourierTransporting else { continue }
+            if courierTransport.bridgeCourierMessageOverExternalRadio(
+                entry.content,
+                messageID: messageID,
+                recipientNoiseKey: recipientKey
+            ) {
+                bridgedOverExternalRadio = true
+            }
+        }
+        if bridgedOverExternalRadio {
+            onMessageCarried?(messageID, peerID)
+        }
         let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
         guard remainingSlots > 0 else { return }
 

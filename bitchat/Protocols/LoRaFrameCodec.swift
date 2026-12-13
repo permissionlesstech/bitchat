@@ -14,7 +14,6 @@
 //
 
 import BitFoundation
-import Compression
 import CryptoKit
 import Foundation
 
@@ -211,7 +210,7 @@ enum LoRaFrameCodec {
         let body: Data
         let compressed: Bool
         if raw.count >= 64,
-           let deflated = zlibCompress(raw),
+           let deflated = CompressionUtil.compressRawDeflate(raw),
            deflated.count + 2 < raw.count {
             var framed = Data(capacity: 2 + deflated.count)
             framed.appendBigEndian(UInt16(raw.count))
@@ -256,7 +255,11 @@ enum LoRaFrameCodec {
               Int(originalSize) <= LoRaChunkFrame.maxEncodedPacketBytes else {
             return nil
         }
-        return zlibDecompress(Data(body.dropFirst(2)), expectedSize: Int(originalSize))
+        return CompressionUtil.decompressRawDeflate(
+            Data(body.dropFirst(2)),
+            expectedSize: Int(originalSize),
+            maxOutputBytes: LoRaChunkFrame.maxEncodedPacketBytes
+        )
     }
 
     /// TTL- and route-invariant 32-bit digest for LoRa chunk assembly & loop
@@ -277,55 +280,6 @@ enum LoRaFrameCodec {
     static func stablePacketID(for data: Data) -> UInt32 {
         let digest = Data(SHA256.hash(data: data))
         return digest.prefix(4).readBigEndian(UInt32.self) ?? 0
-    }
-
-    private static func zlibCompress(_ data: Data) -> Data? {
-        let dstCapacity = data.count + 64
-        var output = Data(count: dstCapacity)
-        let compressedSize = data.withUnsafeBytes { srcPtr in
-            output.withUnsafeMutableBytes { dstPtr in
-                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
-                }
-                return compression_encode_buffer(
-                    dstBase,
-                    dstCapacity,
-                    srcBase,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard compressedSize > 0 else { return nil }
-        output.count = compressedSize
-        return output
-    }
-
-    private static func zlibDecompress(_ data: Data, expectedSize: Int) -> Data? {
-        guard expectedSize > 0, expectedSize <= LoRaChunkFrame.maxEncodedPacketBytes else {
-            return nil
-        }
-        var output = Data(count: expectedSize)
-        let decodedSize = data.withUnsafeBytes { srcPtr in
-            output.withUnsafeMutableBytes { dstPtr in
-                guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress,
-                      let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
-                }
-                return compression_decode_buffer(
-                    dstBase,
-                    expectedSize,
-                    srcBase,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard decodedSize == expectedSize else { return nil }
-        return output
     }
 }
 

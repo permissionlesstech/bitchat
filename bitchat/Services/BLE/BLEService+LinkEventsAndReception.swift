@@ -922,7 +922,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        isExternalBridgeIngress: Bool = false
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -953,7 +954,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    isExternalBridgeIngress: isExternalBridgeIngress
                 )
             }
             return
@@ -976,7 +978,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    isExternalBridgeIngress: isExternalBridgeIngress
                 )
             }
         } else {
@@ -985,7 +988,8 @@ extension BLEService {
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
                 boundPeerID: boundPeerID,
-                ingressLink: inheritedIngressLink
+                ingressLink: inheritedIngressLink,
+                isExternalBridgeIngress: isExternalBridgeIngress
             )
         }
     }
@@ -995,7 +999,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        isExternalBridgeIngress: Bool = false
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -1026,21 +1031,26 @@ extension BLEService {
             isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
         ) { return }
         
-        // Update peer info without verbose logging - update the peer we received from, not the original sender
-        updatePeerLastSeen(peerID)
+        // External radio bridges (e.g. LoRa 10–40 km away) must not mark remote
+        // senders as freshly reachable over local Bluetooth LE or feed local
+        // source-routing hop state.
+        if !isExternalBridgeIngress {
+            // Update peer info without verbose logging - update the peer we received from, not the original sender
+            updatePeerLastSeen(peerID)
+            sourceRouteFailures.noteInboundActivity(from: senderID)
 
-        // Already executing on the serial engine queue; record traffic and route health inline.
-        recentTrafficTracker.recordPacket(at: Date())
-        sourceRouteFailures.noteInboundActivity(from: senderID)
-
-        // Per-peer protocol version: originated source routes only use hops
-        // observed speaking v2 (a v1-only node cannot decode v2 frames).
-        if packet.version >= 2 {
-            meshTopology.recordObservedVersion(packet.version, for: packet.senderID)
-            if peerID != senderID {
-                meshTopology.recordObservedVersion(packet.version, for: routingData(for: peerID))
+            // Per-peer protocol version: originated source routes only use hops
+            // observed speaking v2 (a v1-only node cannot decode v2 frames).
+            if packet.version >= 2 {
+                meshTopology.recordObservedVersion(packet.version, for: packet.senderID)
+                if peerID != senderID {
+                    meshTopology.recordObservedVersion(packet.version, for: routingData(for: peerID))
+                }
             }
         }
+
+        // Already executing on the serial engine queue; record traffic inline.
+        recentTrafficTracker.recordPacket(at: Date())
 
         #if os(iOS)
         // The maintenance timer is suspended with the app, so a packet arriving
@@ -1088,7 +1098,7 @@ extension BLEService {
             guard handleFileTransfer(packet, from: senderID) else { return }
 
         case .courierEnvelope:
-            handleCourierEnvelope(packet, from: peerID)
+            guard handleCourierEnvelope(packet, from: peerID) else { return }
 
         case .groupMessage:
             guard handleGroupMessage(packet, from: senderID) else { return }

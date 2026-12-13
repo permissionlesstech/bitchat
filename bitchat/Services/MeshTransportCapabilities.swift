@@ -71,6 +71,18 @@ protocol MeshVoiceStreaming: AnyObject {
 protocol MeshCourierTransporting: AnyObject {
     @discardableResult
     func sendCourierMessage(_ content: String, messageID: String, recipientNoiseKey: Data, via couriers: [PeerID]) -> Bool
+    /// Forwards a carry-only sealed courier envelope across an attached
+    /// external off-grid bridge (e.g. LoRa) even when no direct BLE courier
+    /// neighbor is present on the local island.
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool
+}
+
+extension MeshCourierTransporting {
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool {
+        false
+    }
 }
 
 /// Private groups: creator-signed state travels 1:1 over Noise sessions;

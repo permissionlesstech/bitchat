@@ -72,7 +72,11 @@ extension BLEService {
     func injectExternalMeshPacket(_ packet: BitchatPacket) {
         guard !isPanicSuspended else { return }
         let senderPeer = PeerID(hexData: packet.senderID)
-        handleReceivedPacket(packet, from: senderPeer)
+        handleReceivedPacket(
+            packet,
+            from: senderPeer,
+            isExternalBridgeIngress: true
+        )
     }
 
     /// Forwards eligible outbound mesh packets to an attached LoRa bridge

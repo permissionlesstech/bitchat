@@ -1167,8 +1167,16 @@ struct LoRaBridgeServiceTests {
         // Loop prevention: Bridge B must NOT echo the packet back over LoRa!
         #expect(backendB.transmittedFrames.isEmpty)
 
-        // Ineligible high-bandwidth / local-only packet types must be rejected
-        for blockedType in [MessageType.voiceFrame, .fileTransfer, .announce, .requestSync, .fragment] {
+        // Ineligible high-bandwidth / local-only / session-handshake-bound packet types must be rejected
+        for blockedType in [
+            MessageType.voiceFrame,
+            .fileTransfer,
+            .announce,
+            .requestSync,
+            .fragment,
+            .noiseHandshake,
+            .noiseEncrypted
+        ] {
             let blocked = BitchatPacket(
                 type: blockedType.rawValue,
                 senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
@@ -1505,6 +1513,125 @@ struct LoRaBridgeServiceTests {
         bridge.refreshAirtimeWindow()
         #expect(bridge.recentFramesInLastMinute == 0)
         #expect(bridgeEmissions == 1)
+    }
+
+    @Test func bridgesCourierEnvelopeAcrossRealBLEServiceIslandsWithoutPollutingLocalPeerLastSeen() async throws {
+        final class LoRaNoiseCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var payloads: [(peerID: PeerID, type: NoisePayloadType, payload: Data)] = []
+
+            @MainActor
+            func didReceiveTransportEvent(_ event: TransportEvent) {
+                guard case let .noisePayloadReceived(peerID, type, payload, _) = event else { return }
+                lock.withLock {
+                    payloads.append((peerID, type, payload))
+                }
+            }
+
+            func snapshot() -> [(peerID: PeerID, type: NoisePayloadType, payload: Data)] {
+                lock.withLock { payloads }
+            }
+        }
+
+        func makeIsolatedBLEService() -> BLEService {
+            let keychain = MockKeychain()
+            let identityManager = MockIdentityManager(keychain)
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let service = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            service.courierStore = CourierStore(persistsToDisk: false)
+            return service
+        }
+
+        let aliceBLE = makeIsolatedBLEService()
+        let bobBLE = makeIsolatedBLEService()
+        let bobCapture = LoRaNoiseCaptureDelegate()
+        bobBLE.eventDelegate = bobCapture
+
+        // Seed a stale offline BLE peer record for Alice in Bob's registry so we can
+        // prove external LoRa packet injection never refreshes local BLE `lastSeen`.
+        let staleLastSeen = Date().addingTimeInterval(-300)
+        bobBLE.peerRegistry.mutate { registry in
+            registry.upsert(BLEPeerInfo(
+                peerID: aliceBLE.myPeerID,
+                nickname: "alice",
+                isConnected: false,
+                noisePublicKey: aliceBLE.noiseStaticPublicKeyData(),
+                signingPublicKey: aliceBLE.noiseSigningPublicKeyData(),
+                isVerifiedNickname: true,
+                lastSeen: staleLastSeen
+            ))
+        }
+
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        let backendA = MockLoRaBackend()
+        let backendB = MockLoRaBackend()
+        backendA.airPeer = backendB
+        backendB.airPeer = backendA
+
+        let bridgeA = LoRaBridgeService(backend: backendA, userDefaults: defaultsA)
+        let bridgeB = LoRaBridgeService(backend: backendB, userDefaults: defaultsB)
+
+        bridgeA.onAvailabilityChanged = { enabled in
+            aliceBLE.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        bridgeB.onAvailabilityChanged = { enabled in
+            bobBLE.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet in
+            _ = bridgeA?.enqueueForLoRaBridge(packet)
+        }
+        bridgeB.onInboundMeshPacket = { [weak bobBLE] packet in
+            bobBLE?.injectExternalMeshPacket(packet)
+        }
+
+        bridgeA.setEnabled(true)
+        bridgeB.setEnabled(true)
+        bridgeA.connectToRadio(deviceID: "island-A")
+        bridgeB.connectToRadio(deviceID: "island-B")
+
+        let bobKey = bobBLE.noiseStaticPublicKeyData()
+        let bobShortID = PeerID(publicKey: bobKey)
+        let directory = CourierDirectory(
+            noiseKey: { peerID in peerID == bobShortID ? bobKey : nil },
+            isTrustedCourier: { _ in false }
+        )
+        let routerA = MessageRouter(transports: [aliceBLE], courierDirectory: directory)
+        var carriedMessageIDs: [String] = []
+        routerA.onMessageCarried = { messageID, _ in carriedMessageIDs.append(messageID) }
+
+        // Alice is alone on Island A (zero BLE couriers connected) and sends a DM to Bob on Island B.
+        routerA.sendPrivate(
+            "ridge rendezvous at 18:00",
+            to: bobShortID,
+            recipientNickname: "bob",
+            messageID: "lora-dm-01"
+        )
+        #expect(carriedMessageIDs == ["lora-dm-01"])
+
+        let delivered = await TestHelpers.waitUntil(
+            { !bobCapture.snapshot().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(delivered)
+        #expect(bridgeA.packetsBridgedOutbound == 1)
+        #expect(bridgeB.packetsBridgedInbound == 1)
+
+        let received = try #require(bobCapture.snapshot().first)
+        #expect(received.type == .privateMessage)
+        let decodedPM = try #require(PrivateMessagePacket.decode(from: received.payload))
+        #expect(decodedPM.messageID == "lora-dm-01")
+        #expect(decodedPM.content == "ridge rendezvous at 18:00")
+
+        // Remote LoRa sender MUST NOT refresh local BLE `lastSeen` or consume depositor carry quotas.
+        let bobObservedAliceLastSeen = bobBLE.peerRegistry.read { $0.info(for: aliceBLE.myPeerID)?.lastSeen }
+        #expect(bobObservedAliceLastSeen == staleLastSeen)
+        #expect(bobBLE.courierStore.isEmpty)
     }
 }
 

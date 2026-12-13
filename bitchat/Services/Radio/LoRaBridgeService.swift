@@ -9,8 +9,9 @@
 // Design invariants:
 // - Dedicated CBCentralManager completely isolated from BLEService's mesh radio.
 // - Priority admission: encrypted Group SOS / Crew pins > offline Noise-sealed
-//   Courier envelopes & compact DMs > public chat & board notices. Never floods
-//   voice frames, media files, gossip sync, or announces over slow sub-GHz links.
+//   Courier envelopes > public chat & board notices. Never floods voice frames,
+//   media files, gossip sync, announces, or session-bound Noise DMs over slow
+//   sub-GHz links.
 // - Rolling 60-second airtime budget (`LoRaRegionPreset.maxFramesPerMinute`)
 //   prevents jamming ISM bands.
 // - Strict packet-ID loop prevention ensures packets bridged BLE -> LoRa -> BLE
@@ -86,14 +87,14 @@ enum LoRaRelayPolicy {
             return rawBytes.count <= maxGroupPayloadBytes ? .critical : nil
         case .courierEnvelope:
             return rawBytes.count <= maxCourierPayloadBytes ? .high : nil
-        case .noiseEncrypted:
-            // Compact encrypted text/receipts only; reject padded media chunks.
-            return rawBytes.count <= maxCompactMessageBytes ? .high : nil
         case .message, .boardPost:
             return rawBytes.count <= maxCompactMessageBytes ? .normal : nil
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
-             .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
-             .nostrCarrier, .voiceFrame:
+             .noiseEncrypted, .fragment, .fileTransfer, .prekeyBundle, .ping,
+             .pong, .nostrCarrier, .voiceFrame:
+            // `.noiseEncrypted` requires an interactive `.noiseHandshake`, which
+            // is not bridged over LoRa; cross-island 1:1 DMs travel as
+            // self-authenticating Noise-X / prekey `CourierEnvelope` packets.
             return nil
         }
     }
