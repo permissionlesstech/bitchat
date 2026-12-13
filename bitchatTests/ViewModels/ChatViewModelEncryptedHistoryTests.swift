@@ -1606,6 +1606,83 @@ struct ChatViewModelEncryptedHistoryTests {
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
     }
+
+    @Test("ephemeralPushFilterForBridge resolves Noise/Nostr aliases, isolates location GeoDMs, and fails closed on unloaded history")
+    func ephemeralPushFilterResolvesAliasesIsolatesLocationGeoDMsAndFailsClosedOnUnloadedHistory() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let keychain = MockKeychain()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                keychain: keychain,
+                identityManager: identityManager
+            )
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let settlePeer = PeerID(str: "0102030405060708")
+            #expect(await TestHelpers.waitUntil(
+                { vm.allowsEncryptedMediaDiskCache(for: settlePeer) },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(vm.ephemeralPushFilterForBridge() == PushWakeupService.EphemeralPushFilter())
+
+            // 1. Account Nostr DM contact set to `.ephemeral` via 16-hex short ID + route store resolves 64-hex Nostr pubkey.
+            let aliceNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let aliceShort = PeerID(publicKey: aliceNoise)
+            let aliceStable = PeerID(hexData: aliceNoise)
+            let aliceNostr = try NostrIdentity.generate()
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: aliceNoise,
+                nostrPubkey: aliceNostr.publicKeyHex,
+                nickname: "Alice"
+            )
+            vm.setDisappearingTimer(.ephemeral, for: aliceShort)
+
+            // 2. Direct account DM (`nostr_` without geohash) set to `.ephemeral` resolves its Nostr pubkey.
+            let bobNostr = try NostrIdentity.generate()
+            let bobAccountPeer = PeerID(nostr_: bobNostr.publicKeyHex)
+            vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccountPeer)
+            vm.setDisappearingTimer(.ephemeral, for: bobAccountPeer)
+
+            // 3. Location-bound GeoDM (`geoDMGeohashByPeerID[peer] != nil`) stays isolated from account push filtering.
+            let geoNostr = try NostrIdentity.generate()
+            let geoPeer = PeerID(nostr_: geoNostr.publicKeyHex)
+            vm.registerGeoDMGeohash("u4pruyd", for: geoPeer)
+            vm.registerNostrKeyMapping(geoNostr.publicKeyHex, for: geoPeer)
+            vm.setDisappearingTimer(.ephemeral, for: geoPeer)
+
+            let filter = try #require(vm.ephemeralPushFilterForBridge())
+            #expect(filter.nostrPubkeys.contains(aliceNostr.publicKeyHex.lowercased()))
+            #expect(filter.nostrPubkeys.contains(bobNostr.publicKeyHex.lowercased()))
+            #expect(!filter.nostrPubkeys.contains(geoNostr.publicKeyHex.lowercased()))
+            #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceShort.id))
+            #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceStable.id))
+            #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceNoise.sha256Fingerprint()))
+
+            // 4. Unreadable/locked history store fails closed (`nil`) so existing sealed `ephemeralPubkeys` are not wiped.
+            let lockedURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-ephemeral-locked-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("history.enc")
+            try FileManager.default.createDirectory(at: lockedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("sealed".utf8).write(to: lockedURL)
+            defer { try? FileManager.default.removeItem(at: lockedURL.deletingLastPathComponent()) }
+            let lockedStore = EncryptedHistoryStore(
+                keychain: MockKeychain(),
+                fileURL: lockedURL,
+                persistenceEnabledProvider: { true },
+                readData: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)) }
+            )
+            #expect(lockedStore.load() == nil)
+            let (lockedVM, _, _, lockedDefaults, lockedSuite) = makeViewModel(
+                historyURL: lockedURL,
+                encryptedHistoryStore: lockedStore
+            )
+            defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
+            #expect(lockedVM.ephemeralPushFilterForBridge() == nil)
+        }
+    }
 }
 
 private actor AsyncSignalGate {

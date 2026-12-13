@@ -2575,6 +2575,281 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(truncatedStream, version: 1) == nil)
     }
 
+    @Test func embeddedPrivateMessageEnforces16000ByteExtendedCapAndRequiresMessageID() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-tlv-bounds-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+            in: defaults
+        )
+
+        func makeEmbeddedPacket(rawNoisePayload: Data) throws -> String {
+            let wire = try #require(BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+                payload: rawNoisePayload,
+                signature: nil,
+                ttl: 7,
+                version: 2
+            ).toBinaryData(padding: true))
+            return "bitchat1:" + Base64URLCoding.encode(wire)
+        }
+
+        func makeExtendedNoisePayload(messageID: String?, contentBytes: Data) -> Data {
+            var payload = Data([NoisePayloadType.privateMessage.rawValue])
+            if let messageID {
+                let idBytes = Data(messageID.utf8)
+                payload.append(0x00)
+                payload.append(UInt8(idBytes.count))
+                payload.append(idBytes)
+            }
+            payload.append(0x02)
+            payload.append(UInt8((contentBytes.count >> 8) & 0xFF))
+            payload.append(UInt8(contentBytes.count & 0xFF))
+            payload.append(contentBytes)
+            return payload
+        }
+
+        // Build incompressible-enough printable ASCII text so zlib ratio stays <= 32x.
+        func makeDeterministicASCII(length: Int) -> Data {
+            var out = Data(capacity: length)
+            var state: UInt32 = 0x9E37_79B9
+            for _ in 0..<length {
+                state = state &* 1_664_525 &+ 1_013_904_223
+                let ch = UInt8(65 + ((state >> 24) % 26))
+                out.append(ch)
+            }
+            return out
+        }
+
+        // 1. Exactly 16,000 bytes with valid messageID succeeds (matching PrivateMessagePacket.maxExtendedContentUTF8Bytes).
+        let at16000 = makeDeterministicASCII(length: 16_000)
+        let embeddedAtCap = try makeEmbeddedPacket(
+            rawNoisePayload: makeExtendedNoisePayload(messageID: "msg-16000", contentBytes: at16000)
+        )
+        let wrapAtCap = try NostrProtocol.createPrivateMessage(
+            content: embeddedAtCap,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let contentAtCap = UNMutableNotificationContent()
+        contentAtCap.userInfo = ["event_id": wrapAtCap.id, "gw": ["p": wrapAtCap.pubkey, "c": wrapAtCap.content]]
+        let decAtCap = try #require(NotificationServiceProcessor.process(
+            content: contentAtCap,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(decAtCap.embeddedMessageID == "msg-16000")
+        #expect(decAtCap.fullContent?.utf8.count == 16_000)
+
+        // 2. 16,001 bytes (exceeds PrivateMessagePacket's 16,000 cap, even though <= 16,384 maxPlaintextBytes) must be rejected.
+        let at16001 = makeDeterministicASCII(length: 16_001)
+        let embeddedOverCap = try makeEmbeddedPacket(
+            rawNoisePayload: makeExtendedNoisePayload(messageID: "msg-16001", contentBytes: at16001)
+        )
+        let wrapOverCap = try NostrProtocol.createPrivateMessage(
+            content: embeddedOverCap,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let contentOverCap = UNMutableNotificationContent()
+        contentOverCap.userInfo = ["event_id": wrapOverCap.id, "gw": ["p": wrapOverCap.pubkey, "c": wrapOverCap.content]]
+        let decOverCap = try #require(NotificationServiceProcessor.process(
+            content: contentOverCap,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(decOverCap.fullContent == nil)
+        #expect(decOverCap.embeddedMessageID == nil)
+
+        // 3. Missing 0x00 messageID TLV must also be rejected (matching PrivateMessagePacket.decode).
+        var missingIDPayload = Data([NoisePayloadType.privateMessage.rawValue, 0x01, 0x05])
+        missingIDPayload.append(Data("hello".utf8))
+        let embeddedMissingID = try makeEmbeddedPacket(rawNoisePayload: missingIDPayload)
+        let wrapMissingID = try NostrProtocol.createPrivateMessage(
+            content: embeddedMissingID,
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let contentMissingID = UNMutableNotificationContent()
+        contentMissingID.userInfo = ["event_id": wrapMissingID.id, "gw": ["p": wrapMissingID.pubkey, "c": wrapMissingID.content]]
+        let decMissingID = try #require(NotificationServiceProcessor.process(
+            content: contentMissingID,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(decMissingID.fullContent == nil)
+        #expect(decMissingID.embeddedMessageID == nil)
+    }
+
+    @Test func ephemeralSenderOmitsHandoffPlaintextRedactsPreviewAndScrubsExistingHandoffsOnSync() throws {
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let carol = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-ephemeral-privacy-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Backwards compatibility: pre-upgrade 4-field SealedExtensionMetadata JSON decodes cleanly with ephemeralPubkeys == [].
+        let legacyJSON = Data(
+            """
+            {"peerNames":{"\(alice.publicKeyHex.lowercased())":"Alice"},"peerIDs":{},"blockedPubkeys":["\(carol.publicKeyHex.lowercased())"],"mutedPubkeys":[]}
+            """.utf8
+        )
+        let decodedLegacy = try JSONDecoder().decode(NotificationServiceProcessor.SealedExtensionMetadata.self, from: legacyJSON)
+        #expect(decodedLegacy.peerNames[alice.publicKeyHex.lowercased()] == "Alice")
+        #expect(decodedLegacy.blockedPubkeys == [carol.publicKeyHex.lowercased()])
+        #expect(decodedLegacy.ephemeralPubkeys.isEmpty)
+
+        // 2. Sync Everyday Mode (hideMessagePreviews: false, persistPrivateHistory: true) with Alice marked `.ephemeral`.
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            peerNames: [
+                alice.publicKeyHex.lowercased(): "Alice",
+                bob.publicKeyHex.lowercased(): "Bob",
+                carol.publicKeyHex.lowercased(): "Carol"
+            ],
+            peerIDs: [
+                alice.publicKeyHex.lowercased(): String(repeating: "a", count: 64),
+                bob.publicKeyHex.lowercased(): String(repeating: "b", count: 64),
+                carol.publicKeyHex.lowercased(): String(repeating: "c", count: 64)
+            ],
+            blockedPubkeys: [],
+            mutedPubkeys: [],
+            ephemeralPubkeys: [alice.publicKeyHex.uppercased()],
+            in: defaults
+        )
+
+        func deliverBitChatDM(from sender: NostrIdentity, messageID: String, text: String) throws -> (UNMutableNotificationContent, String) {
+            let embedded = try #require(NostrEmbeddedBitChat.encodePMForNostrNoRecipient(
+                content: text,
+                messageID: messageID,
+                timestamp: now
+            ))
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: embedded,
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = try #require(NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            ))
+            let handoffID = try #require(content.userInfo["bitchat_handoff_id"] as? String)
+            return (content, handoffID)
+        }
+
+        // Alice (RAM-only): preview is force-redacted and stored handoff omits `decryptedContent`, while route metadata remains intact.
+        let (aliceBanner, aliceHandoffID) = try deliverBitChatDM(from: alice, messageID: "alice-ephemeral-1", text: "top secret ram only")
+        #expect(aliceBanner.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(aliceBanner.body == NotificationServiceProcessor.fallbackBody)
+        #expect(aliceBanner.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
+
+        // Bob & Carol (persisted): show sender name + preview and store `decryptedContent`.
+        let (bobBanner, bobHandoffID) = try deliverBitChatDM(from: bob, messageID: "bob-persisted-1", text: "hello bob")
+        #expect(bobBanner.title == "Bob")
+        #expect(bobBanner.body == "hello bob")
+        let (carolBanner, _) = try deliverBitChatDM(from: carol, messageID: "carol-persisted-1", text: "hello carol")
+        #expect(carolBanner.title == "Carol")
+        #expect(carolBanner.body == "hello carol")
+
+        // 3. Switching Bob's chat to `.ephemeral` scrubs Bob's already-stored `decryptedContent` to `nil`
+        //    while preserving Bob's metadata-only tap route and keeping Carol's stored plaintext intact.
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            ephemeralPubkeys: [alice.publicKeyHex.lowercased(), bob.publicKeyHex.lowercased()],
+            in: defaults
+        )
+
+        let drained = PushNotificationExtensionBridge.drainAuthenticatedHandoffContents(
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipient.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(drained.map(\.embeddedMessageID) == ["carol-persisted-1"])
+        #expect(drained.first?.decryptedContent == "hello carol")
+
+        let consumedAlice = try #require(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: aliceHandoffID,
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipient.privateKey,
+            now: now,
+            in: defaults
+        ))
+        #expect(consumedAlice.decryptedContent == nil)
+        #expect(consumedAlice.embeddedMessageID == "alice-ephemeral-1")
+
+        let consumedBob = try #require(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: bobHandoffID,
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipient.privateKey,
+            now: now,
+            in: defaults
+        ))
+        #expect(consumedBob.decryptedContent == nil)
+        #expect(consumedBob.embeddedMessageID == "bob-persisted-1")
+
+        // 4. Standard NIP-17 plaintext DM from an `.ephemeral` sender also redacts previews and omits `decryptedContent`.
+        let nip17Wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "standard nip17 ram only secret",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: bob,
+            rumorCreatedAt: now
+        )
+        let nip17Banner = UNMutableNotificationContent()
+        nip17Banner.userInfo = ["event_id": nip17Wrap.id, "gw": ["p": nip17Wrap.pubkey, "c": nip17Wrap.content]]
+        _ = try #require(NotificationServiceProcessor.process(
+            content: nip17Banner,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        ))
+        #expect(nip17Banner.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(nip17Banner.body == NotificationServiceProcessor.fallbackBody)
+        #expect(nip17Banner.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
+        let nip17HandoffID = try #require(nip17Banner.userInfo["bitchat_handoff_id"] as? String)
+        let consumedNip17 = try #require(PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: nip17HandoffID,
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipient.privateKey,
+            now: now,
+            in: defaults
+        ))
+        #expect(consumedNip17.decryptedContent == nil)
+    }
+
     private static func zlibCompressForTest(_ data: Data) -> Data? {
         let capacity = max(data.count + 64, 128)
         var output = Data(count: capacity)

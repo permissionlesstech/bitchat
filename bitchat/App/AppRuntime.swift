@@ -133,6 +133,9 @@ final class AppRuntime {
             { identityManager.isBlocked(fingerprint: $0) },
             { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
         )
+        dependencies.configurePushExtensionEphemeralSyncProvider { [weak chatVMForPush] in
+            chatVMForPush?.ephemeralPushFilterForBridge()
+        }
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(
             conversations: conversations,

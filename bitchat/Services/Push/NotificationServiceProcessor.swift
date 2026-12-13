@@ -53,17 +53,41 @@ enum NotificationServiceProcessor {
         var peerIDs: [String: String]
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
+        var ephemeralPubkeys: [String]
+
+        private enum CodingKeys: String, CodingKey {
+            case peerNames
+            case peerIDs
+            case blockedPubkeys
+            case mutedPubkeys
+            case ephemeralPubkeys
+        }
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
-            mutedPubkeys: [String] = []
+            mutedPubkeys: [String] = [],
+            ephemeralPubkeys: [String] = []
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
+            self.ephemeralPubkeys = ephemeralPubkeys
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.peerNames = try container.decodeIfPresent([String: String].self, forKey: .peerNames) ?? [:]
+            self.peerIDs = try container.decodeIfPresent([String: String].self, forKey: .peerIDs) ?? [:]
+            self.blockedPubkeys = try container.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
+            self.mutedPubkeys = try container.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
+            self.ephemeralPubkeys = try container.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
+        }
+
+        func isEphemeralSender(_ senderHex: String) -> Bool {
+            ephemeralPubkeys.contains { $0.caseInsensitiveCompare(senderHex) == .orderedSame }
         }
     }
 
@@ -73,6 +97,9 @@ enum NotificationServiceProcessor {
     /// NIP-44 v2 maximum valid base64 ciphertext length is 87,472 bytes (65,535-byte plaintext).
     static let maxCiphertextBytes = 87_472
     static let maxPlaintextBytes = 16 * 1024
+    /// Matches `PrivateMessagePacket.maxExtendedContentUTF8Bytes` so NSE never seals
+    /// an embedded `0x02` DM that `PrivateMessagePacket.decode` rejects on replay.
+    static let maxExtendedContentUTF8Bytes = 16_000
     static let maxRumorLookbackSeconds = 86_400
     static let maxRumorClockSkewSeconds = 900
 
@@ -797,7 +824,7 @@ enum NotificationServiceProcessor {
                     peerID: mappedPeerID,
                     rumorID: resolvedRumorID,
                     rumorTimestamp: decrypted.createdAt,
-                    decryptedContent: livePersistHistory ? decrypted.fullContent : nil,
+                    decryptedContent: (livePersistHistory && !liveMetadata.isEphemeralSender(senderHex)) ? decrypted.fullContent : nil,
                     storedAt: Int(now.timeIntervalSince1970),
                     embeddedMessageID: decrypted.embeddedMessageID,
                     isBitChatEmbedded: decrypted.isBitChatEmbedded ? true : nil,
@@ -842,7 +869,7 @@ enum NotificationServiceProcessor {
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
                 return decrypted
             case .committed(let liveHidePreviews, let liveMetadata, let handoffID):
-                hidePreviews = liveHidePreviews
+                hidePreviews = liveHidePreviews || liveMetadata.isEphemeralSender(senderHex)
                 commitMetadata = liveMetadata
                 handoffIDToAttach = handoffID
             }
@@ -1675,7 +1702,7 @@ enum NotificationServiceProcessor {
                 let hi = Int(data[data.index(after: idx)])
                 let lo = Int(data[data.index(idx, offsetBy: 2)])
                 len = (hi << 8) | lo
-                guard len <= maxPlaintextBytes else { return (nil, nil) }
+                guard len <= maxExtendedContentUTF8Bytes else { return (nil, nil) }
                 valStart = data.index(idx, offsetBy: 3)
             default:
                 return (nil, nil)
@@ -1693,6 +1720,7 @@ enum NotificationServiceProcessor {
             }
             idx = valEnd
         }
+        guard let messageID, let content else { return (nil, nil) }
         return (messageID, content)
     }
 

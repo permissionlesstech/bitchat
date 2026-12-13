@@ -251,6 +251,7 @@ enum PushNotificationExtensionBridge {
         peerIDs: [String: String]? = nil,
         blockedPubkeys: [String]? = nil,
         mutedPubkeys: [String]? = nil,
+        ephemeralPubkeys: [String]? = nil,
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
@@ -278,12 +279,24 @@ enum PushNotificationExtensionBridge {
                 SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
             } else {
                 store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
+                if let ephemeralPubkeys, !ephemeralPubkeys.isEmpty {
+                    stripContentFromHandoffs(
+                        forSenderPubkeys: Set(ephemeralPubkeys.map { $0.lowercased() }),
+                        in: store,
+                        nostrPrivateKey: nostrPrivateKey
+                    )
+                }
             }
             let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
                 || store.object(forKey: peerIDsKey) != nil
                 || store.object(forKey: blockedPubkeysKey) != nil
                 || store.object(forKey: mutedPubkeysKey) != nil
-            if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || hasLegacyPlaintext {
+            if peerNames != nil
+                || peerIDs != nil
+                || blockedPubkeys != nil
+                || mutedPubkeys != nil
+                || ephemeralPubkeys != nil
+                || hasLegacyPlaintext {
                 var metadata = NotificationServiceProcessor.loadMetadata(
                     from: store,
                     nostrPrivateKey: nostrPrivateKey
@@ -299,6 +312,9 @@ enum PushNotificationExtensionBridge {
                 }
                 if let mutedPubkeys {
                     metadata.mutedPubkeys = mutedPubkeys
+                }
+                if let ephemeralPubkeys {
+                    metadata.ephemeralPubkeys = ephemeralPubkeys
                 }
                 if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
                     store.set(sealed, forKey: sealedMetadataKey)
@@ -320,6 +336,62 @@ enum PushNotificationExtensionBridge {
         data.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             _ = memset_s(base, count, 0, count)
+        }
+    }
+
+    private static func stripContentFromHandoffs(
+        forSenderPubkeys ephemeralSenders: Set<String>,
+        in store: UserDefaults,
+        nostrPrivateKey: Data
+    ) {
+        guard !ephemeralSenders.isEmpty,
+              let raw = store.data(forKey: pendingHandoffsKey) else {
+            return
+        }
+        guard nostrPrivateKey.count == 32,
+              let box = try? ChaChaPoly.SealedBox(combined: raw),
+              var plaintext = try? ChaChaPoly.open(
+                  box,
+                  using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
+              ) else {
+            store.removeObject(forKey: pendingHandoffsKey)
+            return
+        }
+        defer { zeroize(&plaintext) }
+        guard let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            store.removeObject(forKey: pendingHandoffsKey)
+            return
+        }
+        var didScrub = false
+        var updated: [PushAuthenticatedHandoff] = []
+        updated.reserveCapacity(handoffs.count)
+        for entry in handoffs {
+            if entry.decryptedContent != nil,
+               ephemeralSenders.contains(entry.senderPubkeyHex.lowercased()) {
+                didScrub = true
+                updated.append(PushAuthenticatedHandoff(
+                    id: entry.id,
+                    recipientPubkeyHex: entry.recipientPubkeyHex,
+                    senderPubkeyHex: entry.senderPubkeyHex,
+                    peerID: entry.peerID,
+                    rumorID: entry.rumorID,
+                    rumorTimestamp: entry.rumorTimestamp,
+                    decryptedContent: nil,
+                    storedAt: entry.storedAt,
+                    embeddedMessageID: entry.embeddedMessageID,
+                    isBitChatEmbedded: entry.isBitChatEmbedded,
+                    isLegacyV2: entry.isLegacyV2,
+                    isGroupMessage: entry.isGroupMessage
+                ))
+            } else {
+                updated.append(entry)
+            }
+        }
+        guard didScrub else { return }
+        if let resealed = sealAuthenticatedHandoffs(updated, nostrPrivateKey: nostrPrivateKey) {
+            store.set(resealed, forKey: pendingHandoffsKey)
+        } else {
+            store.removeObject(forKey: pendingHandoffsKey)
         }
     }
 

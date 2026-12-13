@@ -44,6 +44,19 @@ final class PushWakeupService: ObservableObject {
         let torEnabled: Bool
     }
 
+    struct EphemeralPushFilter: Equatable, Sendable {
+        var nostrPubkeys: Set<String>
+        var noiseFingerprintsAndPeerIDs: Set<String>
+
+        init(
+            nostrPubkeys: Set<String> = [],
+            noiseFingerprintsAndPeerIDs: Set<String> = []
+        ) {
+            self.nostrPubkeys = nostrPubkeys
+            self.noiseFingerprintsAndPeerIDs = noiseFingerprintsAndPeerIDs
+        }
+    }
+
     struct ExtensionBridgeSyncPayload: Equatable, Sendable {
         let nostrPrivateKey: Data
         let hideMessagePreviews: Bool
@@ -52,6 +65,27 @@ final class PushWakeupService: ObservableObject {
         let peerIDs: [String: String]
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
+        let ephemeralPubkeys: [String]?
+
+        init(
+            nostrPrivateKey: Data,
+            hideMessagePreviews: Bool,
+            persistPrivateHistory: Bool,
+            peerNames: [String: String],
+            peerIDs: [String: String],
+            blockedPubkeys: [String],
+            mutedPubkeys: [String],
+            ephemeralPubkeys: [String]? = nil
+        ) {
+            self.nostrPrivateKey = nostrPrivateKey
+            self.hideMessagePreviews = hideMessagePreviews
+            self.persistPrivateHistory = persistPrivateHistory
+            self.peerNames = peerNames
+            self.peerIDs = peerIDs
+            self.blockedPubkeys = blockedPubkeys
+            self.mutedPubkeys = mutedPubkeys
+            self.ephemeralPubkeys = ephemeralPubkeys
+        }
     }
 
     struct Dependencies: Sendable {
@@ -97,7 +131,8 @@ final class PushWakeupService: ObservableObject {
                     peerNames: payload.peerNames,
                     peerIDs: payload.peerIDs,
                     blockedPubkeys: payload.blockedPubkeys,
-                    mutedPubkeys: payload.mutedPubkeys
+                    mutedPubkeys: payload.mutedPubkeys,
+                    ephemeralPubkeys: payload.ephemeralPubkeys
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -239,6 +274,7 @@ final class PushWakeupService: ObservableObject {
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     private var isFingerprintBlockedProvider: ((String) -> Bool)?
     private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
+    private var ephemeralPushFilterProvider: (@MainActor () -> EphemeralPushFilter?)?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -556,16 +592,27 @@ final class PushWakeupService: ObservableObject {
     func configureExtensionSyncProviders(
         blockedNostrPubkeys: @escaping () -> Set<String>,
         isFingerprintBlocked: @escaping (String) -> Bool,
-        nostrKeyMapping: @escaping @MainActor () -> [PeerID: String]
+        nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
+        ephemeralPushFilter: (@MainActor () -> EphemeralPushFilter?)? = nil
     ) {
         self.blockedNostrPubkeysProvider = blockedNostrPubkeys
         self.isFingerprintBlockedProvider = isFingerprintBlocked
         self.nostrKeyMappingProvider = nostrKeyMapping
+        if let ephemeralPushFilter {
+            self.ephemeralPushFilterProvider = ephemeralPushFilter
+        }
+        syncExtensionBridgeIfAvailable()
+    }
+
+    func configureEphemeralPushFilterProvider(
+        _ provider: @escaping @MainActor () -> EphemeralPushFilter?
+    ) {
+        self.ephemeralPushFilterProvider = provider
         syncExtensionBridgeIfAvailable()
     }
 
     /// Mirrors the current Nostr private key, display-name map, blocklist, and
-    /// conversation mute settings to the shared Keychain / App Group so
+    /// conversation mute/RAM-only settings to the shared Keychain / App Group so
     /// `bitchatNotificationServiceExtension` can decrypt and filter push alerts on-device.
     func syncExtensionBridgeIfAvailable() {
         guard !dependencies.isStealthMode(),
@@ -581,6 +628,10 @@ final class PushWakeupService: ObservableObject {
         )
         let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
         var mutedPubkeys = Set<String>()
+        let ephemeralFilter = ephemeralPushFilterProvider?()
+        var ephemeralPubkeys: Set<String>? = ephemeralFilter.map { filter in
+            Set(filter.nostrPubkeys.compactMap { FavoritesPersistenceService.nostrPubkeyHex(from: $0) })
+        }
 
         for fav in dependencies.favorites().values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
@@ -608,6 +659,12 @@ final class PushWakeupService: ObservableObject {
                 if mutedKeys.contains(fp) || mutedKeys.contains(fullID) || mutedKeys.contains(shortID) {
                     mutedPubkeys.insert(hex)
                 }
+                if let filter = ephemeralFilter,
+                   filter.noiseFingerprintsAndPeerIDs.contains(fp)
+                    || filter.noiseFingerprintsAndPeerIDs.contains(fullID)
+                    || filter.noiseFingerprintsAndPeerIDs.contains(shortID) {
+                    ephemeralPubkeys?.insert(hex)
+                }
             }
         }
         if let mapped = nostrKeyMappingProvider?() {
@@ -619,6 +676,11 @@ final class PushWakeupService: ObservableObject {
                     || peerID.noiseKey.map({ mutedKeys.contains($0.sha256Fingerprint()) }) == true {
                     mutedPubkeys.insert(normalized)
                 }
+                if let filter = ephemeralFilter,
+                   filter.noiseFingerprintsAndPeerIDs.contains(peerID.id)
+                    || peerID.noiseKey.map({ filter.noiseFingerprintsAndPeerIDs.contains($0.sha256Fingerprint()) }) == true {
+                    ephemeralPubkeys?.insert(normalized)
+                }
             }
         }
         dependencies.syncExtensionBridge(
@@ -629,7 +691,8 @@ final class PushWakeupService: ObservableObject {
                 peerNames: names,
                 peerIDs: peerIDs,
                 blockedPubkeys: Array(blockedPubkeys),
-                mutedPubkeys: Array(mutedPubkeys)
+                mutedPubkeys: Array(mutedPubkeys),
+                ephemeralPubkeys: ephemeralPubkeys.map { $0.sorted() }
             )
         )
     }

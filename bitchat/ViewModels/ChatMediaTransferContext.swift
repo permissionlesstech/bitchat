@@ -285,6 +285,94 @@ extension ChatViewModel: ChatMediaTransferContext {
         }
     }
 
+    /// Resolves per-conversation `DisappearingTimer.ephemeral` ("RAM only")
+    /// direct chats to their linked 64-hex Nostr pubkeys and Noise fingerprint
+    /// / peer-ID aliases for `PushNotificationExtensionBridge`, while keeping
+    /// location GeoDMs isolated. Returns `nil` while timer or alias stores are
+    /// still loading or unavailable so cold-launch syncs never clobber
+    /// previously sealed `ephemeralPubkeys`.
+    func ephemeralPushFilterForBridge() -> PushWakeupService.EphemeralPushFilter? {
+        guard !isInitialPrivateHistoryRestorePending,
+              !encryptedHistoryStore.isLoadInFlight,
+              !encryptedHistoryStore.isLoadUnavailable else {
+            return nil
+        }
+        let ephemeralCandidates = encryptedHistoryStore.timers.compactMap { candidate, timer -> PeerID? in
+            guard timer == .ephemeral,
+                  !candidate.isGroup,
+                  !candidate.isGeoChat,
+                  !candidate.isBridge else {
+                return nil
+            }
+            if candidate.isGeoDM, geoDMGeohashByPeerID[candidate] != nil {
+                return nil
+            }
+            return candidate
+        }
+        guard !ephemeralCandidates.isEmpty else {
+            return PushWakeupService.EphemeralPushFilter()
+        }
+        guard groupStore.isInitialLoadSettled,
+              groupStore.hasCompleteRosterState,
+              nostrPeerRouteStore.isInitialLoadSettled else {
+            return nil
+        }
+
+        var nostrPubkeys: Set<String> = []
+        var peerKeys: Set<String> = []
+        for candidate in ephemeralCandidates {
+            let aliases = privatePrivacyAliases(for: candidate, ephemeralCandidates: ephemeralCandidates)
+            for alias in aliases {
+                guard !(alias.isGeoDM && geoDMGeohashByPeerID[alias] != nil) else { continue }
+                peerKeys.insert(alias.id)
+                if let fp = getFingerprint(for: alias) ?? storedFingerprint(for: alias) ?? alias.noiseKey?.sha256Fingerprint() {
+                    peerKeys.insert(fp)
+                }
+                if let mapped = nostrKeyMapping[alias],
+                   let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
+                    nostrPubkeys.insert(hex)
+                }
+            }
+            let resolvedNoiseKey = resolveNoiseKeyForPrivacyAliases(
+                candidate,
+                ephemeralCandidates: ephemeralCandidates,
+                allowGroupLookup: true
+            )
+            let fingerprint = getFingerprint(for: candidate)
+                ?? storedFingerprint(for: candidate)
+                ?? resolvedNoiseKey?.sha256Fingerprint()
+            var aliasSet = Set(aliases)
+            nostrPubkeys.formUnion(
+                addLinkedNostrAliases(
+                    resolvedNoiseKey: resolvedNoiseKey,
+                    fingerprint: fingerprint,
+                    into: &aliasSet
+                )
+            )
+            if let resolvedNoiseKey,
+               resolvedNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                peerKeys.insert(resolvedNoiseKey.sha256Fingerprint())
+                peerKeys.insert(PeerID(hexData: resolvedNoiseKey).id)
+                peerKeys.insert(PeerID(publicKey: resolvedNoiseKey).id)
+            }
+            if candidate.isGeoDM,
+               geoDMGeohashByPeerID[candidate] == nil,
+               nostrKeyMapping[candidate] == nil {
+                for (mappedPeer, mapped) in nostrKeyMapping {
+                    guard !(mappedPeer.isGeoDM && geoDMGeohashByPeerID[mappedPeer] != nil) else { continue }
+                    if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
+                       PeerID(nostr_: hex) == candidate {
+                        nostrPubkeys.insert(hex)
+                    }
+                }
+            }
+        }
+        return PushWakeupService.EphemeralPushFilter(
+            nostrPubkeys: nostrPubkeys,
+            noiseFingerprintsAndPeerIDs: peerKeys
+        )
+    }
+
     /// Resolves every conversation peer ID alias that shares this peer's
     /// identity (16-hex short ID, 64-hex Noise key, and linked account Nostr DM
     /// ID) while keeping location-bound GeoDMs isolated.

@@ -25,6 +25,9 @@ extension ChatViewModel {
         pruneExpiredPrivateMessages(for: peerID)
         scheduleNextExpirationSweep()
         flushPersistedPrivateHistorySynchronously()
+        if !TestEnvironment.isRunningTests {
+            PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        }
     }
 
     private func invalidateEncryptedRemoteMedia(in messages: [BitchatMessage]) {
@@ -619,12 +622,20 @@ extension ChatViewModel {
             }
             if !self.encryptedHistoryStore.isLoadUnavailable {
                 self.pruneOrphanEncryptedRemoteMedia()
+                if !TestEnvironment.isRunningTests {
+                    PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+                }
             }
         }
         isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
             guard let self else { return }
-            defer { self.isInitialPrivateHistoryRestorePending = false }
+            defer {
+                self.isInitialPrivateHistoryRestorePending = false
+                if !self.isPanicResetting, !TestEnvironment.isRunningTests {
+                    PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+                }
+            }
             guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
             if let snapshot {

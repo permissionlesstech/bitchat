@@ -421,11 +421,14 @@ extension ChatViewModel {
             }
         }
         let hasHybridNostr = shouldActivateHybridNostr(forRoutes: routes)
-        if networkActivationAllowed && !TestEnvironment.isRunningTests {
-            NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
-            if hasHybridNostr && NetworkActivationService.shared.activationAllowed {
-                ensureNostrMessageHandlingSubscribed()
+        if !TestEnvironment.isRunningTests {
+            if networkActivationAllowed {
+                NetworkActivationService.shared.setHasNostrGroups(hasHybridNostr)
+                if hasHybridNostr && NetworkActivationService.shared.activationAllowed {
+                    ensureNostrMessageHandlingSubscribed()
+                }
             }
+            PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         }
     }
 
