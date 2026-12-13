@@ -58,6 +58,8 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    @discardableResult
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -99,6 +101,16 @@ extension ChatViewModel: ChatLifecycleContext {
         // ChatViewModelBootstrapper re-scans the open chat when
         // `$isDMRelayConnected` or `$activationAllowed` becomes true.
         isNostrDMRelayConnected()
+    }
+
+    @discardableResult
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+        guard canSendGeohashReadReceipt,
+              let identity = currentNostrIdentity() else {
+            return false
+        }
+        sendNostrReadReceipt(messageID, toRecipientHex: recipientHex, from: identity, isGeohashDM: false)
+        return true
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
@@ -356,8 +368,17 @@ final class ChatLifecycleCoordinator {
 
             // Only record the receipt as sent when it actually left via a
             // reachable transport; a dropped receipt stays unmarked so the
-            // next read scan retries it instead of burning it forever.
+            // next read scan retries it instead of burning it forever. When no
+            // direct/BLE route is reachable (for example a one-sided favorite
+            // or non-mutual peer who DMed our account mailbox), fall back to a
+            // recipient-less account READ on `.nostrDM`.
             if context.routeReadReceipt(receipt, to: recipientPeerID) {
+                context.markReadReceiptSent(message.id, in: readThread)
+            } else if context.geohashForGeoDM(readThread) == nil,
+                      context.geohashForGeoDM(peerID) == nil,
+                      let recipientHex = context.nostrKeyMapping[readThread] ?? context.nostrKeyMapping[peerID],
+                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      context.sendAccountReadReceipt(message.id, toRecipientHex: recipientHex) {
                 context.markReadReceiptSent(message.id, in: readThread)
             }
         }

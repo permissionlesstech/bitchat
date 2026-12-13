@@ -233,6 +233,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var geoPrivateMessages: [(content: String, recipientHex: String, messageID: String)] = []
     private(set) var geoDeliveryAcks: [(messageID: String, recipientHex: String, fromPubkeyHex: String)] = []
     private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
+    private(set) var nostrDeliveryAckScopes: [(messageID: String, isGeohashDM: Bool)] = []
+    private(set) var nostrReadReceiptScopes: [(messageID: String, isGeohashDM: Bool)] = []
     var queuedMessageIDsByPeerID: [PeerID: Set<String>] = [:]
     private(set) var deliveryAckAttempts: [(messageID: String, peerIDs: [PeerID])] = []
     private(set) var deliveredMessageIDs: [String] = []
@@ -286,6 +288,26 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
 
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
         geoReadReceipts.append((messageID, recipientHex))
+    }
+
+    func sendNostrDeliveryAck(
+        for messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        nostrDeliveryAckScopes.append((messageID, isGeohashDM))
+        sendGeohashDeliveryAck(for: messageID, toRecipientHex: recipientHex, from: identity)
+    }
+
+    func sendNostrReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        nostrReadReceiptScopes.append((messageID, isGeohashDM))
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
     }
 
     // Favorites & notifications
@@ -2616,5 +2638,50 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
+    }
+
+    @Test("handlePrivateMessage propagates explicit isGeohashDM scope to DELIVERED and live READ receipts")
+    @MainActor
+    func handlePrivateMessage_propagatesExplicitAckScopeForAccountAndGeohashDMs() throws {
+        let context = MockChatPrivateConversationContext()
+        context.isAppActive = true
+        context.sendReadReceiptsEnabled = true
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+
+        let accountSender = String(repeating: "a1", count: 32)
+        let accountConv = PeerID(nostr_: accountSender)
+        context.selectedPrivateChatPeer = accountConv
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "acct-1", content: "account hello"),
+            senderPubkey: accountSender,
+            convKey: accountConv,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+
+        let geoSender = String(repeating: "b2", count: 32)
+        let geoConv = PeerID(nostr_: geoSender)
+        context.selectedPrivateChatPeer = geoConv
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "geo-1", content: "geo hello"),
+            senderPubkey: geoSender,
+            convKey: geoConv,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+
+        #expect(context.nostrDeliveryAckScopes.count == 2)
+        #expect(context.nostrDeliveryAckScopes[0].messageID == "acct-1")
+        #expect(context.nostrDeliveryAckScopes[0].isGeohashDM == false)
+        #expect(context.nostrDeliveryAckScopes[1].messageID == "geo-1")
+        #expect(context.nostrDeliveryAckScopes[1].isGeohashDM == true)
+
+        #expect(context.nostrReadReceiptScopes.count == 2)
+        #expect(context.nostrReadReceiptScopes[0].messageID == "acct-1")
+        #expect(context.nostrReadReceiptScopes[0].isGeohashDM == false)
+        #expect(context.nostrReadReceiptScopes[1].messageID == "geo-1")
+        #expect(context.nostrReadReceiptScopes[1].isGeohashDM == true)
     }
 }

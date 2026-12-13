@@ -141,6 +141,18 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     )
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendNostrDeliveryAck(
+        for messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    )
+    func sendNostrReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    )
     /// Sends a signed Nostr route binding payload over the Noise session.
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID)
     /// Persists a verified mutual-DM Nostr route and refreshes transport routing.
@@ -220,6 +232,22 @@ extension ChatPrivateConversationContext {
     ) {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
+    }
+    func sendNostrDeliveryAck(
+        for messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        sendGeohashDeliveryAck(for: messageID, toRecipientHex: recipientHex, from: identity)
+    }
+    func sendNostrReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
     }
 }
 
@@ -391,6 +419,32 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
         makeGeohashNostrTransport().sendReadReceiptGeohash(messageID, toRecipientHex: recipientHex, from: identity)
+    }
+
+    func sendNostrDeliveryAck(
+        for messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        if isGeohashDM {
+            sendGeohashDeliveryAck(for: messageID, toRecipientHex: recipientHex, from: identity)
+        } else {
+            makeGeohashNostrTransport().sendAccountDeliveryAck(for: messageID, toRecipientHex: recipientHex, from: identity)
+        }
+    }
+
+    func sendNostrReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        isGeohashDM: Bool
+    ) {
+        if isGeohashDM {
+            sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+        } else {
+            makeGeohashNostrTransport().sendAccountReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+        }
     }
 
     func addSystemMessage(_ content: String) {

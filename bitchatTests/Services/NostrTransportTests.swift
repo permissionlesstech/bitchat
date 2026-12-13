@@ -1403,7 +1403,7 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
-    @Test("Account-identity DELIVERED and READ ACKs route on .nostrDM while derived geohash identities stay on .nostrGeo")
+    @Test("Account-identity DELIVERED and READ ACKs route on .nostrDM while geohash sends always stay on .nostrGeo")
     @MainActor
     func accountIdentityAcksRouteOnStandingDMPoolAndPreserveGeohashIsolation() async throws {
         let keychain = MockKeychain()
@@ -1441,8 +1441,8 @@ struct NostrTransportTests {
             )
         )
 
-        transport.sendDeliveryAckGeohash(for: "acct-del-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
-        transport.sendReadReceiptGeohash("acct-read-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendAccountDeliveryAck(for: "acct-del-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendAccountReadReceipt("acct-read-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
         transport.sendDeliveryAckGeohash(for: "geo-del-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
         transport.sendReadReceiptGeohash("geo-read-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
         transport.sendPrivateMessageGeohash(content: "geo pm", toRecipientHex: recipient.publicKeyHex, from: geoIdentity, messageID: "geo-pm-1")
@@ -1455,17 +1455,21 @@ struct NostrTransportTests {
         ) { ok in
             confirmed.withLock { $0 = ok }
         }
+        // Even if the account identity is accidentally handed to a geohash DM API,
+        // `geohashIsolationContext` must stay strictly on `.nostrGeo("dm-...")` and never leak onto `.nostrDM`.
+        transport.sendPrivateMessageGeohash(content: "accidental geo pm", toRecipientHex: recipient.publicKeyHex, from: accountIdentity, messageID: "geo-acct-fallback")
         transport.sendDeliveryAckGeohash(for: "unmapped-del-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
         transport.sendReadReceiptGeohash("unmapped-read-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
 
         let allDispatched = await TestHelpers.waitUntil(
-            { dispatched.withLock { $0.count == 8 } && confirmed.withLock { $0 } },
+            { dispatched.withLock { $0.count == 9 } && confirmed.withLock { $0 } },
             timeout: TestConstants.settleTimeout
         )
         try #require(allDispatched)
 
         let records = dispatched.withLock { $0 }
         let expectedUnmapped = TorURLSession.IsolationContext.nostrGeo("dm-\(unmappedGeoIdentity.publicKeyHex.lowercased().prefix(12))")
+        let expectedAcctGeoFallback = TorURLSession.IsolationContext.nostrGeo("dm-\(accountIdentity.publicKeyHex.lowercased().prefix(12))")
         var contextsByMessageID: [String: TorURLSession.IsolationContext] = [:]
         for record in records {
             let decoded = try decodeEmbeddedPayload(from: record.event, recipient: recipient)
@@ -1487,20 +1491,32 @@ struct NostrTransportTests {
         #expect(contextsByMessageID["geo-read-1"] == .nostrGeo("9q8yy"))
         #expect(contextsByMessageID["geo-pm-1"] == .nostrGeo("9q8yy"))
         #expect(contextsByMessageID["geo-pm-2"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-acct-fallback"] == expectedAcctGeoFallback)
         #expect(contextsByMessageID["unmapped-del-1"] == expectedUnmapped)
         #expect(contextsByMessageID["unmapped-read-1"] == expectedUnmapped)
         withExtendedLifetime(transport) {}
     }
 
-    @Test("geohashIsolationContext fails closed when currentIdentity is nil, throws, changes, or geohash-mapped")
+    @Test("Account ACKs drop when currentIdentity is nil, throws, or rotates, and share AckPacer.directLane on .nostrDM")
     @MainActor
-    func geohashIsolationContextFailsClosedAcrossMissingRotatedAndMappedIdentities() async throws {
+    func accountAcksDropOnMissingThrowingOrRotatedIdentityAndShareDirectLane() async throws {
         let keychain = MockKeychain()
         let idBridge = NostrIdentityBridge(keychain: keychain)
         let firstAccount = try NostrIdentity.generate()
         let rotatedAccount = try NostrIdentity.generate()
         let mappedGeo = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
+        let favoriteNoiseKey = Data((0..<32).map(UInt8.init))
+        let favoritePeerID = PeerID(hexData: favoriteNoiseKey)
+        let favoriteRel = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: favoriteNoiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
 
         enum IdentityBehavior {
             case present(NostrIdentity)
@@ -1510,7 +1526,7 @@ struct NostrTransportTests {
         struct TestKeychainError: Error {}
 
         var behavior: IdentityBehavior = .missing
-        let dispatched = OSAllocatedUnfairLock(initialState: [(id: String, context: TorURLSession.IsolationContext)]())
+        let dispatched = OSAllocatedUnfairLock(initialState: [(id: String, context: TorURLSession.IsolationContext, pubkey: String)]())
         let probe = NostrTransportProbe()
         let pacer = NostrTransport.AckPacer { delay, action in
             probe.enqueueScheduledAction(delay: delay, action: action)
@@ -1521,8 +1537,8 @@ struct NostrTransportTests {
             idBridge: idBridge,
             dependencies: NostrTransport.Dependencies(
                 notificationCenter: NotificationCenter(),
-                loadFavorites: { [:] },
-                favoriteStatusForNoiseKey: { _ in nil },
+                loadFavorites: { [favoriteNoiseKey: favoriteRel] },
+                favoriteStatusForNoiseKey: { $0 == favoriteNoiseKey ? favoriteRel : nil },
                 favoriteStatusForPeerID: { _ in nil },
                 currentIdentity: {
                     switch behavior {
@@ -1543,7 +1559,11 @@ struct NostrTransportTests {
                 sendEventIsolated: { event, ctx in
                     if let decoded = try? decodeEmbeddedPayload(from: event, recipient: recipient),
                        let mid = String(data: decoded.payload.data, encoding: .utf8) {
-                        dispatched.withLock { $0.append((mid, ctx)) }
+                        let innerSender = (try? NostrProtocol.decryptPrivateMessageDetailed(
+                            giftWrap: event,
+                            recipientIdentity: recipient
+                        ))?.senderPubkey.lowercased() ?? ""
+                        dispatched.withLock { $0.append((mid, ctx, innerSender)) }
                     }
                 },
                 geohashForIdentity: { id in
@@ -1551,59 +1571,71 @@ struct NostrTransportTests {
                 }
             )
         )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
 
-        // 1. currentIdentity == nil -> must NOT match or route onto .nostrDM.
-        transport.sendDeliveryAckGeohash(for: "nil-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
-        let sentNil = await TestHelpers.waitUntil(
-            { dispatched.withLock { $0.count == 1 } && probe.scheduledActionCount == 1 },
+        // 1. currentIdentity == nil -> account ACK drops without signing or falling back to .nostrGeo.
+        transport.sendAccountDeliveryAck(for: "nil-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let scheduledNil = await TestHelpers.waitUntil(
+            { probe.scheduledActionCount == 1 },
             timeout: TestConstants.settleTimeout
         )
-        try #require(sentNil)
-        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+        try #require(scheduledNil)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(dispatched.withLock { $0.isEmpty })
 
-        // 2. currentIdentity throws -> must NOT route onto .nostrDM.
+        // 2. currentIdentity throws -> account READ receipt drops cleanly.
         behavior = .throwError
         try #require(probe.runNextScheduledAction())
-        transport.sendReadReceiptGeohash("throw-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
-        let sentThrow = await TestHelpers.waitUntil(
-            { dispatched.withLock { $0.count == 2 } && probe.scheduledActionCount == 1 },
+        transport.sendAccountReadReceipt("throw-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let scheduledThrow = await TestHelpers.waitUntil(
+            { probe.scheduledActionCount == 1 },
             timeout: TestConstants.settleTimeout
         )
-        try #require(sentThrow)
-        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+        try #require(scheduledThrow)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(dispatched.withLock { $0.isEmpty })
 
-        // 3. Explicit geohash mapping wins over currentIdentity equality (fail-closed geohash isolation).
-        behavior = .present(mappedGeo)
+        // 3. Direct READ (`readDirect`) and recipient-less account ACK (`deliveredAccount`) share `AckPacer.directLane`
+        //    (one paced event per interval on `.nostrDM`), and rotating identity drops queued pre-rotation account ACKs.
+        behavior = .present(firstAccount)
         try #require(probe.runNextScheduledAction())
-        transport.sendDeliveryAckGeohash(for: "mapped-wins", toRecipientHex: recipient.publicKeyHex, from: mappedGeo)
-        let sentMapped = await TestHelpers.waitUntil(
+        transport.sendReadReceipt(
+            ReadReceipt(originalMessageID: "direct-read-1", readerID: transport.myPeerID, readerNickname: "Me"),
+            to: favoritePeerID
+        )
+        transport.sendAccountDeliveryAck(for: "acct-queued-2", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        transport.sendAccountDeliveryAck(for: "acct-queued-before-rotate", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        // Mapped geohash ACK runs in its own lane without waiting behind `directLane`:
+        transport.sendDeliveryAckGeohash(for: "geo-parallel", toRecipientHex: recipient.publicKeyHex, from: mappedGeo)
+
+        let firstWave = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 2 } && probe.scheduledActionCount == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(firstWave)
+        // Only 1 event left `directLane` ("direct-read-1") + 1 from the independent geohash lane ("geo-parallel").
+        #expect(Set(dispatched.withLock { $0.map(\.id) }) == ["direct-read-1", "geo-parallel"])
+
+        // Advance `directLane` once while `firstAccount` is still active -> "acct-queued-2" sends on `.nostrDM`.
+        while probe.scheduledActionCount > 0 {
+            _ = probe.runNextScheduledAction()
+        }
+        let secondDirectSent = await TestHelpers.waitUntil(
             { dispatched.withLock { $0.count == 3 } && probe.scheduledActionCount == 1 },
             timeout: TestConstants.settleTimeout
         )
-        try #require(sentMapped)
-        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("u4pru"))
+        try #require(secondDirectSent)
+        #expect(dispatched.withLock { $0.last?.id } == "acct-queued-2")
+        #expect(dispatched.withLock { $0.last?.context } == .nostrDM)
+        #expect(dispatched.withLock { $0.last?.pubkey } == firstAccount.publicKeyHex.lowercased())
 
-        // 4. Identity rotates before a queued ACK dispatches -> pre-rotation ACK isolates away from the new account's .nostrDM.
-        behavior = .present(firstAccount)
-        try #require(probe.runNextScheduledAction())
-        transport.sendDeliveryAckGeohash(for: "pre-rotate-queued", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
-        transport.sendDeliveryAckGeohash(for: "post-queue-before-rotate", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
-        let sentFourth = await TestHelpers.waitUntil(
-            { dispatched.withLock { $0.count == 4 } && probe.scheduledActionCount == 1 },
-            timeout: TestConstants.settleTimeout
-        )
-        try #require(sentFourth)
+        // Now rotate to `rotatedAccount` before the third `directLane` item ("acct-queued-before-rotate") dispatches:
+        // it MUST drop rather than sign with `firstAccount` or open `.nostrGeo("dm-...")`.
         behavior = .present(rotatedAccount)
         try #require(probe.runNextScheduledAction())
-        let sentFifth = await TestHelpers.waitUntil(
-            { dispatched.withLock { $0.count == 5 } },
-            timeout: TestConstants.settleTimeout
-        )
-        try #require(sentFifth)
-        let records = dispatched.withLock { $0 }
-        #expect(records[3] == ("pre-rotate-queued", .nostrDM))
-        #expect(records[4].0 == "post-queue-before-rotate")
-        #expect(records[4].1 == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(dispatched.withLock { $0.count == 3 })
+        #expect(!dispatched.withLock { $0.contains { $0.id == "acct-queued-before-rotate" } })
         withExtendedLifetime(transport) {}
     }
 
@@ -1685,12 +1717,12 @@ struct NostrTransportTests {
         )
         transport.senderPeerID = meshPeerID
 
-        transport.sendDeliveryAckGeohash(
+        transport.sendAccountDeliveryAck(
             for: "acct-msg-live-1",
             toRecipientHex: peerIdentity.publicKeyHex,
             from: accountIdentity
         )
-        transport.sendReadReceiptGeohash(
+        transport.sendAccountReadReceipt(
             "acct-msg-live-1",
             toRecipientHex: peerIdentity.publicKeyHex,
             from: accountIdentity
