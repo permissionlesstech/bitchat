@@ -276,9 +276,8 @@ struct AddFriendSheet: View {
 /// active, for example behind the welcome sheet.
 struct PendingFriendInviteSheet: ViewModifier {
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(\.friendInviteSceneID) private var sceneID
     #if os(macOS)
-    // All windows share one pending link. Only the key window takes it, so the
-    // sheet opens in the window the user is looking at.
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
     @State private var invite: AppChromeModel.FriendInviteConfirmation?
@@ -288,7 +287,7 @@ struct PendingFriendInviteSheet: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: appChromeModel.pendingFriendInviteLink, initial: true) { _, _ in
+            .onChange(of: appChromeModel.pendingFriendInvite, initial: true) { _, _ in
                 takePendingLink()
             }
             .onChange(of: isActive) { _, _ in
@@ -327,8 +326,9 @@ struct PendingFriendInviteSheet: ViewModifier {
     }
 
     private func takePendingLink() {
-        guard isActive, isKeyWindow,
-              let next = appChromeModel.beginPendingFriendInviteConfirmation() else { return }
+        guard isActive,
+              let next = appChromeModel.beginPendingFriendInviteConfirmation(sceneID: sceneID, isKeyWindow: isKeyWindow)
+        else { return }
         let previous = invite
         invite = next
         if let previous { appChromeModel.endFriendInviteConfirmation(previous.id) }

@@ -49,7 +49,6 @@ struct BitchatApp: App {
     @State private var runtime: AppRuntime
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
-    @Environment(\.scenePhase) var scenePhase
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     #elseif os(macOS)
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) var appDelegate
@@ -71,70 +70,72 @@ struct BitchatApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
-                .installAppEnvironment(runtime.environmentModels)
-                .onAppear {
-                    appDelegate.runtime = runtime
-                    runtime.start()
-                }
-                .onOpenURL { url in
-                    runtime.handleOpenURL(url)
-                }
-                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
-                    if let url = activity.webpageURL {
-                        runtime.handleOpenURL(url)
-                    }
-                }
-                #if os(iOS)
-                .onChange(of: scenePhase) { _, newPhase in
-                    runtime.handleScenePhaseChange(newPhase)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleDidBecomeActiveNotification()
-                }
-                #elseif os(macOS)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleMacDidBecomeActiveNotification()
-                }
-                #endif
+            AppWindowContent(runtime: runtime, appThemeRawValue: appThemeRawValue) {
+                appDelegate.runtime = runtime
+                runtime.start()
+            }
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 680)
         .windowResizability(.contentMinSize)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
-                Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.chats.rawValue)
-                }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.nearby.rawValue)
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.places.rawValue)
-                }
-                .keyboardShortcut("3", modifiers: .command)
-
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut("4", modifiers: .command)
-            }
-        }
+        .commands { RootTabCommands() }
         #endif
     }
 }
+
+#if os(macOS)
+private struct RootTabSelectionKey: FocusedValueKey {
+    typealias Value = @MainActor (AppRootTab) -> Void
+}
+
+extension FocusedValues {
+    var selectBitchatTab: (@MainActor (AppRootTab) -> Void)? {
+        get { self[RootTabSelectionKey.self] }
+        set { self[RootTabSelectionKey.self] = newValue }
+    }
+}
+
+/// Each window publishes its own handler, including when a text field has focus.
+private struct RootTabCommands: Commands {
+    @FocusedValue(\.selectBitchatTab) private var selectTab
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+        CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
+            Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
+                selectTab?(.chats)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
+                selectTab?(.nearby)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
+                selectTab?(.places)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 import BackgroundTasks
@@ -315,5 +316,56 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
             ) ?? [.banner, .sound]
             finish(options)
         }
+    }
+}
+
+private struct FriendInviteSceneIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var friendInviteSceneID: UUID? {
+        get { self[FriendInviteSceneIDKey.self] }
+        set { self[FriendInviteSceneIDKey.self] = newValue }
+    }
+}
+
+private struct AppWindowContent: View {
+    let runtime: AppRuntime
+    let appThemeRawValue: String
+    let onAppear: () -> Void
+    @State private var sceneID = UUID()
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    var body: some View {
+        ContentView()
+            .environment(\.friendInviteSceneID, sceneID)
+            .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
+            .installAppEnvironment(runtime.environmentModels)
+            .onAppear {
+                onAppear()
+            }
+            .onOpenURL { url in
+                runtime.handleOpenURL(url, inviteSceneID: sceneID)
+            }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL {
+                    runtime.handleOpenURL(url, inviteSceneID: sceneID)
+                }
+            }
+            #if os(iOS)
+            .onChange(of: scenePhase) { _, newPhase in
+                runtime.handleScenePhaseChange(newPhase)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleDidBecomeActiveNotification()
+            }
+            #elseif os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleMacDidBecomeActiveNotification()
+            }
+            #endif
     }
 }

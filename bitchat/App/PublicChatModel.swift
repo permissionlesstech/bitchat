@@ -40,7 +40,9 @@ final class PublicChatModel {
     @ObservationIgnored private let myPeerIDProvider: () -> PeerID?
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var lastViewedMeshTimestamp: Date?
+    @ObservationIgnored private var lastPersistedMeshTimestamp: Date?
     @ObservationIgnored private var activeConversation: Conversation
+    private static let meshWatermarkPersistThrottleSeconds: TimeInterval = 5.0
     @ObservationIgnored private var activeConversationCancellable: AnyCancellable?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private(set) var isViewingNearbyMesh: Bool
@@ -71,9 +73,12 @@ final class PublicChatModel {
         }
         self.defaults = resolvedDefaults
         if let stored = resolvedDefaults?.object(forKey: Self.lastViewedMeshTimestampKey) as? Double, stored > 0 {
-            self.lastViewedMeshTimestamp = Date(timeIntervalSince1970: stored)
+            let storedDate = Date(timeIntervalSince1970: stored)
+            self.lastViewedMeshTimestamp = storedDate
+            self.lastPersistedMeshTimestamp = storedDate
         } else {
             self.lastViewedMeshTimestamp = nil
+            self.lastPersistedMeshTimestamp = nil
         }
         self.activeChannel = channel
         self.isViewingNearbyMesh = (channel == .mesh)
@@ -86,27 +91,42 @@ final class PublicChatModel {
     /// Tracks whether the user is currently looking at the Nearby (`#mesh`)
     /// timeline. Switching to Nearby immediately clears any unread badge.
     func setViewingNearbyMesh(_ viewing: Bool, now: Date = Date()) {
+        let wasViewing = isViewingNearbyMesh
         isViewingNearbyMesh = viewing
         if viewing {
             let latestMessageTime = conversations.conversationsByID[.mesh]?.messages.map(\.timestamp).max()
             let watermark = max(now, latestMessageTime ?? now)
-            updateLastViewedMeshTimestamp(watermark)
+            updateLastViewedMeshTimestamp(watermark, forcePersist: true)
             clearUnreadMesh()
             NotificationService.shared.removeDeliveredNotifications(forThreadIdentifiers: [
                 NotificationService.nearbyThreadID,
                 NotificationService.meshMentionsThreadID
             ])
+        } else if wasViewing, let watermark = lastViewedMeshTimestamp {
+            persistLastViewedMeshTimestampIfNeeded(watermark, force: true)
         }
     }
 
-    private func updateLastViewedMeshTimestamp(_ date: Date) {
+    private func updateLastViewedMeshTimestamp(_ date: Date, forcePersist: Bool = false) {
         if let existing = lastViewedMeshTimestamp, date <= existing {
+            if forcePersist {
+                persistLastViewedMeshTimestampIfNeeded(existing, force: true)
+            }
             return
         }
         lastViewedMeshTimestamp = date
-        if PrivacyModeSettings.shouldPersistPrivateHistory() {
-            defaults?.set(date.timeIntervalSince1970, forKey: Self.lastViewedMeshTimestampKey)
+        persistLastViewedMeshTimestampIfNeeded(date, force: forcePersist)
+    }
+
+    private func persistLastViewedMeshTimestampIfNeeded(_ date: Date, force: Bool) {
+        guard PrivacyModeSettings.shouldPersistPrivateHistory() else { return }
+        if !force,
+           let lastPersisted = lastPersistedMeshTimestamp,
+           date.timeIntervalSince(lastPersisted) < Self.meshWatermarkPersistThrottleSeconds {
+            return
         }
+        lastPersistedMeshTimestamp = date
+        defaults?.set(date.timeIntervalSince1970, forKey: Self.lastViewedMeshTimestampKey)
     }
 
     func clearUnreadMesh() {
@@ -136,6 +156,8 @@ final class PublicChatModel {
                 case .removed(let id):
                     if id == .mesh {
                         self.clearUnreadMesh()
+                        self.lastViewedMeshTimestamp = nil
+                        self.lastPersistedMeshTimestamp = nil
                     }
                     if id == self.activeConversation.id {
                         self.retargetActiveConversation(to: self.activeChannel)
@@ -143,6 +165,8 @@ final class PublicChatModel {
                 case .cleared(let id):
                     if id == .mesh {
                         self.clearUnreadMesh()
+                        self.lastViewedMeshTimestamp = nil
+                        self.lastPersistedMeshTimestamp = nil
                     }
                 case .appended(let id, let message):
                     guard id == .mesh else { return }
@@ -155,15 +179,15 @@ final class PublicChatModel {
     }
 
     private func recordInboundMeshMessageIfUnread(_ message: BitchatMessage, now: Date = Date()) {
+        guard message.sender != "system" else { return }
+        guard MessageInteractionCodec.parseReaction(from: message.content) == nil else {
+            return
+        }
         if isViewingNearbyMesh {
             updateLastViewedMeshTimestamp(max(now, message.timestamp))
             return
         }
-        guard message.sender != "system" else { return }
         if let myID = myPeerIDProvider(), message.senderPeerID == myID {
-            return
-        }
-        guard MessageInteractionCodec.parseReaction(from: message.content) == nil else {
             return
         }
         // Ignore previously-viewed or historical GossipSync replay messages on app restart.

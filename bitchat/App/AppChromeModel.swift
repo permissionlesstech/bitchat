@@ -12,9 +12,6 @@ final class AppChromeModel {
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
     var isNoticesSheetPresented = false
-    /// When the sheet is opened for "notes left here" (empty mesh timeline),
-    /// it should land on the geo tab instead of the channel-derived default.
-    var noticesSheetPrefersGeoTab = false
     var showBluetoothAlert = false
     var bluetoothAlertMessage = ""
     var bluetoothState: CBManagerState = .unknown
@@ -37,7 +34,11 @@ final class AppChromeModel {
     /// One-shot friend or crew invite link opened from a URL (consumed by
     /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
     /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
-    var pendingFriendInviteLink: String?
+    struct PendingFriendInvite: Equatable {
+        let link: String
+        let sceneID: UUID?
+    }
+    private(set) var pendingFriendInvite: PendingFriendInvite?
     struct FriendInviteConfirmation: Identifiable {
         let id = UUID()
         let link: String
@@ -50,7 +51,7 @@ final class AppChromeModel {
     /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
     /// the sheet while the alert closes. Either way the link is lost.
     var isFriendInviteHoldingAlerts: Bool {
-        pendingFriendInviteLink != nil || !activeFriendInviteConfirmations.isEmpty
+        pendingFriendInvite != nil || !activeFriendInviteConfirmations.isEmpty
     }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
@@ -151,8 +152,7 @@ final class AppChromeModel {
         isAppInfoPresented = true
     }
 
-    func presentNotices(geoTab: Bool = false) {
-        noticesSheetPrefersGeoTab = geoTab
+    func presentNotices() {
         isNoticesSheetPresented = true
     }
 
@@ -165,15 +165,21 @@ final class AppChromeModel {
         return requestedRootTab
     }
 
-    func requestFriendInviteConfirmation(_ link: String) {
-        pendingFriendInviteLink = link
+    func requestFriendInviteConfirmation(_ link: String, sceneID: UUID? = nil) {
+        pendingFriendInvite = PendingFriendInvite(link: link, sceneID: sceneID)
     }
 
-    func beginPendingFriendInviteConfirmation() -> FriendInviteConfirmation? {
-        guard let link = pendingFriendInviteLink else { return nil }
-        let confirmation = FriendInviteConfirmation(link: link)
+    func beginPendingFriendInviteConfirmation(sceneID: UUID? = nil, isKeyWindow: Bool = true) -> FriendInviteConfirmation? {
+        guard let pendingFriendInvite else { return nil }
+        if let target = pendingFriendInvite.sceneID {
+            guard target == sceneID else { return nil }
+        } else {
+            // Notification links have no receiving scene; use the focused window.
+            guard isKeyWindow else { return nil }
+        }
+        let confirmation = FriendInviteConfirmation(link: pendingFriendInvite.link)
         activeFriendInviteConfirmations.insert(confirmation.id)
-        pendingFriendInviteLink = nil
+        self.pendingFriendInvite = nil
         return confirmation
     }
 
@@ -259,7 +265,7 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
-        pendingFriendInviteLink = nil
+        pendingFriendInvite = nil
         activeFriendInviteConfirmations.removeAll()
 
         for preparation in panicPreparations.values {

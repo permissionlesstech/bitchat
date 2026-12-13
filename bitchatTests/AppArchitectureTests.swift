@@ -573,7 +573,7 @@ struct AppArchitectureTests {
             #expect(!chromeModel.isAppInfoPresented)
             #expect(!chromeModel.isNoticesSheetPresented)
             #expect(chromeModel.showingFingerprintFor == nil)
-            #expect(chromeModel.pendingFriendInviteLink == nil)
+            #expect(chromeModel.pendingFriendInvite == nil)
             #expect(chromeModel.activeFriendInviteConfirmations.isEmpty)
             #expect(!chromeModel.isFriendInviteHoldingAlerts)
         }
@@ -1323,10 +1323,12 @@ struct AppArchitectureTests {
         let deepLink = try #require(invite.deepLinkURL)
 
         for url in [deepLink, try #require(invite.universalURL)] {
-            runtime.handleOpenURL(url)
+            let receivingScene = UUID()
+            runtime.handleOpenURL(url, inviteSceneID: receivingScene)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
             #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
-            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+            #expect(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: UUID(), isKeyWindow: true) == nil)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: receivingScene, isKeyWindow: false))
             #expect(confirmation.link == url.absoluteString)
             runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
         }
@@ -1656,7 +1658,10 @@ struct AppArchitectureTests {
             nostrIsConnectedPublisher: { nostrConnectedSubject.eraseToAnyPublisher() },
             torEnforced: { false },
             torIsAutoStartAllowed: { false },
-            performMediaMaintenance: { mediaMaintenanceCount += 1 }
+            performMediaMaintenance: { mediaMaintenanceCount += 1 },
+            // The simulator may background the test host. This fixture models
+            // a foreground launch, which prefetches relays immediately.
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1781,7 +1786,8 @@ struct AppArchitectureTests {
                     pendingContinuations.append(continuation)
                 }
             },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1852,7 +1858,8 @@ struct AppArchitectureTests {
             torGoDormantOnBackground: {},
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in false },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1908,7 +1915,8 @@ struct AppArchitectureTests {
                     pendingContinuations.append(continuation)
                 }
             },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
@@ -1981,7 +1989,8 @@ struct AppArchitectureTests {
             torGoDormantOnBackground: {},
             torEnsureRunningOnForeground: {},
             torAwaitReady: { _ in true },
-            endLocationLiveRefresh: {}
+            endLocationLiveRefresh: {},
+            isApplicationBackgrounded: { false }
         )
 
         let runtime = AppRuntime(
