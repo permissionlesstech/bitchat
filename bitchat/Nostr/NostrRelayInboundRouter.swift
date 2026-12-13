@@ -482,6 +482,12 @@ final class InboundFrameRouter: @unchecked Sendable {
         recentInboundEventKeyHead = 0
     }
 
+    func currentResetEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetEpoch
+    }
+
     func resetInboundTracking(clearReceivedCounts: Bool) {
         lock.lock()
         defer { lock.unlock() }

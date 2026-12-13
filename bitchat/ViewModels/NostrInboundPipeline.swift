@@ -349,6 +349,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
     func invalidateInFlightDecrypts() {
         wipeGeneration &+= 1
         inFlightGiftWrapIDs.removeAll()
+        geoEventLogCount = 0
     }
 
     init(

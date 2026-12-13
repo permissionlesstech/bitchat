@@ -230,6 +230,47 @@ struct NIP44v2Tests {
         #expect(defaults.string(forKey: DMRelayListPublisher.digestKey) == aliceDigest)
     }
 
+    @Test @MainActor func dmRelayListPublisherResetForPanicUnblocksPostWipePublish() throws {
+        let suiteName = "dm-relay-list-panic-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let publisher = DMRelayListPublisher(defaults: defaults)
+        let preWipeIdentity = try NostrIdentity.generate()
+        let relays = ["wss://relay.damus.io", "wss://nos.lol"]
+        var sentCount = 0
+
+        // Simulate an in-flight publish whose completion is dropped without firing
+        // when `NostrRelayManager.resetForPanicWipe()` clears `confirmedSends`.
+        publisher.publishIfChanged(
+            identity: preWipeIdentity,
+            relays: relays,
+            mode: .everyday,
+            send: { _, _ in sentCount += 1 },
+            isStillCurrent: { true }
+        )
+        #expect(sentCount == 1)
+
+        // Without `resetForPanic()`, `digestInFlight` blocks re-sending the same digest.
+        publisher.publishIfChanged(
+            identity: preWipeIdentity,
+            relays: relays,
+            mode: .everyday,
+            send: { _, _ in sentCount += 1 },
+            isStillCurrent: { true }
+        )
+        #expect(sentCount == 1)
+
+        publisher.resetForPanic()
+        publisher.publishIfChanged(
+            identity: preWipeIdentity,
+            relays: relays,
+            mode: .everyday,
+            send: { _, _ in sentCount += 1 },
+            isStillCurrent: { true }
+        )
+        #expect(sentCount == 2)
+    }
+
     @Test func peerInteropStoreRecordsAndResetsOnPanic() {
         let store = NostrPeerInteropStore()
         let pubkey = String(repeating: "a", count: 64)
