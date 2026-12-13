@@ -211,7 +211,7 @@ struct OnboardingSheetView: View {
                     icon: "globe.americas.fill",
                     tint: .purple,
                     title: String(localized: "onboarding.feature.places.title", defaultValue: "Places", comment: "Onboarding overview item title for Places"),
-                    detail: String(localized: "onboarding.feature.places.detail", defaultValue: "Location channels and Location Notes pinned to places around the world.", comment: "Onboarding overview item description for Places")
+                    detail: String(localized: "onboarding.feature.places.detail", defaultValue: "Location channels and local feeds for places around the world.", comment: "Onboarding overview item description for Places")
                 )
             }
         }

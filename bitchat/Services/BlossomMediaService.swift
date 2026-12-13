@@ -174,6 +174,11 @@ final class BlossomMediaService {
             let scope: String
             let hashKey: String
             let fileKey: String?
+            /// An outgoing send has no descriptor until its upload finishes, so
+            /// no hash or file invalidation can match it, and its media is not
+            /// in history yet, so a prune skips it. Only a wipe of its scope
+            /// drops it.
+            var isOutgoingSend = false
         }
 
         private let lock = NSLock()
@@ -181,6 +186,14 @@ final class BlossomMediaService {
         private var activeDownloads: [UInt64: ActiveDownload] = [:]
 
         func beginDownload(scope: String, hashKey: String, fileKey: String?) -> UInt64 {
+            begin(ActiveDownload(scope: scope, hashKey: hashKey, fileKey: fileKey))
+        }
+
+        func beginOutgoingSend(scope: String) -> UInt64 {
+            begin(ActiveDownload(scope: scope, hashKey: "", fileKey: nil, isOutgoingSend: true))
+        }
+
+        private func begin(_ entry: ActiveDownload) -> UInt64 {
             lock.lock()
             defer { lock.unlock() }
             let token = nextToken
@@ -188,7 +201,7 @@ final class BlossomMediaService {
             if nextToken == 0 {
                 nextToken = 1
             }
-            activeDownloads[token] = ActiveDownload(scope: scope, hashKey: hashKey, fileKey: fileKey)
+            activeDownloads[token] = entry
             return token
         }
 
@@ -239,7 +252,7 @@ final class BlossomMediaService {
         ) {
             lock.lock()
             defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope {
+            for (token, entry) in activeDownloads where entry.scope == scope && !entry.isOutgoingSend {
                 let isRetained: Bool
                 if let retainingFileNames {
                     isRetained = entry.fileKey.map { retainingFileNames.contains($0) } ?? false
@@ -973,18 +986,40 @@ final class BlossomMediaService {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// A claim on the decrypted-media cache for media the user is sending.
+    /// Take it before the upload starts, and release it when the send ends.
+    /// A wipe or RAM-only clear that runs during the upload drops the claim,
+    /// so the plaintext write after the upload stores nothing.
+    struct OutgoingMediaCacheClaim: Sendable {
+        fileprivate let token: UInt64
+    }
+
+    func claimCacheForOutgoingMedia() -> OutgoingMediaCacheClaim {
+        OutgoingMediaCacheClaim(token: Self.cacheState.beginOutgoingSend(scope: Self.cacheScopeKey()))
+    }
+
+    func releaseCacheClaim(_ claim: OutgoingMediaCacheClaim) {
+        Self.cacheState.endDownload(token: claim.token)
+    }
+
+    /// Caches the plaintext of media the user just sent, unless a wipe or
+    /// RAM-only clear dropped `claim` while the upload was in flight.
     @discardableResult
     func precacheDecryptedFile(
         plaintext: Data,
         descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true
+        allowDiskCache: Bool = true,
+        claim: OutgoingMediaCacheClaim
     ) -> URL? {
-        Self.precacheDecryptedFile(
-            plaintext: plaintext,
-            descriptor: descriptor,
-            defaults: defaults,
-            allowDiskCache: allowDiskCache
-        )
+        let stored = Self.cacheState.performStoreIfCurrent(token: claim.token) {
+            Self.precacheDecryptedFile(
+                plaintext: plaintext,
+                descriptor: descriptor,
+                defaults: defaults,
+                allowDiskCache: allowDiskCache
+            )
+        }
+        return stored ?? nil
     }
 
     nonisolated static func precacheDecryptedFile(

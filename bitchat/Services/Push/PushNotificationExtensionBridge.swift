@@ -181,6 +181,7 @@ enum PushNotificationExtensionBridge {
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     static let seenEventIDsKey = "pushExt.seenEventIDs"
+    static let suppressedRequestIDsKey = NotificationServiceProcessor.suppressedRequestIDsKey
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = NotificationServiceProcessor.sealedMetadataKey
     private static let handoffTTLSeconds = 24 * 60 * 60
@@ -194,6 +195,7 @@ enum PushNotificationExtensionBridge {
         mutedPubkeysKey,
         deliveredEventIDsKey,
         seenEventIDsKey,
+        suppressedRequestIDsKey,
         pendingHandoffsKey,
         sealedMetadataKey,
         SharedContentStore.ephemeralPrivacyModeKey
@@ -222,11 +224,21 @@ enum PushNotificationExtensionBridge {
     #if os(iOS)
     static func resolvedKeychainAccessGroup(
         primaryService: String = BitchatApp.bundleID,
-        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+        appIdentifierPrefix: String?
     ) -> String? {
         KeychainManager.pushKeychainAccessGroup(
             primaryService: primaryService,
             appIdentifierPrefix: appIdentifierPrefix
+        )
+    }
+
+    static func resolvedKeychainAccessGroup(
+        primaryService: String = BitchatApp.bundleID,
+        bundle: Bundle = .main
+    ) -> String? {
+        KeychainManager.pushKeychainAccessGroup(
+            primaryService: primaryService,
+            bundle: bundle
         )
     }
     #endif
@@ -682,42 +694,95 @@ enum PushNotificationExtensionBridge {
         }
     }
 
+    /// Drains suppressed silent-control notification request IDs recorded by the NSE
+    /// when `com.apple.developer.usernotifications.filtering` is unavailable.
+    static func drainSuppressedRequestIDs(
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil
+    ) -> [String] {
+        let store = defaults ?? sharedDefaults
+        guard let store else { return [] }
+        let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        return NotificationServiceProcessor.drainSuppressedRequestIDs(
+            in: store,
+            lockFileURL: resolvedLockURL
+        )
+    }
+
     private static func savePrivateKeyToSharedKeychain(_ keyData: Data) {
         guard keyData.count == 32 else { return }
         #if os(iOS)
-        var matchQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        let accessGroup = resolvedKeychainAccessGroup()
-        if let group = accessGroup {
-            matchQuery[kSecAttrAccessGroup as String] = group
-        }
-        let attrs: [String: Any] = [
-            kSecValueData as String: keyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        var status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
-        if status == errSecItemNotFound {
-            var addQuery = matchQuery
-            addQuery[kSecValueData as String] = keyData
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            status = SecItemAdd(addQuery as CFDictionary, nil)
-        }
-        // If explicit access group returned -34018 on an unsigned/simulator build, retry without access group.
-        if status == errSecMissingEntitlement, matchQuery[kSecAttrAccessGroup as String] != nil {
-            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .push)
-            matchQuery.removeValue(forKey: kSecAttrAccessGroup as String)
-            status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
+        func upsert(in accessGroup: String?) -> OSStatus {
+            var matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: keychainAccount
+            ]
+            if let accessGroup {
+                matchQuery[kSecAttrAccessGroup as String] = accessGroup
+            }
+            let attrs: [String: Any] = [
+                kSecValueData as String: keyData,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            var status = SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary)
             if status == errSecItemNotFound {
                 var addQuery = matchQuery
                 addQuery[kSecValueData as String] = keyData
                 addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 status = SecItemAdd(addQuery as CFDictionary, nil)
             }
+            return status
         }
-        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(accessGroup ?? "default"))", category: .push)
+
+        let configuredGroup = resolvedKeychainAccessGroup()
+        var effectiveGroup = configuredGroup
+        var status = upsert(in: effectiveGroup)
+
+        // If `DEVELOPMENT_TEAM` differed from a legacy AppIdentifierPrefix (or was unset),
+        // discover the exact signed prefix from the app's own Keychain items and retry
+        // writing into the shared `.push` access group.
+        if (effectiveGroup == nil || status == errSecMissingEntitlement),
+           let discoveredPrefix = KeychainManager.discoverRuntimeAppIdentifierPrefix(bundleID: BitchatApp.bundleID) {
+            let suffix = KeychainManager.normalizedPushKeychainGroupSuffix(
+                pushKeychainGroup: Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String,
+                primaryService: BitchatApp.bundleID
+            )
+            let discoveredGroup = "\(discoveredPrefix)\(suffix)"
+            if discoveredGroup != effectiveGroup {
+                let retryStatus = upsert(in: discoveredGroup)
+                if retryStatus == errSecSuccess {
+                    effectiveGroup = discoveredGroup
+                    status = retryStatus
+                }
+            }
+        }
+
+        // If explicit access group returned -34018 on an unsigned/simulator build, retry default group.
+        if status == errSecMissingEntitlement, effectiveGroup != nil {
+            SecureLogger.warning("PushExtBridge: shared Keychain access group returned -34018, retrying default group", category: .push)
+            effectiveGroup = nil
+            status = upsert(in: nil)
+        }
+
+        // Clean up any legacy copy previously stranded in the main app's private access group
+        // once the key is safely stored in the shared `.push` access group.
+        if status == errSecSuccess,
+           let sharedGroup = effectiveGroup,
+           let dotIndex = sharedGroup.firstIndex(of: ".") {
+            let prefix = String(sharedGroup[...dotIndex])
+            let privateGroup = "\(prefix)\(BitchatApp.bundleID)"
+            if privateGroup != sharedGroup {
+                let staleQuery: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: keychainService,
+                    kSecAttrAccount as String: keychainAccount,
+                    kSecAttrAccessGroup as String: privateGroup
+                ]
+                _ = SecItemDelete(staleQuery as CFDictionary)
+            }
+        }
+        SecureLogger.info("PushExtBridge: synced Nostr key to shared Keychain (status=\(status), group=\(effectiveGroup ?? "default"))", category: .push)
         #endif
     }
 
@@ -730,6 +795,15 @@ enum PushNotificationExtensionBridge {
         ]
         if let group = resolvedKeychainAccessGroup() {
             query[kSecAttrAccessGroup as String] = group
+            _ = SecItemDelete(query as CFDictionary)
+            query.removeValue(forKey: kSecAttrAccessGroup as String)
+        }
+        if let discoveredPrefix = KeychainManager.discoverRuntimeAppIdentifierPrefix(bundleID: BitchatApp.bundleID) {
+            let suffix = KeychainManager.normalizedPushKeychainGroupSuffix(
+                pushKeychainGroup: Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String,
+                primaryService: BitchatApp.bundleID
+            )
+            query[kSecAttrAccessGroup as String] = "\(discoveredPrefix)\(suffix)"
             _ = SecItemDelete(query as CFDictionary)
             query.removeValue(forKey: kSecAttrAccessGroup as String)
         }
