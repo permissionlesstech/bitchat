@@ -43,6 +43,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
     let discoveryTokenData: Data
     /// Random 16-byte nonce binding a `.proximityVerify` session to this Noise peer.
     let challengeNonce: Data?
+    /// Optional 16-byte initiator nonce echoed on reciprocal replies so delayed
+    /// responses to timed-out or replaced verification attempts cannot reopen sessions.
+    let inReplyToNonce: Data?
     /// Optional 16-byte private group ID when `purpose == .crewRadar`.
     let groupID: Data?
     let timestampMs: UInt64
@@ -54,6 +57,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         case challengeNonce = 0x04
         case groupID = 0x05
         case timestampMs = 0x06
+        case inReplyToNonce = 0x07
     }
 
     init?(
@@ -61,6 +65,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         purpose: UWBRangingPurpose,
         discoveryTokenData: Data,
         challengeNonce: Data? = nil,
+        inReplyToNonce: Data? = nil,
         groupID: Data? = nil,
         timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     ) {
@@ -68,12 +73,14 @@ struct UWBHandshakePayload: Equatable, Sendable {
         guard discoveryTokenData.count <= Self.maxDiscoveryTokenBytes else { return nil }
         if purpose != .stop, discoveryTokenData.isEmpty { return nil }
         if let challengeNonce, challengeNonce.count != Self.nonceBytes { return nil }
+        if let inReplyToNonce, inReplyToNonce.count != Self.nonceBytes { return nil }
         if let groupID, groupID.isEmpty || groupID.count > Self.maxGroupIDBytes { return nil }
 
         self.version = version
         self.purpose = purpose
         self.discoveryTokenData = discoveryTokenData
         self.challengeNonce = challengeNonce
+        self.inReplyToNonce = inReplyToNonce
         self.groupID = groupID
         self.timestampMs = timestampMs
     }
@@ -81,7 +88,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
     func encode() -> Data {
         var writer = TLVWriter(
             lengthWidth: .twoBytes,
-            capacity: discoveryTokenData.count + 64
+            capacity: discoveryTokenData.count + 84
         )
         writer.append(TLVType.version.rawValue, byte: version)
         writer.append(TLVType.purpose.rawValue, byte: purpose.rawValue)
@@ -95,6 +102,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
             writer.append(TLVType.groupID.rawValue, groupID)
         }
         writer.append(TLVType.timestampMs.rawValue, bigEndian: timestampMs)
+        if let inReplyToNonce {
+            writer.append(TLVType.inReplyToNonce.rawValue, inReplyToNonce)
+        }
         return writer.data
     }
 
@@ -106,6 +116,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         var purpose: UWBRangingPurpose?
         var tokenData = Data()
         var challengeNonce: Data?
+        var inReplyToNonce: Data?
         var groupID: Data?
         var timestampMs: UInt64?
 
@@ -132,6 +143,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
                 case .challengeNonce:
                     guard value.count == nonceBytes else { return nil }
                     challengeNonce = Data(value)
+                case .inReplyToNonce:
+                    guard value.count == nonceBytes else { return nil }
+                    inReplyToNonce = Data(value)
                 case .groupID:
                     guard !value.isEmpty, value.count <= maxGroupIDBytes else { return nil }
                     groupID = Data(value)
@@ -151,6 +165,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
             purpose: purpose,
             discoveryTokenData: tokenData,
             challengeNonce: challengeNonce,
+            inReplyToNonce: inReplyToNonce,
             groupID: groupID,
             timestampMs: timestampMs
         )

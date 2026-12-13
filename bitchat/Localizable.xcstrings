@@ -345133,6 +345133,377 @@
         }
       }
     },
+    "verification.uwb.error.peer_unavailable": {
+      "comment": "Error message when the remote peer declines or has UWB disabled during proximity verification",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አቻው ውድቅ አድርጓል ወይም Ultra Wideband አልነቃም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "رفض الطرف المقابل أو لم يفعّل النطاق فائق العرض (UWB)."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qarşı tərəf imtina etdi və ya Ultra Wideband aktiv deyil."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Суразмоўца адхіліў запыт або не ўключыў Ultra Wideband."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отсрещната страна отказа или няма включен Ultra Wideband."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "অপর পক্ষ প্রত্যাখ্যান করেছে অথবা তাদের Ultra Wideband চালু নেই।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هاوتاکە ڕەتیکردەوە یان Ultra Wideband چالاک نەکراوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protějšek odmítl nebo nemá zapnuté Ultra Wideband."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modparten afviste eller har ikke Ultra Wideband slået til."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gegenstelle hat abgelehnt oder Ultra Wideband nicht aktiviert."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ο συνομιλητής απέρριψε ή δεν έχει ενεργοποιήσει το Ultra Wideband."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer declined or does not have Ultra Wideband enabled."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El contacto rechazó la solicitud o no tiene Ultra Wideband activado."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El contacto rechazó la solicitud o no tiene Ultra Wideband activado."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "همتا درخواست را رد کرد یا Ultra Wideband در دستگاه او فعال نیست."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vastapuoli kieltäytyi tai Ultra Wideband ei ole käytössä."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tumanggi ang kausap o hindi naka-enable ang Ultra Wideband sa kanyang device."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le pair a refusé ou n’a pas activé l’Ultra Wideband."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "સામેના પક્ષે નકાર્યું છે અથવા Ultra Wideband સક્રિય નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abokin haɗi ya ƙi ko kuma ba a kunna Ultra Wideband ba."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "העמית סירב או ש-Ultra Wideband אינו מופעל אצלו."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पीयर ने अस्वीकार कर दिया या उसके पास Ultra Wideband सक्षम नहीं है।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sugovornik je odbio ili nema uključen Ultra Wideband."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partner elutasította a kérést, vagy nincs nála bekapcsolva az Ultra Wideband."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rekan menolak atau belum mengaktifkan Ultra Wideband."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il contatto ha rifiutato o non ha attivato Ultra Wideband."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相手が拒否したか、Ultra Wideband が有効になっていません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "პარტნიორმა უარყო მოთხოვნა ან Ultra Wideband ჩართული არ აქვს."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Қарсы тарап бас тартты немесе Ultra Wideband қосылмаған."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ដៃគូបានបដិសេធ ឬមិនបានបើក Ultra Wideband ទេ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸಹವರ್ತಿ ನಿರಾಕರಿಸಿದ್ದಾರೆ ಅಥವಾ Ultra Wideband ಸಕ್ರಿಯವಾಗಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상대방이 거절했거나 Ultra Wideband를 활성화하지 않았습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "പിയർ നിരസിച്ചു അല്ലെങ്കിൽ Ultra Wideband സജീവമാക്കിയിട്ടില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "समोरच्या व्यक्तीने नकार दिला किंवा त्यांच्याकडे Ultra Wideband सुरू नाही."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rakan menolak atau tidak mendayakan Ultra Wideband."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "တစ်ဖက်လူက ငြင်းပယ်ခဲ့သည် သို့မဟုတ် Ultra Wideband ဖွင့်မထားပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motparten avslo eller har ikke Ultra Wideband aktivert."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सहकर्मीले अस्वीकार गर्‍यो वा Ultra Wideband सक्षम छैन।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact heeft geweigerd of heeft Ultra Wideband niet ingeschakeld."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਾਥੀ ਨੇ ਇਨਕਾਰ ਕਰ ਦਿੱਤਾ ਜਾਂ Ultra Wideband ਚਾਲੂ ਨਹੀਂ ਹੈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rozmówca odrzucił prośbę lub nie ma włączonego Ultra Wideband."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سیال رد کړه او یا یې Ultra Wideband نه دی فعال کړی."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O par recusou ou não está com o Ultra Wideband ativado."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O par recusou ou não tem o Ultra Wideband ativado."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partenerul a refuzat sau nu are Ultra Wideband activat."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Собеседник отклонил запрос или у него не включён Ultra Wideband."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සමকාමියා ප්‍රතික්ෂේප කළේය හෝ Ultra Wideband සබල කර නැත."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Саговорник је одбио или нема укључен Ultra Wideband."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motparten avböjde eller har inte Ultra Wideband aktiverat."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mwenzako amekataa au hajawasha Ultra Wideband."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மறுமுனை நிராகரித்தது அல்லது Ultra Wideband இயக்கப்படவில்லை."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "అవతలి పరికరం తిరస్కరించింది లేదా Ultra Wideband ప్రారంభించబడలేదు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อีกฝ่ายปฏิเสธหรือไม่ได้เปิดใช้งาน Ultra Wideband"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Karşı taraf reddetti veya Ultra Wideband etkin değil."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Співрозмовник відхилив запит або не увімкнув Ultra Wideband."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ساتھی نے انکار کر دیا یا اس کے پاس Ultra Wideband فعال نہیں ہے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hamkor rad etdi yoki unda Ultra Wideband yoqilmagan."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đối phương đã từ chối hoặc chưa bật Ultra Wideband."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對方已拒絕或未啟用超寬頻（UWB）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对方已拒绝或未启用超宽带（UWB）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對方已拒絕或未啟用超寬頻（UWB）。"
+          }
+        }
+      }
+    },
     "verification.uwb.error.session_suspended": {
       "comment": "Error message when iOS suspends an active NearbyInteraction UWB session",
       "localizations": {
@@ -345500,6 +345871,377 @@
           "stringUnit": {
             "state": "translated",
             "value": "UWB 工作階段已暫停"
+          }
+        }
+      }
+    },
+    "verification.uwb.error.token_timeout": {
+      "comment": "Error message when a peer does not respond to a UWB verification token exchange before timeout",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "አቻው ለUltra Wideband ማረጋገጫ ምላሽ አልሰጠም (በመሣሪያቸው ላይ UWB ጠፍቶ ሊሆን ይችላል)።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لم يستجب الطرف المقابل للتحقق عبر Ultra Wideband (قد تكون ميزة UWB معطّلة على جهازه)."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Qarşı tərəf Ultra Wideband doğrulamasına cavab vermədi (cihazında UWB sönülü ola bilər)."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Суразмоўца не адказаў на праверку Ultra Wideband (магчыма, UWB выключаны на яго прыладзе)."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отсрещната страна не отговори на проверката чрез Ultra Wideband (възможно е UWB да е изключен на устройството ѝ)."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "অপর পক্ষ Ultra Wideband যাচাইকরণে সাড়া দেয়নি (তাদের ডিভাইসে UWB বন্ধ থাকতে পারে)।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هاوتاکە وەڵامی پشتڕاستکردنەوەی Ultra Widebandـی نەدایەوە (لەوانەیە UWB لە ئامێرەکەیدا ناچالاک بێت)."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protějšek neodpověděl na ověření přes Ultra Wideband (UWB může být na jeho zařízení vypnuté)."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modparten svarede ikke på Ultra Wideband-bekræftelse (UWB er muligvis slået fra på deres enhed)."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gegenstelle hat nicht auf die Ultra-Wideband-Verifizierung geantwortet (UWB ist dort möglicherweise deaktiviert)."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ο συνομιλητής δεν απάντησε στην επαλήθευση Ultra Wideband (το UWB ίσως είναι απενεργοποιημένο στη συσκευή του)."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peer did not respond to Ultra Wideband verification (UWB may be off on their device)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El contacto no respondió a la verificación por Ultra Wideband (puede que UWB esté desactivado en su dispositivo)."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El contacto no respondió a la verificación por Ultra Wideband (es posible que UWB esté desactivado en su dispositivo)."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "همتا به تأیید Ultra Wideband پاسخ نداد (ممکن است UWB در دستگاه او خاموش باشد)."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vastapuoli ei vastannut Ultra Wideband -vahvistukseen (UWB voi olla pois päältä heidän laitteellaan)."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hindi tumugon ang kausap sa pag-verify gamit ang Ultra Wideband (maaaring naka-off ang UWB sa kanyang device)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le pair n’a pas répondu à la vérification Ultra Wideband (l’UWB est peut-être désactivé sur son appareil)."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "સામેના પક્ષે Ultra Wideband ચકાસણીનો પ્રતિસાદ આપ્યો નથી (તેમના ઉપકરણમાં UWB બંધ હોઈ શકે છે)."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abokin haɗi bai amsa tantancewar Ultra Wideband ba (ƙila an kashe UWB a na'urarsa)."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "העמית לא הגיב לאימות Ultra Wideband (ייתכן ש-UWB כבוי במכשיר שלו)."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पीयर ने Ultra Wideband सत्यापन का उत्तर नहीं दिया (उनके डिवाइस पर UWB बंद हो सकता है)।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sugovornik nije odgovorio na Ultra Wideband provjeru (UWB je možda isključen na njegovom uređaju)."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partner nem válaszolt az Ultra Wideband hitelesítésre (lehet, hogy ki van kapcsolva az UWB az eszközén)."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rekan tidak merespons verifikasi Ultra Wideband (UWB mungkin mati di perangkatnya)."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il contatto non ha risposto alla verifica Ultra Wideband (UWB potrebbe essere disattivato sul suo dispositivo)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相手が Ultra Wideband 検証に応答しませんでした（相手の端末で UWB がオフの可能性があります）。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "პარტნიორმა Ultra Wideband დადასტურებას არ უპასუხა (შესაძლოა მის მოწყობილობაზე UWB გამორთულია)."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Қарсы тарап Ultra Wideband растауына жауап бермеді (оның құрылғысында UWB өшірулі болуы мүмкін)."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ដៃគូមិនបានឆ្លើយតបនឹងការផ្ទៀងផ្ទាត់ Ultra Wideband ទេ (UWB អាចត្រូវបានបិទនៅលើឧបករណ៍របស់ពួកគេ)។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸಹವರ್ತಿ Ultra Wideband ಪರಿಶೀಲನೆಗೆ ಪ್ರತಿಕ್ರಿಯಿಸಲಿಲ್ಲ (ಅವರ ಸಾಧನದಲ್ಲಿ UWB ಆಫ್ ಆಗಿರಬಹುದು)."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상대방이 Ultra Wideband 인증에 응답하지 않았습니다(상대 기기에서 UWB가 꺼져 있을 수 있습니다)."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ultra Wideband സ്ഥിരീകരണത്തോട് പിയർ പ്രതികരിച്ചില്ല (അവരുടെ ഉപകരണത്തിൽ UWB ഓഫായിരിക്കാം)."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "समोरच्या व्यक्तीने Ultra Wideband पडताळणीस प्रतिसाद दिला नाही (त्यांच्या डिव्हाइसवर UWB बंद असू शकते)."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rakan tidak membalas pengesahan Ultra Wideband (UWB mungkin dimatikan pada perantinya)."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "တစ်ဖက်လူက Ultra Wideband အတည်ပြုချက်ကို မတုံ့ပြန်ပါ (၎င်းတို့၏စက်တွင် UWB ပိတ်ထားနိုင်သည်)။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motparten svarte ikke på Ultra Wideband-verifisering (UWB kan være slått av på enheten deres)."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सहकर्मीले Ultra Wideband प्रमाणीकरणमा जवाफ दिएन (उनीहरूको यन्त्रमा UWB बन्द हुन सक्छ)।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact reageerde niet op Ultra Wideband-verificatie (UWB staat mogelijk uit op hun apparaat)."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਾਥੀ ਨੇ Ultra Wideband ਤਸਦੀਕ ਦਾ ਜਵਾਬ ਨਹੀਂ ਦਿੱਤਾ (ਉਨ੍ਹਾਂ ਦੇ ਡਿਵਾਈਸ 'ਤੇ UWB ਬੰਦ ਹੋ ਸਕਦਾ ਹੈ)।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rozmówca nie odpowiedział na weryfikację Ultra Wideband (UWB może być wyłączone na jego urządzeniu)."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سیال د Ultra Wideband تایید ته ځواب ورنکړ (کېدای شي د هغه په وسیله کې UWB بند وي)."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O par não respondeu à verificação por Ultra Wideband (o UWB pode estar desativado no dispositivo dele)."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O par não respondeu à verificação por Ultra Wideband (o UWB pode estar desativado no dispositivo dele)."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partenerul nu a răspuns la verificarea Ultra Wideband (UWB poate fi dezactivat pe dispozitivul său)."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Собеседник не ответил на проверку Ultra Wideband (возможно, UWB выключен на его устройстве)."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සමගාමියා Ultra Wideband සත්‍යාපනයට ප්‍රතිචාර දැක්වූයේ නැත (ඔවුන්ගේ උපාංගයේ UWB අක්‍රිය වී තිබිය හැක)."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Саговорник није одговорио на Ultra Wideband проверу (UWB је можда искључен на његовом уређају)."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motparten svarade inte på Ultra Wideband-verifieringen (UWB kan vara avstängt på deras enhet)."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mwenzako hakujibu uthibitishaji wa Ultra Wideband (huenda UWB imezimwa kwenye kifaa chake)."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ultra Wideband சரிபார்ப்புக்கு மறுமுனை பதிலளிக்கவில்லை (அவர்களின் சாதனத்தில் UWB முடக்கப்பட்டிருக்கலாம்)."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ultra Wideband ధృవీకరణకు అవతలి పరికరం స్పందించలేదు (వారి పరికరంలో UWB ఆఫ్‌లో ఉండవచ్చు)."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อีกฝ่ายไม่ตอบสนองต่อการยืนยันด้วย Ultra Wideband (UWB อาจปิดอยู่บนอุปกรณ์ของอีกฝ่าย)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Karşı taraf Ultra Wideband doğrulamasına yanıt vermedi (cihazında UWB kapalı olabilir)."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Співрозмовник не відповів на перевірку Ultra Wideband (можливо, UWB вимкнено на його пристрої)."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ساتھی نے Ultra Wideband تصدیق کا جواب نہیں دیا (ممکن ہے ان کے آلے پر UWB بند ہو)۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hamkor Ultra Wideband tekshiruviga javob bermadi (uning qurilmasida UWB o‘chirilgan bo‘lishi mumkin)."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đối phương không phản hồi xác minh Ultra Wideband (UWB có thể đang tắt trên thiết bị của họ)."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對方未回應超寬頻（UWB）驗證（對方的裝置可能已關閉 UWB）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对方未响应超宽带（UWB）验证（对方设备可能已关闭 UWB）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對方未回應超寬頻（UWB）驗證（對方裝置可能已關閉 UWB）。"
           }
         }
       }
