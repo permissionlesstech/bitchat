@@ -111,7 +111,12 @@ final class SystemPTTChannelManager: ObservableObject {
         var failed = false
     }
     private var latestRemoteParticipantRequest: RemoteParticipantRequest?
-    private var remoteParticipantTask: Task<Void, Never>?
+    /// Speaker updates wait for the previous PushToTalk completion, so a clear
+    /// never overtakes an older set. Plain completion handlers on the main
+    /// queue, like `ensureChannelManagerStorage`: no Swift tasks or
+    /// continuations around PushToTalk callbacks.
+    private var queuedRemoteParticipantUpdates: [(request: RemoteParticipantRequest, generation: UInt64)] = []
+    private var inFlightRemoteParticipantRequestID: UUID?
 
     private nonisolated static let cachedRuntimeAvailability: Bool = {
         #if canImport(PushToTalk)
@@ -517,33 +522,58 @@ final class SystemPTTChannelManager: ObservableObject {
         }
         #if canImport(PushToTalk)
         guard !TestEnvironment.isRunningTests,
-              let manager = channelManager else { return }
-        let participant: PTParticipant? = speakerName.map {
-            PTParticipant(name: $0, image: Self.speakerAvatarImage())
-        }
-        let previousTask = remoteParticipantTask
-        remoteParticipantTask = Task { @MainActor [weak self] in
-            _ = await previousTask?.result
-            if speakerName != nil {
-                guard let self,
-                      self.joinGeneration == generation,
-                      self.isActive,
-                      self.activeChannel?.channelUUID == uuid,
-                      !self.pendingLeaveUUIDs.contains(uuid) else { return }
-            }
-            // Keep the Objective-C completion-handler API used by warmup;
-            // only the ordering of these updates is handled by Swift tasks.
-            let error: Error? = await withCheckedContinuation { continuation in
-                manager.setActiveRemoteParticipant(participant, channelUUID: uuid) { @Sendable error in
-                    continuation.resume(returning: error)
-                }
-            }
-            if let error {
-                self?.recordRemoteParticipantFailure(error, requestID: request.id)
-            }
-        }
+              channelManager != nil else { return }
+        queuedRemoteParticipantUpdates.append((request: request, generation: generation))
+        sendNextRemoteParticipantUpdateIfIdle()
         #endif
     }
+
+    #if canImport(PushToTalk)
+    private func sendNextRemoteParticipantUpdateIfIdle() {
+        while inFlightRemoteParticipantRequestID == nil, !queuedRemoteParticipantUpdates.isEmpty {
+            let (request, generation) = queuedRemoteParticipantUpdates.removeFirst()
+            let uuid = request.channelUUID
+            // A set waits for its channel to be active and unchanged; a clear
+            // always goes out, so an old name never stays on the Lock Screen.
+            if request.speakerName != nil {
+                guard joinGeneration == generation,
+                      isActive,
+                      activeChannel?.channelUUID == uuid,
+                      !pendingLeaveUUIDs.contains(uuid) else {
+                    // Not sent: let the next reconcile send it again.
+                    if latestRemoteParticipantRequest?.id == request.id {
+                        latestRemoteParticipantRequest?.failed = true
+                    }
+                    continue
+                }
+            }
+            guard let manager = channelManager else { continue }
+            let participant: PTParticipant? = request.speakerName.map {
+                PTParticipant(name: $0, image: Self.speakerAvatarImage())
+            }
+            let requestID = request.id
+            inFlightRemoteParticipantRequestID = requestID
+            manager.setActiveRemoteParticipant(participant, channelUUID: uuid) { @Sendable [weak self] error in
+                let owner = self
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        owner?.finishRemoteParticipantUpdate(requestID: requestID, error: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishRemoteParticipantUpdate(requestID: UUID, error: Error?) {
+        // A second completion for the same request is ignored.
+        guard inFlightRemoteParticipantRequestID == requestID else { return }
+        inFlightRemoteParticipantRequestID = nil
+        if let error {
+            recordRemoteParticipantFailure(error, requestID: requestID)
+        }
+        sendNextRemoteParticipantUpdateIfIdle()
+    }
+    #endif
     #endif
 
     #if os(iOS)
