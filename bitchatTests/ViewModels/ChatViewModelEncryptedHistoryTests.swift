@@ -1469,6 +1469,70 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    @Test("Restoring encrypted history only requests private landing when the selected conversation actually changes")
+    func restoreOnlyRequestsPrivateLandingWhenSelectedPeerChanges() async throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-reland-gate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let urlUnrelated = dir.appendingPathComponent("unrelated.enc")
+        let urlMatching = dir.appendingPathComponent("matching.enc")
+
+        let selectedPeer = PeerID(nostr_: String(repeating: "aa", count: 32))
+        let otherPeer = PeerID(nostr_: String(repeating: "bb", count: 32))
+
+        // Seed disk snapshot 1: messages only for `otherPeer`, nothing for `selectedPeer`.
+        do {
+            let (seedVM, _, _, dSeed, sSeed) = makeViewModel(keychain: keychain, historyURL: urlUnrelated)
+            defer { dSeed.removePersistentDomain(forName: sSeed) }
+            _ = seedVM.conversations.append(
+                BitchatMessage(id: "other-1", sender: "Bob", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: otherPeer),
+                to: .directPeer(otherPeer)
+            )
+            #expect(await TestHelpers.waitUntil({
+                seedVM.flushPersistedPrivateHistorySynchronously()
+                return FileManager.default.fileExists(atPath: urlUnrelated.path)
+            }, timeout: TestConstants.settleTimeout))
+        }
+
+        // Open `selectedPeer` before async restore of `urlUnrelated` settles via onProtectedDataRecovery.
+        let (vmA, _, _, dA, sA) = makeViewModel(keychain: keychain, historyURL: urlUnrelated)
+        defer { dA.removePersistentDomain(forName: sA) }
+        #expect(await TestHelpers.waitUntil({ !vmA.encryptedHistoryStore.isLoadInFlight }, timeout: TestConstants.settleTimeout))
+        _ = vmA.conversations.append(
+            BitchatMessage(id: "sel-live", sender: "Alice", content: "live", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: selectedPeer),
+            to: .directPeer(selectedPeer)
+        )
+        vmA.conversations.setSelectedPrivatePeer(selectedPeer)
+        let tokenBeforeUnrelated = vmA.conversations.privateLandingRequestToken
+        let snapshotUnrelated = vmA.encryptedHistoryStore.load()
+        #expect(snapshotUnrelated != nil)
+        vmA.encryptedHistoryStore.onProtectedDataRecovery?(snapshotUnrelated, false)
+        #expect(vmA.conversations.privateLandingRequestToken == tokenBeforeUnrelated)
+
+        // Seed disk snapshot 2: an older unread message for `selectedPeer` not yet in `vmA`.
+        do {
+            let (seedVM2, _, _, dSeed2, sSeed2) = makeViewModel(keychain: keychain, historyURL: urlMatching)
+            defer { dSeed2.removePersistentDomain(forName: sSeed2) }
+            _ = seedVM2.conversations.append(
+                BitchatMessage(id: "sel-disk-older", sender: "Alice", content: "older", timestamp: Date().addingTimeInterval(-30), isRelay: false, isPrivate: true, senderPeerID: selectedPeer),
+                to: .directPeer(selectedPeer)
+            )
+            seedVM2.conversations.markUnread(.directPeer(selectedPeer), firstUnreadMessageID: "sel-disk-older")
+            #expect(await TestHelpers.waitUntil({
+                seedVM2.flushPersistedPrivateHistorySynchronously()
+                return FileManager.default.fileExists(atPath: urlMatching.path)
+            }, timeout: TestConstants.settleTimeout))
+        }
+
+        let storeMatching = EncryptedHistoryStore(keychain: keychain, fileURL: urlMatching)
+        let snapshotMatching = storeMatching.load()
+        #expect(snapshotMatching != nil)
+        vmA.encryptedHistoryStore.onProtectedDataRecovery?(snapshotMatching, false)
+        #expect(vmA.conversations.privateLandingRequestToken == tokenBeforeUnrelated + 1)
+        #expect(vmA.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == "sel-disk-older")
+    }
+
     @Test("Pending push-handoff DELIVERED ACK persists across restarts, skips ephemeral chats, and clears after replay")
     func pushHandoffPendingDeliveryAckSurvivesRestartAndClearsAfterReplay() async throws {
         // Cleanup resets the process-wide ACK queue. Reserve it for the

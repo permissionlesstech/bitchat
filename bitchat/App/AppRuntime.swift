@@ -607,6 +607,7 @@ final class AppRuntime {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
             }
             chatViewModel.setAppActive(false)
+            conversations.clearSessionUnreadAnchor()
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
             chatViewModel.handleTorDidStop()

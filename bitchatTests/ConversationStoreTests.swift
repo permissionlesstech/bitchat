@@ -1476,4 +1476,79 @@ struct ConversationStoreTests {
         #expect(store.activeSessionUnreadAnchor == nil)
         #expect(store.auditInvariants().isEmpty)
     }
+
+    @Test("activeSessionUnreadAnchor advances across single removal, predicate expiry, and cap trim, and clears when nothing unread remains")
+    @MainActor
+    func sessionUnreadAnchorAdvancesAcrossRemovalsAndCapTrim() {
+        let store = ConversationStore()
+        let peer = PeerID(str: "0102030405060708")
+        let convID = ConversationID.directPeer(peer)
+
+        for i in 1...5 {
+            store.append(makeMessage(id: "m\(i)", timestamp: TimeInterval(i), isPrivate: true), to: convID)
+        }
+        store.markUnread(convID, firstUnreadMessageID: "m1")
+        store.setSelectedPrivatePeer(peer)
+        store.markRead(convID)
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m1")
+
+        // Single-message deletion of the anchor advances to the next surviving message.
+        _ = store.removeMessage(withID: "m1", from: convID)
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m2")
+        #expect(store.auditInvariants().isEmpty)
+
+        // Disappearing-message expiry / predicate removal advances past every expired row.
+        store.removeMessages(from: convID) { $0.id == "m2" || $0.id == "m3" }
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m4")
+        #expect(store.auditInvariants().isEmpty)
+
+        // Overflowing the conversation cap trims the anchor off the head and advances to the new head.
+        let cap = TransportConfig.privateChatCap
+        let burst = (6...(cap + 6)).map { idx in
+            makeMessage(id: "m\(idx)", timestamp: TimeInterval(idx), isPrivate: true)
+        }
+        store.appendBatch(burst, to: convID)
+        let expectedHeadID = store.conversation(for: convID).messages.first?.id
+        #expect(expectedHeadID != nil && expectedHeadID != "m4")
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == expectedHeadID)
+        #expect(store.auditInvariants().isEmpty)
+
+        // Removing every remaining message at or after the anchor clears it cleanly.
+        let tailAnchor = store.activeSessionUnreadAnchor?.firstUnreadMessageID
+        store.removeMessages(from: convID) { $0.id != expectedHeadID }
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == tailAnchor)
+        _ = store.removeMessage(withID: expectedHeadID!, from: convID)
+        #expect(store.activeSessionUnreadAnchor == nil)
+        #expect(store.auditInvariants().isEmpty)
+    }
+
+    @Test("markUnread on an already-open read conversation clears a stale session anchor so the next open lands on the new batch")
+    @MainActor
+    func markUnreadOnOpenReadConversationReplacesStaleSessionAnchor() {
+        let store = ConversationStore()
+        let peer = PeerID(str: "1122334455667788")
+        let convID = ConversationID.directPeer(peer)
+
+        for i in 1...3 {
+            store.append(makeMessage(id: "m\(i)", timestamp: TimeInterval(i), isPrivate: true), to: convID)
+        }
+        store.markUnread(convID, firstUnreadMessageID: "m2")
+        store.setSelectedPrivatePeer(peer)
+        store.markRead(convID)
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m2")
+
+        // New messages arrive while the app is unfocused/backgrounded with the chat still selected.
+        store.append(makeMessage(id: "m4", timestamp: 4, isPrivate: true), to: convID)
+        store.markUnread(convID, firstUnreadMessageID: "m4")
+        store.append(makeMessage(id: "m5", timestamp: 5, isPrivate: true), to: convID)
+        store.markUnread(convID, firstUnreadMessageID: "m5")
+        #expect(store.activeSessionUnreadAnchor == nil)
+        #expect(store.conversation(for: convID).firstUnreadMessageID == "m4")
+
+        // Re-focusing or tapping the notification snapshots the new batch ("m4"), not stale "m2".
+        store.setSelectedPrivatePeer(peer)
+        store.markRead(convID)
+        #expect(store.activeSessionUnreadAnchor?.firstUnreadMessageID == "m4")
+        #expect(store.auditInvariants().isEmpty)
+    }
 }
