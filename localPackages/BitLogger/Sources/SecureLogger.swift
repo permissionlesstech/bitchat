@@ -335,13 +335,9 @@ public extension SecureLogger {
         #endif
     }
 
-    static func exportLogText(
-        header: String? = nil,
-        minLevel: LogLevel = .debug,
-        category: String? = nil
-    ) -> String {
+    /// Formats exactly the given entries, so an export matches the lines a viewer shows.
+    static func exportLogText(entries: [LogEntry], header: String? = nil) -> String {
         #if DEBUG
-        let entries = ringBuffer.snapshot(minLevel: minLevel, category: category, limit: nil)
         var lines: [String] = []
         lines.reserveCapacity(entries.count + 4)
         if let header, !header.isEmpty {
