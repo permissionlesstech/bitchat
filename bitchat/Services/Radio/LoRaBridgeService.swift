@@ -870,7 +870,7 @@ final class LoRaBridgeService: ObservableObject {
         guard let bridgePacket = Self.normalizePacketForLoRaBridge(
             packet,
             now: currentNow,
-            refreshStaleTimestamp: true
+            stampCurrentTimestamp: false
         ),
               let priority = LoRaRelayPolicy.admissionPriority(for: bridgePacket),
               let frames = LoRaFrameCodec.encodePacket(bridgePacket, preset: regionPreset),
@@ -1026,7 +1026,7 @@ final class LoRaBridgeService: ObservableObject {
         guard var packet = Self.normalizePacketForLoRaBridge(
             decodedPacket,
             now: currentNow,
-            refreshStaleTimestamp: true
+            stampCurrentTimestamp: true
         ),
               LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return
@@ -1068,15 +1068,17 @@ final class LoRaBridgeService: ObservableObject {
 
     // MARK: - Internals
 
-    /// Canonicalizes any `.courierEnvelope` crossing the LoRa bridge into an
-    /// unsigned, carry-only (`copies = 1`), tag-routed broadcast (`recipientID = nil`,
-    /// `signature = nil`, `route = nil`) and rejects malformed or expired envelopes.
-    /// Ensures misdirected RF wrappers or replayed signed BLE deposits can never
-    /// blackhole envelope deduplication or consume carry quotas on the receiving island.
+    /// Canonicalizes every outer `BitchatPacket` field of a `.courierEnvelope`
+    /// crossing the LoRa bridge so zero untrusted RF wrapper metadata survives:
+    /// - deterministic envelope-derived `senderID` (defeats `senderIsSelf` and
+    ///   downstream `selfLoopback` relay suppression),
+    /// - `recipientID = nil`, `signature = nil`, `route = nil`, `isRSR = false`,
+    ///   `version = 1`, `ttl = LoRaRelayPolicy.maxBridgedInboundTTL`,
+    /// - canonical `copies = 1` payload and fresh arrival `timestamp`.
     private static func normalizePacketForLoRaBridge(
         _ packet: BitchatPacket,
         now currentNow: Date,
-        refreshStaleTimestamp: Bool
+        stampCurrentTimestamp: Bool
     ) -> BitchatPacket? {
         guard packet.type == MessageType.courierEnvelope.rawValue else {
             return packet
@@ -1088,18 +1090,18 @@ final class LoRaBridgeService: ObservableObject {
         }
         let nowMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
         let skewMs = packet.timestamp > nowMs ? (packet.timestamp - nowMs) : (nowMs - packet.timestamp)
-        let effectiveTimestamp = (refreshStaleTimestamp && skewMs > TransportConfig.bleMaxTimestampSkewMs / 2)
+        let effectiveTimestamp = (stampCurrentTimestamp || skewMs > TransportConfig.bleMaxTimestampSkewMs / 2)
             ? nowMs
             : packet.timestamp
         return BitchatPacket(
-            type: packet.type,
-            senderID: packet.senderID,
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: LoRaFrameCodec.syntheticCourierSenderID(forCanonicalPayload: canonicalPayload),
             recipientID: nil,
             timestamp: effectiveTimestamp,
             payload: canonicalPayload,
             signature: nil,
-            ttl: packet.ttl,
-            version: packet.version,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL,
+            version: 1,
             route: nil,
             isRSR: false
         )

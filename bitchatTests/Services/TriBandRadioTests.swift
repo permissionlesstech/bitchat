@@ -2529,6 +2529,20 @@ struct LoRaBridgeServiceTests {
     }
 
     @Test func misdirectedOrSignedRFCourierWrapperNormalizesToTagRoutedBroadcastWithoutBlackholingDelivery() async throws {
+        final class OutboundBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var packets: [BitchatPacket] = []
+            func append(_ packet: BitchatPacket) { lock.withLock { packets.append(packet) } }
+            func broadcastCourierRelays() -> [BitchatPacket] {
+                lock.withLock {
+                    packets.filter {
+                        $0.type == MessageType.courierEnvelope.rawValue
+                            && BLEPacketFreshnessPolicy.isBroadcastRecipient($0.recipientID)
+                    }
+                }
+            }
+        }
+
         final class NoiseCapture: TransportEventDelegate, @unchecked Sendable {
             private let lock = NSLock()
             private var payloads: [Data] = []
@@ -2559,60 +2573,91 @@ struct LoRaBridgeServiceTests {
 
         let aliceBLE = makeIsolatedBLEService()
         let attackerBLE = makeIsolatedBLEService()
+        let gatewayBLE = makeIsolatedBLEService()
+        let relayHopBLE = makeIsolatedBLEService()
         let bobBLE = makeIsolatedBLEService()
+
+        let gatewayRelays = OutboundBox()
+        gatewayBLE._test_onOutboundPacket = gatewayRelays.append
+        // Give `gatewayBLE` an active connected BLE relay neighbor so `RelayController`
+        // schedules a local BLE broadcast relay toward 2-hop recipient `bobBLE`.
+        gatewayBLE._test_seedConnectedPeer(
+            relayHopBLE.myPeerID,
+            nickname: "relay-hop",
+            noisePublicKey: relayHopBLE.noiseStaticPublicKeyData()
+        )
+
         let bobCapture = NoiseCapture()
         bobBLE.eventDelegate = bobCapture
         bobBLE.courierDepositPolicy = { _, _ in .favorite }
 
         let legitimateEnvelope = try #require(
             aliceBLE.sealBridgeCourierEnvelope(
-                "survives-misdirected-rf-wrapper",
+                "survives-forged-sender-and-recipient-rf-wrapper",
                 messageID: "pm-rf-norm-1",
                 recipientNoiseKey: bobBLE.noiseStaticPublicKeyData()
             )
         )
 
-        // RF attacker wraps Alice's copied envelope in a bogus nonexistent directed
-        // `recipientID` (and signs it!) hoping to poison `seenPacketIDSet` before
-        // Alice's legitimate broadcast arrives.
-        let misdirectedRaw = BitchatPacket(
+        // RF attacker wraps Alice's copied envelope with:
+        // - `senderID = gatewayBLE.myPeerID` (trying to trigger `senderIsSelf` relay drop!),
+        // - `recipientID = 0xEE..EE` (nonexistent directed recipient!),
+        // - `ttl = 1` and stale `timestamp = 1_000` (trying to block 2nd-hop BLE relay!),
+        // - a signature and inflated `copies = 8`.
+        let forgedWrapper = BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
-            senderID: attackerBLE.myPeerID.routingData ?? Data(repeating: 0xAA, count: 8),
-            recipientID: Data(repeating: 0xEE, count: 8), // nonexistent recipient!
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            senderID: try #require(gatewayBLE.myPeerID.routingData),
+            recipientID: Data(repeating: 0xEE, count: 8),
+            timestamp: 1_000,
             payload: try #require(legitimateEnvelope.withCopies(8).encode()),
             signature: nil,
-            ttl: 6
+            ttl: 1
         )
-        let signedMisdirected = try #require(attackerBLE.noiseService.signPacket(misdirectedRaw))
-        let misdirectedChunks = try #require(LoRaFrameCodec.encodePacket(signedMisdirected, preset: .longFast))
+        let signedForged = try #require(attackerBLE.noiseService.signPacket(forgedWrapper))
+        let forgedChunks = try #require(LoRaFrameCodec.encodePacket(signedForged, preset: .longFast))
 
-        var injectedOnBob: [BitchatPacket] = []
-        let bridgeBob = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: makeIsolatedDefaults())
-        bridgeBob.onInboundMeshPacket = { [weak bobBLE] packet in
-            injectedOnBob.append(packet)
-            bobBLE?.injectExternalMeshPacket(packet)
+        var injectedOnGateway: [BitchatPacket] = []
+        let bridgeGateway = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: makeIsolatedDefaults())
+        bridgeGateway.onInboundMeshPacket = { [weak gatewayBLE] packet in
+            injectedOnGateway.append(packet)
+            gatewayBLE?.injectExternalMeshPacket(packet)
         }
-        bridgeBob.setEnabled(true)
+        bridgeGateway.setEnabled(true)
 
-        for chunk in misdirectedChunks {
-            bridgeBob.handleInboundAirPayload(try #require(chunk.encode()))
+        for chunk in forgedChunks {
+            bridgeGateway.handleInboundAirPayload(try #require(chunk.encode()))
         }
-        #expect(bridgeBob.packetsBridgedInbound == 1)
-        let normalizedPacket = try #require(injectedOnBob.first)
+        #expect(bridgeGateway.packetsBridgedInbound == 1)
+        let normalizedPacket = try #require(injectedOnGateway.first)
         #expect(normalizedPacket.recipientID == nil)
         #expect(normalizedPacket.signature == nil)
+        #expect(normalizedPacket.ttl == LoRaRelayPolicy.maxBridgedInboundTTL)
+        #expect(PeerID(hexData: normalizedPacket.senderID) != gatewayBLE.myPeerID)
+        #expect(PeerID(hexData: normalizedPacket.senderID) != bobBLE.myPeerID)
 
-        // Because `LoRaBridgeService` normalized the RF packet to an unsigned tag-routed
-        // broadcast, Bob opens and delivers Alice's genuine DM instead of dropping it,
-        // and Bob's `courierStore` stays completely empty!
+        // `gatewayBLE` MUST schedule and emit the local BLE relay broadcast (not suppressed
+        // by the attacker's forged `senderID == gatewayBLE.myPeerID` or `ttl == 1`)!
+        let relayedOverBLE = await TestHelpers.waitUntil(
+            { !gatewayRelays.broadcastCourierRelays().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayedOverBLE)
+        let bleRelayPacket = try #require(gatewayRelays.broadcastCourierRelays().first)
+        try BLEIngressPacketGuard.validatePayload(
+            bleRelayPacket,
+            from: gatewayBLE.myPeerID,
+            isValidSyncResponse: { _ in false }
+        ).get()
+
+        // 2-hop recipient `bobBLE` receives the relayed BLE broadcast and opens Alice's DM!
+        bobBLE._test_handlePacket(bleRelayPacket, fromPeerID: relayHopBLE.myPeerID)
         let delivered = await TestHelpers.waitUntil(
             { !bobCapture.messages().isEmpty },
             timeout: TestConstants.settleTimeout
         )
         #expect(delivered)
         #expect(bobCapture.messages().count == 1)
-        #expect(bobCapture.messages().first?.content == "survives-misdirected-rf-wrapper")
+        #expect(bobCapture.messages().first?.content == "survives-forged-sender-and-recipient-rf-wrapper")
         #expect(bobBLE.courierStore.isEmpty)
     }
 }

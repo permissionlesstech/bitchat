@@ -300,6 +300,16 @@ enum LoRaFrameCodec {
         let digest = Data(SHA256.hash(data: data))
         return digest.prefix(4).readBigEndian(UInt32.self) ?? 0
     }
+
+    /// Deterministic 8-byte pseudo-sender ID derived solely from the canonical
+    /// `CourierEnvelope` bytes so an RF peer cannot forge a receiving gateway's
+    /// or multi-hop recipient's `PeerID` to trigger BLE `senderIsSelf` /
+    /// `selfLoopback` relay suppression.
+    static func syntheticCourierSenderID(forCanonicalPayload canonicalPayload: Data) -> Data {
+        var input = Data("bitchat-lora-courier-sender-v1".utf8)
+        input.append(canonicalPayload)
+        return Data(SHA256.hash(data: input).prefix(8))
+    }
 }
 
 /// Bounded in-memory micro-fragment reassembler for LoRa chunks.
