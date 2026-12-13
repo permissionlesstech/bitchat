@@ -298,7 +298,8 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
     }
 
-    /// Returns a 1:1 Nostr route for `member` in `group` ONLY when:
+    /// Returns the cryptographically verified `(pubkeyHex, noisePublicKey)` pair
+    /// for `member` in `group` ONLY when:
     /// 1. `member` cryptographically proved ownership of `pubkeyHex` via a bidirectional
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
     ///    unverified third-party `GroupStatePayload.memberRouting` assertion), and
@@ -307,15 +308,13 @@ extension ChatViewModel {
     ///    group creator cannot pair a victim's Noise fingerprint with a fake signing key), and
     /// 3. `pubkeyHex` is not already bound to a different Noise static key in
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
-    func verifiedGroupMemberDirectNostrRoute(
+    func verifiedGroupMemberNostrBinding(
         for member: GroupMember,
         in group: BitchatGroup
     ) -> (pubkeyHex: String, noisePublicKey: Data)? {
         let myFingerprint = myNoiseFingerprint()
         guard member.fingerprint != myFingerprint,
-              !identityManager.isBlocked(fingerprint: member.fingerprint),
-              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
-              !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
             return nil
         }
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
@@ -333,6 +332,50 @@ extension ChatViewModel {
             return nil
         }
         return (pubkeyHex, identity.publicKey)
+    }
+
+    func verifiedGroupMemberDirectNostrRoute(
+        for member: GroupMember,
+        in group: BitchatGroup
+    ) -> (pubkeyHex: String, noisePublicKey: Data)? {
+        guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+              let verified = verifiedGroupMemberNostrBinding(for: member, in: group),
+              !identityManager.isNostrBlocked(pubkeyHexLowercased: verified.pubkeyHex) else {
+            return nil
+        }
+        return verified
+    }
+
+    /// Cryptographically proven Nostr pubkeys (`SignedNostrBinding`) for `peerID`
+    /// across shared groups, retained even when a key is Nostr-blocked so BLE
+    /// favorite controls and toggles still enforce the Nostr blocklist after
+    /// `computedDirectNostrRoutes()` removes the active DM route.
+    func verifiedGroupMemberNostrPubkeys(
+        for peerID: PeerID,
+        resolvedFingerprint: String? = nil
+    ) -> [String] {
+        let targetNoiseKey = peerID.noiseKey.flatMap {
+            $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+        }
+        let targetShort = (peerID.prefix == .empty || peerID.prefix == .noise) ? peerID.toShort() : nil
+        var result: [String] = []
+        for group in groupStore.groups {
+            for member in group.members {
+                let matchesFingerprint = resolvedFingerprint.map { member.fingerprint == $0 } ?? false
+                let matchesShort = targetShort.map { PeerID(str: String(member.fingerprint.prefix(16))) == $0 } ?? false
+                guard matchesFingerprint || matchesShort || targetNoiseKey != nil,
+                      let verified = verifiedGroupMemberNostrBinding(for: member, in: group) else {
+                    continue
+                }
+                let matchesPeer = matchesFingerprint
+                    || targetNoiseKey == verified.noisePublicKey
+                    || (targetShort != nil && PeerID(publicKey: verified.noisePublicKey) == targetShort)
+                if matchesPeer, !result.contains(verified.pubkeyHex) {
+                    result.append(verified.pubkeyHex)
+                }
+            }
+        }
+        return result
     }
 
     /// Computes supplemental 1:1 Nostr DM routes from verified per-peer sources only.

@@ -1131,6 +1131,262 @@ struct PeerListModelTests {
         }
     }
 
+    @Test func verifiedGroupNostrBindingAndAccountDMAliasEnforceBlockFiltersWithoutTrustingUnverifiedHints() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let transport = MockTransport()
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let now = Date()
+            let myFP = viewModel.myNoiseFingerprint()
+
+            // 1. Alice: Nostr pubkey bound ONLY through a shared group's verified SignedNostrBinding
+            // (no favorite record, no nostrPeerRouteStore entry). Connected on BLE.
+            let aliceNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let aliceSigningKey = TestHelpers.generateRandomData(length: 32)
+            let aliceFP = aliceNoiseKey.sha256Fingerprint()
+            let aliceShort = PeerID(publicKey: aliceNoiseKey)
+            let aliceFull = PeerID(hexData: aliceNoiseKey)
+            let aliceNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: aliceFP,
+                noisePublicKey: aliceNoiseKey,
+                signingPublicKey: aliceSigningKey,
+                claimedNickname: "AliceGroupBound"
+            )
+
+            // 2. HonestBob: unverified third-party `member.nostrPubkeyHex` claiming a Nostr-blocked key
+            // (without SignedNostrBinding verification in GroupStore) must NOT frame Bob as blocked.
+            let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let bobSigningKey = TestHelpers.generateRandomData(length: 32)
+            let bobFP = bobNoiseKey.sha256Fingerprint()
+            let bobShort = PeerID(publicKey: bobNoiseKey)
+            let framedBlockedNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobFP,
+                noisePublicKey: bobNoiseKey,
+                signingPublicKey: bobSigningKey,
+                claimedNickname: "HonestBob"
+            )
+            identityManager.setNostrBlocked(framedBlockedNostr.publicKeyHex, isBlocked: true)
+
+            let groupID = Data(repeating: 0x5A, count: 16)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "Crew",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                    GroupMember(fingerprint: aliceFP, signingKey: aliceSigningKey, nickname: "AliceGroupBound"),
+                    GroupMember(
+                        fingerprint: bobFP,
+                        signingKey: bobSigningKey,
+                        nickname: "HonestBob",
+                        nostrPubkeyHex: framedBlockedNostr.publicKeyHex
+                    )
+                ],
+                creatorFingerprint: myFP
+            )
+            #expect(viewModel.groupStore.upsert(
+                group,
+                key: Data(repeating: 0xAA, count: BitchatGroup.keyLength)
+            ))
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: aliceFP,
+                signingKey: aliceSigningKey,
+                nostrPubkeyHex: aliceNostr.publicKeyHex
+            ))
+
+            transport.connectedPeers.formUnion([aliceShort, bobShort])
+            transport.reachablePeers.formUnion([aliceShort, bobShort])
+            transport.peerNicknames[aliceShort] = "AliceGroupBound"
+            transport.peerNicknames[bobShort] = "HonestBob"
+            transport.peerFingerprints[aliceShort] = aliceFP
+            transport.peerFingerprints[bobShort] = bobFP
+            let snapshots = [
+                TransportPeerSnapshot(
+                    peerID: aliceShort,
+                    nickname: "AliceGroupBound",
+                    isConnected: true,
+                    noisePublicKey: aliceNoiseKey,
+                    lastSeen: now
+                ),
+                TransportPeerSnapshot(
+                    peerID: bobShort,
+                    nickname: "HonestBob",
+                    isConnected: true,
+                    noisePublicKey: bobNoiseKey,
+                    lastSeen: now
+                )
+            ]
+            transport.updatePeerSnapshots(snapshots)
+            viewModel.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "alice-group-dm",
+                    sender: "AliceGroupBound",
+                    content: "group bound dm",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: aliceFull
+                ),
+                to: .directPeer(aliceFull)
+            )
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "bob-honest-dm",
+                    sender: "HonestBob",
+                    content: "bob dm",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: bobShort
+                ),
+                to: .directPeer(bobShort)
+            )
+
+            // 3. Charlie: unconsolidated `nostr_<16hex>` account-DM thread linked to a Noise fingerprint
+            // that is blocked by Noise fingerprint without an associated Nostr block.
+            let charlieNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let charlieFP = charlieNoiseKey.sha256Fingerprint()
+            let charlieNostr = try NostrIdentity.generate()
+            let charlieAccountPeerID = PeerID(nostr_: charlieNostr.publicKeyHex)
+            _ = viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: charlieNoiseKey,
+                nostrPubkey: charlieNostr.publicKeyHex,
+                nickname: "CharlieAccount"
+            )
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: charlieNostr.publicKeyHex)
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+            viewModel.registerNostrKeyMapping(charlieNostr.publicKeyHex, for: charlieAccountPeerID)
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "charlie-acct-dm",
+                    sender: "CharlieAccount",
+                    content: "unconsolidated account dm",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: charlieAccountPeerID
+                ),
+                to: .directPeer(charlieAccountPeerID)
+            )
+            identityManager.setBlocked(charlieFP, isBlocked: true)
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { [:] }
+            )
+            let ready = await TestHelpers.waitUntil({
+                model.meshRows.contains { $0.peerID == aliceShort }
+                    && model.meshRows.contains { $0.peerID == bobShort }
+            }, timeout: TestConstants.settleTimeout)
+            try #require(ready)
+
+            // Before Nostr-blocking Alice: Alice and HonestBob are visible & invitable, while Charlie's account DM is already hidden.
+            #expect(model.inboxRows.contains(where: { $0.pinKey == aliceFP || $0.peerID == aliceFull }))
+            #expect(model.recentChatRows.contains(where: { $0.peerID == aliceFull || $0.peerID == aliceShort }))
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == aliceFP }))
+            #expect(model.meshRows.first(where: { $0.peerID == aliceShort })?.isNostrAvailable == true)
+
+            #expect(model.inboxRows.contains(where: { $0.pinKey == bobFP || $0.peerID == bobShort }))
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == bobFP }))
+
+            #expect(!model.inboxRows.contains(where: { $0.peerID == charlieAccountPeerID || $0.pinKey == charlieFP }))
+            #expect(!model.recentChatRows.contains(where: { $0.peerID == charlieAccountPeerID }))
+
+            // Nostr-blocking Alice hides her DM rows, excludes her from groupInviteCandidates, and clears mesh isNostrAvailable.
+            identityManager.setNostrBlocked(aliceNostr.publicKeyHex, isBlocked: true)
+            let aliceFiltered = await TestHelpers.waitUntil({
+                !model.inboxRows.contains { $0.pinKey == aliceFP || $0.peerID == aliceFull || $0.peerID == aliceShort }
+                    && !model.recentChatRows.contains { $0.peerID == aliceFull || $0.peerID == aliceShort }
+                    && model.meshRows.first(where: { $0.peerID == aliceShort })?.isNostrAvailable == false
+            }, timeout: TestConstants.settleTimeout)
+            #expect(aliceFiltered)
+            #expect(!model.groupInviteCandidates().contains(where: { $0.fingerprint == aliceFP }))
+            // HonestBob stays untouched despite unverified blocked hint.
+            #expect(model.inboxRows.contains(where: { $0.pinKey == bobFP || $0.peerID == bobShort }))
+            #expect(model.groupInviteCandidates().contains(where: { $0.fingerprint == bobFP }))
+
+            // 4. Late `$groups` verified-binding update to an already-blocked Nostr key invalidates `.recent` and invite revision.
+            let lateNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let lateSigningKey = TestHelpers.generateRandomData(length: 32)
+            let lateFP = lateNoiseKey.sha256Fingerprint()
+            let lateFull = PeerID(hexData: lateNoiseKey)
+            let lateBlockedNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: lateFP,
+                noisePublicKey: lateNoiseKey,
+                signingPublicKey: lateSigningKey,
+                claimedNickname: "LateGroupPeer"
+            )
+            identityManager.setNostrBlocked(lateBlockedNostr.publicKeyHex, isBlocked: true)
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "late-group-dm",
+                    sender: "LateGroupPeer",
+                    content: "before group binding",
+                    timestamp: now,
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: lateFull
+                ),
+                to: .directPeer(lateFull)
+            )
+            model.refreshNow()
+            #expect(model.recentChatRows.contains(where: { $0.peerID == lateFull }))
+            final class Flag: @unchecked Sendable { var fired = false }
+            let inviteInvalidated = Flag()
+            withObservationTracking {
+                _ = model.groupInviteCandidates()
+            } onChange: {
+                inviteInvalidated.fired = true
+            }
+
+            let lateGroupID = Data(repeating: 0x5B, count: 16)
+            let lateGroup = BitchatGroup(
+                groupID: lateGroupID,
+                name: "LateCrew",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                    GroupMember(fingerprint: lateFP, signingKey: lateSigningKey, nickname: "LateGroupPeer")
+                ],
+                creatorFingerprint: myFP
+            )
+            #expect(viewModel.groupStore.upsert(
+                lateGroup,
+                key: Data(repeating: 0xBB, count: BitchatGroup.keyLength)
+            ))
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: lateGroupID,
+                memberFingerprint: lateFP,
+                signingKey: lateSigningKey,
+                nostrPubkeyHex: lateBlockedNostr.publicKeyHex
+            ))
+
+            let lateHidden = await TestHelpers.waitUntil({
+                !model.recentChatRows.contains { $0.peerID == lateFull }
+                    && inviteInvalidated.fired
+            }, timeout: TestConstants.settleTimeout)
+            #expect(lateHidden)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
