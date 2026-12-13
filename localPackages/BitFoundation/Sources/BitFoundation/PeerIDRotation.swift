@@ -216,6 +216,8 @@ public enum PeerIDRotation {
         }
     }
 
+    // periphery:ignore - BitFoundationTests exercise this wider discovery window.
+    // Authenticated direct hints must match the single signed epoch.
     /// Whether any slot in `block` holds the tag we expect a specific peer to
     /// have put there, for an announce carrying `peerID`.
     ///
