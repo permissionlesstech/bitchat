@@ -1606,6 +1606,82 @@ struct ChatViewModelEncryptedHistoryTests {
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
     }
+
+    @Test("markPrivateMessagesAsRead and pruneAllExpiredPrivateMessages resolve disappearing timer across unconsolidated peer aliases")
+    func disappearingTimerAppliesAcrossUnconsolidatedPeerAliasesBeforeReadReceipts() throws {
+        let (vm, _, url, defaults, suiteName) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let transport = try #require(vm.meshService as? MockTransport)
+
+        let noiseKey = Data(repeating: 0x33, count: 32)
+        let stablePeer = PeerID(hexData: noiseKey)
+        let shortPeer = stablePeer.toShort()
+        let nostrHex = String(repeating: "a", count: 64)
+        let nostrAlias = PeerID(nostr_: nostrHex)
+
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: nostrHex,
+            nickname: "Alice"
+        )
+        vm.registerNostrKeyMapping(nostrHex, for: nostrAlias)
+        transport.connectedPeers.insert(shortPeer)
+        transport.connectedPeers.insert(stablePeer)
+
+        // Set the 24h timer on the canonical Noise-key thread while unconsolidated
+        // short/nostr alias buckets still hold raw `.off` timer entries.
+        vm.encryptedHistoryStore.setTimer(.hours24, for: stablePeer)
+
+        let now = Date()
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "expired-short-alias",
+                sender: "Alice",
+                content: "old ble msg",
+                timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: shortPeer
+            ),
+            to: .directPeer(shortPeer)
+        )
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "expired-nostr-alias",
+                sender: "Alice",
+                content: "old nostr msg",
+                timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: nostrAlias
+            ),
+            to: .directPeer(nostrAlias)
+        )
+        _ = vm.conversations.append(
+            BitchatMessage(
+                id: "fresh-stable",
+                sender: "Alice",
+                content: "recent msg",
+                timestamp: now.addingTimeInterval(-30),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: stablePeer
+            ),
+            to: .directPeer(stablePeer)
+        )
+
+        vm.setAppActive(true)
+        vm.selectedPrivateChatPeer = stablePeer
+        vm.markPrivateMessagesAsRead(from: stablePeer)
+
+        #expect(vm.conversations.conversationsByID[.directPeer(shortPeer)]?.messages.isEmpty != false)
+        #expect(vm.conversations.conversationsByID[.directPeer(nostrAlias)]?.messages.isEmpty != false)
+        #expect(vm.conversations.conversationsByID[.directPeer(stablePeer)]?.messages.map(\.id) == ["fresh-stable"])
+        #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["fresh-stable"])
+    }
 }
 
 private actor AsyncSignalGate {

@@ -11,6 +11,9 @@ import Combine
 import Foundation
 import Testing
 import Tor
+#if os(macOS)
+import AppKit
+#endif
 @testable import bitchat
 
 @Suite("AppRuntime Lifecycle, Deep Links & Push Seen-ID Tests")
@@ -1029,6 +1032,127 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             onlineRuntime.handleMacSystemWake()
             #expect(onlineRuntime.conversations.conversationsByID[convID]?.messages.isEmpty == true)
             #expect(resetCount == 1)
+        }
+    }
+
+    @Test("macOS willSleep clears active state, panic lock blocks BLE read receipts, and relay reconnect prunes expired DMs before receipting")
+    func macSleepPanicAndRelayReconnectGuardReadReceipts() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-mac-sleep-receipts-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let relaySubject = CurrentValueSubject<Bool, Never>(false)
+            let dmNostrTransport = NostrTransport(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [:] },
+                    favoriteStatusForNoiseKey: { _ in nil },
+                    favoriteStatusForPeerID: { _ in nil },
+                    currentIdentity: { nil },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in },
+                    sendEventImmediately: { _, completion in completion(true) },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { relaySubject.eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: LocationChannelManager(storage: defaults)),
+                transport: transport,
+                nostrTransport: dmNostrTransport,
+                userDefaults: defaults
+            )
+
+            let peer = PeerID(str: "1234567890abcdef")
+            transport.connectedPeers.insert(peer)
+            runtime.chatViewModel.selectedPrivateChatPeer = peer
+            runtime.chatViewModel.setAppActive(true)
+
+            // 1. NSWorkspace.willSleepNotification clears isAppActive so wake-race BLE arrivals before didWake do not send READ receipts.
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+            let clearedOnSleep = await TestHelpers.waitUntil(
+                { !runtime.chatViewModel.isAppActive },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(clearedOnSleep)
+
+            runtime.chatViewModel.privateConversationCoordinator.handlePrivateMessage(
+                BitchatMessage(
+                    id: "while-asleep-ble-1",
+                    sender: "Alice",
+                    content: "arrived during wake race",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                )
+            )
+            #expect(transport.sentReadReceipts.isEmpty)
+
+            // 2. While panicRecoveryBlocked == true, BLE read receipts must also stay blocked even after macOS focus sets isAppActive == true.
+            runtime.chatViewModel.setPanicRecoveryBlocked(true)
+            runtime.handleMacDidBecomeActiveNotification()
+            #expect(runtime.chatViewModel.isAppActive)
+            runtime.chatViewModel.privateConversationCoordinator.handlePrivateMessage(
+                BitchatMessage(
+                    id: "panic-locked-ble-1",
+                    sender: "Alice",
+                    content: "arrived while panic locked",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                )
+            )
+            runtime.chatViewModel.retryPendingReadReceiptsIfViewing(peerIDAliases: [peer])
+            #expect(transport.sentReadReceipts.isEmpty)
+
+            // 3. Relay connectivity recovery (`flushNostrConnectivityRecovery`) prunes expired disappearing DMs before scanning for read receipts.
+            runtime.chatViewModel.setPanicRecoveryBlocked(false)
+            runtime.conversations.clear(.directPeer(peer))
+            let now = Date()
+            _ = runtime.conversations.append(
+                BitchatMessage(
+                    id: "reconnect-expired-1",
+                    sender: "Alice",
+                    content: "expired before relay reconnect",
+                    timestamp: now.addingTimeInterval(-(25 * 3_600)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            _ = runtime.conversations.append(
+                BitchatMessage(
+                    id: "reconnect-fresh-1",
+                    sender: "Alice",
+                    content: "still valid on reconnect",
+                    timestamp: now.addingTimeInterval(-20),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                ),
+                to: .directPeer(peer)
+            )
+            runtime.chatViewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+
+            relaySubject.send(true)
+            let receiptedFreshOnly = await TestHelpers.waitUntil(
+                { transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["reconnect-fresh-1"] },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(receiptedFreshOnly)
+            #expect(runtime.conversations.conversationsByID[.directPeer(peer)]?.messages.map(\.id) == ["reconnect-fresh-1"])
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["reconnect-fresh-1"])
         }
     }
 
