@@ -304,14 +304,29 @@ final class ChatPeerIdentityCoordinator {
     }
 
     /// Returns the authenticated aliases bound to `peerID` (unprefixed 64-hex
-    /// Noise key and non-GeoDM `nostr_<16hex>` account-DM alias) so unread badge
-    /// checks, conversation opening, and read-state clearing stay symmetric.
+    /// Noise key and bound account-DM `nostr_<16hex>` alias) so unread badge
+    /// checks, timeline merging, conversation opening, and read-state clearing
+    /// stay symmetric.
     @MainActor
     func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
         let aliases = resolvePeerAliases(for: peerID)
+        let authenticatedNostrPeerID: PeerID? = {
+            guard let context,
+                  let nostrPeerID = aliases.nostrPeerID,
+                  let noiseKey = aliases.noiseKey,
+                  context.accountDMNoiseKey(for: nostrPeerID) == noiseKey else {
+                return nil
+            }
+            return nostrPeerID
+        }()
+        if peerID.isGeoDM,
+           let resolvedNostr = aliases.nostrPeerID,
+           resolvedNostr != peerID {
+            return (nil, nil)
+        }
         return (
             noiseKeyPeerID: aliases.noiseKey.map { PeerID(hexData: $0) },
-            nostrPeerID: aliases.nostrPeerID
+            nostrPeerID: authenticatedNostrPeerID
         )
     }
 
@@ -326,16 +341,10 @@ final class ChatPeerIdentityCoordinator {
     /// no recorded mode and stays on its own.
     @MainActor
     func accountNostrPeerID(for peerID: PeerID) -> PeerID? {
-        guard let context, isMeshOrNoisePeerID(peerID) else {
+        guard isMeshOrNoisePeerID(peerID) else {
             return nil
         }
-        let aliases = resolvePeerAliases(for: peerID)
-        guard let nostrPeerID = aliases.nostrPeerID,
-              let noiseKey = aliases.noiseKey,
-              context.accountDMNoiseKey(for: nostrPeerID) == noiseKey else {
-            return nil
-        }
-        return nostrPeerID
+        return peerUnreadAliases(for: peerID).nostrPeerID
     }
 
     @MainActor

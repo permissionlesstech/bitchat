@@ -526,6 +526,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         )
         offlineFavorite.nostrPublicKey = nostrIdentity.npub
         context.peersByID[stablePeerID] = offlineFavorite
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
         context.unreadPrivateMessages = [nostrDMKey]
 
         #expect(coordinator.hasUnreadMessages(for: stablePeerID))
@@ -604,6 +605,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         context.unreadPrivateMessages = [stablePeerID]
         #expect(coordinator.hasUnreadMessages(for: shortPeerID))
 
+        context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
         context.unreadPrivateMessages = [nostrDMKey]
         #expect(coordinator.hasUnreadMessages(for: shortPeerID))
         // Connected peer queried by 64-hex while unifiedPeer is indexed only under shortID.
@@ -611,6 +613,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
 
         // 2. Non-favorite offline shortID resolves 64-hex unread via persisted/cached Noise key.
         context.nostrRoutesByPeerID.removeAll()
+        context.accountDMNoiseKeysByPeerID.removeAll()
         context.knownOfflineNoiseKeysByShortPeerID[shortPeerID] = noiseKey
         context.unreadPrivateMessages = [stablePeerID]
         #expect(coordinator.hasUnreadMessages(for: shortPeerID))
@@ -690,13 +693,20 @@ struct ChatPeerIdentityCoordinatorContextTests {
         )
         context.favoriteRelationshipsByPeerID[shortPeerID] = context.favoriteRelationshipsByNoiseKey[noiseKey]
         context.nostrKeyMapping[nostrDMKey] = nostrIdentity.publicKeyHex
+        context.unreadPrivateMessages = [nostrDMKey]
 
         // A mapped `nostr_` thread that is not an account DM (no recorded wire
-        // mode, for example a `/msg` thread to a location identity) never folds.
+        // mode, for example a `/msg` thread to a location identity) never folds
+        // and never badges or aliases onto the contact.
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(coordinator.peerUnreadAliases(for: stablePeerID).nostrPeerID == nil)
+        #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
+        #expect(!coordinator.hasUnreadMessages(for: shortPeerID))
         // An account DM bound to another Noise key is not this contact's alias.
         context.accountDMNoiseKeysByPeerID[nostrDMKey] = Data((136..<168).map(UInt8.init))
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nil)
+        #expect(coordinator.peerUnreadAliases(for: stablePeerID).nostrPeerID == nil)
+        #expect(!coordinator.hasUnreadMessages(for: stablePeerID))
 
         // Bound account DM resolves for 64-hex stable, 16-hex short, and `noise:`-prefixed peer IDs.
         context.accountDMNoiseKeysByPeerID[nostrDMKey] = noiseKey
@@ -704,9 +714,13 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(coordinator.accountNostrPeerID(for: stablePeerID) == nostrDMKey)
         #expect(coordinator.accountNostrPeerID(for: shortPeerID) == nostrDMKey)
         #expect(coordinator.accountNostrPeerID(for: noisePrefixedPeerID) == nostrDMKey)
+        #expect(coordinator.peerUnreadAliases(for: stablePeerID).nostrPeerID == nostrDMKey)
+        #expect(coordinator.hasUnreadMessages(for: stablePeerID))
+        #expect(coordinator.hasUnreadMessages(for: shortPeerID))
         // Groups and GeoDMs themselves never return an account-DM alias.
         #expect(coordinator.accountNostrPeerID(for: nostrDMKey) == nil)
         #expect(coordinator.accountNostrPeerID(for: PeerID(groupID: Data((0..<16).map(UInt8.init)))) == nil)
+        context.unreadPrivateMessages.removeAll()
 
         // Opening a bound account-DM `nostr_<16hex>` redirects to the canonical Noise-key conversation,
         // while a location GeoDM (`accountDMNoiseKey == nil`) stays on its GeoDM peer ID.
@@ -728,6 +742,7 @@ struct ChatPeerIdentityCoordinatorContextTests {
         coordinator.startPrivateChat(with: rotatedNostrDM)
         #expect(context.begunChatSessions.last == rotatedNostrDM)
         #expect(context.markedReadPeers.last == rotatedNostrDM)
+        #expect(coordinator.peerUnreadAliases(for: rotatedNostrDM) == (nil, nil))
 
         // Marking the nostr_<16hex> thread as a location GeoDM excludes it from both alias resolution and unread checks.
         context.geoDMGeohashes[nostrDMKey] = "u4pruy"

@@ -932,27 +932,54 @@ struct ChatViewModelGeoDMTests {
         #expect(!viewModel.messages.contains(where: { $0.sender == "system" }))
     }
 
-    /// A `/msg` to a location identity keeps its own thread, even when a
-    /// contact's bound Nostr key is the same pubkey: opening the contact
-    /// does not fold the location thread into it.
+    /// A `/msg` to a location identity keeps its own thread, unread badge,
+    /// timeline, and read-receipt scope, even when a contact's bound Nostr key
+    /// is the same pubkey: opening the contact does not fold, display, clear,
+    /// or send READ receipts for the location thread.
     @Test @MainActor
     func startPrivateChat_keepsMsgLocationThreadOutOfContactWithSameKey() throws {
-        let (viewModel, _) = makeTestableViewModel()
+        let (viewModel, transport) = makeTestableViewModel()
         let remoteHex = try NostrIdentity.generate().publicKeyHex.lowercased()
         let noiseKey = TestHelpers.generateRandomData(length: 32)
         let contactPeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = PeerID(publicKey: noiseKey)
         try #require(viewModel.nostrPeerRouteStore.upsert(noisePublicKey: noiseKey, nostrPubkey: remoteHex, nickname: "bob"))
+        transport.reachablePeers = [shortPeerID, contactPeerID]
 
         viewModel.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "u4pruy")))
         viewModel.geoNicknames = [remoteHex: "bob"]
         let thread = try #require(viewModel.getPeerIDForNickname("bob"))
         viewModel.sendGeohashDM("hi", to: thread)
-        try #require(viewModel.privateMessages(for: thread).map(\.content) == ["hi"])
+        _ = viewModel.conversations.append(
+            BitchatMessage(
+                id: "loc-inbound-1",
+                sender: "bob",
+                content: "from location",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: viewModel.nickname,
+                senderPeerID: thread
+            ),
+            to: .directPeer(thread)
+        )
+        viewModel.markPrivateChatUnread(thread)
+        try #require(viewModel.privateMessages(for: thread).map(\.content) == ["hi", "from location"])
+
+        #expect(viewModel.hasUnreadMessages(for: thread))
+        #expect(!viewModel.hasUnreadMessages(for: contactPeerID))
+        #expect(!viewModel.hasUnreadMessages(for: shortPeerID))
+        #expect(viewModel.lifecycleCoordinator.getPrivateChatMessages(for: contactPeerID).isEmpty)
 
         viewModel.startPrivateChat(with: contactPeerID)
 
-        #expect(viewModel.privateMessages(for: thread).map(\.content) == ["hi"])
-        #expect(!viewModel.privateMessages(for: contactPeerID).contains { $0.content == "hi" })
+        #expect(viewModel.privateMessages(for: thread).map(\.content) == ["hi", "from location"])
+        #expect(!viewModel.privateMessages(for: contactPeerID).contains { $0.content == "hi" || $0.content == "from location" })
+        #expect(viewModel.lifecycleCoordinator.getPrivateChatMessages(for: contactPeerID).isEmpty)
+        #expect(viewModel.unreadPrivateMessages.contains(thread))
+        #expect(viewModel.hasUnreadMessages(for: thread))
+        #expect(!transport.sentReadReceipts.contains { $0.receipt.originalMessageID == "loc-inbound-1" })
+        #expect(!viewModel.sentReadReceipts.contains("loc-inbound-1"))
     }
 
     @Test @MainActor
