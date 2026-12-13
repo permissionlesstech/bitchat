@@ -70,6 +70,7 @@ final class SystemPTTChannelManager: ObservableObject {
     /// Island / headset PTT presses drive the exact same capture pipeline.
     var onSystemTransmitBegan: (@MainActor (VoiceNoteTarget?) -> Void)?
     var onSystemTransmitEnded: (@MainActor () -> Void)?
+    var isSystemCaptureOwned: (@MainActor () -> Bool)?
 
     /// Thread-safe cache of last joined channel metadata for synchronous
     /// `PTChannelRestorationDelegate` queries.
@@ -188,6 +189,8 @@ final class SystemPTTChannelManager: ObservableObject {
     private var delegateProxyStorage: AnyObject?
     private var isCreatingChannelManager = false
     private var pendingManagerCompletions: [@MainActor (Result<ChannelManagerBox, Error>) -> Void] = []
+    private let stopSystemTransmitHandler: ((UUID) -> Void)?
+    private let audioSessionCoordinator: AudioSessionCoordinator
     private let channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)?
     private var pendingSystemTransmit = false
     private var isAudioSessionExternallyActive = false
@@ -207,6 +210,8 @@ final class SystemPTTChannelManager: ObservableObject {
         leaveSystemChannelHandler: ((UUID) -> Void)? = nil,
         redactSystemChannelHandler: ((UUID) -> Void)? = nil,
         joinSystemChannelHandler: ((UUID, String) throws -> Void)? = nil,
+        stopSystemTransmitHandler: ((UUID) -> Void)? = nil,
+        audioSessionCoordinator: AudioSessionCoordinator = .shared,
         channelManagerLoader: ((@escaping @Sendable (Result<ChannelManagerBox, Error>) -> Void) -> Void)? = nil
     ) {
         self.isRuntimeSupported = isRuntimeAvailable()
@@ -214,6 +219,8 @@ final class SystemPTTChannelManager: ObservableObject {
         self.isStealthModeProvider = isStealthModeProvider
         self.leaveSystemChannelHandler = leaveSystemChannelHandler
         self.redactSystemChannelHandler = redactSystemChannelHandler
+        self.stopSystemTransmitHandler = stopSystemTransmitHandler
+        self.audioSessionCoordinator = audioSessionCoordinator
         self.channelManagerLoader = channelManagerLoader
     }
     #else
@@ -331,7 +338,7 @@ final class SystemPTTChannelManager: ObservableObject {
         // Pre-configure exclusive `.playAndRecord` while still in the foreground
         // (without activating) so iOS PushToTalk can activate the session cleanly
         // when Talk is pressed from the Lock Screen.
-        AudioSessionCoordinator.shared.prepareForExternalActivation(.capture)
+        audioSessionCoordinator.prepareForExternalActivation(.capture)
         status = .connecting
         ensureChannelManager { [weak self] result in
             guard let self, self.joinGeneration == generation else { return }
@@ -660,16 +667,24 @@ final class SystemPTTChannelManager: ObservableObject {
         }
     }
 
-    fileprivate func handleTransmitBegan(channelUUID: UUID) {
-        // Require activeChannel (not just a restored joinedChannelUUID) so a
-        // restored channel without a known VoiceNoteTarget never misroutes audio.
-        guard activeChannel?.channelUUID == channelUUID else { return }
+    internal func handleTransmitBegan(channelUUID: UUID) {
+        // Require activeChannel with a pinned target (not just a restored
+        // joinedChannelUUID or nil-target channel) so an unpinned callback
+        // never enters transmitting state or misroutes audio.
+        guard let channel = activeChannel, channel.channelUUID == channelUUID else { return }
+        guard channel.target != nil else {
+            isSystemTransmitting = false
+            pendingSystemTransmit = false
+            hasStartedSystemCapture = false
+            requestSystemStopTransmitting(for: channelUUID)
+            return
+        }
         isSystemTransmitting = true
         pendingSystemTransmit = true
         beginSystemCaptureIfReady()
     }
 
-    fileprivate func handleTransmitEnded(channelUUID: UUID) {
+    internal func handleTransmitEnded(channelUUID: UUID) {
         guard activeChannel?.channelUUID == channelUUID else { return }
         isSystemTransmitting = false
         pendingSystemTransmit = false
@@ -679,12 +694,12 @@ final class SystemPTTChannelManager: ObservableObject {
         }
     }
 
-    fileprivate func handleAudioSessionActivated() {
+    internal func handleAudioSessionActivated() {
         isAudioSessionExternallyActive = true
         beginSystemCaptureIfReady()
     }
 
-    fileprivate func handleAudioSessionDeactivated() async {
+    internal func handleAudioSessionDeactivated() async {
         isAudioSessionExternallyActive = false
         if hasStartedSystemCapture {
             hasStartedSystemCapture = false
@@ -692,15 +707,33 @@ final class SystemPTTChannelManager: ObservableObject {
             isSystemTransmitting = false
             onSystemTransmitEnded?()
         }
-        await AudioSessionCoordinator.shared.handleExternalDeactivation()
+        await audioSessionCoordinator.handleExternalDeactivation()
+    }
+
+    private func requestSystemStopTransmitting(for uuid: UUID) {
+        if let stopSystemTransmitHandler {
+            stopSystemTransmitHandler(uuid)
+        } else if let manager = channelManager {
+            manager.stopTransmitting(channelUUID: uuid)
+        }
     }
 
     private func beginSystemCaptureIfReady() {
         guard pendingSystemTransmit,
               isAudioSessionExternallyActive,
               !hasStartedSystemCapture else { return }
-        hasStartedSystemCapture = true
+        let channelUUID = activeChannel?.channelUUID
         onSystemTransmitBegan?(activeChannel?.target)
+        if let isSystemCaptureOwned, !isSystemCaptureOwned() {
+            hasStartedSystemCapture = false
+            pendingSystemTransmit = false
+            isSystemTransmitting = false
+            if let channelUUID {
+                requestSystemStopTransmitting(for: channelUUID)
+            }
+            return
+        }
+        hasStartedSystemCapture = true
     }
 
     nonisolated fileprivate static func channelAvatarImage() -> UIImage? {
