@@ -95,7 +95,7 @@ Residual risk: Nostr relay, Blossom server, and Cashu mint retention and logging
 
 `bitchat/PrivacyInfo.xcprivacy` declares:
 
-- Collected data types (for opt-in Background Notifications via Permissionless Tech's push gateway): `NSPrivacyCollectedDataTypeDeviceID` (APNs device token) and `NSPrivacyCollectedDataTypeUserID` (Nostr public key), both `NSPrivacyCollectedDataTypePurposeAppFunctionality`, `Linked = true` (*Data Linked to You*: the gateway stores the raw public key next to the token), `Tracking = false`
+- Collected data types (for opt-in Background Notifications via Permissionless Tech's push gateway): `NSPrivacyCollectedDataTypeDeviceID` (APNs device token) and `NSPrivacyCollectedDataTypeUserID` (Nostr public key), both `NSPrivacyCollectedDataTypePurposeAppFunctionality`, `Linked = false` (*Data Not Linked to You*), `Tracking = false`
 - UserDefaults: `CA92.1` for app-only preferences and `1C8F.1` for the shared app group
 - File timestamps/metadata: `C617.1` for app-container files and `3B52.1` for user-granted files
 - System boot time: `35F9.1` for elapsed-time deadlines and timers
