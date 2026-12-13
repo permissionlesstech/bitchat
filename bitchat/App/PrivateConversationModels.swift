@@ -989,21 +989,13 @@ final class PrivateConversationModel {
             return .meshReachable
         }
         let favorite = favoriteStatus(for: headerPeerID)
-        let isFavoriteBlocked: Bool = {
-            guard let favorite else { return false }
-            if favorite.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
-               chatViewModel.identityManager.isBlocked(fingerprint: favorite.peerNoisePublicKey.sha256Fingerprint()) {
-                return true
-            }
-            if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite.peerNostrPublicKey),
-               chatViewModel.identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
-                return true
-            }
-            return false
-        }()
-        let hasFavoriteNostr = !isFavoriteBlocked
-            && !chatViewModel.isPeerBlocked(headerPeerID)
-            && (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
+        let isFavoriteBlocked = favorite.map {
+            chatViewModel.isNoiseContactBlockedForNostr(noiseKey: $0.peerNoisePublicKey, fingerprint: nil)
+        } ?? false
+        if isFavoriteBlocked || chatViewModel.isPeerBlocked(headerPeerID) {
+            return .offline
+        }
+        let hasFavoriteNostr = (favorite?.isMutual == true && favorite?.hasValidNostrPublicKey == true)
         if hasFavoriteNostr || chatViewModel.hasDirectNostrRoute(for: headerPeerID) {
             return nostrRelaysUp ? .nostrAvailable : .nostrQueued
         }

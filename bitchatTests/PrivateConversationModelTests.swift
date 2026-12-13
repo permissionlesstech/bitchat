@@ -1085,10 +1085,16 @@ struct PrivateConversationModelTests {
             let noiseKey = TestHelpers.generateRandomData(length: 32)
             let fullPeerID = PeerID(hexData: noiseKey)
             let peerNostr = try NostrIdentity.generate()
+            let alternateRouteNostr = try NostrIdentity.generate()
             #expect(FavoritesPersistenceService.shared.establishMutualFavorite(
                 peerNoisePublicKey: noiseKey,
                 peerNostrPublicKey: peerNostr.npub,
                 peerNickname: "OpenChatAlice"
+            ))
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: alternateRouteNostr.publicKeyHex,
+                nickname: "OpenChatAlice"
             ))
             defer {
                 FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)

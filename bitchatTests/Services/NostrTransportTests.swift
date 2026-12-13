@@ -1828,6 +1828,88 @@ struct NostrTransportTests {
                 !nostr.isPeerReachable(fullPeerID) && nostr.resolveRecipientNpub(for: fullPeerID) == nil
             }, timeout: TestConstants.settleTimeout)
             #expect(droppedOnFPBlock)
+
+            // 4. Multi-key contact (mutual favorite stores npub A, signed route exchange stores npub B,
+            // and shared group binding stores npub C for the same Noise key): blocking npub A terminally
+            // rejects recipient resolution and strips supplemental routes B and C (never falling back to B/C),
+            // and blocking npub B also suppresses Nostr reachability for the favorite.
+            identityManager.setBlocked(fingerprint, isBlocked: false)
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil
+            )
+
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let alternateRouteB = try NostrIdentity.generate()
+            let groupRouteC = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                claimedNickname: "MutualAlice"
+            )
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: alternateRouteB.publicKeyHex,
+                nickname: "MutualAlice"
+            ))
+            let myFP = vm.myNoiseFingerprint()
+            let groupID = Data(repeating: 0x4E, count: 16)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "MultiKeyGroup",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                    GroupMember(fingerprint: fingerprint, signingKey: signingKey, nickname: "MutualAlice")
+                ],
+                creatorFingerprint: myFP
+            )
+            #expect(vm.groupStore.upsert(group, key: Data(repeating: 0xAA, count: BitchatGroup.keyLength)))
+            #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: fingerprint,
+                signingKey: signingKey,
+                nostrPubkeyHex: groupRouteC.publicKeyHex
+            ))
+
+            let multiKeyReady = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID)
+                    && vm.computedDirectNostrRoutes()[fullPeerID] == alternateRouteB.publicKeyHex.lowercased()
+            }, timeout: TestConstants.settleTimeout)
+            #expect(multiKeyReady)
+
+            // Blocking favorite npub A must reject terminally without rerouting to supplemental B or C.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: true)
+            let rejectedOnBlockedFavorite = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID)
+                    && !nostr.isPeerReachable(shortPeerID)
+                    && vm.computedDirectNostrRoutes()[fullPeerID] == nil
+                    && vm.computedDirectNostrRoutes()[shortPeerID] == nil
+            }, timeout: TestConstants.settleTimeout)
+            #expect(rejectedOnBlockedFavorite)
+            #expect(nostr.resolveRecipientNpub(for: fullPeerID) == nil)
+            #expect(nostr.resolveRecipientNpub(for: shortPeerID) == nil)
+            #expect(!nostr.canSendFavoriteNotification(to: fullPeerID))
+            #expect(!vm.hasDirectNostrRoute(for: fullPeerID))
+            #expect(!vm.hasDirectNostrRoute(for: shortPeerID))
+
+            // Unblocking A restores reachability; blocking supplemental B also suppresses the contact.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: false)
+            let restoredMultiKey = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID) && nostr.resolveRecipientNpub(for: fullPeerID) == recipient.npub
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restoredMultiKey)
+
+            identityManager.setNostrBlocked(alternateRouteB.publicKeyHex, isBlocked: true)
+            let rejectedOnBlockedSupplemental = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID)
+                    && !nostr.isPeerReachable(shortPeerID)
+                    && nostr.resolveRecipientNpub(for: fullPeerID) == nil
+                    && nostr.resolveRecipientNpub(for: shortPeerID) == nil
+                    && !vm.hasDirectNostrRoute(for: fullPeerID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(rejectedOnBlockedSupplemental)
         }
     }
 }
