@@ -404,6 +404,7 @@ final class PrivateConversationModel {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
+            chatViewModel.resetMediaAndVoiceForIdentityChange()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()

@@ -631,7 +631,13 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain() {
-        onEngine {
+        let reloadResult: (
+            identityChanged: Bool,
+            transfers: [(id: String, workItems: [DispatchWorkItem])],
+            pauseTokens: [UUID]
+        ) = onEngine {
+            let previousStaticKey = noiseService.staticIdentityPublicKey.rawRepresentation
+            let previousSigningKey = noiseService.signingPublicKey.rawRepresentation
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
             ingressLinks.removeAll()
@@ -645,11 +651,45 @@ final class BLEService: NSObject, @unchecked Sendable {
                 ordinaryHandshakeTimeout: noiseHandshakeTimeout,
                 ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
             )
+            let identityChanged =
+                reloaded.staticIdentityPublicKey.rawRepresentation != previousStaticKey
+                || reloaded.signingPublicKey.rawRepresentation != previousSigningKey
+            let pauseTokens: [UUID]
+            let transfers: [(id: String, workItems: [DispatchWorkItem])]
+            if identityChanged {
+                pauseTokens = outboundFragmentTransfers.activeScanPauseTokens
+                transfers = outboundFragmentTransfers.removeAll()
+                fragmentAssemblyBuffer.removeAll()
+                pendingDirectedRelays.removeAll()
+                pendingPrekeyBundles.removeAll()
+                scheduledRelays.cancelAll()
+                privateMediaTransferAdmissions.cancelAll()
+            } else {
+                pauseTokens = []
+                transfers = []
+            }
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
+            return (identityChanged, transfers, pauseTokens)
+        }
+        if reloadResult.identityChanged {
+            for entry in reloadResult.transfers {
+                entry.workItems.forEach { $0.cancel() }
+                TransferProgressManager.shared.cancel(id: entry.id)
+            }
+            if !reloadResult.pauseTokens.isEmpty {
+                let tokens = reloadResult.pauseTokens
+                bleQueue.async { [weak self] in
+                    guard let self else { return }
+                    for token in tokens {
+                        self.radio.endFragmentScanPause(token: token)
+                    }
+                }
+            }
+            incomingFileStore.wipeManagedMediaForIdentityChange()
         }
         if !isPanicSuspended {
             restartGossipManager()
@@ -702,6 +742,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             // These callbacks belong to pre-panic transfer state. Invoking
             // them would let queued UI work recreate or resend wiped media.
             privateMediaSessions.panicReset()
+            privateMediaTransferAdmissions.cancelAll()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()

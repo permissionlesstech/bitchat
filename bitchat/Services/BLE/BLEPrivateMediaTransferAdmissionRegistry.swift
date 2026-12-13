@@ -72,6 +72,17 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         notifyExpired(expiredActive)
     }
 
+    func cancelAll(now: Date = Date()) {
+        lock.lock()
+        for key in Array(entries.keys) where entries[key]?.state == .active {
+            entries[key] = Entry(state: .cancelled, updatedAt: now)
+        }
+        let expiredActive = pruneLocked(now: now)
+        trimCancelledTombstonesLocked()
+        lock.unlock()
+        notifyExpired(expiredActive)
+    }
+
     func isActive(_ transferId: String, now: Date = Date()) -> Bool {
         lock.lock()
         let expiredActive = pruneLocked(now: now)
