@@ -327323,6 +327323,377 @@
         }
       }
     },
+    "tri_band.lora.stealth_disabled": {
+      "comment": "Notice explaining that the LoRa bridge is automatically disabled in Stealth Mode",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የንዑስ-GHz ቅብብሎሽ ትራፊክን እና ውጫዊ የBLE ሬዲዮ አገናኞችን ለማገድ በስውር ሁነታ በራስ-ሰር ይጠፋል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "معطّل تلقائيًا في الوضع المتخفي لإيقاف حركة الترحيل دون غيغاهرتز وروابط راديو BLE الخارجية."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-GHz ötürmə trafikini və xarici BLE radio bağlantılarını dayandırmaq üçün Gizli rejimdə avtomatik söndürülür."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Аўтаматычна выключана ў Скрытным рэжыме для блакіроўкі рэтрансляцыі ніжэй за ГГц і знешніх радыёсувязяў BLE."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Автоматично изключено в Скрит режим за потискане на суб-GHz релейния трафик и външните BLE радиовръзки."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "সাব-GHz রিলে ট্রাফিক এবং বাহ্যিক BLE রেডিও সংযোগ দমন করতে স্টেলথ মোডে স্বয়ংক্রিয়ভাবে বন্ধ থাকে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لە دۆخی نهێنیدا خۆکار ناچالاک دەکرێت بۆ ڕاگرتنی گواستنەوەی ژێر-گێگاهێرتز و بەستەرە دەرەکییەکانی ڕادیۆی BLE."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ve skrytém režimu automaticky vypnuto, aby se potlačil sub-GHz přenos a externí rádiová spojení BLE."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slået fra automatisk i Stealth-tilstand for at undertrykke sub-GHz-videresendelse og eksterne BLE-radioforbindelser."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Im Tarnmodus automatisch deaktiviert, um Sub-GHz-Weiterleitungsverkehr und externe BLE-Funkverbindungen zu unterdrücken."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Απενεργοποιείται αυτόματα στην Αφανή λειτουργία για καταστολή της αναμετάδοσης sub-GHz και των εξωτερικών συνδέσεων ραδιοφώνου BLE."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disabled automatically in Stealth Mode to suppress sub-GHz relay traffic and external BLE radio links."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desactivado automáticamente en modo Sigilo para suprimir el tráfico de retransmisión sub-GHz y los enlaces de radio BLE externos."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desactivado automáticamente en modo Sigilo para suprimir el tráfico de retransmisión sub-GHz y las conexiones de radio BLE externas."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "در حالت مخفی به‌طور خودکار غیرفعال می‌شود تا ترافیک رله زیر گیگاهرتز و پیوندهای رادیویی BLE خارجی متوقف شوند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automaattisesti pois päältä häivetilassa alle GHz:n välitysliikenteen ja ulkoisten BLE-radioyhteyksien estämiseksi."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Awtomatikong naka-disable sa Patagong Mode upang pigilan ang sub-GHz relay traffic at mga panlabas na BLE radio link."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Désactivé automatiquement en mode Furtif pour couper le trafic relais sub-GHz et les liaisons radio BLE externes."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "સબ-GHz રિલે ટ્રાફિક અને બાહ્ય BLE રેડિયો લિંક્સ રોકવા માટે સ્ટીલ્થ મોડમાં આપમેળે બંધ રહે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An kashe ta atomatik a Yanayin Ɓoye don dakatar da zirga-zirgar sub-GHz da haɗin rediyon BLE na waje."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "מושבת אוטומטית במצב חמקן כדי לדכא תעבורת ממסר תת-GHz וקישורי רדיו BLE חיצוניים."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सब-GHz रिले ट्रैफ़िक और बाहरी BLE रेडियो लिंक रोकने के लिए स्टेल्थ मोड में स्वचालित रूप से बंद।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatski isključeno u prikrivenom načinu radi potiskivanja sub-GHz relejnog prometa i vanjskih BLE radijskih veza."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lopakodó módban automatikusan kikapcsolva a szub-GHz-es továbbítási forgalom és a külső BLE rádiókapcsolatok elnémításához."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dinonaktifkan otomatis di Mode Senyap untuk menekan lalu lintas relai sub-GHz dan tautan radio BLE eksternal."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disattivato automaticamente in modalità Furtivo per bloccare il traffico relay sub-GHz e i collegamenti radio BLE esterni."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブ GHz 中継通信と外部 BLE 無線リンクを抑止するため、ステルスモードでは自動的に無効化されます。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ფარულ რეჟიმში ავტომატურად ითიშება სუბ-GHz რეტრანსლაციისა და გარე BLE რადიოკავშირების შესაჩერებლად."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Суб-ГГц ретрансляция трафигін және сыртқы BLE радиобайланыстарын басу үшін Жасырын режимде автоматты түрде өшіріледі."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ត្រូវបានបិទដោយស្វ័យប្រវត្តិក្នុងមុខងារលាក់កំបាំង ដើម្បីទប់ស្កាត់ចរាចរណ៍បញ្ជូនបន្តក្រោម GHz និងតំណវិទ្យុ BLE ខាងក្រៅ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸಬ್-GHz ರಿಲೇ ಸಂಚಾರ ಮತ್ತು ಬಾಹ್ಯ BLE ರೇಡಿಯೊ ಸಂಪರ್ಕಗಳನ್ನು ತಡೆಯಲು ಸ್ಟೆಲ್ತ್ ಮೋಡ್‌ನಲ್ಲಿ ಸ್ವಯಂಚಾಲಿತವಾಗಿ ನಿಷ್ಕ್ರಿಯಗೊಳ್ಳುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서브 GHz 중계 트래픽과 외부 BLE 무전기 연결을 차단하기 위해 스텔스 모드에서는 자동으로 비활성화됩니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സബ്-GHz റിലേ ട്രാഫിക്കും പുറത്തുള്ള BLE റേഡിയോ ലിങ്കുകളും തടയാൻ സ്റ്റെൽത്ത് മോഡിൽ സ്വയമേവ ഓഫാകും."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सब-GHz रिले ट्रॅफिक आणि बाह्य BLE रेडिओ दुवे थांबवण्यासाठी स्टेल्थ मोडमध्ये आपोआप बंद."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dilumpuhkan secara automatik dalam Mod Senyap untuk menyekat trafik geganti sub-GHz dan pautan radio BLE luaran."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-GHz ထပ်ဆင့်ပို့ဆောင်မှုနှင့် ပြင်ပ BLE ရေဒီယိုချိတ်ဆက်မှုများကို တားဆီးရန် ကိုယ်ပျောက်မုဒ်တွင် အလိုအလျောက်ပိတ်ထားသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deaktiveres automatisk i Skjult modus for å hindre sub-GHz-videresending og eksterne BLE-radiokoblinger."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सब-GHz रिले ट्राफिक र बाह्य BLE रेडियो लिङ्कहरू रोक्न गोप्य मोडमा स्वचालित रूपमा बन्द हुन्छ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatisch uitgeschakeld in Onzichtbare modus om sub-GHz-relayverkeer en externe BLE-radioverbindingen te onderdrukken."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਬ-GHz ਰੀਲੇਅ ਟ੍ਰੈਫਿਕ ਅਤੇ ਬਾਹਰੀ BLE ਰੇਡੀਓ ਲਿੰਕ ਰੋਕਣ ਲਈ ਸਟੈਲਥ ਮੋਡ ਵਿੱਚ ਆਪਣੇ ਆਪ ਬੰਦ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wyłączane automatycznie w trybie Ukrytym, aby tłumić ruch przekaźnikowy sub-GHz i zewnętrzne łącza radiowe BLE."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "په پټ حالت کې په اوتومات ډول غیرفعالېږي ترڅو د فرعي-GHz ریلې ترافیک او بهرنۍ BLE راډیويي اړیکې بندې شي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativado automaticamente no Modo Furtivo para suprimir o tráfego de retransmissão sub-GHz e links externos de rádio BLE."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativado automaticamente no Modo Furtivo para suprimir o tráfego de retransmissão sub-GHz e ligações externas de rádio BLE."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dezactivat automat în Modul Stealth pentru a opri traficul releu sub-GHz și legăturile radio BLE externe."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Автоматически выключено в режиме «Скрытный», чтобы подавить субгигагерцовую ретрансляцию и внешние BLE-радиосоединения."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "උප-GHz ප්‍රතිචාරක ගමනාගමනය සහ බාහිර BLE ගුවන්විදුලි සබැඳි වැළැක්වීමට අප්‍රකට ප්‍රකාරයේදී ස්වයංක්‍රීයව අක්‍රිය වේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Аутоматски искључено у Невидљивом режиму ради потискивања суб-GHz релејног саобраћаја и спољних BLE радио-веза."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avstängd automatiskt i Smygläge för att stoppa sub-GHz-relätrafik och externa BLE-radiolänkar."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Huzimwa kiotomatiki katika Hali ya Kujificha ili kuzuia usambazaji wa sub-GHz na miunganisho ya nje ya redio ya BLE."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "துணை-GHz அஞ்சல் போக்குவரத்தையும் வெளிப்புற BLE வானொலி இணைப்புகளையும் தடுக்க மறைநிலை பயன்முறையில் தானாக முடக்கப்படும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "సబ్-GHz రిలే ట్రాఫిక్ మరియు బాహ్య BLE రేడియో లింక్‌లను ఆపడానికి స్టెల్త్ మోడ్‌లో స్వయంచాలకంగా నిలిపివేయబడుతుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดใช้งานอัตโนมัติในโหมดซ่อนตัวเพื่อระงับทราฟฟิกรีเลย์ย่านความถี่ต่ำกว่า GHz และการเชื่อมต่อวิทยุ BLE ภายนอก"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-GHz röle trafiğini ve harici BLE radyo bağlantılarını bastırmak için Gizli Modda otomatik olarak kapatılır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Автоматично вимкнено в режимі «Прихований» для придушення субгігагерцової ретрансляції та зовнішніх радіоз’єднань BLE."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "خفیہ موڈ میں خودکار طور پر غیر فعال ہو جاتا ہے تاکہ ذیلی GHz ریلے ٹریفک اور بیرونی BLE ریڈیو روابط روکے جا سکیں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-GHz retranslatsiya trafigi va tashqi BLE radio ulanishlarini to‘xtatish uchun Yashirin rejimda avtomatik o‘chiriladi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tự động tắt ở chế độ Ẩn danh để chặn lưu lượng chuyển tiếp dưới GHz và các kết nối vô tuyến BLE bên ngoài."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在隱身模式下會自動停用，以抑制 Sub-GHz 轉發流量及外置 BLE 無線電連線。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐身模式下自动禁用，以抑制 Sub-GHz 转发流量与外接 BLE 电台连接。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱身模式下自動停用，以抑制 Sub-GHz 轉發流量與外接 BLE 電台連線。"
+          }
+        }
+      }
+    },
     "tri_band.lora.subtitle": {
       "comment": "Subtitle describing the BLE-attached LoRa bridge",
       "localizations": {
