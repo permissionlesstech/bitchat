@@ -162,6 +162,42 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(wiped.routes.isEmpty)
     }
 
+    func test_nostrPeerRouteStore_unlockDuringReadKeepsWaitersUntilRetry() async {
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var reads: [NostrPeerRouteStore.RouteReadCompletion] = []
+        let store = NostrPeerRouteStore(
+            keychain: MockKeychain(), notificationCenter: center,
+            fileURL: dir.appendingPathComponent("peer_routes.sealed"),
+            loadSynchronously: false, readRoutesAsync: { reads.append($0) }
+        )
+        defer { store.wipe() }
+        guard reads.count == 1 else { return XCTFail("Expected the initial read") }
+        let waiting = expectation(description: "binding lookup started")
+        var result: Bool?
+        Task { @MainActor in
+            waiting.fulfill()
+            result = await store.waitForCompleteRouteState()
+        }
+        await fulfillment(of: [waiting], timeout: TestConstants.settleTimeout)
+
+        // Queue the unlock ahead of the first read's completion on the main queue.
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        reads[0](.failure(CocoaError(.fileReadNoPermission)))
+        let retried = await TestHelpers.waitUntil { reads.count == 2 }
+        guard retried else { return XCTFail("Expected the queued retry") }
+        XCTAssertNil(result)
+        reads[1](.success(nil))
+        let finished = await TestHelpers.waitUntil { result != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(result, true)
+        XCTAssertTrue(store.hasCompleteRouteState)
+    }
+
     func test_nostrPeerRouteStore_retriesOnUnlockAndHonorsRemovalsWhileLocked() async {
         let keychain = MockKeychain()
         let center = NotificationCenter()
