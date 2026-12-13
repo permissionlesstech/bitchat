@@ -68,7 +68,7 @@ private final class PlaybackGate {
     }
 }
 
-// Real AVAudioPlayer instances share the same audio hardware.
+// Real AVAudioPlayer and PTT engine instances share the same audio hardware.
 @Suite(.serialized)
 @MainActor
 struct VoiceNotePlaybackControllerTests {
@@ -108,6 +108,28 @@ struct VoiceNotePlaybackControllerTests {
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
         #expect(condition(), sourceLocation: sourceLocation)
+    }
+
+    /// Exercise the actual output graph separately from routing and lifecycle
+    /// tests, using silence so no test signal is audible.
+    @Test func liveBurstStartsSystemEngineAndDrainsSilentAudio() async throws {
+        let format = try #require(PTTAudioFormat.pcmFormat)
+        let frames: AVAudioFrameCount = 8_192
+        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        pcm.frameLength = frames
+        let samples = try #require(pcm.floatChannelData?[0])
+        samples.update(repeating: 0, count: Int(frames))
+        let encoder = try #require(PTTFrameEncoder())
+        let encoded = encoder.encode(pcm)
+        try #require(!encoded.isEmpty)
+
+        let player = try #require(PTTBurstPlayer(exclusivity: VoiceNotePlaybackCoordinator()))
+        defer { player.stop() }
+        player.enqueue(encoded)
+        await waitUntil { player.isPlaying || player.stopped }
+        try #require(player.isPlaying)
+        player.finishAfterDrain()
+        await waitUntil { player.stopped }
     }
 
     @Test func seekWhilePausedDoesNotAcquireSession() throws {

@@ -18,7 +18,8 @@ protocol PTTPlaybackEngine: AnyObject {
     /// The object `AVAudioEngineConfigurationChange` notifications are posted
     /// for (nil for mocks — no observer is registered).
     var configChangeObject: AnyObject? { get }
-    func start() throws
+    var isRunning: Bool { get }
+    func start() async throws
     func play()
     func stop()
     func schedule(
@@ -48,28 +49,47 @@ enum PTTPlaybackCompletionEvent: Equatable, Sendable {
 /// fresh-engine-per-press rule).
 @MainActor
 private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
+    private enum StartupError: Error { case invalidPCMFormat }
 
-    init(format: AVAudioFormat) {
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
+    // The worker owns the graph until the continuation returns it to
+    // MainActor. No controller can play, stop or observe it mid-start.
+    private final class Graph: @unchecked Sendable {
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+
+        init() throws {
+            guard let format = PTTAudioFormat.pcmFormat else { throw StartupError.invalidPCMFormat }
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            engine.prepare()
+            try engine.start()
+        }
     }
 
-    var configChangeObject: AnyObject? { engine }
+    private static let startupQueue = DispatchQueue(label: "chat.bitchat.ptt.playback-start", qos: .userInitiated)
+    private var graph: Graph?
 
-    func start() throws {
-        engine.prepare()
-        try engine.start()
+    var configChangeObject: AnyObject? { graph?.engine }
+    var isRunning: Bool { graph?.engine.isRunning == true }
+
+    func start() async throws {
+        // Even accessing mainMixerNode can synchronously configure RemoteIO.
+        // Keep graph creation and startup off the UI and session queues.
+        graph = try await withCheckedThrowingContinuation { continuation in
+            Self.startupQueue.async {
+                continuation.resume(with: Result { try Graph() })
+            }
+        }
     }
 
     func play() {
-        node.play()
+        graph?.node.play()
     }
 
     func stop() {
-        node.stop()
-        engine.stop()
+        graph?.node.stop()
+        graph?.engine.stop()
+        graph = nil
     }
 
     func schedule(
@@ -80,8 +100,9 @@ private final class SystemPTTPlaybackEngine: PTTPlaybackEngine {
         let callbackType: AVAudioPlayerNodeCompletionCallbackType = switch completionType {
         case .dataPlayedBack: .dataPlayedBack
         }
-        let scheduledEngine = engine
-        node.scheduleBuffer(buffer, completionCallbackType: callbackType) { [weak scheduledEngine] callbackType in
+        guard let graph else { return }
+        let scheduledEngine = graph.engine
+        graph.node.scheduleBuffer(buffer, completionCallbackType: callbackType) { [weak scheduledEngine] callbackType in
             // Never touch the engine on the node's completion queue:
             // `AVAudioPlayerNode.stop()` holds the engine lock while it waits
             // synchronously for that queue, so `isRunning` here deadlocks a
@@ -228,7 +249,7 @@ final class PTTBurstPlayer {
     private static let maxEngineRestarts = 8
 
     private let makeEngine: @MainActor () -> PTTPlaybackEngine
-    private var engine: PTTPlaybackEngine
+    private var engine: PTTPlaybackEngine?
     private let decodeWorker: PTTDecodeWorker
     private let coordinator: AudioSessionCoordinator
     /// Injectable so tests don't fight over the app-wide exclusive-playback
@@ -254,13 +275,14 @@ final class PTTBurstPlayer {
     /// torn-down engine cannot mutate the current generation's pending list.
     private var engineGeneration = 0
     private var engineRestarts = 0
-    private var engineStarted = false
+    private var jitterDeadlineReached = false
     private var finished = false
     /// Latched off (internal read so tests can await the async failure path).
     private(set) var stopped = false
-    /// A session acquire is in flight (it suspends off-main for the blocking
-    /// session IPC); gates `startIfReady` against double acquisition.
-    private var acquiringSession = false
+    /// Session activation and graph startup both suspend. Keep accepting
+    /// decoded frames, but never launch a second startup for this burst.
+    private var starting = false
+    private var reconfiguredDuringStart = false
     private var deadlineTask: Task<Void, Never>?
     private var sessionToken: AudioSessionCoordinator.Token?
     /// Reserved before the session acquire suspends. Activation succeeds only
@@ -281,17 +303,17 @@ final class PTTBurstPlayer {
         exclusivity: VoiceNotePlaybackCoordinator? = nil,
         makeEngine: (@MainActor () -> PTTPlaybackEngine)? = nil
     ) {
-        guard let format = PTTAudioFormat.pcmFormat, let decoder = PTTFrameDecoder() else { return nil }
+        guard let decoder = PTTFrameDecoder() else { return nil }
         self.decodeWorker = PTTDecodeWorker(decoder: decoder)
         self.coordinator = coordinator ?? .shared
         self.exclusivity = exclusivity ?? .shared
-        let factory = makeEngine ?? { SystemPTTPlaybackEngine(format: format) }
-        self.makeEngine = factory
-        self.engine = factory()
+        self.makeEngine = makeEngine ?? { SystemPTTPlaybackEngine() }
 
         deadlineTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(TransportConfig.pttJitterDeadlineSeconds * 1_000_000_000))
-            self?.startIfReady(force: true)
+            guard !Task.isCancelled else { return }
+            self?.jitterDeadlineReached = true
+            self?.startIfReady()
         }
     }
 
@@ -317,14 +339,14 @@ final class PTTBurstPlayer {
                     guard let self, !self.stopped else { return }
                     self.pendingDecodeCount = max(0, self.pendingDecodeCount - 1)
                     for pcm in decodedBuffers {
-                        if self.engineStarted {
-                            self.schedule(pcm)
+                        if let engine = self.engine {
+                            self.schedule(pcm, on: engine)
                         } else {
                             self.queuedBuffers.append(pcm)
                             self.queuedDuration += Double(pcm.frameLength) / PTTAudioFormat.sampleRate
                         }
                     }
-                    self.startIfReady(force: self.finished)
+                    self.startIfReady()
                     self.stopIfDrained()
                 }
             }
@@ -338,7 +360,7 @@ final class PTTBurstPlayer {
         // also matters when END lands while the async session acquire is
         // still in flight: the queued audio must play out, not be treated
         // as already drained.
-        startIfReady(force: true)
+        startIfReady()
         stopIfDrained()
     }
 
@@ -353,23 +375,24 @@ final class PTTBurstPlayer {
         removeConfigObserver()
         queuedBuffers = []
         retireScheduledBuffers()
-        if engineStarted {
-            engine.stop()
-        }
+        engine?.stop()
+        engine = nil
         isPlaying = false
-        releaseSessionToken()
+        // Hold the session while any off-main startup finishes. The
+        // handoff stops a cancelled graph before releasing its token.
+        if !starting { releaseSessionToken() }
         exclusivity.deactivate(self)
         onStopped?()
     }
 
-    private func startIfReady(force: Bool) {
-        guard !engineStarted, !acquiringSession, !stopped, !queuedBuffers.isEmpty else { return }
-        guard force || queuedDuration >= TransportConfig.pttJitterBufferSeconds else { return }
+    private func startIfReady() {
+        guard engine == nil, !starting, !stopped, !queuedBuffers.isEmpty else { return }
+        guard finished || jitterDeadlineReached || queuedDuration >= TransportConfig.pttJitterBufferSeconds else { return }
 
         // Acquiring the session suspends for its blocking IPC (off the main
         // actor); frames arriving meanwhile keep queueing and are flushed
         // onto the engine once it starts.
-        acquiringSession = true
+        starting = true
         playbackReservation = exclusivity.reserve(self)
         Task { [weak self] in
             await self?.acquireSessionAndStart()
@@ -385,7 +408,7 @@ final class PTTBurstPlayer {
                 onCategoryEscalated: { [weak self] in self?.restartEngine() }
             )
         } catch {
-            acquiringSession = false
+            starting = false
             SecureLogger.error("PTT playback session activation failed: \(error)", category: .voice)
             // Playing unregistered would leave the engine exposed: another
             // holder's last release deactivates the session mid-play, and no
@@ -396,66 +419,74 @@ final class PTTBurstPlayer {
             stop()
             return
         }
-        acquiringSession = false
-        // stop() (cancel, exclusivity, teardown) may have landed while the
-        // session was activating: hand the token straight back.
-        guard !stopped else {
-            coordinator.release(token)
-            return
-        }
         sessionToken = token
-        guard let playbackReservation,
-              exclusivity.isCurrent(playbackReservation, for: self)
-        else {
-            // The request was superseded while audio-session activation was
-            // suspended. Do not even start the retired engine.
-            stop()
-            return
-        }
+        await startEngine(retryOnFailure: true)
+    }
 
-        // Observe reconfiguration before starting so nothing lands between.
-        registerConfigObserver()
-        do {
-            try engine.start()
-        } catch {
-            // A capture racing this start can reconfigure the session while
-            // the engine spins up (its escalation fan-out no-ops on a player
-            // that never started): rebuild once against the settled
-            // configuration — counted against the restart cap — before
-            // giving up.
-            SecureLogger.warning("PTT playback engine failed to start (\(error)) — rebuilding once", category: .voice)
-            removeConfigObserver()
-            engineRestarts += 1
-            engine = makeEngine()
-            registerConfigObserver()
+    private var canStart: Bool {
+        guard !stopped, sessionToken?.canStartPlayback == true, let playbackReservation else { return false }
+        return exclusivity.isCurrent(playbackReservation, for: self)
+    }
+
+    private func startEngine(retryOnFailure: Bool) async {
+        defer {
+            starting = false
+            if stopped { releaseSessionToken() }
+        }
+        var canRetry = retryOnFailure
+        while canStart {
+            reconfiguredDuringStart = false
+            let candidate = makeEngine()
             do {
-                try engine.start()
+                try await candidate.start()
             } catch {
-                SecureLogger.error("PTT playback engine failed to start: \(error)", category: .voice)
-                // stop() removes the observer, hands the token back, and
-                // fires onStopped for any parked draining owner.
-                stop()
-                return
+                candidate.stop()
+                SecureLogger.warning("PTT playback engine failed to start: \(error)", category: .voice)
+                // A simultaneous capture can change the category while
+                // RemoteIO starts. Retry initial startup once on a new graph.
+                guard canRetry, claimRestart() else { break }
+                canRetry = false
+                continue
             }
-        }
-        engineStarted = true
-        guard exclusivity.activate(self, reservation: playbackReservation)
-        else {
-            // A newer user-initiated playback reserved the floor while this
-            // older PTT request was suspended in audio-session activation.
-            // Never let the late completion steal playback back.
-            stop()
+
+            // Revalidate after suspension. A mute, interruption, or newer
+            // playback reservation must never let this candidate play.
+            guard canStart, let playbackReservation else {
+                candidate.stop()
+                break
+            }
+            registerConfigObserver(for: candidate)
+            // A route change before registration can already have stopped
+            // this engine. A category escalation requires a fresh graph too.
+            if reconfiguredDuringStart || !candidate.isRunning {
+                removeConfigObserver()
+                engineGeneration += 1
+                candidate.stop()
+                guard claimRestart() else { break }
+                continue
+            }
+            guard exclusivity.activate(self, reservation: playbackReservation) else {
+                removeConfigObserver()
+                candidate.stop()
+                break
+            }
+            engine = candidate
+            isPlaying = true
+            candidate.play()
+            for buffer in queuedBuffers {
+                schedule(buffer, on: candidate)
+            }
+            queuedBuffers = []
+            queuedDuration = 0
+            stopIfDrained()
             return
         }
-        isPlaying = true
-        engine.play()
+        stop()
+    }
 
-        let buffered = queuedBuffers
-        queuedBuffers = []
-        queuedDuration = 0
-        for buffer in buffered {
-            schedule(buffer)
-        }
+    private func claimRestart() -> Bool {
+        engineRestarts += 1
+        return engineRestarts <= Self.maxEngineRestarts
     }
 
     /// The audio session was reconfigured underneath the running engine
@@ -465,9 +496,13 @@ final class PTTBurstPlayer {
     /// unfinished scheduled tail is replayed in order on the fresh engine,
     /// and frames still arriving continue scheduling after it.
     private func restartEngine() {
-        guard engineStarted, !stopped else { return }
-        engineRestarts += 1
-        guard engineRestarts <= Self.maxEngineRestarts else {
+        guard !stopped else { return }
+        if starting {
+            reconfiguredDuringStart = true
+            return
+        }
+        guard let engine else { return }
+        guard claimRestart() else {
             SecureLogger.warning("PTT playback: engine reconfigured \(engineRestarts) times in one burst — stopping", category: .voice)
             stop()
             return
@@ -485,27 +520,22 @@ final class PTTBurstPlayer {
         scheduledBuffers = []
         engineGeneration += 1
         engine.stop()
-        engine = makeEngine()
-        registerConfigObserver()
-        do {
-            try engine.start()
-        } catch {
-            SecureLogger.error("PTT playback engine failed to restart after session reconfigure: \(error)", category: .voice)
+        self.engine = nil
+        guard !finished || !buffersToReplay.isEmpty || pendingDecodeCount > 0 else {
             stop()
             return
         }
-        engine.play()
-        for buffer in buffersToReplay {
-            schedule(buffer)
+        // Decode completions arriving during the rebuild append behind the
+        // unfinished tail. Keep the existing session and reservation.
+        queuedBuffers = buffersToReplay
+        starting = true
+        Task { [weak self] in
+            await self?.startEngine(retryOnFailure: false)
         }
-        SecureLogger.info("PTT playback: engine restarted after session reconfigure", category: .voice)
-        // If every old buffer completed before the rebuild, a finished burst
-        // can stop now. Otherwise the replayed tail keeps it alive until its
-        // new-generation completions arrive.
-        stopIfDrained()
     }
 
-    private func registerConfigObserver() {
+    private func registerConfigObserver(for engine: PTTPlaybackEngine) {
+        let generation = engineGeneration
         guard let object = engine.configChangeObject else { return }
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -513,7 +543,8 @@ final class PTTBurstPlayer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.restartEngine()
+                guard let self, self.engineGeneration == generation else { return }
+                self.restartEngine()
             }
         }
     }
@@ -525,7 +556,7 @@ final class PTTBurstPlayer {
         }
     }
 
-    private func schedule(_ buffer: AVAudioPCMBuffer) {
+    private func schedule(_ buffer: AVAudioPCMBuffer, on engine: PTTPlaybackEngine) {
         let id = nextScheduledBufferID
         nextScheduledBufferID &+= 1
         let completionState = PTTPlaybackCompletionState()
@@ -567,7 +598,7 @@ final class PTTBurstPlayer {
         // nothing queued or in flight (e.g. no decodable frames): nothing
         // will ever play. Otherwise the engine start is still pending (the
         // async session acquire) and the queued audio must play out first.
-        guard engineStarted || (!acquiringSession && queuedBuffers.isEmpty) else { return }
+        guard engine != nil || (!starting && queuedBuffers.isEmpty) else { return }
         stop()
     }
 

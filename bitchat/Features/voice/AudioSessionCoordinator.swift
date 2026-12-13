@@ -123,7 +123,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         /// player still preparing while the main-actor callback is in transit.
         private var hasTerminalEvent = false
 
-        fileprivate var canStartPlayback: Bool {
+        var canStartPlayback: Bool {
             stateLock.withLock { lifecycle == .ready && !hasTerminalEvent }
         }
 

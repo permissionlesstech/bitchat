@@ -2193,6 +2193,7 @@ struct ChatViewModelPrivateMediaDeletionTests {
         let coordinator = viewModel.liveVoiceCoordinator
         // Live voice defaults off; this fixture exercises the opted-in path.
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
         defer {
             coordinator.handleVoiceFramePayload(
                 from: peerID,
