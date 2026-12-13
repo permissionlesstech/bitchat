@@ -179,6 +179,9 @@ private extension ChatViewModelBootstrapper {
         }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
+        viewModel.unifiedPeerService.additionalVerifiedNostrPubkeys = { [weak viewModel] peerID, fingerprint in
+            viewModel?.verifiedGroupMemberNostrPubkeys(for: peerID, resolvedFingerprint: fingerprint) ?? []
+        }
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
         // eviction) as a visible failure. The store's no-downgrade rule does
         // not cover `.failed` over confirmed receipts, so guard here: a drop
@@ -276,6 +279,7 @@ private extension ChatViewModelBootstrapper {
                         viewModel.groupCoordinator.flushPendingNostrDeliveries()
                     }
                     viewModel.syncDirectNostrRoutes()
+                    viewModel.unifiedPeerService.refreshPeers()
                 }
             }
             .store(in: &viewModel.cancellables)

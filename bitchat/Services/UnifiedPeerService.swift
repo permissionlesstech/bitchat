@@ -30,6 +30,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     private let meshService: Transport
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
+    var additionalVerifiedNostrPubkeys: ((PeerID, String?) -> [String])?
     private let favoritesService: FavoritesPersistenceService
     private weak var nostrPeerRouteStore: NostrPeerRouteStore?
     private var routeCancellable: AnyCancellable?
@@ -196,6 +197,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             let fingerprint = cachedFingerprint(forNoiseKey: favoriteKey)
             let contactRoute = contactRoutes[favoriteKey]
             guard !isContactBlocked(
+                peerID: peerID,
                 fingerprint: fingerprint,
                 favorite: favorite,
                 contactRoute: contactRoute
@@ -224,6 +226,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
 
             let fingerprint = cachedFingerprint(forNoiseKey: noiseKey)
             guard !isContactBlocked(
+                peerID: peerID,
                 fingerprint: fingerprint,
                 favorite: favorites[noiseKey],
                 contactRoute: route
@@ -323,6 +326,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         let favoriteStatus = validNoiseKey.flatMap { favorites[$0] }
         let route = validNoiseKey.flatMap { contactRoutes[$0] }
         let contactBlocked = isContactBlocked(
+            peerID: peerInfo.peerID,
             fingerprint: fingerprint,
             favorite: favoriteStatus,
             contactRoute: route
@@ -454,6 +458,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     }
 
     private func isContactBlocked(
+        peerID: PeerID? = nil,
         fingerprint: String?,
         favorite: FavoritesPersistenceService.FavoriteRelationship?,
         contactRoute: NostrPeerRouteStore.Route?
@@ -465,6 +470,10 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             return true
         }
         if isNostrBlocked(contactRoute?.nostrPubkeyHex) {
+            return true
+        }
+        if let peerID,
+           (additionalVerifiedNostrPubkeys?(peerID, fingerprint) ?? []).contains(where: { isNostrBlocked($0) }) {
             return true
         }
         return false
@@ -560,11 +569,14 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             )
         }
 
-        let candidateNostrKeys: [String?] = [
+        var candidateNostrKeys: [String?] = [
             matchingFavorite?.peerNostrPublicKey,
             matchingRoute?.nostrPubkeyHex,
             verifiedPeer?.nostrPublicKey
         ]
+        if let groupPubkeys = additionalVerifiedNostrPubkeys?(peerID, fingerprint) {
+            candidateNostrKeys.append(contentsOf: groupPubkeys.map(Optional.some))
+        }
         var associatedNostrHexes: [String] = []
         for candidate in candidateNostrKeys {
             if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidate),
