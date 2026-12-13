@@ -113,6 +113,14 @@ final class GroupOutboxStore {
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
+    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    /// True when a RAM-only key scrub failed (keychain locked or blocked).
+    /// See `retryKeyScrubIfPending()`.
+    private var keyScrubPending = false
+    private var lastPersistenceEnabled: Bool
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
     private var isInitialLoadPending = false
@@ -121,6 +129,18 @@ final class GroupOutboxStore {
     private var lifecycleGeneration: UInt64 = 0
     private var onEntriesRestored: (() -> Void)?
     private(set) var entries: [Entry] = []
+
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
+
+    private var hasActivePersistenceState: Bool {
+        lastPersistenceEnabled
+            || cachedKey != nil
+            || isInitialLoadPending
+            || needsPersistAfterLoad
+            || loadUnavailable
+    }
 
     /// Registers a callback invoked on `@MainActor` when an asynchronous cold-launch
     /// disk load restores persisted outbox entries (or immediately if entries are
@@ -132,13 +152,22 @@ final class GroupOutboxStore {
         }
     }
 
+    /// - Parameters:
+    ///   - defaults: `UserDefaults` read for Stealth / RAM-only persistence policy.
+    ///   - notificationCenter: Notification center observed for privacy mode and protected-data changes.
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default,
         loadSynchronously: Bool = TestEnvironment.isRunningTests
     ) {
         self.keychain = keychain
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = persistenceEnabled
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -147,7 +176,29 @@ final class GroupOutboxStore {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            if loadSynchronously {
+            privacyModeObserver = notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handlePrivacyModeChanged()
+                }
+            }
+            protectedDataObserver = notificationCenter.addObserver(
+                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.retryKeyScrubIfPending()
+                }
+            }
+            if !persistenceEnabled {
+                // Stealth / RAM-only mode: never restore durable disk entries and
+                // scrub any leftover file and Keychain encryption key.
+                scrubForRamOnlyMode()
+            } else if loadSynchronously {
                 loadFromDisk()
             } else {
                 loadFromDiskAsync()
@@ -155,10 +206,19 @@ final class GroupOutboxStore {
         }
     }
 
+    deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
+        if let protectedDataObserver {
+            notificationCenter.removeObserver(protectedDataObserver)
+        }
+    }
+
     @discardableResult
     func enqueue(_ entry: Entry) -> [Entry] {
         guard !entry.pendingMemberFingerprints.isEmpty else { return [] }
-        if loadUnavailable {
+        if loadUnavailable && shouldPersistToDisk {
             loadFromDisk()
         }
         entries.removeAll { $0.groupID == entry.groupID && $0.messageID == entry.messageID }
@@ -332,13 +392,58 @@ final class GroupOutboxStore {
         loadUnavailable = false
         entries.removeAll()
         cachedKey = nil
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         fileStore.removeIgnoringErrors()
     }
 
     // MARK: - Encrypted Persistence
 
+    private func handlePrivacyModeChanged() {
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        if !persistenceEnabled {
+            if hasActivePersistenceState {
+                scrubForRamOnlyMode()
+            } else {
+                retryKeyScrubIfPending()
+            }
+            return
+        }
+        guard persistenceEnabled != lastPersistenceEnabled else { return }
+        lastPersistenceEnabled = true
+        keyScrubPending = false
+        if !entries.isEmpty {
+            persist()
+        }
+    }
+
+    private func scrubForRamOnlyMode() {
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
+        removedGroupIDsDuringLoad.removeAll()
+        loadUnavailable = false
+        cachedKey = nil
+        lastPersistenceEnabled = false
+        scrubDurableKeys()
+        fileStore.removeOffMain()
+    }
+
+    /// Deletes the outbox encryption key. A failure stays pending for
+    /// `retryKeyScrubIfPending()`.
+    private func scrubDurableKeys() {
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+    }
+
+    /// Runs on every save and when protected data becomes available. Only in
+    /// RAM-only mode: in Everyday Mode new entries are sealed with a key again.
+    private func retryKeyScrubIfPending() {
+        guard keyScrubPending,
+              !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+        scrubDurableKeys()
+    }
+
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
+        guard shouldPersistToDisk else { return nil }
         if let cachedKey {
             return cachedKey
         }
@@ -354,7 +459,7 @@ final class GroupOutboxStore {
                 return SecRandomCopyBytes(kSecRandomDefault, 32, base)
             }
             guard status == errSecSuccess,
-                  keychain.saveIdentityKey(bytes, forKey: Self.encryptionKeychainKey) else {
+                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
                 return nil
             }
             let key = SymmetricKey(data: bytes)
@@ -367,9 +472,22 @@ final class GroupOutboxStore {
     }
 
     private func loadFromDisk() {
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
         AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let fileURL = fileStore.fileURL else {
+            loadUnavailable = false
+            return
+        }
+        guard shouldPersistToDisk else {
+            loadUnavailable = false
+            cachedKey = nil
+            lastPersistenceEnabled = false
+            scrubDurableKeys()
+            fileStore.removeIgnoringErrors()
+            return
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             loadUnavailable = false
             return
         }
@@ -413,6 +531,10 @@ final class GroupOutboxStore {
     }
 
     private func loadFromDiskAsync() {
+        guard shouldPersistToDisk else {
+            scrubForRamOnlyMode()
+            return
+        }
         let generation = lifecycleGeneration
         isInitialLoadPending = true
         let keychainRef = keychain
@@ -457,6 +579,10 @@ final class GroupOutboxStore {
                 self.removedGroupIDsDuringLoad.removeAll()
                 let shouldFlush = self.needsPersistAfterLoad
                 self.needsPersistAfterLoad = false
+                guard self.shouldPersistToDisk else {
+                    self.scrubForRamOnlyMode()
+                    return
+                }
                 let restoredPersistedEntries: Bool
                 switch outcome {
                 case .loaded(let decoded, let key):
@@ -496,6 +622,13 @@ final class GroupOutboxStore {
 
     private func persist() {
         guard fileStore.fileURL != nil else { return }
+        retryKeyScrubIfPending()
+        guard shouldPersistToDisk else {
+            if hasActivePersistenceState {
+                scrubForRamOnlyMode()
+            }
+            return
+        }
         guard !loadUnavailable else { return }
         if isInitialLoadPending {
             needsPersistAfterLoad = true

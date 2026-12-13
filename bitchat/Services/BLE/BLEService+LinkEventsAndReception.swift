@@ -499,19 +499,32 @@ extension BLEService {
         }
     }
 
-    func sendPrivateMessage(_ content: String, to recipientID: PeerID, messageID: String) {
+    func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {
+        // FIFO with the router's earlier handoffs, including a send that has
+        // yet to run on the engine when another transport reports delivery.
+        messageQueue.async { [weak self] in
+            self?.pendingNoiseSessionQueues.removePrivateMessage(messageID, for: peerID)
+        }
+    }
+
+    func sendPrivateMessage(
+        _ content: String,
+        to recipientID: PeerID,
+        messageID: String,
+        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime)
+    ) {
         // Hop like sendMessage: the Transport-facing wrappers call this from
         // the main actor (router sends, favorite notifications), and the send
         // path sync-waits on bleQueue for link state.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
-                self?.sendPrivateMessage(content, to: recipientID, messageID: messageID)
+                self?.sendPrivateMessage(content, to: recipientID, messageID: messageID, expiresAt: expiresAt)
             }
             return
         }
         // Panic suspension blocks all outbound Noise encryption, handshake initiation,
         // and session queueing while the panic wipe transaction is in progress.
-        guard !isPanicSuspended else { return }
+        guard !isPanicSuspended, expiresAt >= Date() else { return }
         // Sessions and wire recipient IDs are keyed by the short 16-hex form;
         // callers may pass the full 64-hex noise key (mirrors sendFilePrivate).
         let recipientID = recipientID.toShort()
@@ -534,6 +547,9 @@ extension BLEService {
                 }
                 
                 broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: recipientID))
+                // A live send can race the session-established callback that
+                // drains an earlier handoff of the same ID.
+                pendingNoiseSessionQueues.removePrivateMessage(messageID, for: recipientID)
                 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in
@@ -547,9 +563,9 @@ extension BLEService {
             SecureLogger.debug("🤝 No session with \(recipientID.id.prefix(8))…, initiating handshake and queueing message", category: .ble)
             
             // Queue the message (especially important for favorite notifications)
-            onEngine {
-                pendingNoiseSessionQueues.appendPrivateMessage(content: content, messageID: messageID, for: recipientID)
-            }
+            pendingNoiseSessionQueues.appendPrivateMessage(
+                content: content, messageID: messageID, for: recipientID, expiresAt: expiresAt
+            )
             
             initiateNoiseHandshake(with: recipientID)
             
@@ -636,10 +652,13 @@ extension BLEService {
     }
     
     func sendPendingMessagesAfterHandshake(for peerID: PeerID) {
-        // Atomically take all pending messages to process (prevents concurrent modification)
-        let pendingMessages = onEngine { () -> [BLEPendingPrivateMessage] in
-            pendingNoiseSessionQueues.takePrivateMessages(for: peerID)
-        }
+        // Drain and restore failures in a single engine turn. An asynchronous
+        // requeue could otherwise bring back a message after cancellation.
+        onEngine { drainPendingPrivateMessages(for: peerID.toShort()) }
+    }
+
+    private func drainPendingPrivateMessages(for peerID: PeerID) {
+        let pendingMessages = pendingNoiseSessionQueues.takePrivateMessages(for: peerID)
 
         guard !pendingMessages.isEmpty else { return }
 
@@ -649,7 +668,7 @@ extension BLEService {
         var failedMessages: [BLEPendingPrivateMessage] = []
 
         // Send each pending message directly (we know session is established)
-        for message in pendingMessages {
+        for message in pendingMessages where message.expiresAt >= Date() {
             do {
                 // Use the same TLV format as normal sends to keep receiver decoding consistent
                 guard let messagePayload = BLENoisePayloadFactory.privateMessage(content: message.content, messageID: message.messageID) else {
@@ -680,13 +699,8 @@ extension BLEService {
 
         // Re-queue any failed messages for retry on next handshake
         if !failedMessages.isEmpty {
-            let toRequeue = failedMessages
-            messageQueue.async { [weak self] in
-                guard let self = self else { return }
-                // Prepend failed messages to maintain order
-                self.pendingNoiseSessionQueues.prependPrivateMessages(toRequeue, for: peerID)
-                SecureLogger.warning("⚠️ Re-queued \(toRequeue.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
-            }
+            pendingNoiseSessionQueues.prependPrivateMessages(failedMessages, for: peerID)
+            SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
         }
     }
     

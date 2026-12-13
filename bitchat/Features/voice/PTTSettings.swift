@@ -61,6 +61,33 @@ enum PTTSettings {
     static let chatAutoListenPoliciesKey = "ptt.chatAutoListenPolicies"
     static let liveVoiceDidChangeNotification = Notification.Name("chat.bitchat.ptt.liveVoiceDidChange")
 
+    #if os(iOS)
+    private final class LiveVoiceRevisionStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var revisionsByStore: [ObjectIdentifier: UInt64] = [:]
+
+        func current(for defaults: UserDefaults) -> UInt64 {
+            lock.withLock { revisionsByStore[ObjectIdentifier(defaults), default: 0] }
+        }
+
+        func bump(for defaults: UserDefaults) {
+            lock.withLock {
+                revisionsByStore[ObjectIdentifier(defaults), default: 0] &+= 1
+            }
+        }
+    }
+
+    private static let liveVoiceRevisions = LiveVoiceRevisionStore()
+
+    /// Monotonic counter incremented strictly on `liveVoiceEnabled` writes and
+    /// panic resets (never on tone, mute, or auto-listen policy changes), so
+    /// asynchronous Lock-Screen PTT activation never overwrites an explicit
+    /// `liveVoiceEnabled` toggle made while joining.
+    static func liveVoiceRevision(in defaults: UserDefaults = .standard) -> UInt64 {
+        liveVoiceRevisions.current(for: defaults)
+    }
+    #endif
+
     static var liveVoiceEnabled: Bool {
         get { liveVoiceEnabled(in: .standard) }
         set { setLiveVoiceEnabled(newValue, in: .standard) }
@@ -87,6 +114,9 @@ enum PTTSettings {
 
     static func setLiveVoiceEnabled(_ enabled: Bool, in defaults: UserDefaults) {
         defaults.set(enabled, forKey: liveVoiceEnabledKey)
+        #if os(iOS)
+        liveVoiceRevisions.bump(for: defaults)
+        #endif
         if defaults === UserDefaults.standard {
             NotificationCenter.default.post(name: liveVoiceDidChangeNotification, object: nil)
         }
@@ -243,6 +273,9 @@ enum PTTSettings {
         defaults.removeObject(forKey: toneCuesEnabledKey)
         defaults.removeObject(forKey: publicAutoPlayEnabledKey)
         defaults.removeObject(forKey: chatAutoListenPoliciesKey)
+        #if os(iOS)
+        liveVoiceRevisions.bump(for: defaults)
+        #endif
         if defaults === UserDefaults.standard {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {

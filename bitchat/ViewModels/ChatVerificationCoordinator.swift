@@ -5,11 +5,11 @@ import Security
 
 /// The narrow surface `ChatVerificationCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatVerificationCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// async Noise callbacks can never trap on owner teardown (see
+/// `ChatVerificationCoordinatorContextTests`).
 @MainActor
 protocol ChatVerificationContext: AnyObject {
     // MARK: Fingerprints & verification state
@@ -184,7 +184,7 @@ final class ChatVerificationCoordinator {
         var sent: Bool
     }
 
-    private unowned let context: any ChatVerificationContext
+    private weak var context: (any ChatVerificationContext)?
     private let now: () -> Date
     private let pendingVerificationTimeout: TimeInterval
     private var pendingQRVerifications: [PeerID: PendingVerification] = [:]
@@ -242,7 +242,7 @@ final class ChatVerificationCoordinator {
     }
 
     func verifyFingerprint(for peerID: PeerID) {
-        guard let fingerprint = context.getFingerprint(for: peerID) else { return }
+        guard let context, let fingerprint = context.getFingerprint(for: peerID) else { return }
 
         context.setIdentityVerified(fingerprint: fingerprint, verified: true)
         context.saveIdentityState()
@@ -254,7 +254,7 @@ final class ChatVerificationCoordinator {
     }
 
     func unverifyFingerprint(for peerID: PeerID) {
-        guard let fingerprint = context.getFingerprint(for: peerID) else { return }
+        guard let context, let fingerprint = context.getFingerprint(for: peerID) else { return }
         context.setIdentityVerified(fingerprint: fingerprint, verified: false)
         context.saveIdentityState()
         context.setStoredVerified(fingerprint, verified: false)
@@ -262,6 +262,7 @@ final class ChatVerificationCoordinator {
     }
 
     func loadVerifiedFingerprints() {
+        guard let context else { return }
         context.verifiedFingerprints = context.persistedVerifiedFingerprints()
         let sample = Array(context.verifiedFingerprints.prefix(TransportConfig.uiFingerprintSampleCount))
             .map { $0.prefix(8) }
@@ -283,30 +284,31 @@ final class ChatVerificationCoordinator {
     }
 
     func setupNoiseCallbacks() {
+        guard let context else { return }
         context.installNoiseSessionCallbacks(
             onPeerAuthenticated: { [weak self] peerID, fingerprint in
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, let context = self.context else { return }
 
                     SecureLogger.debug("🔐 Authenticated: \(peerID)", category: .security)
-                    self.context.privateMediaPeerDidAuthenticate(peerID)
+                    context.privateMediaPeerDidAuthenticate(peerID)
 
-                    if self.context.isVerifiedFingerprint(fingerprint) {
-                        self.context.setEncryptionStatus(.noiseVerified, for: peerID)
+                    if context.isVerifiedFingerprint(fingerprint) {
+                        context.setEncryptionStatus(.noiseVerified, for: peerID)
                     } else {
-                        self.context.setEncryptionStatus(.noiseSecured, for: peerID)
+                        context.setEncryptionStatus(.noiseSecured, for: peerID)
                     }
 
-                    self.context.invalidateEncryptionCache(for: peerID)
+                    context.invalidateEncryptionCache(for: peerID)
 
                     var authenticatedStablePeerID: PeerID?
-                    if let keyData = self.context.noiseSessionPublicKeyData(for: peerID) {
+                    if let keyData = context.noiseSessionPublicKeyData(for: peerID) {
                         let stablePeerID = PeerID(hexData: keyData)
                         authenticatedStablePeerID = stablePeerID
-                        if self.context.cachedStablePeerID(for: peerID) != stablePeerID {
+                        if context.cachedStablePeerID(for: peerID) != stablePeerID {
                             // The freshly authenticated Noise key outranks a
                             // stale announce-derived alias.
-                            self.context.cacheStablePeerID(stablePeerID, for: peerID)
+                            context.cacheStablePeerID(stablePeerID, for: peerID)
                         }
                         SecureLogger.debug(
                             "🗺️ Mapped short peerID to Noise key for header continuity: \(peerID) -> \(stablePeerID.id.prefix(8))…",
@@ -321,20 +323,20 @@ final class ChatVerificationCoordinator {
                     // session can actually decrypt it.
                     var peerIDAliases = [peerID]
                     if let stablePeerID = authenticatedStablePeerID
-                        ?? self.context.cachedStablePeerID(for: peerID),
+                        ?? context.cachedStablePeerID(for: peerID),
                        stablePeerID != peerID {
                         // Conversations can migrate from the ephemeral BLE ID
                         // to the authenticated Noise-key ID. Retry both aliases
                         // because either may own the retained outbox entry.
                         peerIDAliases.append(stablePeerID)
                     }
-                    self.context.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
-                    self.context.retryPendingReadReceiptsIfViewing(peerIDAliases: peerIDAliases)
+                    context.retrySecurePrivateMessagesAfterAuthentication(for: peerIDAliases)
+                    context.retryPendingReadReceiptsIfViewing(peerIDAliases: peerIDAliases)
 
                     let currentDate = self.now()
                     self.pruneExpiredPendingVerifications(at: currentDate)
                     if var pending = self.pendingQRVerifications[peerID], pending.sent == false {
-                        self.context.sendVerifyChallenge(
+                        context.sendVerifyChallenge(
                             to: peerID,
                             noiseKeyHex: pending.noiseKeyHex,
                             nonceA: pending.nonceA
@@ -347,20 +349,21 @@ final class ChatVerificationCoordinator {
             },
             onHandshakeRequired: { [weak self] peerID in
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, let context = self.context else { return }
                     self.pruneExpiredPendingVerifications(at: self.now())
                     if var pending = self.pendingQRVerifications[peerID], pending.sent {
                         pending.sent = false
                         self.pendingQRVerifications[peerID] = pending
                     }
-                    self.context.setEncryptionStatus(.noiseHandshaking, for: peerID)
-                    self.context.invalidateEncryptionCache(for: peerID)
+                    context.setEncryptionStatus(.noiseHandshaking, for: peerID)
+                    context.invalidateEncryptionCache(for: peerID)
                 }
             }
         )
     }
 
     func beginQRVerification(with qr: VerificationService.VerificationQR) -> Bool {
+        guard let context else { return false }
         let currentDate = now()
         pruneExpiredPendingVerifications(at: currentDate)
 
@@ -425,7 +428,8 @@ final class ChatVerificationCoordinator {
     }
 
     func handleVerifyChallengePayload(from peerID: PeerID, payload: Data) {
-        guard let challenge = VerificationService.shared.parseVerifyChallenge(payload) else { return }
+        guard let context,
+              let challenge = VerificationService.shared.parseVerifyChallenge(payload) else { return }
 
         let myNoiseHex = context.noiseStaticPublicKeyData()
             .hexEncodedString()
@@ -462,6 +466,7 @@ final class ChatVerificationCoordinator {
     }
 
     func handleVerifyResponsePayload(from peerID: PeerID, payload: Data) {
+        guard let context else { return }
         let currentDate = now()
         pruneExpiredPendingVerifications(at: currentDate)
 
@@ -547,6 +552,7 @@ private extension ChatVerificationCoordinator {
         bodyName: String,
         notificationPrefix: String
     ) {
+        guard let context else { return }
         let now = Date()
         let lastToast = lastMutualToastAt[fingerprint] ?? .distantPast
         guard now.timeIntervalSince(lastToast) > 60 else { return }
