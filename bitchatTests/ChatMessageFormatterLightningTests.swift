@@ -69,6 +69,18 @@ struct ChatMessageFormatterLightningTests {
                 ["lightning:Alice@example.com"]
             ),
             (
+                "fmt-ln-emoji-vs16",
+                "\u{26A1}\u{FE0F}lightning:Alice@Example.COM.",
+                "\u{26A1}\u{FE0F} .",
+                ["lightning:Alice@example.com"]
+            ),
+            (
+                "fmt-ln-literal-comma-scheme",
+                "<lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM>.",
+                "< >.",
+                ["lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM"]
+            ),
+            (
                 "fmt-ln-enclosing-url-scheme",
                 "Open https://example.com/pay?uri=lightning:\(invoice1) now",
                 "Open https://example.com/pay?uri=lightning:\(invoice1) now",

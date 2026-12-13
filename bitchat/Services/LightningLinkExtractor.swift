@@ -85,37 +85,22 @@ enum LightningLinkExtractor {
         var candidates: [ScannedCandidate] = []
         var schemeRanges: [NSRange] = []
 
-        // Collect `lightning:` URIs first so overlapping BOLT11/LNURL matches
-        // inside a valid `lightning:...` token are skipped. Each whitespace token
-        // is matched once by regex and scanned linearly across adjacent sub-tokens.
-        for tokenMatch in MessageFormattingEngine.Patterns.lightningScheme.matches(in: content, range: full)
-        where tokenMatch.numberOfRanges > 0 {
-            let tokenNSRange = tokenMatch.range(at: 0)
-            guard let tokenRange = Range(tokenNSRange, in: content) else { continue }
-            var cursor = tokenRange.lowerBound
-            var cursorUTF16 = tokenNSRange.location
-            while cursor < tokenRange.upperBound {
-                let candidate = normalizeLightningURI(
-                    in: content,
-                    matchStart: cursor,
-                    tokenEnd: tokenRange.upperBound
-                )
-                if let link = candidate.link, candidate.trimmedUTF16Length > 0 {
-                    let trimmedRange = NSRange(location: cursorUTF16, length: candidate.trimmedUTF16Length)
-                    schemeRanges.append(trimmedRange)
-                    candidates.append(ScannedCandidate(range: trimmedRange, link: link, isSchemeURI: true))
-                }
-                guard candidate.nextCursor < tokenRange.upperBound,
-                      let nextStart = findNextLightningScheme(
-                          in: content,
-                          from: candidate.nextCursor,
-                          to: tokenRange.upperBound
-                      ) else {
-                    break
-                }
-                cursorUTF16 += content[cursor..<nextStart].utf16.count
-                cursor = nextStart
+        // Collect `lightning:` URIs first in a single linear pass so overlapping
+        // BOLT11/LNURL matches inside a valid `lightning:...` token are skipped,
+        // and adjacent `lightning:` URIs without whitespace are scanned in O(N).
+        var cursor = content.startIndex
+        var cursorUTF16 = 0
+        while cursor < content.endIndex,
+              let matchStart = findNextLightningScheme(in: content, from: cursor) {
+            cursorUTF16 += content[cursor..<matchStart].utf16.count
+            let candidate = normalizeLightningURI(in: content, matchStart: matchStart)
+            if let link = candidate.link, candidate.trimmedUTF16Length > 0 {
+                let trimmedRange = NSRange(location: cursorUTF16, length: candidate.trimmedUTF16Length)
+                schemeRanges.append(trimmedRange)
+                candidates.append(ScannedCandidate(range: trimmedRange, link: link, isSchemeURI: true))
             }
+            cursorUTF16 += content[matchStart..<candidate.nextCursor].utf16.count
+            cursor = candidate.nextCursor
         }
 
         // `schemeRanges` is sorted ascending and disjoint, so binary search
@@ -200,17 +185,49 @@ enum LightningLinkExtractor {
         return true
     }
 
-    private static func isIdentifierScalar(_ scalar: Unicode.Scalar) -> Bool {
-        if scalar.properties.isAlphabetic || scalar.properties.isJoinControl {
+    private static func isBaseIdentifierScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isAlphabetic {
             return true
         }
         switch scalar.properties.generalCategory {
-        case .decimalNumber, .letterNumber, .otherNumber,
-             .nonspacingMark, .spacingMark, .enclosingMark:
+        case .decimalNumber, .letterNumber, .otherNumber:
             return true
         default:
             return false
         }
+    }
+
+    private static func isIgnorableBoundaryExtender(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isGraphemeExtend
+            || scalar.properties.isVariationSelector
+            || scalar.properties.isEmojiModifier
+            || scalar.properties.isJoinControl {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isPrecededByIdentifier(before index: String.Index, in source: String) -> Bool {
+        let scalars = source.unicodeScalars
+        var cursor = index
+        while cursor > scalars.startIndex {
+            let prevIdx = scalars.index(before: cursor)
+            let scalar = scalars[prevIdx]
+            if isBaseIdentifierScalar(scalar) {
+                return true
+            }
+            if isIgnorableBoundaryExtender(scalar) {
+                cursor = prevIdx
+                continue
+            }
+            return false
+        }
+        return false
     }
 
     private static func isValidLightningSchemeStart(at index: String.Index, in source: String) -> Bool {
@@ -219,29 +236,26 @@ enum LightningLinkExtractor {
         let prevIdx = scalars.index(before: index)
         let prev = scalars[prevIdx]
         if prev != "_" {
-            return !isIdentifierScalar(prev)
+            return !isPrecededByIdentifier(before: index, in: source)
         }
         if prevIdx == scalars.startIndex { return true }
         let prev2Idx = scalars.index(before: prevIdx)
         let prev2 = scalars[prev2Idx]
         if prev2 != "_" {
-            return !isIdentifierScalar(prev2)
+            return !isPrecededByIdentifier(before: prevIdx, in: source)
         }
         if prev2Idx == scalars.startIndex { return true }
         let prev3 = scalars[scalars.index(before: prev2Idx)]
-        return prev3 != "_" && !isIdentifierScalar(prev3)
+        return prev3 != "_" && !isPrecededByIdentifier(before: prev2Idx, in: source)
     }
 
-    private static func findNextLightningScheme(
-        in source: String,
-        from start: String.Index,
-        to end: String.Index
-    ) -> String.Index? {
+    private static func findNextLightningScheme(in source: String, from start: String.Index) -> String.Index? {
         let utf8 = source.utf8
+        let end = utf8.endIndex
         var idx = start
         while idx < end {
             if (utf8[idx] | 0x20) == UInt8(ascii: "l"),
-               hasASCIIPrefixLightningColon(source[idx..<end]),
+               hasASCIIPrefixLightningColon(source[idx...]),
                isValidLightningSchemeStart(at: idx, in: source) {
                 return idx
             }
@@ -373,8 +387,8 @@ enum LightningLinkExtractor {
 
             let nextIndex = raw.index(after: index)
 
-            if (!usesURLRules || (ch != "=" && ch != "/")),
-               ch != "_", !ch.unicodeScalars.contains(where: isIdentifierScalar),
+            if (!usesURLRules || (outerContext != .literalDelimiter && ch != "=" && ch != "/")),
+               ch != "_", !ch.unicodeScalars.contains(where: isBaseIdentifierScalar),
                hasAdjacentLightningOpener(raw[nextIndex...]) {
                 stoppedAtIndex = nextIndex
                 break
@@ -527,10 +541,9 @@ enum LightningLinkExtractor {
 
     private static func normalizeLightningURI(
         in source: String,
-        matchStart: String.Index,
-        tokenEnd: String.Index
+        matchStart: String.Index
     ) -> NormalizedCandidate {
-        let raw = source[matchStart..<tokenEnd]
+        let raw = source[matchStart...]
         let payloadStart = raw.utf8.index(raw.utf8.startIndex, offsetBy: 10)
         guard payloadStart < raw.endIndex,
               let firstScalar = raw[payloadStart...].unicodeScalars.first,

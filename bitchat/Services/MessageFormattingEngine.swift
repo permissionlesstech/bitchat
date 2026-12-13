@@ -33,9 +33,8 @@ enum MessageFormattingEngine {
 
         static let lnurl = SafeRegex.compile("(?i)\\blnurl1[a-z0-9]{20,}\\b")
 
-        static let lightningScheme = SafeRegex.compile(
-            "(?i)(?:\\b|(?<=^_)|(?<=[^\\p{L}\\p{M}\\p{N}_]_)|(?<=^__)|(?<=[^\\p{L}\\p{M}\\p{N}_]__))lightning:[^\\s]+"
-        )
+        // periphery:ignore - exercised directly by MessageFormattingEngineTests and SafeRegexTests
+        static let lightningScheme = SafeRegex.compile("(?i)\\blightning:[^\\s]+")
 
         static let linkDetector: NSDataDetector? = {
             try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
