@@ -718,6 +718,7 @@ final class LoRaBridgeService: ObservableObject {
     private var sentFrameTimestamps: [Date] = []
     private var drainTask: Task<Void, Never>?
     private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
+    private var isNotifyingCapacityAvailable = false
 
     // MARK: - Wiring (closure-injected)
 
@@ -726,6 +727,9 @@ final class LoRaBridgeService: ObservableObject {
     var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
     /// Fired when the `.loraBridge` capability bit should be advertised/withdrawn.
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    /// Fired when a queued outbound entry drains and frees queue capacity so
+    /// deferred carried courier envelopes can enter the radio queue.
+    var onOutboundCapacityAvailable: (@MainActor () -> Void)?
     /// Injectable drain scheduler for deterministic tests.
     var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
@@ -892,12 +896,14 @@ final class LoRaBridgeService: ObservableObject {
 
         pruneAirtimeWindow()
         let limit = regionPreset.maxFramesPerMinute
+        var freedQueueSlot = false
 
         while !outboundQueue.isEmpty && sentFrameTimestamps.count < limit {
             var head = outboundQueue[0]
             guard let chunk = head.remainingChunks.first,
                   let encodedChunk = chunk.encode() else {
                 let dropped = outboundQueue.removeFirst()
+                freedQueueSlot = true
                 forgetSeenPacketID(dropped.packetID)
                 dropped.onCompletion?(false)
                 continue
@@ -920,6 +926,7 @@ final class LoRaBridgeService: ObservableObject {
 
             if head.remainingChunks.isEmpty {
                 outboundQueue.removeFirst()
+                freedQueueSlot = true
                 packetsBridgedOutbound += 1
                 head.onCompletion?(true)
             } else {
@@ -931,6 +938,14 @@ final class LoRaBridgeService: ObservableObject {
 
         if !outboundQueue.isEmpty {
             scheduleNextDrain()
+        }
+
+        if freedQueueSlot,
+           outboundQueue.count < Limits.maxPendingOutboundPackets,
+           !isNotifyingCapacityAvailable {
+            isNotifyingCapacityAvailable = true
+            defer { isNotifyingCapacityAvailable = false }
+            onOutboundCapacityAvailable?()
         }
     }
 
@@ -945,7 +960,8 @@ final class LoRaBridgeService: ObservableObject {
         guard !seenPacketIDSet.contains(chunk.packetID) else {
             return
         }
-        guard let rawPacketBytes = reassembler.insert(chunk, now: now()) else {
+        let currentNow = now()
+        guard let rawPacketBytes = reassembler.insert(chunk, now: currentNow) else {
             return
         }
         guard var packet = BitchatPacket.from(rawPacketBytes) else {
@@ -955,6 +971,31 @@ final class LoRaBridgeService: ObservableObject {
         // Reject ineligible packet types from entering the mesh over LoRa.
         guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return
+        }
+        if packet.type == MessageType.courierEnvelope.rawValue,
+           BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID) {
+            guard let envelope = CourierEnvelope.decode(packet.payload),
+                  !envelope.isExpired(at: currentNow) else {
+                return
+            }
+            if packet.signature == nil {
+                let nowMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
+                let skewMs = packet.timestamp > nowMs ? (packet.timestamp - nowMs) : (nowMs - packet.timestamp)
+                if skewMs > TransportConfig.bleMaxTimestampSkewMs / 2 {
+                    packet = BitchatPacket(
+                        type: packet.type,
+                        senderID: packet.senderID,
+                        recipientID: packet.recipientID,
+                        timestamp: nowMs,
+                        payload: packet.payload,
+                        signature: nil,
+                        ttl: packet.ttl,
+                        version: packet.version,
+                        route: packet.route,
+                        isRSR: packet.isRSR
+                    )
+                }
+            }
         }
 
         let canonicalPacketID = LoRaFrameCodec.stablePacketID(for: packet)

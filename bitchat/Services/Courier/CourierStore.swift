@@ -132,6 +132,11 @@ final class CourierStore: @unchecked Sendable {
     }
 
     private var envelopes: [StoredEnvelope] = []
+    /// Transient runtime tracking for external off-grid radio bridging (e.g. LoRa)
+    /// so carried envelopes rejected by a full radio queue or evicted before
+    /// air transmission remain retryable without altering the durable schema.
+    private var bridgedExternalRadioCiphertexts: Set<Data> = []
+    private var inFlightExternalRadioTokens: [Data: UUID] = [:]
     private let queue = DispatchQueue(label: "chat.bitchat.courier.store")
     private let fileStore: AppSupportFileStore
     private let now: () -> Date
@@ -197,26 +202,18 @@ final class CourierStore: @unchecked Sendable {
     /// resource bounds.
     @discardableResult
     func deposit(_ envelope: CourierEnvelope, from depositorNoiseKey: Data, tier: CourierDepositTier = .favorite) -> Bool {
-        depositReportingInsertion(envelope, from: depositorNoiseKey, tier: tier).accepted
-    }
-
-    func depositReportingInsertion(
-        _ envelope: CourierEnvelope,
-        from depositorNoiseKey: Data,
-        tier: CourierDepositTier = .favorite
-    ) -> (accepted: Bool, insertedNew: Bool) {
         let date = now()
         guard envelope.recipientTag.count == CourierEnvelope.tagLength,
               !envelope.ciphertext.isEmpty,
               envelope.ciphertext.count <= CourierEnvelope.maxCiphertextBytes,
               !envelope.isExpired(at: date) else {
-            return (false, false)
+            return false
         }
         // Reject expiries beyond the policy lifetime so depositors can't pin
         // storage longer than the outbox would retain the message itself.
         let maxExpiry = date.addingTimeInterval(CourierEnvelope.maxLifetimeSeconds + Limits.maxExpirySlack)
         guard envelope.expiry <= UInt64(maxExpiry.timeIntervalSince1970 * 1000) else {
-            return (false, false)
+            return false
         }
 
         return queue.sync {
@@ -236,18 +233,18 @@ final class CourierStore: @unchecked Sendable {
                 if pruned || envelopes[existing].copies != previousCopies {
                     persistLocked()
                 }
-                return (true, false)
+                return true
             }
 
             let perDepositorLimit = tier == .favorite ? Limits.maxPerFavoriteDepositor : Limits.maxPerVerifiedDepositor
             guard envelopes.filter({ $0.depositorNoiseKey == depositorNoiseKey }).count < perDepositorLimit else {
                 SecureLogger.debug("📦 Courier deposit rejected: per-depositor quota reached (\(tier.rawValue))", category: .courier)
-                return (false, false)
+                return false
             }
             if tier == .verified,
                envelopes.filter({ $0.tier == .verified }).count >= Limits.maxVerifiedEnvelopes {
                 SecureLogger.debug("📦 Courier deposit rejected: verified-tier pool full", category: .courier)
-                return (false, false)
+                return false
             }
             if envelopes.count >= Limits.maxEnvelopes {
                 // Shed already-handed-over retained prekey copies first, then
@@ -268,7 +265,7 @@ final class CourierStore: @unchecked Sendable {
                     SecureLogger.debug("📦 Courier store full - evicted favorite envelope stored at \(evicted.storedAt)", category: .courier)
                 } else {
                     SecureLogger.debug("📦 Courier deposit rejected: store full of favorite-tier mail", category: .courier)
-                    return (false, false)
+                    return false
                 }
             }
 
@@ -282,8 +279,9 @@ final class CourierStore: @unchecked Sendable {
                 copies: envelope.copies,
                 prekeyID: envelope.prekeyID
             ))
+            pruneExternalRadioTrackingLocked()
             persistLocked()
-            return (true, true)
+            return true
         }
     }
 
@@ -421,6 +419,45 @@ final class CourierStore: @unchecked Sendable {
         }
     }
 
+    /// Atomically claims carried envelopes that have not yet finished bridging
+    /// over an external radio (e.g. LoRa) and have no in-flight radio queue
+    /// attempt. Call `completeExternalRadioBridge` with `transmitted: true`
+    /// once air transmission completes (or if the envelope is permanently
+    /// ineligible for RF framing), or `false` on queue rejection/eviction so a
+    /// later queue drain or sweep retries the envelope.
+    func claimEnvelopesForExternalRadioBridge() -> [(envelope: CourierEnvelope, token: UUID)] {
+        let date = now()
+        return queue.sync {
+            guard !envelopes.isEmpty else { return [] }
+            if pruneExpiredLocked(at: date) {
+                persistLocked()
+            }
+            pruneExternalRadioTrackingLocked()
+            var claimed: [(envelope: CourierEnvelope, token: UUID)] = []
+            for stored in envelopes {
+                let key = stored.ciphertext
+                guard !bridgedExternalRadioCiphertexts.contains(key),
+                      inFlightExternalRadioTokens[key] == nil else {
+                    continue
+                }
+                let token = UUID()
+                inFlightExternalRadioTokens[key] = token
+                claimed.append((stored.envelope.withCopies(1), token))
+            }
+            return claimed
+        }
+    }
+
+    func completeExternalRadioBridge(ciphertext: Data, token: UUID, transmitted: Bool) {
+        queue.sync {
+            guard inFlightExternalRadioTokens[ciphertext] == token else { return }
+            inFlightExternalRadioTokens.removeValue(forKey: ciphertext)
+            if transmitted, envelopes.contains(where: { $0.ciphertext == ciphertext }) {
+                bridgedExternalRadioCiphertexts.insert(ciphertext)
+            }
+        }
+    }
+
     // MARK: - Spray-and-wait (on encountering another courier)
 
     #if DEBUG
@@ -494,6 +531,8 @@ final class CourierStore: @unchecked Sendable {
     func wipe() {
         queue.sync {
             envelopes.removeAll()
+            bridgedExternalRadioCiphertexts.removeAll()
+            inFlightExternalRadioTokens.removeAll()
             diskLoadDeferred = false
             fileStore.removeIgnoringErrors()
             publishCountLocked()
@@ -517,10 +556,20 @@ final class CourierStore: @unchecked Sendable {
         let before = envelopes.count
         envelopes.removeAll { $0.envelope.isExpired(at: date) }
         if envelopes.count != before {
+            pruneExternalRadioTrackingLocked()
             SecureLogger.debug("📦 Courier store pruned \(before - envelopes.count) expired envelope(s)", category: .courier)
             return true
         }
         return false
+    }
+
+    private func pruneExternalRadioTrackingLocked() {
+        guard !bridgedExternalRadioCiphertexts.isEmpty || !inFlightExternalRadioTokens.isEmpty else {
+            return
+        }
+        let active = Set(envelopes.map(\.ciphertext))
+        bridgedExternalRadioCiphertexts.formIntersection(active)
+        inFlightExternalRadioTokens = inFlightExternalRadioTokens.filter { active.contains($0.key) }
     }
 
     private func publishCountLocked() {

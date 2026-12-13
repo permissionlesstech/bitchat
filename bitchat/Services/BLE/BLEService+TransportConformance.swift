@@ -575,6 +575,11 @@ extension BLEService {
     func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {
         guard localIdentityState.setCapability(capability, enabled: enabled) else { return }
         sendAnnounce(forceSend: true)
+        if capability == .loraBridge, enabled {
+            notifyUI { [weak self] in
+                self?.flushCarriedCourierEnvelopesToExternalRadio()
+            }
+        }
     }
 
     /// Reachable peers currently advertising the `.gateway` capability.

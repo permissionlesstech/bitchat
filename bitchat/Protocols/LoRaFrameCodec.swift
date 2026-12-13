@@ -265,7 +265,26 @@ enum LoRaFrameCodec {
     /// TTL- and route-invariant 32-bit digest for LoRa chunk assembly & loop
     /// prevention: relays decrement TTL and swap source routes, so hashing only
     /// the immutable packet identity fields prevents BLE ↔ LoRa echo loops.
+    /// Sealed `CourierEnvelope` packets derive their digest strictly from the
+    /// immutable inner envelope (`recipientTag`, `expiry`, `prekeyID`,
+    /// `ciphertext`) so gateways can stamp a fresh outer BLE hop timestamp
+    /// without breaking LoRa deduplication across retries or multiple gateways.
     static func stablePacketID(for packet: BitchatPacket) -> UInt32 {
+        if packet.type == MessageType.courierEnvelope.rawValue,
+           let envelope = CourierEnvelope.decode(packet.payload) {
+            var preimage = Data(capacity: 32 + envelope.recipientTag.count + envelope.ciphertext.count)
+            preimage.append(packet.type)
+            preimage.append(envelope.recipientTag)
+            preimage.appendBigEndian(envelope.expiry)
+            if let prekeyID = envelope.prekeyID {
+                preimage.append(1)
+                preimage.appendBigEndian(prekeyID)
+            } else {
+                preimage.append(0)
+            }
+            preimage.append(envelope.ciphertext)
+            return stablePacketID(for: preimage)
+        }
         var preimage = Data(capacity: 32 + packet.payload.count)
         preimage.append(packet.type)
         preimage.append(packet.senderID)

@@ -65,6 +65,9 @@ final class MessageRouter {
     func retryBridgeCourierDeposits() {
         let hasCourierTransports = routes.transports.contains { $0 is MeshCourierTransporting }
         guard bridgeCourierDeposit != nil || hasCourierTransports else { return }
+        for transport in routes.transports {
+            (transport as? MeshCourierTransporting)?.flushCarriedCourierEnvelopesToExternalRadio()
+        }
         let currentDate = now()
         for (peerID, queue) in outbox.snapshot {
             guard courierDirectory.noiseKey(peerID) != nil else { continue }

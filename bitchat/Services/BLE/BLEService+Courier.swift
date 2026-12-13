@@ -100,6 +100,40 @@ extension BLEService {
         return sink(packet, onCompletion)
     }
 
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio() {
+        guard !isPanicSuspended,
+              localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
+              let sink = onOutboundMeshPacketForBridge else {
+            return
+        }
+        let store = courierStore
+        let claimed = store.claimEnvelopesForExternalRadioBridge()
+        guard !claimed.isEmpty else { return }
+        for (envelope, token) in claimed {
+            let ciphertext = envelope.ciphertext
+            guard let packet = makeExternalLoRaCourierPacket(envelope),
+                  LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
+                continue
+            }
+            let accepted = sink(packet) { transmitted in
+                store.completeExternalRadioBridge(
+                    ciphertext: ciphertext,
+                    token: token,
+                    transmitted: transmitted
+                )
+            }
+            if !accepted {
+                store.completeExternalRadioBridge(
+                    ciphertext: ciphertext,
+                    token: token,
+                    transmitted: false
+                )
+            }
+        }
+    }
+
     // MARK: Courier over the bridge
 
     /// Seals `content` into a courier envelope for relay parking (a bridge
@@ -172,15 +206,15 @@ extension BLEService {
 
     func makeExternalLoRaCourierPacket(_ envelope: CourierEnvelope) -> BitchatPacket? {
         guard let payload = envelope.withCopies(1).encode() else { return nil }
-        // Derive a deterministic timestamp from the envelope's expiry so repeated
-        // bridging attempts of the same envelope bytes produce one stable LoRa packetID.
-        let lifetimeMs = UInt64(CourierEnvelope.maxLifetimeSeconds * 1000)
-        let stableTimestamp = envelope.expiry > lifetimeMs ? (envelope.expiry - lifetimeMs) : envelope.expiry
+        // Stamp a fresh live BLE hop timestamp so multi-hop local relays on the
+        // receiving island pass `BLEIngressPacketGuard.validatePayload` even when
+        // the envelope was carried in `CourierStore` for hours; `LoRaFrameCodec`
+        // derives its packetID from the immutable inner envelope fields.
         return BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
             senderID: myPeerIDData,
             recipientID: nil,
-            timestamp: stableTimestamp,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
             payload: payload,
             signature: nil,
             ttl: LoRaRelayPolicy.maxBridgedInboundTTL
@@ -369,13 +403,12 @@ extension BLEService {
             self.messageQueue.async { [weak self] in
                 guard let self,
                       self.isCurrentPanicLifecycleGeneration(generation) else { return }
-                let outcome = store.depositReportingInsertion(envelope, from: depositorKey, tier: tier)
-                if outcome.accepted {
+                if store.deposit(envelope, from: depositorKey, tier: tier) {
                     SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
-                    if outcome.insertedNew,
-                       self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
-                       let bridgedPacket = self.makeExternalLoRaCourierPacket(envelope) {
-                        self.forwardPacketToLoRaBridgeIfEligible(bridgedPacket)
+                    if self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge) {
+                        self.notifyUI { [weak self] in
+                            self?.flushCarriedCourierEnvelopesToExternalRadio()
+                        }
                     }
                 }
             }

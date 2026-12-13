@@ -83,6 +83,10 @@ protocol MeshCourierTransporting: AnyObject {
         recipientNoiseKey: Data,
         onCompletion: (@MainActor @Sendable (Bool) -> Void)?
     ) -> Bool
+    /// Retries any unbridged carried envelopes in the local courier store over
+    /// an attached external radio bridge once capacity or connectivity returns.
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio()
 }
 
 extension MeshCourierTransporting {
@@ -96,6 +100,9 @@ extension MeshCourierTransporting {
     ) -> Bool {
         false
     }
+
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio() {}
 }
 
 /// Private groups: creator-signed state travels 1:1 over Noise sessions;
@@ -206,4 +213,9 @@ protocol MeshTriBandTransporting: AnyObject {
     /// and invokes `onCompletion` with `true` on full transmission or `false`
     /// if evicted/cleared before leaving the radio.
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket, _ onCompletion: (@MainActor @Sendable (Bool) -> Void)?) -> Bool)? { get set }
+
+    /// Flushes carried courier envelopes that have not yet been bridged over
+    /// the external radio when queue capacity frees up or a radio connects.
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio()
 }
