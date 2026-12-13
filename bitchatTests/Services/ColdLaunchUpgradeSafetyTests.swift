@@ -202,6 +202,37 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
 
+    func test_nostrPeerRouteStore_unreadableDirectoryKeepsStoredRoutes() async throws {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let stored = Data(repeating: 0x51, count: 32)
+        let lockedUpsert = Data(repeating: 0x52, count: 32)
+        let laterUpsert = Data(repeating: 0x53, count: 32)
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertTrue(seed.upsert(noisePublicKey: stored, nostrPubkey: String(repeating: "d", count: 64), nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+
+        // `stat` fails with EACCES, so `fileExists` says "no file" for a file that exists.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
+        let store = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false)
+        let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(store.upsert(noisePublicKey: lockedUpsert, nostrPubkey: String(repeating: "e", count: 64), nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        XCTAssertTrue(store.upsert(noisePublicKey: laterUpsert, nostrPubkey: String(repeating: "f", count: 64), nickname: "carol"))
+        AppSupportFileStore.drainPendingWrites()
+
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(Set(reloaded.routes.keys), [stored, lockedUpsert, laterUpsert])
+    }
+
     func test_nostrPeerRouteStore_preservesPubkeyOwnershipDuringUnlockRetryAndLockedUpserts() async {
         let keychain = MockKeychain()
         let center = NotificationCenter()

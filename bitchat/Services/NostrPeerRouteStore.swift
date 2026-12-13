@@ -371,8 +371,7 @@ final class NostrPeerRouteStore: ObservableObject {
         }
         defer { finishLoad() }
         AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let fileURL = fileStore.fileURL else {
             loadUnavailable = false
             hasUnloadedDiskData = false
             mergeStoredRoutes([])
