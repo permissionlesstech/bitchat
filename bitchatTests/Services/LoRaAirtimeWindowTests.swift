@@ -303,4 +303,88 @@ struct LoRaAirtimeWindowTests {
         #expect(bridge.recentFramesInLastMinute == 0)
         #expect(bridge.airtimeBudgetSnapshot.usedFrames == 0)
     }
+
+    @Test func backwardClockStepReArmsAirtimeExpiryAndClampsFutureTimestampsWithoutRecursion() throws {
+        let (defaults, suite) = makeAirtimeTestDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var currentNow = Date(timeIntervalSince1970: 1_800_830_000)
+        let backend = StubLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, now: { currentNow }, userDefaults: defaults)
+
+        var scheduledTimer: (delay: TimeInterval, fire: @MainActor () -> Void)?
+        var scheduleCalls = 0
+        bridge.scheduleAirtimeExpiry = { delay, action in
+            scheduleCalls += 1
+            scheduledTimer = (delay, action)
+        }
+
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-clock-step")
+
+        let packet = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_800_830_000_001,
+            payload: Data("clock-step".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        #expect(bridge.enqueueForLoRaBridge(packet))
+        #expect(scheduleCalls == 1)
+
+        // 1. Toggle off/on at t = +40s (so timer is scheduled at `current = +40s` for `oldest = 0s`),
+        // then step wall clock BACKWARD to `t = +30s` (`oldest < now <= scheduledAt`) when timer fires.
+        bridge.setEnabled(false)
+        currentNow = currentNow.addingTimeInterval(40.0)
+        scheduledTimer = nil
+        bridge.setEnabled(true)
+        let midWindowTimer = try #require(scheduledTimer)
+        let callsBeforeBackwardWake = scheduleCalls
+
+        scheduledTimer = nil
+        currentNow = currentNow.addingTimeInterval(-10.0) // t = +30s (<= +40s scheduledAt)
+        midWindowTimer.fire()
+        #expect(bridge.recentFramesInLastMinute == 1)
+        // Must re-arm for the remaining ~30s rather than wedging on `oldest == oldest`.
+        #expect(scheduleCalls == callsBeforeBackwardWake + 1)
+        let rearmedAfterSmallStep = try #require(scheduledTimer)
+        #expect(rearmedAfterSmallStep.delay > 29.0 && rearmedAfterSmallStep.delay < 31.0)
+
+        // 2. Large backward wall-clock rollback (e.g. -2 hours so `now < oldest`):
+        // timestamps clamp to `now` so the duty window stays bounded to <= 60s instead of 2h.
+        scheduledTimer = nil
+        currentNow = currentNow.addingTimeInterval(-7_200.0)
+        rearmedAfterSmallStep.fire()
+        #expect(bridge.recentFramesInLastMinute == 1)
+        let clampedTimer = try #require(scheduledTimer)
+        #expect(clampedTimer.delay <= LoRaBridgeService.Limits.airtimeWindowSeconds + 0.1)
+
+        // Advancing 61s past the clamped clock expires the window cleanly to 0.
+        scheduledTimer = nil
+        currentNow = currentNow.addingTimeInterval(61.0)
+        clampedTimer.fire()
+        #expect(bridge.recentFramesInLastMinute == 0)
+        #expect(scheduledTimer == nil)
+
+        // 3. Synchronous re-entrant `scheduleAirtimeExpiry` stub on a frozen clock must not recurse.
+        var syncStubCalls = 0
+        bridge.scheduleAirtimeExpiry = { _, action in
+            syncStubCalls += 1
+            action()
+        }
+        bridge.connectToRadio(deviceID: "radio-clock-step")
+        let secondPacket = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_800_830_000_002,
+            payload: Data("sync-reentrant".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        #expect(bridge.enqueueForLoRaBridge(secondPacket))
+        #expect(syncStubCalls == 1)
+    }
 }
