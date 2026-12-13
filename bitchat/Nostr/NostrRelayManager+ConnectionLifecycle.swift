@@ -317,8 +317,20 @@ extension NostrRelayManager {
     nonisolated static let defaultKeepalivePingIntervalSeconds: TimeInterval = 45.0
     nonisolated static let defaultKeepalivePongTimeoutSeconds: TimeInterval = 15.0
     nonisolated static let stalledTorRestartCooldownSeconds: TimeInterval = 120.0
+    nonisolated static let stalledTorRestartMaxCooldownSeconds: TimeInterval = 1800.0
     nonisolated static let sendTriggeredRecoveryCooldownSeconds: TimeInterval = 5.0
     nonisolated static let stalledTorFailedWaveThreshold: Int = 2
+
+    /// Minimum time after the last stalled-Tor restart before the next one:
+    /// 120s after the first, doubling after each restart that brought no DM
+    /// relay back, capped at 30 minutes.
+    nonisolated static func stalledTorRestartCooldown(afterConsecutiveRestarts restarts: Int) -> TimeInterval {
+        let doublings = min(max(restarts - 1, 0), 16)
+        return min(
+            stalledTorRestartCooldownSeconds * pow(2.0, Double(doublings)),
+            stalledTorRestartMaxCooldownSeconds
+        )
+    }
 
     enum BoundedPingOutcome: Sendable {
         case pong(Error?)
@@ -702,6 +714,7 @@ extension NostrRelayManager {
                 dmTorFailedPoolsInCurrentWave.removeAll()
                 dmTorFailedWaveCount = 0
                 lastStalledTorRestartAt = nil
+                consecutiveStalledTorRestarts = 0
             }
             flushConfirmedSendsAwaitingConnect(for: poolKey)
             flushMessageQueue(for: poolKey)
@@ -896,11 +909,13 @@ extension NostrRelayManager {
                dependencies.torIsForeground(),
                dependencies.restartTorForStalledCircuits != nil {
                 let now = dependencies.now()
+                let cooldown = Self.stalledTorRestartCooldown(afterConsecutiveRestarts: consecutiveStalledTorRestarts)
                 let cooldownPassed = lastStalledTorRestartAt.map {
-                    now.timeIntervalSince($0) >= Self.stalledTorRestartCooldownSeconds
+                    now.timeIntervalSince($0) >= cooldown
                 } ?? true
                 if cooldownPassed {
                     lastStalledTorRestartAt = now
+                    consecutiveStalledTorRestarts += 1
                     dmTorFailedWaveCount = 0
                     SecureLogger.warning(
                         "🔄 All DM relays failed across consecutive Tor circuits while Tor reported ready; restarting Arti",

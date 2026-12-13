@@ -270,6 +270,10 @@ final class NostrRelayManager: ObservableObject {
     /// Rate-limits automatic Arti restarts triggered by consecutive all-DM-relay
     /// failures while Tor still reports ready.
     var lastStalledTorRestartAt: Date? = nil
+    /// Stalled-Tor restarts since a DM relay last connected. Each one doubles
+    /// the wait before the next, so a relay-side block cannot keep Arti in a
+    /// fixed restart loop.
+    var consecutiveStalledTorRestarts: Int = 0
     /// Rate-limits immediate reconnect kicks triggered by outbound DM sends
     /// while no DM relay is connected or connecting.
     var lastSendTriggeredRecoveryAt: Date? = nil
@@ -601,10 +605,18 @@ final class NostrRelayManager: ObservableObject {
 
     /// Retries only disconnected relay pools that accumulated backoff or DNS failures.
     func recoverFailedRelays() {
+        recoverFailedRelays(in: nil)
+    }
+
+    /// Retries failed pools in `context` only, or in every context when nil.
+    func recoverFailedRelays(in context: TorURLSession.IsolationContext?) {
         guard dependencies.activationAllowed() else { return }
         var recoveredKeys: [RelayPoolKey] = []
         for index in relayStates.indices {
             let key = RelayPoolKey(url: relayStates[index].url, context: relayStates[index].isolationContext)
+            if let context, key.context != context {
+                continue
+            }
             guard !relayStates[index].isConnected,
                   connections[key] == nil,
                   relayStates[index].reconnectAttempts > 0 || relayStates[index].lastError != nil else {
@@ -617,7 +629,7 @@ final class NostrRelayManager: ObservableObject {
         }
         guard !recoveredKeys.isEmpty else { return }
         SecureLogger.info(
-            "🌐 Recovering \(recoveredKeys.count) failed Nostr relay pool(s) after network path change",
+            "🌐 Recovering \(recoveredKeys.count) failed Nostr relay pool(s)",
             category: .nostr
         )
         connectToRelayPools(recoveredKeys, shouldLog: true)
@@ -765,6 +777,7 @@ final class NostrRelayManager: ObservableObject {
         dmTorFailedPoolsInCurrentWave.removeAll()
         dmTorFailedWaveCount = 0
         lastStalledTorRestartAt = nil
+        consecutiveStalledTorRestarts = 0
         lastSendTriggeredRecoveryAt = nil
         inboundRouter.resetInboundTracking(clearReceivedCounts: true)
         inboundEventLogCount = 0
@@ -937,7 +950,9 @@ final class NostrRelayManager: ObservableObject {
                             dmTorFailedPoolsInCurrentWave.removeAll()
                             dependencies.rotateSessionForContext?(.nostrDM)
                         }
-                        recoverFailedRelays()
+                        // DM pools only: a DM send must not reset geohash or
+                        // courier backoff or time their reconnects to itself.
+                        recoverFailedRelays(in: .nostrDM)
                         ensureConnections(to: targetRelays, isolationContext: .nostrDM)
                     }
                 }
