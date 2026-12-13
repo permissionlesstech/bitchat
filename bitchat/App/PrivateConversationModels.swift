@@ -403,7 +403,7 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        let didIdentityChange = didReplaceIdentity ?? (nostrIdentityChanged || hasNoiseOrSigningKeyChange())
+        let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
         if didIdentityChange {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()

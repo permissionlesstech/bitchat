@@ -659,8 +659,12 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// Atomically reloads `NoiseEncryptionService` from Keychain after an
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
-    func reloadIdentityFromKeychain() {
+    func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
         let didReload: Bool = onEngine {
+            guard !isPanicSuspended else { return false }
+            if onlyIfPending {
+                guard pendingIdentityReload else { return false }
+            }
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
                 case .success, .itemNotFound:
@@ -692,14 +696,10 @@ final class BLEService: NSObject, @unchecked Sendable {
             pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
             return true
         }
-        guard didReload else { return }
-        if !isPanicSuspended {
-            restartGossipManager()
-        }
+        guard didReload, !isPanicSuspended else { return }
+        restartGossipManager()
         requestPeerDataPublish()
-        if !isPanicSuspended {
-            sendAnnounce(forceSend: true)
-        }
+        sendAnnounce(forceSend: true)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 BridgeCourierService.shared.refresh()
@@ -716,10 +716,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     }
 
     func retryPendingIdentityReloadIfNeeded() {
-        guard !isPanicSuspended else { return }
-        let shouldRetry = onEngine { pendingIdentityReload }
-        guard shouldRetry else { return }
-        reloadIdentityFromKeychain()
+        reloadIdentityFromKeychain(onlyIfPending: true)
     }
 
     func resetIdentityForPanic(
