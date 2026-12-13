@@ -1133,6 +1133,44 @@ final class NostrRelayManager: ObservableObject {
         state.completion(false)
     }
 
+    /// Cancels `.nostrGeo` confirmed sends that have not yet been written to any
+    /// connected socket (still waiting in `awaitingConnectPools`), strips unopened
+    /// `.nostrGeo` fan-out pools from already-transmitted sends so no additional
+    /// sockets publish a retired geohash persona, and drops queued unconfirmed
+    /// `.nostrGeo` events from `messageQueue`.
+    func cancelDeferredGeohashSends() {
+        var cancelledCompletions: [(Bool) -> Void] = []
+        for (eventID, var state) in Array(confirmedSends) {
+            let hasGeoAwaiting = state.awaitingPools.contains(where: { $0.context.isDynamicGeohash })
+            let hasGeoConnecting = state.awaitingConnectPools.contains(where: { $0.context.isDynamicGeohash })
+            let hasGeoDeferred = state.deferredPools.contains(where: { $0.context.isDynamicGeohash })
+            guard hasGeoAwaiting || hasGeoConnecting || hasGeoDeferred else { continue }
+
+            state.awaitingConnectPools = state.awaitingConnectPools.filter { !$0.context.isDynamicGeohash }
+            state.deferredPools = state.deferredPools.filter { !$0.context.isDynamicGeohash }
+            if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+                confirmedSends.removeValue(forKey: eventID)
+                cancelledCompletions.append(state.completion)
+            } else {
+                confirmedSends[eventID] = state
+            }
+        }
+        if !messageQueue.isEmpty {
+            var remaining: [PendingSend] = []
+            remaining.reserveCapacity(messageQueue.count)
+            for var item in messageQueue {
+                item.pendingPools = item.pendingPools.filter { !$0.context.isDynamicGeohash }
+                if !item.pendingPools.isEmpty {
+                    remaining.append(item)
+                }
+            }
+            messageQueue = remaining
+        }
+        for completion in cancelledCompletions {
+            completion(false)
+        }
+    }
+
     func enqueuePendingSend(
         _ event: NostrEvent,
         pendingPools: Set<RelayPoolKey>,

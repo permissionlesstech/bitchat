@@ -138,6 +138,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         messageID: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
+    func cancelDeferredGeohashRelaySends()
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     /// Sends a signed Nostr route binding payload over the Noise session.
@@ -220,6 +221,7 @@ extension ChatPrivateConversationContext {
         sendGeohashPrivateMessage(content, toRecipientHex: recipientHex, from: identity, messageID: messageID)
         completion(true)
     }
+    func cancelDeferredGeohashRelaySends() {}
 }
 
 extension ChatViewModel: ChatPrivateConversationContext {
@@ -321,6 +323,11 @@ extension ChatViewModel: ChatPrivateConversationContext {
             messageID: messageID,
             completion: completion
         )
+    }
+
+    func cancelDeferredGeohashRelaySends() {
+        (nostrRelayManager ?? NostrRelayManager.shared).cancelDeferredGeohashSends()
+        geohashNostrTransportStorage?.cancelDeferredGeohashSends()
     }
 
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {

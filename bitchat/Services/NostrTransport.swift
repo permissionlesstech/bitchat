@@ -20,6 +20,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
         private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
         private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
+        let cancelDeferredGeohashSends: @MainActor () -> Void
         let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
         /// (fail-closed behind Tor). A connected geohash/custom relay alone
@@ -46,6 +47,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             peerInteropStore: NostrPeerInteropStore = .shared,
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
+            cancelDeferredGeohashSends: (@MainActor () -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
         ) {
             self.notificationCenter = notificationCenter
@@ -61,6 +63,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
             self.customSendEventIsolated = sendEventIsolated
             self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
+            self.cancelDeferredGeohashSends = cancelDeferredGeohashSends ?? {}
             self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
             // Default pacer drives its throttle through the same injected
@@ -133,6 +136,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 },
                 sendEventImmediatelyIsolated: { event, context, completion in
                     NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
+                },
+                cancelDeferredGeohashSends: {
+                    NostrRelayManager.shared.cancelDeferredGeohashSends()
                 },
                 geohashForIdentity: { identity in
                     let pubHex = identity.publicKeyHex.lowercased()
@@ -736,6 +742,11 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
     func resetGeohashAcks(preservingAccountPubkeyHex: String? = nil) {
         dependencies.ackPacer.resetGeohashAcks(preservingAccountPubkeyHex: preservingAccountPubkeyHex)
+    }
+
+    @MainActor
+    func cancelDeferredGeohashSends() {
+        dependencies.cancelDeferredGeohashSends()
     }
 
     /// Returns the active Nostr sender public key (lowercased hex), used to bind

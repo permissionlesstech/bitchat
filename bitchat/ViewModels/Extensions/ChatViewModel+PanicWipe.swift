@@ -232,6 +232,7 @@ extension ChatViewModel {
         setGeoDmSubscriptionID(nil)
         _ = clearGeoSamplingSubs()
         cachedGeohashIdentity = nil
+        lastObservedDeviceSeedState = .absent
         clearNostrKeyMappingsForPanic()
         // Every pubkey seen in any geohash this session, with when.
         participantTracker.clear()

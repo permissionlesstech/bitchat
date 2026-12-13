@@ -11,6 +11,7 @@ import Combine
 import Foundation
 import os
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("Identity Restore Geohash ACK & DM Fencing Tests", .serialized)
@@ -579,6 +580,387 @@ struct IdentityRestoreGeohashAckAndDMTests {
             try? await Task.sleep(nanoseconds: 450_000_000)
             #expect(sentEvents.withLock { $0.isEmpty })
             #expect(!vm.hasSentGeoDeliveryAck("lazy-geo-deliv-1", fromIdentity: lazyGeoIdentity.publicKeyHex))
+        }
+    }
+
+    @Test("Panic wipe clears device-seed rotation snapshots on ChatViewModel and NostrIdentityBridge and never retains raw seed bytes")
+    func panicWipeClearsDeviceSeedSnapshotsAndNeverRetainsRawSeedMaterial() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let accountIdentity = try NostrIdentity.generate()
+            let seedA = Data((0..<32).map { UInt8(0x50 + $0) })
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedA)
+
+            let conversations = ConversationStore()
+            let suite = "geo-panic-seed-wipe-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+
+            _ = try vm.deriveNostrIdentity(forGeohash: "9q8yyk")
+            let expectedDigest = NostrIdentityBridge.deviceSeedFingerprint(for: seedA)
+            #expect(expectedDigest != seedA)
+            #expect(vm.lastObservedDeviceSeedState == .present(expectedDigest))
+            #expect(idBridge.lastMaterializedDeviceSeedFingerprintSnapshot() == expectedDigest)
+
+            #expect(vm.panicClearAllData(restartServices: false))
+
+            #expect(vm.lastObservedDeviceSeedState == .absent)
+            #expect(idBridge.lastMaterializedDeviceSeedFingerprintSnapshot() == nil)
+            #expect(idBridge.persistedDeviceSeedState() == .absent)
+            #expect(idBridge.exportDeviceSeedIfPresent() == nil)
+        }
+    }
+
+    @Test("Device-seed rotation cancels relay-held awaiting-connect GeoDM wraps before socket connect while reconciling already-published relay OKs")
+    func seedRotationCancelsRelayHeldDeferredGeohashWrapsAndReconcilesAlreadyPublishedRelayAcks() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let accountIdentity = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let seedA = Data(repeating: 0x1A, count: 32)
+            let seedB = Data(repeating: 0x2B, count: 32)
+            let seedC = Data(repeating: 0x3C, count: 32)
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedA)
+
+            let relayURL = try #require(NostrRelayManager.builtInRelays.first)
+            let sessionRegistry = GeoRotationRelaySessionRegistry()
+            let relayManager = NostrRelayManager(
+                dependencies: NostrRelayManagerDependencies(
+                    activationAllowed: { true },
+                    userTorEnabled: { true },
+                    hasMutualFavorites: { true },
+                    hasLocationPermission: { false },
+                    mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                    locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                    torEnforced: { true },
+                    torIsReady: { true },
+                    torIsForeground: { true },
+                    awaitTorReady: { $0(true) },
+                    makeSession: { sessionRegistry.session(for: .nostrDM) },
+                    scheduleAfter: { delay, action in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                    },
+                    now: { Date() },
+                    jitterUnit: { 0.5 },
+                    notificationCenter: NotificationCenter(),
+                    customRelays: { [] },
+                    makeSessionForContext: { context in
+                        sessionRegistry.session(for: context)
+                    }
+                )
+            )
+            defer { relayManager.resetForPanicWipe() }
+
+            relayManager.connect()
+            let dmConnected = await TestHelpers.waitUntil(
+                { relayManager.isDMRelayConnected },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(dmConnected)
+
+            let makeRelayBackedTransport: () -> NostrTransport = {
+                NostrTransport(
+                    keychain: keychain,
+                    idBridge: idBridge,
+                    dependencies: NostrTransport.Dependencies(
+                        notificationCenter: NotificationCenter(),
+                        loadFavorites: { [:] },
+                        favoriteStatusForNoiseKey: { _ in nil },
+                        favoriteStatusForPeerID: { _ in nil },
+                        currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                        registerPendingGiftWrap: { _ in },
+                        sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                        sendEventImmediately: { event, completion in
+                            relayManager.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
+                        },
+                        scheduleAfter: { delay, action in
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                        },
+                        relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                        ackPacer: NostrTransport.sharedAckPacer,
+                        sendEventIsolated: { event, ctx in
+                            relayManager.sendEvent(event, isolationContext: ctx)
+                        },
+                        sendEventImmediatelyIsolated: { event, ctx, completion in
+                            relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                        },
+                        cancelDeferredGeohashSends: {
+                            relayManager.cancelDeferredGeohashSends()
+                        },
+                        geohashForIdentity: { identity in
+                            let hex = identity.publicKeyHex.lowercased()
+                            if (try? idBridge.deriveIdentity(forGeohash: "9q8yyk"))?.publicKeyHex.lowercased() == hex {
+                                return "9q8yyk"
+                            }
+                            return relayManager.geohash(forDerivedPubkeyHex: hex)
+                        }
+                    )
+                )
+            }
+
+            let accountTransport = makeRelayBackedTransport()
+            let geoTransport = makeRelayBackedTransport()
+
+            let conversations = ConversationStore()
+            let suite = "geo-deferred-cancel-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                nostrTransport: accountTransport,
+                nostrActivationAllowed: { true },
+                panicMediaWipe: {}
+            )
+            vm.nostrRelayManager = relayManager
+            vm.geohashNostrTransportStorage = geoTransport
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            let geoContext = TorURLSession.IsolationContext.nostrGeo("9q8yyk")
+            let geoIdentityA = try vm.deriveNostrIdentity(forGeohash: "9q8yyk")
+            relayManager.recordDerivedGeohashIdentity(pubkeyHex: geoIdentityA.publicKeyHex, geohash: "9q8yyk")
+            let geoPeer = PeerID(nostr_: recipient.publicKeyHex)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: geoPeer)
+            vm.registerGeoDMGeohash("9q8yyk", for: geoPeer)
+
+            // Part 1: `.nostrGeo` socket is still opening (`awaitingConnectPools`); wrap is held by relayManager.
+            vm.privateConversationCoordinator.sendPrivateMessage("held-while-connecting", to: geoPeer)
+            let deferredMsg = try #require(conversations.conversationsByID[.directPeer(geoPeer)]?.messages.last)
+            let parkedInConfirmedSends = await TestHelpers.waitUntil(
+                {
+                    relayManager.confirmedSends.values.contains {
+                        !$0.awaitingConnectPools.isEmpty && $0.awaitingPools.isEmpty
+                    }
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(parkedInConfirmedSends)
+            let connectingGeoSocket = try #require(sessionRegistry.connection(context: geoContext, url: relayURL))
+            #expect(connectingGeoSocket.sentEvents().isEmpty)
+
+            // Rotate `seedA -> seedB` before `.nostrGeo` finishes opening.
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: accountIdentity)
+
+            #expect(!relayManager.confirmedSends.values.contains {
+                $0.awaitingPools.contains(where: { $0.context.isDynamicGeohash })
+                    || $0.awaitingConnectPools.contains(where: { $0.context.isDynamicGeohash })
+            })
+            let deferredAfterRotate = try #require(
+                conversations.conversationsByID[.directPeer(geoPeer)]?.messages.first { $0.id == deferredMsg.id }
+            )
+            if case .failed = deferredAfterRotate.deliveryStatus {
+                // Expected: relay-held wrap was cancelled before socket connect.
+            } else {
+                Issue.record("Expected deferred GeoDM to fail on seed rotation, got \(deferredAfterRotate.deliveryStatus)")
+            }
+
+            // Now complete the `.nostrGeo` socket handshake: `flushConfirmedSendsAwaitingConnect` must NOT publish the retired wrap.
+            sessionRegistry.setCompletePingImmediately(true, for: geoContext)
+            sessionRegistry.completeAllPendingPings(for: geoContext)
+            let geoPoolKey = RelayPoolKey(url: relayURL, context: geoContext)
+            let geoConnected = await TestHelpers.waitUntil(
+                { relayManager.connectedConnection(for: geoPoolKey) != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(geoConnected)
+            #expect(sessionRegistry.allSentEvents(for: geoContext).isEmpty)
+
+            // Part 2: With `.nostrGeo` already connected, send a GeoDM under `seedB` so the EVENT frame is written before rotation.
+            let geoIdentityB = try vm.deriveNostrIdentity(forGeohash: "9q8yyk")
+            relayManager.recordDerivedGeohashIdentity(pubkeyHex: geoIdentityB.publicKeyHex, geohash: "9q8yyk")
+            vm.privateConversationCoordinator.sendPrivateMessage("published-before-rotation", to: geoPeer)
+            let publishedMsg = try #require(conversations.conversationsByID[.directPeer(geoPeer)]?.messages.last)
+            let writtenToWire = await TestHelpers.waitUntil(
+                { !connectingGeoSocket.sentEvents().isEmpty },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(writtenToWire)
+            let wireEvent = try #require(connectingGeoSocket.sentEvents().first)
+
+            // Rotate `seedB -> seedC` while awaiting NIP-01 `OK` for the already-transmitted frame.
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedC)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: accountIdentity)
+
+            // Relay confirms `OK` for the already-published event: status reconciles to `.sent` instead of staying `.failed`.
+            relayManager.resolveConfirmedSend(eventID: wireEvent.id, poolKey: geoPoolKey, accepted: true)
+            let reconciled = await TestHelpers.waitUntil(
+                {
+                    conversations.conversationsByID[.directPeer(geoPeer)]?.messages
+                        .first(where: { $0.id == publishedMsg.id })?.deliveryStatus == .sent
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(reconciled)
+        }
+    }
+}
+
+private final class GeoRotationRelaySessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [TorURLSession.IsolationContext: GeoRotationMockRelaySession] = [:]
+
+    func session(for context: TorURLSession.IsolationContext) -> GeoRotationMockRelaySession {
+        lock.withLock {
+            if let existing = sessions[context] {
+                return existing
+            }
+            let created = GeoRotationMockRelaySession(completePingImmediately: context == .nostrDM)
+            sessions[context] = created
+            return created
+        }
+    }
+
+    func setCompletePingImmediately(_ value: Bool, for context: TorURLSession.IsolationContext) {
+        session(for: context).setCompletePingImmediately(value)
+    }
+
+    func completeAllPendingPings(for context: TorURLSession.IsolationContext) {
+        session(for: context).completeAllPendingPings()
+    }
+
+    func allSentEvents(for context: TorURLSession.IsolationContext) -> [NostrEvent] {
+        session(for: context).allSentEvents()
+    }
+
+    func connection(context: TorURLSession.IsolationContext, url: String) -> GeoRotationMockRelayConnection? {
+        lock.withLock { sessions[context]?.latestConnection(for: url) }
+    }
+}
+
+private final class GeoRotationMockRelaySession: NostrRelaySessionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var completePingImmediately: Bool
+    private var connectionsByURL: [String: [GeoRotationMockRelayConnection]] = [:]
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func setCompletePingImmediately(_ value: Bool) {
+        lock.withLock { completePingImmediately = value }
+    }
+
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        lock.withLock {
+            let conn = GeoRotationMockRelayConnection(completePingImmediately: completePingImmediately)
+            connectionsByURL[url.absoluteString, default: []].append(conn)
+            return conn
+        }
+    }
+
+    func latestConnection(for url: String) -> GeoRotationMockRelayConnection? {
+        lock.withLock { connectionsByURL[url]?.last }
+    }
+
+    func completeAllPendingPings() {
+        let conns = lock.withLock { connectionsByURL.values.flatMap { $0 } }
+        for conn in conns {
+            conn.completePendingPings()
+        }
+    }
+
+    func allSentEvents() -> [NostrEvent] {
+        let conns = lock.withLock { connectionsByURL.values.flatMap { $0 } }
+        return conns.flatMap { $0.sentEvents() }
+    }
+}
+
+private final class GeoRotationMockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let completePingImmediately: Bool
+    private var sentStrings: [String] = []
+    private var pendingPongs: [@Sendable (Error?) -> Void] = []
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func resume() {}
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        _ = closeCode
+        _ = reason
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+        if case .string(let text) = message {
+            lock.withLock { sentStrings.append(text) }
+        }
+        completionHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        _ = completionHandler
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        if completePingImmediately {
+            pongReceiveHandler(nil)
+        } else {
+            lock.withLock { pendingPongs.append(pongReceiveHandler) }
+        }
+    }
+
+    func completePendingPings() {
+        let handlers = lock.withLock { () -> [@Sendable (Error?) -> Void] in
+            let copy = pendingPongs
+            pendingPongs.removeAll()
+            return copy
+        }
+        for handler in handlers {
+            handler(nil)
+        }
+    }
+
+    func sentEvents() -> [NostrEvent] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> NostrEvent? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "EVENT",
+                  let dict = arr[1] as? [String: Any],
+                  let event = try? NostrEvent(from: dict) else {
+                return nil
+            }
+            return event
         }
     }
 }

@@ -417,7 +417,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         let effectivePreviousState: NostrIdentityBridge.PersistedDeviceSeedState
         if case .present = lastObservedDeviceSeedState {
             effectivePreviousState = lastObservedDeviceSeedState
-        } else if let materialized = idBridge.lastMaterializedDeviceSeedSnapshot() {
+        } else if let materialized = idBridge.lastMaterializedDeviceSeedFingerprintSnapshot() {
             effectivePreviousState = .present(materialized)
         } else {
             effectivePreviousState = lastObservedDeviceSeedState
@@ -425,8 +425,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
         let didRotateOrClearExistingSeed: Bool
         switch (effectivePreviousState, currentSeedState) {
-        case (.present(let previousSeed), .present(let currentSeed)):
-            didRotateOrClearExistingSeed = previousSeed != currentSeed
+        case (.present(let previousFingerprint), .present(let currentFingerprint)):
+            didRotateOrClearExistingSeed = previousFingerprint != currentFingerprint
         case (.present, .absent):
             didRotateOrClearExistingSeed = true
         default:
@@ -434,10 +434,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
 
         lastObservedDeviceSeedState = currentSeedState
-        if case .present(let currentSeed) = currentSeedState {
-            idBridge.recordMaterializedDeviceSeed(currentSeed)
+        if case .present(let currentFingerprint) = currentSeedState {
+            idBridge.recordMaterializedDeviceSeedFingerprint(currentFingerprint)
         } else {
-            idBridge.recordMaterializedDeviceSeed(nil)
+            idBridge.recordMaterializedDeviceSeedFingerprint(nil)
         }
 
         guard didRotateOrClearExistingSeed else { return }
@@ -1114,8 +1114,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.idBridge = idBridge
         let initialSeedState = idBridge.persistedDeviceSeedState()
         self.lastObservedDeviceSeedState = initialSeedState
-        if case .present(let initialSeed) = initialSeedState {
-            idBridge.recordMaterializedDeviceSeed(initialSeed)
+        if case .present(let initialFingerprint) = initialSeedState {
+            idBridge.recordMaterializedDeviceSeedFingerprint(initialFingerprint)
         }
         self.identityManager = identityManager
         self.conversations = conversations

@@ -100,6 +100,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
         cacheGeneration &+= 1
         currentIdentityCache = nil
         deviceSeedCache = nil
+        lastMaterializedDeviceSeedFingerprint = nil
         derivedIdentityCache.removeAll()
         cacheLock.unlock()
     }
@@ -180,23 +181,36 @@ final class NostrIdentityBridge: @unchecked Sendable {
 
     // MARK: - Per-Geohash Identities (Location Channels)
 
+    private static let deviceSeedFingerprintDomain = Data("bitchat:nostr-device-seed-fingerprint:v1\0".utf8)
+
+    /// Returns a non-secret 32-byte SHA-256 fingerprint of `seed` so rotation
+    /// checks never retain raw device-seed key material in memory.
+    static func deviceSeedFingerprint(for seed: Data) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: deviceSeedFingerprintDomain)
+        hasher.update(data: seed)
+        return Data(hasher.finalize())
+    }
+
     enum PersistedDeviceSeedState: Equatable, Sendable {
+        /// Holds a non-secret SHA-256 fingerprint of the persisted 32-byte seed.
         case present(Data)
         case absent
         case unavailable
     }
 
-    // Tracks the most recent 32-byte device seed materialized by this bridge so
-    // seed rotations are still detected even if `deriveIdentity(forGeohash:)`
-    // lazily created a seed directly on `NostrIdentityBridge` before restore.
-    private var lastMaterializedDeviceSeed: Data?
+    // Tracks a non-secret SHA-256 fingerprint of the most recent 32-byte device
+    // seed materialized by this bridge so seed rotations are still detected even
+    // if `deriveIdentity(forGeohash:)` lazily created a seed directly on
+    // `NostrIdentityBridge` before restore.
+    private var lastMaterializedDeviceSeedFingerprint: Data?
 
     /// Returns a stable device seed used to derive unlinkable per-geohash identities,
     /// along with whether the seed is durably backed by Keychain and safe to cache.
     private func getOrCreateDeviceSeed() throws -> (seed: Data, durable: Bool, generation: UInt64) {
         cacheLock.lock()
         if let cached = deviceSeedCache {
-            lastMaterializedDeviceSeed = cached
+            lastMaterializedDeviceSeedFingerprint = Self.deviceSeedFingerprint(for: cached)
             let generation = cacheGeneration
             cacheLock.unlock()
             return (cached, true, generation)
@@ -208,7 +222,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
 
         cacheLock.lock()
         if let cached = deviceSeedCache {
-            lastMaterializedDeviceSeed = cached
+            lastMaterializedDeviceSeedFingerprint = Self.deviceSeedFingerprint(for: cached)
             let generation = cacheGeneration
             cacheLock.unlock()
             return (cached, true, generation)
@@ -222,7 +236,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
             let currentGen = cacheGeneration
             if currentGen == generation {
                 deviceSeedCache = existing
-                lastMaterializedDeviceSeed = existing
+                lastMaterializedDeviceSeedFingerprint = Self.deviceSeedFingerprint(for: existing)
             }
             cacheLock.unlock()
             return (existing, currentGen == generation, generation)
@@ -254,7 +268,7 @@ final class NostrIdentityBridge: @unchecked Sendable {
             let currentGen = cacheGeneration
             if currentGen == generation {
                 deviceSeedCache = seed
-                lastMaterializedDeviceSeed = seed
+                lastMaterializedDeviceSeedFingerprint = Self.deviceSeedFingerprint(for: seed)
                 persisted = true
             } else {
                 persisted = false
@@ -335,14 +349,15 @@ final class NostrIdentityBridge: @unchecked Sendable {
     func persistedDeviceSeedState() -> PersistedDeviceSeedState {
         cacheLock.lock()
         if let cached = deviceSeedCache {
+            let fingerprint = Self.deviceSeedFingerprint(for: cached)
             cacheLock.unlock()
-            return .present(cached)
+            return .present(fingerprint)
         }
         cacheLock.unlock()
 
         switch keychain.loadWithResult(key: deviceSeedKey, service: keychainService) {
         case .success(let data) where data.count == 32:
-            return .present(data)
+            return .present(Self.deviceSeedFingerprint(for: data))
         case .success, .itemNotFound:
             return .absent
         case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
@@ -350,15 +365,15 @@ final class NostrIdentityBridge: @unchecked Sendable {
         }
     }
 
-    func lastMaterializedDeviceSeedSnapshot() -> Data? {
+    func lastMaterializedDeviceSeedFingerprintSnapshot() -> Data? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return lastMaterializedDeviceSeed
+        return lastMaterializedDeviceSeedFingerprint
     }
 
-    func recordMaterializedDeviceSeed(_ seed: Data?) {
+    func recordMaterializedDeviceSeedFingerprint(_ fingerprint: Data?) {
         cacheLock.lock()
-        lastMaterializedDeviceSeed = seed
+        lastMaterializedDeviceSeedFingerprint = fingerprint
         cacheLock.unlock()
     }
 
