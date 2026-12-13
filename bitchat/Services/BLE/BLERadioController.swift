@@ -267,7 +267,7 @@ final class BLERadioController: @unchecked Sendable {
         scheduler.updateRSSIThreshold(
             connectedCount: connectedCount,
             connectedOrConnectingLinkCount: linkStateStore.connectedOrConnectingPeripheralCount,
-            now: Date()
+            now: ContinuousClock.now
         )
     }
 
@@ -289,10 +289,10 @@ final class BLERadioController: @unchecked Sendable {
             rssi: rssi.intValue,
             name: String(advertisedName),
             isConnectable: isConnectable,
-            discoveredAt: Date()
+            discoveredAt: ContinuousClock.now
         )
         if isConnectable {
-            recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: candidate.discoveredAt)
+            recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: Date())
         }
         let existingState = linkStateStore.state(forPeripheralID: peripheralID).map(BLEExistingConnectionState.init)
 
@@ -332,7 +332,7 @@ final class BLERadioController: @unchecked Sendable {
                 let state = linkStateStore.state(forPeripheralID: peripheralID)
                 return state?.isConnected == true || state?.isConnecting == true
             },
-            now: Date()
+            now: ContinuousClock.now
         )
 
         switch decision {
@@ -353,13 +353,13 @@ final class BLERadioController: @unchecked Sendable {
         guard delegate?.radioIsPanicSuspended() == false else { return }
         let peripheral = candidate.peripheral
         let peripheralID = candidate.peripheralID
-        linkStateStore.beginConnecting(to: peripheral, at: Date())
+        linkStateStore.beginConnecting(to: peripheral, at: ContinuousClock.now)
         peripheral.delegate = peripheralDelegate
         // No CBConnectPeripheralOptionNotifyOn* keys. Those options are what
         // makes iOS raise the lock-screen "accessory would like to open
         // bitchat" prompt, and accepting it names the app.
         central.connect(peripheral, options: nil)
-        scheduler.recordConnectionAttempt(at: Date())
+        scheduler.recordConnectionAttempt(at: ContinuousClock.now)
         SecureLogger.debug("\(logPrefix): \(candidate.name) [RSSI:\(candidate.rssi)]", category: .ble)
 
         queue.asyncAfter(deadline: .now() + TransportConfig.bleConnectTimeoutSeconds) { [weak self] in
@@ -385,7 +385,7 @@ final class BLERadioController: @unchecked Sendable {
             SecureLogger.debug("⏱️ Timeout: \(candidate.name)", category: .ble)
             central.cancelPeripheralConnection(peripheral)
             self.delegate?.radioTearDownPeripheralLink(peripheralID)
-            self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
+            self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: ContinuousClock.now)
             self.tryConnectFromQueue()
         }
     }
@@ -402,20 +402,20 @@ final class BLERadioController: @unchecked Sendable {
         scheduler.recordConnectionFailure(peripheralID: peripheralID)
     }
 
-    func recordDisconnectError(peripheralID: String, at date: Date) {
-        scheduler.recordDisconnectError(peripheralID: peripheralID, at: date)
+    func recordDisconnectError(peripheralID: String) {
+        scheduler.recordDisconnectError(peripheralID: peripheralID, at: ContinuousClock.now)
     }
 
-    func recordRedundantLinkRetirement(peripheralID: String, at date: Date = Date()) {
-        scheduler.recordRedundantLinkRetirement(peripheralID: peripheralID, at: date)
+    func recordRedundantLinkRetirement(peripheralID: String) {
+        scheduler.recordRedundantLinkRetirement(peripheralID: peripheralID, at: ContinuousClock.now)
     }
 
     func recordRecentPeripheral(_ peripheral: CBPeripheral, peripheralID: String, at date: Date) {
         recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
     }
 
-    func pruneConnectionTimeouts(before cutoff: Date) {
-        scheduler.pruneConnectionTimeouts(before: cutoff)
+    func pruneConnectionTimeouts(olderThan window: TimeInterval) {
+        scheduler.pruneConnectionTimeouts(olderThan: window, now: ContinuousClock.now)
     }
 
     /// Panic wipe: drop the candidate queue, backoff state, and RSSI
@@ -488,10 +488,14 @@ final class BLERadioController: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, let central = self.central else { return }
             let now = Date()
+            let attemptNow = ContinuousClock.now
             var cancelled = 0
             for state in self.linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
-                let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
-                guard age > TransportConfig.bleConnectTimeoutSeconds else { continue }
+                // No attempt stamp marks an indefinite pending connect: always stale.
+                let isStale = state.lastConnectionAttempt.map {
+                    $0.duration(to: attemptNow) > .seconds(TransportConfig.bleConnectTimeoutSeconds)
+                } ?? true
+                guard isStale else { continue }
                 let peripheralID = state.peripheral.identifier.uuidString
                 self.expectedCancelledConnects[peripheralID] = now
                 central.cancelPeripheralConnection(state.peripheral)

@@ -159,8 +159,7 @@ extension BLEService {
         messageDeduplicator.cleanup()
         
         // Clean old connection timeout backoff entries (> window)
-        let timeoutCutoff = now.addingTimeInterval(-TransportConfig.bleConnectTimeoutBackoffWindowSeconds)
-        radio.pruneConnectionTimeouts(before: timeoutCutoff)
+        radio.pruneConnectionTimeouts(olderThan: TransportConfig.bleConnectTimeoutBackoffWindowSeconds)
 
         // Consolidate all engine-owned cleanup into a single messageQueue dispatch
         // instead of four separate async hops per cleanup cycle.
