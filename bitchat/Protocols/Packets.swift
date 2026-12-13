@@ -147,6 +147,7 @@ struct AnnouncementPacket {
 /// `[version=0x01][type][length][value]...`
 /// - TLV `0x01`: canonical minimal little-endian `PeerCapabilities`
 /// - TLV `0x02`: 32-byte Ed25519 signing public key
+/// - TLV `0x03`: optional epoch, alias and Ed25519 signature (76 bytes)
 ///
 /// Unknown TLVs are skipped for forward compatibility. Unknown versions,
 /// duplicates, non-canonical capability fields, and malformed lengths are
@@ -157,10 +158,12 @@ struct AuthenticatedPeerStatePacket: Equatable {
 
     let capabilities: PeerCapabilities
     let signingPublicKey: Data
+    var rotationBinding: Data? = nil
 
     private enum TLVType: UInt8 {
         case capabilities = 0x01
         case signingPublicKey = 0x02
+        case rotationBinding = 0x03
     }
 
     func encode() -> Data? {
@@ -171,6 +174,10 @@ struct AuthenticatedPeerStatePacket: Equatable {
         var writer = TLVWriter(lengthWidth: .oneByte, prefix: Data([Self.currentVersion]))
         writer.append(TLVType.capabilities.rawValue, capabilityBytes)
         writer.append(TLVType.signingPublicKey.rawValue, signingPublicKey)
+        if let rotationBinding {
+            guard rotationBinding.count == RotatingPresence.bindingLength else { return nil }
+            writer.append(TLVType.rotationBinding.rawValue, rotationBinding)
+        }
         return writer.data
     }
 
@@ -180,6 +187,7 @@ struct AuthenticatedPeerStatePacket: Equatable {
         var reader = TLVReader(data, lengthWidth: .oneByte, startOffset: 1)
         var capabilities: PeerCapabilities?
         var signingPublicKey: Data?
+        var rotationBinding: Data?
 
         loop: while true {
             switch reader.next() {
@@ -203,6 +211,9 @@ struct AuthenticatedPeerStatePacket: Equatable {
                     guard signingPublicKey == nil,
                           value.count == Self.signingPublicKeyLength else { return nil }
                     signingPublicKey = value
+                case .rotationBinding:
+                    guard rotationBinding == nil, value.count == RotatingPresence.bindingLength else { return nil }
+                    rotationBinding = value
                 }
             }
         }
@@ -210,7 +221,8 @@ struct AuthenticatedPeerStatePacket: Equatable {
         guard let capabilities, let signingPublicKey else { return nil }
         return AuthenticatedPeerStatePacket(
             capabilities: capabilities,
-            signingPublicKey: signingPublicKey
+            signingPublicKey: signingPublicKey,
+            rotationBinding: rotationBinding
         )
     }
 }

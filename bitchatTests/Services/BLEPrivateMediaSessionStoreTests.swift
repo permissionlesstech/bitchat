@@ -1,4 +1,5 @@
 import BitFoundation
+import CryptoKit
 import Foundation
 import os
 import Testing
@@ -7,6 +8,67 @@ import Testing
 struct BLEPrivateMediaSessionStoreTests {
     private let peer = PeerID(str: "aaaaaaaaaaaaaaaa")
     private let fingerprint = "ABCDEF0123456789"
+
+    @Test func presenceRequiresLiveProofAndExpiresWithSession() throws {
+        let date = Date(timeIntervalSince1970: 360000)
+        let alice = Curve25519.KeyAgreement.PrivateKey()
+        let bob = Curve25519.KeyAgreement.PrivateKey()
+        let signer = Curve25519.Signing.PrivateKey()
+        let key = signer.publicKey.rawRepresentation
+        let binding = try RotatingPresence.binding(local: alice, signing: signer, at: date)
+        let offer = AuthenticatedPeerStatePacket(
+            capabilities: .privateMedia, signingPublicKey: key, rotationBinding: binding
+        )
+        let bytes = try #require(offer.encode())
+        #expect(AuthenticatedPeerStatePacket.decode(from: bytes) == offer)
+        #expect(AuthenticatedPeerStatePacket.decode(from: bytes + Data([3, 76]) + binding) == nil)
+        #expect(AuthenticatedPeerStatePacket.decode(from: bytes.dropLast()) == nil)
+        let incoming = try #require(RotatingPresence(
+            binding: binding, remoteStatic: alice.publicKey.rawRepresentation,
+            signingKey: key, local: bob, at: date
+        ))
+        let reply = try RotatingPresence.binding(local: bob, signing: signer, at: date)
+        let sender = try #require(RotatingPresence(
+            binding: reply, remoteStatic: bob.publicKey.rawRepresentation,
+            signingKey: key, local: alice, at: date
+        ))
+        let store = BLEPrivateMediaSessionStore()
+        let generation = UUID()
+        _ = store.beginAuthenticatedGeneration(for: peer, fingerprint: fingerprint, generation: generation)
+        #expect(!store.installPresence(incoming, for: peer, generation: generation))
+        _ = store.applyAuthenticatedPeerState(
+            for: peer, fingerprint: fingerprint, generation: generation, capabilities: .privateMedia
+        )
+        #expect(store.installPresence(incoming, for: peer, generation: generation))
+        #expect(!store.installPresence(incoming, for: peer, generation: generation))
+        #expect(!store.observePresence(sender.outgoing, for: peer, generation: UUID(), at: date))
+        #expect(store.observePresence(sender.outgoing, for: peer, generation: generation, at: date))
+        #expect(!store.observePresence(sender.outgoing, for: peer, generation: generation, at: date))
+        store.notePresenceOffer(for: peer, generation: generation, epoch: 100)
+        #expect(store.presenceRefreshesDue(epoch: 100).isEmpty)
+        // Receiving their next proof first must not mark our next offer as sent.
+        let next = date.addingTimeInterval(3600)
+        let binding101 = try RotatingPresence.binding(local: alice, signing: signer, at: next)
+        let newer = try #require(RotatingPresence(
+            binding: binding101, remoteStatic: alice.publicKey.rawRepresentation,
+            signingKey: key, local: bob, at: next
+        ))
+        #expect(store.installPresence(newer, for: peer, generation: generation))
+        #expect(store.presenceRefreshesDue(epoch: 101).first?.1 == generation)
+        store.notePresenceOffer(for: peer, generation: UUID(), epoch: 101)
+        #expect(store.presenceRefreshesDue(epoch: 101).first?.1 == generation)
+        store.notePresenceOffer(for: peer, generation: generation, epoch: 101)
+        #expect(store.presenceRefreshesDue(epoch: 101).isEmpty)
+        // If the remote clock leads ours, the same accepted proof must
+        // still allow exactly one new local alias on our next tick.
+        let previous = try #require(store.presenceRefreshesDue(epoch: 102).first?.2)
+        let refreshed = try #require(previous.refreshed(local: bob, at: next.addingTimeInterval(3600)))
+        #expect(store.installPresence(refreshed, for: peer, generation: generation))
+        #expect(!store.installPresence(refreshed, for: peer, generation: generation))
+        _ = store.beginAuthenticatedGeneration(for: peer, fingerprint: fingerprint, generation: UUID())
+        #expect(store.presenceRefreshesDue(epoch: 102).isEmpty)
+        #expect(!store.installPresence(incoming, for: peer, generation: generation))
+    }
 
     @Test func sameGenerationReconciliationDoesNotRearmProofMachinery() {
         let store = BLEPrivateMediaSessionStore()

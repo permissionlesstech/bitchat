@@ -59,6 +59,10 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
     private struct PeerSessionState {
         var sessionGeneration: UUID?
         var authenticatedState: BLEAuthenticatedPeerStateObservation?
+        var presence: RotatingPresence?
+        var observedPresence = false
+        var offeredEpoch: UInt32?
+        var sentEpoch: UInt32?
         var proofTimeoutMarker: BLEPrivateMediaProofTimeoutMarker?
         var proofWatchdog: BLEPrivateMediaProofWatchdog?
         var pendingPolicyResolution: BLEPendingPrivateMediaPolicyResolution?
@@ -174,6 +178,65 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Ephemeral direct presence (shares the exact proof lifecycle)
+
+    /// A duplicate state echo must not restart transmission or replay admission.
+    func installPresence(_ offer: RotatingPresence, for peer: PeerID, generation: UUID) -> Bool {
+        lock.withLock {
+            guard var state = peers[peer], state.sessionGeneration == generation,
+                  state.authenticatedState?.sessionGeneration == generation else { return false }
+            if let previous = state.presence, previous.epoch > offer.epoch { return false }
+            if state.presence?.epoch != offer.epoch {
+                state.presence = offer
+                state.observedPresence = false
+            }
+            // A fast peer may roll over before us. Updating its binding must
+            // neither suppress our next offer nor resend our old alias.
+            let epoch = UInt32(offer.outgoing.timestamp / 3_600_000)
+            let shouldSend = state.sentEpoch.map { epoch > $0 } ?? true
+            if shouldSend { state.sentEpoch = epoch }
+            peers[peer] = state
+            return shouldSend
+        }
+    }
+
+    func observePresence(
+        _ packet: BitchatPacket, for peer: PeerID, generation: UUID, at date: Date
+    ) -> Bool {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation,
+                  !state.observedPresence, state.presence?.matches(packet, at: date) == true else { return false }
+            peers[peer]?.observedPresence = true
+            return true
+        }
+    }
+
+    func notePresenceOffer(for peer: PeerID, generation: UUID, epoch: UInt32) {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation else { return }
+            if let last = state.offeredEpoch, last >= epoch { return }
+            peers[peer]?.offeredEpoch = epoch
+        }
+    }
+
+    func hasOfferedPresence(for peer: PeerID, generation: UUID, epoch: UInt32) -> Bool {
+        lock.withLock {
+            peers[peer]?.sessionGeneration == generation && peers[peer]?.offeredEpoch == epoch
+        }
+    }
+
+    /// This read never consumes an offer. A temporarily unavailable link
+    /// can still participate on a later tick of the same epoch.
+    func presenceRefreshesDue(epoch: UInt32) -> [(PeerID, UUID, RotatingPresence)] {
+        lock.withLock {
+            peers.compactMap { peer, state in
+                guard let generation = state.sessionGeneration, let presence = state.presence else { return nil }
+                if let last = state.offeredEpoch, last >= epoch { return nil }
+                return (peer, generation, presence)
+            }
+        }
+    }
+
     // MARK: Generation transitions
 
     /// Installs a freshly authenticated generation: rotates the proof
@@ -193,6 +256,10 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             let watchdogNonce = UUID()
             state.sessionGeneration = generation
             state.authenticatedState = nil
+            state.presence = nil
+            state.observedPresence = false
+            state.offeredEpoch = nil
+            state.sentEpoch = nil
             state.proofTimeoutMarker = nil
             state.proofWatchdog = BLEPrivateMediaProofWatchdog(
                 fingerprint: fingerprint,
@@ -498,6 +565,10 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             guard var state = peers[peerID] else { return nil }
             state.sessionGeneration = nil
             state.authenticatedState = nil
+            state.presence = nil
+            state.observedPresence = false
+            state.offeredEpoch = nil
+            state.sentEpoch = nil
             state.proofTimeoutMarker = nil
             state.proofWatchdog = nil
             state.stateSendProgress = nil

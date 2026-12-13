@@ -370,17 +370,55 @@ extension BLEService {
         }
     }
 
+    func refreshRotatingPresence(at date: Date) {
+        guard TransportConfig.rotatingPresenceEnabled else { return }
+        let epoch = PeerIDRotation.epoch(at: date)
+        for (peer, generation, previous) in privateMediaSessions.presenceRefreshesDue(epoch: epoch) {
+            guard hasCurrentNoiseAuthenticatedLink(to: peer),
+                  noiseService.sessionGeneration(for: peer) == generation else { continue }
+            emitAuthenticatedPeerStatePacket(to: peer)
+            if let refreshed = noiseService.refreshPresence(previous, at: date) {
+                sendRotatingPresence(refreshed, to: peer, generation: generation)
+            }
+        }
+    }
+
+    private func sendRotatingPresence(_ presence: RotatingPresence, to peer: PeerID, generation: UUID) {
+        guard noiseService.sessionGeneration(for: peer) == generation,
+              privateMediaSessions.installPresence(presence, for: peer, generation: generation) else { return }
+        let epoch = UInt32(presence.outgoing.timestamp / 3_600_000)
+        // A remote offer can arrive before our own announcement timer fires.
+        if !privateMediaSessions.hasOfferedPresence(for: peer, generation: generation, epoch: epoch) {
+            emitAuthenticatedPeerStatePacket(to: peer)
+        }
+        guard privateMediaSessions.hasOfferedPresence(for: peer, generation: generation, epoch: epoch),
+              noiseService.sessionGeneration(for: peer) == generation else { return }
+        _ = sendPacketDirected(
+            presence.outgoing, to: peer,
+            requireDirectPeerLink: true, requireNoiseAuthenticatedPeerLink: true
+        )
+    }
+
     private func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
         let capabilities = localIdentityState.snapshot().advertisedCapabilities
+        let now = Date()
+        let generation = TransportConfig.rotatingPresenceEnabled && hasCurrentNoiseAuthenticatedLink(to: normalizedPeerID)
+            ? noiseService.sessionGeneration(for: normalizedPeerID) : nil
         let state = AuthenticatedPeerStatePacket(
             capabilities: capabilities,
-            signingPublicKey: noiseService.getSigningPublicKeyData()
+            signingPublicKey: noiseService.getSigningPublicKeyData(),
+            rotationBinding: generation == nil ? nil : noiseService.localRotationBinding(at: now)
         )
         guard let payload = BLENoisePayloadFactory.authenticatedPeerState(state) else {
             SecureLogger.error("Failed to encode authenticated peer state", category: .security)
             return
         }
         sendNoisePayload(payload, to: normalizedPeerID)
+        if let generation, state.rotationBinding != nil {
+            privateMediaSessions.notePresenceOffer(
+                for: normalizedPeerID, generation: generation, epoch: PeerIDRotation.epoch(at: now)
+            )
+        }
     }
 
     func handleAuthenticatedPeerState(
@@ -452,6 +490,16 @@ extension BLEService {
         // Bounded echo lets initiator/responder converge even when message 3,
         // the initial proof, or an earlier echo was dropped on BLE.
         sendAuthenticatedPeerStateEcho(to: normalizedPeerID)
+        // Optional and independent of capability/receipt policy. Only a signed
+        // offer on the live generation permits one unsigned, direct hint.
+        if TransportConfig.rotatingPresenceEnabled,
+           let binding = state.rotationBinding,
+           hasCurrentNoiseAuthenticatedLink(to: normalizedPeerID),
+           let presence = noiseService.rotatingPresence(
+               binding: binding, remoteStatic: publicKey, signingKey: state.signingPublicKey, at: Date()
+           ) {
+            sendRotatingPresence(presence, to: normalizedPeerID, generation: generation)
+        }
         // Purge any prekey bundle cached under a different/legacy signing key
         // and verify any pending bundle that arrived before Noise auth landed.
         prekeyBundleStore.invalidate(forNoiseKey: publicKey, unlessSignedBy: state.signingPublicKey)

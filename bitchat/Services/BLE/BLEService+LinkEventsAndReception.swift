@@ -361,7 +361,8 @@ extension BLEService {
         to peripheral: CBPeripheral,
         characteristic: CBCharacteristic,
         priority: BLEOutboundWritePriority,
-        requiredAuthenticatedPeer: PeerID?
+        requiredAuthenticatedPeer: PeerID?,
+        queueOnBackpressure: Bool
     ) -> Bool {
         let uuid = peripheral.identifier.uuidString
         if let peerID = requiredAuthenticatedPeer {
@@ -382,6 +383,7 @@ extension BLEService {
                 peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
                 return true
             }
+            guard queueOnBackpressure else { return false }
 
             let attempt = pendingPeripheralWrites.enqueueReportingAcceptance(
                 data: data,
@@ -864,6 +866,16 @@ extension BLEService {
         link: BLEIngressLinkID,
         linkDescription: String
     ) {
+        // An alias is never a routing identity. Consume before attribution,
+        // duplicate caches, last-seen updates, gossip and relay scheduling.
+        if packet.type == MessageType.announceV2.rawValue {
+            guard TransportConfig.rotatingPresenceEnabled,
+                  let owner = linkBindings.boundPeer(for: link),
+                  linkAuth.isAuthenticated(link, for: owner),
+                  let generation = noiseService.sessionGeneration(for: owner) else { return }
+            _ = privateMediaSessions.observePresence(packet, for: owner, generation: generation, at: Date())
+            return
+        }
         let claimedSenderID = PeerID(hexData: packet.senderID)
         let linkBoundPeerID = linkBindings.boundPeer(for: link)
         let context = acceptedIngressContext(
@@ -997,6 +1009,8 @@ extension BLEService {
         boundPeerID: PeerID? = nil,
         ingressLink: BLEIngressLinkID? = nil
     ) {
+        // Reassembled, bridged or injected frames lack the direct link proof.
+        guard packet.type != MessageType.announceV2.rawValue else { return }
         let context = BLEReceivePipeline.context(
             for: packet,
             localPeerID: myPeerID,
@@ -1058,13 +1072,7 @@ extension BLEService {
             guard handleAnnounce(packet, from: senderID) else { return }
 
         case .announceV2:
-            // Parsed and ignored on purpose. The wire format and derivations are
-            // implemented and tested (see PeerIDRotation, AnnounceV2Packet), but
-            // consuming presence from it needs the replacement identity binding
-            // and the peer-list policy for unverified presence, both of which are
-            // still open questions in docs/PEER-ID-ROTATION.md. Accepting it now
-            // would add unauthenticated entries to the peer list.
-            break
+            return
 
         case .message:
             guard handleMessage(packet, from: senderID) else { return }

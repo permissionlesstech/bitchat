@@ -309,7 +309,8 @@ extension BLEService {
         centrals: [CBCentral],
         characteristic: CBMutableCharacteristic,
         context: String,
-        requiredAuthenticatedPeer: PeerID?
+        requiredAuthenticatedPeer: PeerID?,
+        queueOnBackpressure: Bool = true
     ) -> Bool {
         let eligible: [CBCentral]
         if let peerID = requiredAuthenticatedPeer {
@@ -327,6 +328,7 @@ extension BLEService {
             if peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: eligible) == true {
                 return true
             }
+            guard queueOnBackpressure else { return false }
             return enqueuePendingNotificationIfAccepted(
                 data: data,
                 centrals: eligible,
@@ -376,6 +378,11 @@ extension BLEService {
         spoolEnqueuedAt: Date? = nil
     ) -> Bool {
         guard !isPanicSuspended else { return false }
+
+        // Retry buffers retain bytes without the authenticated link binding.
+        // A presence hint can only go out immediately on its proven link.
+        let isPresenceHint = packet.type == MessageType.announceV2.rawValue
+        guard !isPresenceHint || requireNoiseAuthenticatedPeerLink else { return false }
 
         let allLinks = snapshotAllLinks()
         let states = allLinks.peripheralStates
@@ -470,6 +477,9 @@ extension BLEService {
         )
 
         if let chunk = plan.fragmentChunkSize {
+            // Reassembly loses the authenticated physical ingress. Do not
+            // fragment or queue a best-effort rotating presence hint.
+            guard !isPresenceHint else { return false }
             guard !plan.selectedLinks.peripheralIDs.isEmpty || !plan.selectedLinks.centralIDs.isEmpty else {
                 return false
             }
@@ -484,7 +494,8 @@ extension BLEService {
         }
 
         // If directed and we currently have no links to forward on, spool for a short window
-        if let only = plan.directedPeerHint,
+        if !isPresenceHint,
+           let only = plan.directedPeerHint,
            plan.shouldSpoolDirectedPacket {
             spoolDirectedPacket(
                 packet,
@@ -508,7 +519,8 @@ extension BLEService {
                         to: s.peripheral,
                         characteristic: ch,
                         priority: outboundPriority,
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
+                        queueOnBackpressure: !isPresenceHint
                     ) || acceptedByPhysicalLink
                 } else {
                     writeOrEnqueue(data, to: s.peripheral, characteristic: ch, priority: outboundPriority)
@@ -525,7 +537,8 @@ extension BLEService {
                         centrals: targets,
                         characteristic: ch,
                         context: "directed",
-                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
+                        requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil,
+                        queueOnBackpressure: !isPresenceHint
                     ) || acceptedByPhysicalLink
                 } else {
                     let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"

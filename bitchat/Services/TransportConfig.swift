@@ -3,6 +3,9 @@ import Foundation
 /// Centralized knobs for transport- and UI-related limits.
 /// Keep values aligned with existing behavior when replacing magic numbers.
 enum TransportConfig {
+    // Only enable for coordinated direct-link trials. v1 remains linkable.
+    static let rotatingPresenceEnabled = false
+
     // BLE / Protocol
     static let bleDefaultFragmentSize: Int = 469            // ~512 MTU minus protocol overhead
     static let messageTTLDefault: UInt8 = 7                 // Default TTL for mesh flooding
