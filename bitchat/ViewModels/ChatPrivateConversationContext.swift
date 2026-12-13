@@ -34,6 +34,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// while the app is backgrounded or the phone is locked must not emit
     /// instant read receipts or suppress notifications.
     var isAppActive: Bool { get }
+    var networkActivationAllowed: Bool { get }
     /// Whether the user's current privacy posture allows emitting read receipts.
     var sendReadReceiptsEnabled: Bool { get }
     var nostrKeyMapping: [PeerID: String] { get }
@@ -182,6 +183,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
 }
 
 extension ChatPrivateConversationContext {
+    var networkActivationAllowed: Bool { true }
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }

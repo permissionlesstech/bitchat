@@ -17,14 +17,58 @@ extension ChatViewModel {
     // MARK: - Encrypted Local History & Disappearing Timers
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
-        encryptedHistoryStore.timer(for: peerID)
+        effectiveDisappearingTimer(for: peerID)
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
+        for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
+            if timer == .off {
+                encryptedHistoryStore.setTimer(.off, for: alias)
+            } else if encryptedHistoryStore.timer(for: alias) != .off
+                        || conversations.conversationsByID[.directPeer(alias)] != nil {
+                encryptedHistoryStore.setTimer(timer, for: alias)
+            }
+        }
         encryptedHistoryStore.setTimer(timer, for: peerID)
         pruneExpiredPrivateMessages(for: peerID)
+        pruneAllExpiredPrivateMessages()
         scheduleNextExpirationSweep()
         flushPersistedPrivateHistorySynchronously()
+    }
+
+    private func linkedDisappearingTimerAliases(for peerID: PeerID) -> [PeerID] {
+        guard !peerID.isGroup, !(peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil) else {
+            return [peerID]
+        }
+        let aliases = peerIdentityCoordinator.peerUnreadAliases(for: peerID)
+        var candidates: [PeerID] = [peerID]
+        for candidate in [aliases.noiseKeyPeerID, aliases.noiseKeyPeerID?.toShort(), aliases.nostrPeerID].compactMap({ $0 }) {
+            if !(candidate.isGeoDM && geoDMGeohashByPeerID[candidate] != nil),
+               !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
+        if aliases.noiseKeyPeerID == nil,
+           peerID.isGeoDM,
+           let mappedPubkey = nostrKeyMapping[peerID]?.lowercased(),
+           let linkedNoiseKey = favoriteNoiseKey(forNostrPubkey: mappedPubkey)
+               ?? hybridAccountDMConversationKey(forNostrPubkey: mappedPubkey)?.noiseKey {
+            let linkedStable = PeerID(hexData: linkedNoiseKey)
+            if peerIdentityCoordinator.peerUnreadAliases(for: linkedStable).nostrPeerID == peerID {
+                for candidate in [linkedStable, linkedStable.toShort()] where !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return candidates
+    }
+
+    func effectiveDisappearingTimer(for peerID: PeerID) -> DisappearingTimer {
+        var effective = encryptedHistoryStore.timer(for: peerID)
+        for alias in linkedDisappearingTimerAliases(for: peerID) where alias != peerID {
+            effective = DisappearingTimer.stricter(effective, encryptedHistoryStore.timer(for: alias))
+        }
+        return effective
     }
 
     private func invalidateEncryptedRemoteMedia(in messages: [BitchatMessage]) {
@@ -58,7 +102,7 @@ extension ChatViewModel {
         now: Date
     ) -> [BitchatMessage]? {
         guard case .direct(let handle) = id else { return nil }
-        let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
+        let timer = effectiveDisappearingTimer(for: handle.routingPeerID)
         let retained = EncryptedHistoryStore.filterMessages(conversation.messages, timer: timer, now: now)
         return retained.count > EncryptedHistoryStore.maxMessagesPerConversation
             ? Array(retained.suffix(EncryptedHistoryStore.maxMessagesPerConversation))
@@ -83,19 +127,22 @@ extension ChatViewModel {
     /// Invalidates cached Blossom media belonging to ephemeral or already-expired
     /// direct chats that will not be persisted across app termination. When
     /// `targetPeerID` is provided, only unpersisted media from that conversation
-    /// is invalidated so live RAM media in other ephemeral chats stays intact.
+    /// (and its linked unconsolidated aliases) is invalidated so live RAM media
+    /// in other ephemeral chats stays intact.
     func invalidateUnpersistedEncryptedRemoteMedia(for targetPeerID: PeerID? = nil, now: Date = Date()) {
         var unpersistedCandidates: [EncryptedRemoteMediaDescriptor] = []
         var persistingFileNames = Set<String>()
         var persistingCacheKeys = Set<String>()
-        let targetConversationID = targetPeerID.map { ConversationID.directPeer($0) }
+        let targetConversationIDs = targetPeerID.map {
+            Set(linkedDisappearingTimerAliases(for: $0).map(ConversationID.directPeer))
+        }
 
         for (id, conversation) in conversations.conversationsByID {
             guard let persistedMessages = persistedDirectMessages(for: id, in: conversation, now: now) else {
                 continue
             }
             let persistedIDs = Set(persistedMessages.map(\.id))
-            let collectUnpersisted = targetConversationID == nil || id == targetConversationID
+            let collectUnpersisted = targetConversationIDs?.contains(id) ?? true
 
             for message in conversation.messages {
                 guard let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content) else {
@@ -145,7 +192,7 @@ extension ChatViewModel {
         for (id, _) in conversations.conversationsByID {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
-            let timer = encryptedHistoryStore.timer(for: peerID)
+            let timer = effectiveDisappearingTimer(for: peerID)
             guard let duration = timer.duration, duration > 0 else { continue }
             let cutoff = now.addingTimeInterval(-duration)
             let existing = conversations.conversationsByID[id]?.messages ?? []
@@ -176,6 +223,7 @@ extension ChatViewModel {
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) },
             synchronous: true
         )
     }
@@ -538,7 +586,7 @@ extension ChatViewModel {
     }
 
     func pruneExpiredPrivateMessages(for peerID: PeerID, now: Date = Date()) {
-        let timer = encryptedHistoryStore.timer(for: peerID)
+        let timer = effectiveDisappearingTimer(for: peerID)
         if timer == .ephemeral {
             invalidateUnpersistedEncryptedRemoteMedia(for: peerID, now: now)
             return
@@ -562,7 +610,7 @@ extension ChatViewModel {
         }
         guard case .direct(let handle) = targetID else { return }
         let peerID = handle.routingPeerID
-        let timer = encryptedHistoryStore.timer(for: peerID)
+        let timer = effectiveDisappearingTimer(for: peerID)
         guard let duration = timer.duration, duration > 0 else { return }
         let cutoff = now.addingTimeInterval(-duration)
         guard let conversation = conversations.conversationsByID[targetID] else {
@@ -583,7 +631,7 @@ extension ChatViewModel {
         for (id, conversation) in conversations.conversationsByID {
             guard case .direct(let handle) = id,
                   let oldestMessage = conversation.messages.first else { continue }
-            let timer = encryptedHistoryStore.timer(for: handle.routingPeerID)
+            let timer = effectiveDisappearingTimer(for: handle.routingPeerID)
             guard let duration = timer.duration, duration > 0 else { continue }
             // Conversation messages are maintained in non-decreasing timestamp
             // order, so the first message always has the earliest expiration.
@@ -706,7 +754,7 @@ extension ChatViewModel {
         let unreadSet = Set(snapshot.unreadPeerIDs)
         for (rawPeerID, messages) in snapshot.messagesByPeerID where !messages.isEmpty {
             let peerID = PeerID(str: rawPeerID)
-            let currentTimer = encryptedHistoryStore.timer(for: peerID)
+            let currentTimer = effectiveDisappearingTimer(for: peerID)
             guard currentTimer != .ephemeral else { continue }
             let mappedSenderPubkey = snapshot.nostrKeyMapping[rawPeerID] ?? nostrKeyMapping[peerID]
             let retained = EncryptedHistoryStore.filterMessages(messages, timer: currentTimer, now: now)
@@ -774,7 +822,8 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
         )
     }
 
@@ -795,7 +844,8 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.scopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs,
+                effectiveTimer: { self.effectiveDisappearingTimer(for: $0) }
             )
             self.historyPersistTask = nil
         }

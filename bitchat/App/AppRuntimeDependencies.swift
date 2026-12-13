@@ -4,6 +4,8 @@ import Foundation
 import Tor
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Runtime service seams injected into `AppRuntime` so startup, lifecycle,
@@ -94,6 +96,8 @@ struct AppRuntimeDependencies {
     }
     #if os(iOS)
     var endLocationLiveRefresh: () -> Void = { LocationStateManager.shared.endLiveRefresh(force: true) }
+    #elseif os(macOS)
+    var isMacApplicationActive: () -> Bool = { NSApp?.isActive ?? false }
     #endif
     var isApplicationBackgrounded: () -> Bool = {
         #if os(iOS)
