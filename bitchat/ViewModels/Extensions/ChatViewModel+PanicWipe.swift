@@ -25,6 +25,13 @@ extension ChatViewModel {
     /// media caches when replacing the active identity.
     @MainActor
     func resetMediaAndVoiceForIdentityChange() {
+        // Abort active or finalizing outgoing voice capture synchronously first:
+        // `liveVoiceCoordinator.resetForPanic()` leaves the iOS system PTT channel,
+        // which synchronously invokes `onSystemTransmitEnded -> voiceRecordingVM.finish(...)`.
+        NotificationCenter.default.post(
+            name: VoiceRecordingViewModel.abortForIdentityChangeNotification,
+            object: nil
+        )
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
         cancelAllLegacyPrivateMediaConsents()

@@ -22,6 +22,8 @@ enum VoiceNoteTarget: Equatable {
 @Observable
 @MainActor
 final class VoiceRecordingViewModel {
+    static let abortForIdentityChangeNotification = Notification.Name("bitchat.voiceRecordingAbortForIdentityChange")
+
     enum State: Equatable {
         case idle
         case requestingPermission
@@ -120,6 +122,26 @@ final class VoiceRecordingViewModel {
     /// synchronously before media deletion proceeds.
     @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var identityAbortObserver: NSObjectProtocol?
+
+    init() {
+        identityAbortObserver = NotificationCenter.default.addObserver(
+            forName: Self.abortForIdentityChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.panicWipe()
+            }
+        }
+    }
+
+    deinit {
+        if let identityAbortObserver {
+            NotificationCenter.default.removeObserver(identityAbortObserver)
+        }
+        hintDismissTask?.cancel()
+    }
 
     func formattedDuration(for date: Date) -> String {
         let clamped = max(0, state.duration(for: date))
