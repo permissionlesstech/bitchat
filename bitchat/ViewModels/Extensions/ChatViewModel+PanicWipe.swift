@@ -32,6 +32,7 @@ extension ChatViewModel {
             name: VoiceRecordingViewModel.abortForIdentityChangeNotification,
             object: nil
         )
+        publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
         cancelAllLegacyPrivateMediaConsents()

@@ -686,6 +686,11 @@ final class BLEService: NSObject, @unchecked Sendable {
                 pendingPrekeyBundles.removeAll()
                 scheduledRelays.cancelAll()
                 privateMediaTransferAdmissions.cancelAll()
+                // Wipe inside the `onEngine` barrier (`messageQueue -> storageLock`
+                // matches `BLEFileTransferHandler.storeIncomingFile`) so a post-swap
+                // `messageQueue` receive task cannot save a new payload under the
+                // new delivery generation and have a trailing wipe delete it.
+                incomingFileStore.wipeManagedMediaForIdentityChange()
             } else {
                 pauseTokens = []
                 transfers = []
@@ -711,7 +716,6 @@ final class BLEService: NSObject, @unchecked Sendable {
                     }
                 }
             }
-            incomingFileStore.wipeManagedMediaForIdentityChange()
         }
         if !isPanicSuspended {
             restartGossipManager()
