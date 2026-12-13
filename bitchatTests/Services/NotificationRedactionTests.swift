@@ -14,22 +14,9 @@ import UserNotifications
 /// global store made whichever ran second depend on the other's cleanup — which
 /// passed locally and failed in CI.
 struct NotificationRedactionTests {
-    private final class RecordingDeliverer {
-        var requests: [UNNotificationRequest] = []
-    }
-
-    private func makeService(
-        hidePreviews: Bool
-    ) -> (NotificationService, RecordingDeliverer) {
-        let deliverer = RecordingDeliverer()
-        var deps = NotificationService.Dependencies.noop
-        deps.deliver = { deliverer.requests.append($0) }
-        let service = NotificationService(
-            isRunningTestsProvider: { false },
-            dependencies: deps,
-            hidePreviewsProvider: { hidePreviews }
-        )
-        return (service, deliverer)
+    private func makeService(hidePreviews: Bool) -> (NotificationService, NotificationRecorder) {
+        let recorder = NotificationRecorder()
+        return (recorder.makeService(hidePreviews: hidePreviews), recorder)
     }
 
     private func isolatedDefaults() -> UserDefaults {
