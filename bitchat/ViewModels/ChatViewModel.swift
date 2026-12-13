@@ -1043,7 +1043,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.groupOutboxStore = GroupOutboxStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: userDefaults
         )
         self.nostrPeerRouteStore = NostrPeerRouteStore(
             keychain: keychain,
