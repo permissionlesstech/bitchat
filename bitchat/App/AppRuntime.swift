@@ -708,6 +708,11 @@ private extension AppRuntime {
                     return
                 }
                 guard self.chatViewModel.networkActivationAllowed else { return }
+                if self.started,
+                   self.chatViewModel.torPendingActivity == nil,
+                   self.chatViewModel.torTransientStatus == nil {
+                    self.syncInitialTorStatusIfNeeded()
+                }
                 self.chatViewModel.ensureNostrMessageHandlingSubscribed()
                 if self.isBackgroundedForWork {
                     self.hasDeferredBackgroundGeoWork = true
@@ -833,7 +838,11 @@ private extension AppRuntime {
             dependencies.userTorEnabled() &&
             dependencies.torIsAutoStartAllowed() &&
             !dependencies.torIsReady() {
-            chatViewModel.handleTorWillStart(torEnabled: true)
+            if dependencies.torBootstrapDidStall() && !dependencies.torIsReadyOrStarting() {
+                chatViewModel.handleTorBootstrapDidStall()
+            } else {
+                chatViewModel.handleTorWillStart(torEnabled: true)
+            }
         } else if !dependencies.torEnforced() {
             SecureLogger.info("Development build: Tor bypass enabled.", category: .tor)
         }

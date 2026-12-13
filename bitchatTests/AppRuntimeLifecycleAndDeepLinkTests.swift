@@ -277,6 +277,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         // 1. Closed activation gate (e.g. post-panic push revocation holding a temporary Tor lease):
         // `.TorWillStart`, `.TorWillRestart`, and `.TorBootstrapDidStall` must not arm UI banners.
         let closedCenter = NotificationCenter()
+        let closedActivation = CurrentValueSubject<Bool, Never>(false)
+        let closedTorStarting = Box(true)
+        let closedTorStalled = Box(false)
         var closedDeps = makeDeps(
             locationManager: makeLocationManager(),
             torEnforced: true,
@@ -285,8 +288,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torIsReady: false
         )
         closedDeps.notificationCenter = closedCenter
-        closedDeps.activationAllowed = { false }
-        closedDeps.activationAllowedPublisher = { Just(false).eraseToAnyPublisher() }
+        closedDeps.activationAllowed = { closedActivation.value }
+        closedDeps.activationAllowedPublisher = { closedActivation.eraseToAnyPublisher() }
+        closedDeps.torIsReadyOrStarting = { closedTorStarting.withLock { $0 } }
+        closedDeps.torBootstrapDidStall = { closedTorStalled.withLock { $0 } }
 
         let closedRuntime = AppRuntime(
             keychain: MockKeychain(),
@@ -323,6 +328,34 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
         #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
         #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        // Opening activation in the foreground while the temporary lease's bootstrap is already
+        // in flight (`TorManager.startIfNeeded()` returns without re-posting `.TorWillStart`)
+        // resyncs the startup banner immediately.
+        closedActivation.send(true)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == .starting)
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        // If the gate closes again and the temporary lease stalls while closed, reopening
+        // activation while Arti remains stalled resyncs `.torBlocked` instead of `.starting`.
+        closedActivation.send(false)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedTorStarting.withLock { $0 = false }
+        closedTorStalled.withLock { $0 = true }
+        closedCenter.post(name: .TorBootstrapDidStall, object: nil)
+        await flushMainDispatchQueue()
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        closedActivation.send(true)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torBlocked)
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
 
         // 2. Backgrounded runtime (cold background launch / silent-push wake) with activation open:
         // Tor notifications stay off the UI until foreground entry, which syncs an in-flight bootstrap.
