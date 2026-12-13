@@ -138,7 +138,7 @@ private extension PublicMessagePipeline {
             let convScope = Self.conversationScope(for: item.conversationID)
             // Reaction controls (`[react:<id8>:<emoji>]`) toggle state per unique message ID,
             // so rapid toggles on/off within `dedupWindow` must not collapse on content.
-            if SpamFilter.isReactionControl(item.message) {
+            if MessageInteractionCodec.isReactionControl(item.message) {
                 guard batchReactionKeys.insert("\(convScope)|\(item.message.id)").inserted else {
                     continue
                 }
