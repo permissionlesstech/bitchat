@@ -653,7 +653,7 @@ final class NostrRelayManager: ObservableObject {
     /// cleared yet when `.TorWillRestart` posts synchronously.
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
-        disconnect(preservingPendingEOSE: true)
+        disconnect()
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
@@ -663,7 +663,6 @@ final class NostrRelayManager: ObservableObject {
             unblockPendingEOSECallbacks(reason: "tor-restart-inactive")
             return
         }
-        rearmPendingEOSECallbacks()
         guard dependencies.torIsForeground() else {
             return
         }
@@ -675,14 +674,13 @@ final class NostrRelayManager: ObservableObject {
     }
 
     /// Disconnect from all relays across all isolation pools.
+    ///
+    /// EOSE callbacks parked while Tor starts stay parked: the next connect
+    /// cycle replays their REQ and fires them on the relay's EOSE, so stored
+    /// history is not mistaken for live events. Their 10 s fallback is
+    /// re-armed for the new connection generation, so they still fire when
+    /// no reconnect follows.
     func disconnect() {
-        disconnect(preservingPendingEOSE: false)
-    }
-
-    /// Disconnect from all relays across all isolation pools, optionally
-    /// keeping Tor-parked EOSE callbacks intact when the caller will re-arm
-    /// or unblock them explicitly (such as a Tor restart).
-    func disconnect(preservingPendingEOSE: Bool) {
         connectionGeneration &+= 1
         idleTeardownTokens.removeAll()
         cancelAllConnectTimeoutTasks()
@@ -714,9 +712,7 @@ final class NostrRelayManager: ObservableObject {
             dependencies.evictSessionForContext?(context)
         }
         updateConnectionStatus()
-        if !preservingPendingEOSE {
-            unblockPendingEOSECallbacks(reason: "disconnect")
-        }
+        rearmPendingEOSECallbacks()
     }
 
     /// Disconnects and evicts all sockets, subscriptions, and queued sends

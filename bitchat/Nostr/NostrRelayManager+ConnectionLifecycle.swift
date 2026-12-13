@@ -106,8 +106,8 @@ extension NostrRelayManager {
     }
 
     /// Re-arm parked EOSE fallback timers after `disconnect()` advances
-    /// `connectionGeneration` during a Tor restart so callers keep their
-    /// 10s fallback if the restarted bootstrap stalls.
+    /// `connectionGeneration`, so callers keep their 10s fallback when no
+    /// reconnect follows or the restarted bootstrap stalls.
     func rearmPendingEOSECallbacks() {
         guard !pendingEOSECallbacks.isEmpty else { return }
         let parked = pendingEOSECallbacks
