@@ -465,6 +465,7 @@ extension ChatViewModel {
     /// and message without waiting for Nostr relays to reconnect and replay.
     /// `recipientPubkeyHex` is the account identity the extension decrypted it for,
     /// so the relay replay of the same wrap is deduplicated under the same identity.
+    @discardableResult
     func ingestPushDecryptedStandardNIP17Message(
         messageID: String,
         content: String,
@@ -473,28 +474,28 @@ extension ChatViewModel {
         recipientPubkeyHex: String,
         timestamp: Date,
         markAsRead: Bool = true
-    ) {
+    ) -> PeerID {
         let normalizedPubkey = senderPubkeyHex.lowercased()
         NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: normalizedPubkey)
         registerNostrKeyMapping(normalizedPubkey, for: peerID)
-        let wasAlreadyPresent = conversations.conversationsByID[.directPeer(peerID)]?.containsMessage(withID: messageID) ?? false
-        privateConversationCoordinator.handleStandardNIP17Message(
+        let result = privateConversationCoordinator.ingestPushDecryptedStandardNIP17Message(
             messageID: messageID,
             content: content,
             senderPubkey: normalizedPubkey,
             convKey: peerID,
             recipientPubkeyHex: recipientPubkeyHex,
-            messageTimestamp: timestamp,
-            isSelfCopy: false
+            messageTimestamp: timestamp
         )
+        let conversationPeerID = result.conversationPeerID
         if markAsRead {
-            if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(peerID))
+            if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+                conversations.recordSessionUnreadAnchor(messageID, for: .directPeer(conversationPeerID))
             }
-            markPrivateChatRead(peerID)
-        } else if !wasAlreadyPresent && !hasHandledRead(messageID, in: peerID) {
-            markPrivateChatUnread(peerID, firstUnreadMessageID: messageID)
+            markPrivateChatRead(conversationPeerID)
+        } else if result.didInsert && !hasHandledRead(messageID, in: conversationPeerID) {
+            markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: messageID)
         }
+        return conversationPeerID
     }
 
     /// Immediately inserts a BitChat (`bitchat1:`) DM already authenticated and
@@ -747,6 +748,10 @@ extension ChatViewModel {
         // If a chat was already open before async history restore finished,
         // fold any authenticated short/stable alias that just loaded from disk.
         if let selectedPeer = selectedPrivateChatPeer {
+            if let priorAnchor = selectedAnchorBefore,
+               priorAnchor.conversationID == .directPeer(selectedPeer) {
+                conversations.recordSessionUnreadAnchor(priorAnchor.firstUnreadMessageID, for: .directPeer(selectedPeer))
+            }
             if let restoredAnchorID = restoredFirstUnreadByPeer[selectedPeer] {
                 conversations.recordSessionUnreadAnchor(restoredAnchorID, for: .directPeer(selectedPeer))
             }
