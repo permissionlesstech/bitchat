@@ -509,10 +509,24 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     /// peer is offline — including offline favorites — so the exact tapped peer
     /// is (un)blocked unambiguously instead of being re-resolved by a
     /// display-name string that two peers could share.
+    ///
+    /// This is the one block and unblock path for mesh peers: the `/block`
+    /// command and the Block button both end here, so every side effect of a
+    /// block lives in this method.
+    /// - Parameters:
+    ///   - fingerprint: the fingerprint the caller already resolved, if any;
+    ///     it wins over re-resolving `peerID`.
+    ///   - fallbackNickname: the name to store for a blocked peer when no live
+    ///     peer, favorite, or route knows one (for example the typed name).
     /// - Returns: the resolved fingerprint, or `nil` if the identity is unknown.
     @discardableResult
-    func setBlocked(_ peerID: PeerID, blocked: Bool) -> String? {
-        guard let fingerprint = resolveFingerprintForBlockAction(for: peerID) else {
+    func setBlocked(
+        _ peerID: PeerID,
+        blocked: Bool,
+        fingerprint knownFingerprint: String? = nil,
+        fallbackNickname: String? = nil
+    ) -> String? {
+        guard let fingerprint = knownFingerprint ?? resolveFingerprintForBlockAction(for: peerID) else {
             SecureLogger.warning(
                 "⚠️ Cannot \(blocked ? "block" : "unblock") - unknown identity for peer: \(peerID)",
                 category: .session
@@ -529,10 +543,13 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         let noiseKeyToClear = matchingFavorite?.peerNoisePublicKey
             ?? fallbackNoiseKey(for: peerID, fingerprint: fingerprint, verifiedPeer: verifiedPeer)
+        // The live name comes first: it is the one the user sees now and types
+        // into `/unblock` later.
         let resolvedNickname = [
+            verifiedPeer?.nickname,
             matchingFavorite?.peerNickname,
             matchingRoute?.peerNickname,
-            verifiedPeer?.nickname
+            fallbackNickname
         ].compactMap { candidate -> String? in
             guard let trimmed = candidate?.trimmedOrNilIfEmpty, trimmed != "Unknown" else {
                 return nil
@@ -540,11 +557,9 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
             return trimmed
         }.first
 
-        let blockedNostrBefore = blocked ? nil : identityManager.getBlockedNostrPubkeys()
+        // Posts `blockedUsersDidChangeNotification` itself, including when an
+        // unblock drops linked Nostr keys.
         identityManager.setBlocked(fingerprint, isBlocked: blocked)
-        let didClearAssociatedNostrOnSetBlocked = !blocked
-            && blockedNostrBefore != nil
-            && identityManager.getBlockedNostrPubkeys() != blockedNostrBefore
 
         // Keep favorites and Nostr blocks aligned with Noise identity blocks.
         // Never send a network [UNFAVORITED] signal on block (no liveness leak).
@@ -579,18 +594,12 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 identityManager.setNostrBlocked(nostrHex, isBlocked: false)
             }
         }
-        if didClearAssociatedNostrOnSetBlocked {
-            NotificationCenter.default.post(
-                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil
-            )
-        }
 
         if blocked {
             if let noiseKeyToClear {
                 favoritesService.clearFavoriteRelationship(peerNoisePublicKey: noiseKeyToClear)
+                // Also clears the short-ID entry: the queue matches on `toShort()`.
                 messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKeyToClear))
-                messageRouter?.cancelPendingFavoriteNotification(for: PeerID(publicKey: noiseKeyToClear))
             }
             messageRouter?.cancelPendingFavoriteNotification(for: peerID)
             // Purge while the fingerprint↔peerID mapping is still known: the
@@ -615,14 +624,8 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         )
 
         if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: relationship.peerNostrPublicKey) {
-            let blockedNostrBefore = identityManager.getBlockedNostrPubkeys()
+            // Posts `blockedUsersDidChangeNotification` itself when it changes state.
             identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
-            if identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
-                NotificationCenter.default.post(
-                    name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                    object: nil
-                )
-            }
         }
     }
 

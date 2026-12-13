@@ -450,16 +450,20 @@ final class CommandProcessor {
             ?? resolveBlockTarget(nickname: nickname, includeBlocked: true) {
             recentlyBlockedPeersByNickname[nickname.normalizedNickname.lowercased()] = (peerID, fingerprint)
             if identityManager.isBlocked(fingerprint: fingerprint) {
-                let fallbackNoiseKey = Self.fallbackNoiseKey(
-                    for: peerID,
-                    fingerprint: fingerprint,
-                    identityManager: identityManager
-                )
-                Self.clearFavorites(
-                    forFingerprint: fingerprint,
-                    fallbackNoiseKey: fallbackNoiseKey,
-                    identityManager: identityManager
-                )
+                // Blocking again is idempotent and clears favorite state that
+                // older versions kept for blocked peers.
+                if contextProvider?.blockUser(peerID, nickname: nickname) == nil {
+                    let fallbackNoiseKey = Self.fallbackNoiseKey(
+                        for: peerID,
+                        fingerprint: fingerprint,
+                        identityManager: identityManager
+                    )
+                    Self.clearFavorites(
+                        forFingerprint: fingerprint,
+                        fallbackNoiseKey: fallbackNoiseKey,
+                        identityManager: identityManager
+                    )
+                }
                 return .success(message: String(format: String(localized: "command.block.already", defaultValue: "%@ is already blocked", comment: "Reply when /block targets an already-blocked nickname"), locale: .current, nickname))
             }
             if contextProvider?.blockUser(peerID, nickname: nickname) == nil {
@@ -518,9 +522,7 @@ final class CommandProcessor {
                 Self.unblockIdentityAndAssociatedNostr(
                     fingerprint: fingerprint,
                     identityManager: identityManager
-                ) {
-                    identityManager.setBlocked(fingerprint, isBlocked: false)
-                }
+                )
             }
             return .success(message: String(format: String(localized: "command.unblock.done", defaultValue: "unblocked %@", comment: "Confirmation after unblocking a mesh peer"), locale: .current, nickname))
         }
@@ -760,13 +762,11 @@ final class CommandProcessor {
     fileprivate static func clearFavorites(
         forFingerprint fingerprint: String,
         fallbackNoiseKey: Data? = nil,
-        identityManager: SecureIdentityStateManagerProtocol,
-        beforeClearingFavorite: ((Data) -> Void)? = nil
+        identityManager: SecureIdentityStateManagerProtocol
     ) {
         var clearedKeys = Set<Data>()
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
         where noiseKey.sha256Fingerprint() == fingerprint {
-            beforeClearingFavorite?(noiseKey)
             if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
                 identityManager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
             }
@@ -777,7 +777,6 @@ final class CommandProcessor {
            fallbackNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
            fallbackNoiseKey.sha256Fingerprint() == fingerprint,
            !clearedKeys.contains(fallbackNoiseKey) {
-            beforeClearingFavorite?(fallbackNoiseKey)
             FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: fallbackNoiseKey)
         }
     }
@@ -788,8 +787,7 @@ final class CommandProcessor {
         fingerprint: String,
         nickname: String,
         fallbackNoiseKey: Data?,
-        identityManager: SecureIdentityStateManagerProtocol,
-        beforeClearingFavorite: ((Data) -> Void)? = nil
+        identityManager: SecureIdentityStateManagerProtocol
     ) {
         if var identity = identityManager.getSocialIdentity(for: fingerprint) {
             if (identity.claimedNickname.trimmedOrNilIfEmpty == nil || identity.claimedNickname == "Unknown") && !nickname.isEmpty {
@@ -824,27 +822,18 @@ final class CommandProcessor {
         clearFavorites(
             forFingerprint: fingerprint,
             fallbackNoiseKey: fallbackNoiseKey,
-            identityManager: identityManager,
-            beforeClearingFavorite: beforeClearingFavorite
+            identityManager: identityManager
         )
     }
 
-    /// Unblocks the Noise identity, clears any remaining favorite-linked Nostr
-    /// block, and notifies observers when `setBlocked(false)` removed an
-    /// associated Nostr key directly.
+    /// Fallback unblock for lightweight contexts without `UnifiedPeerService`:
+    /// unblocks the Noise identity and clears any remaining favorite-linked
+    /// Nostr block. The identity manager posts the block-list notification.
     fileprivate static func unblockIdentityAndAssociatedNostr(
         fingerprint: String,
-        identityManager: SecureIdentityStateManagerProtocol,
-        performUnblock: () -> Void
+        identityManager: SecureIdentityStateManagerProtocol
     ) {
-        let blockedNostrBefore = identityManager.getBlockedNostrPubkeys()
-        performUnblock()
-        if identityManager.getBlockedNostrPubkeys() != blockedNostrBefore {
-            NotificationCenter.default.post(
-                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil
-            )
-        }
+        identityManager.setBlocked(fingerprint, isBlocked: false)
         for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
         where noiseKey.sha256Fingerprint() == fingerprint {
             if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
@@ -1144,65 +1133,16 @@ extension ChatViewModel {
     @discardableResult
     func blockUser(_ peerID: PeerID, nickname: String) -> String? {
         guard let fingerprint = resolvePeerFingerprint(for: peerID) else { return nil }
-        messageRouter.cancelPendingFavoriteNotification(for: peerID)
-        let shortPeerID = peerID.toShort()
-        if shortPeerID != peerID {
-            messageRouter.cancelPendingFavoriteNotification(for: shortPeerID)
-        }
-        let unifiedPeer = unifiedPeerService.getPeer(by: peerID)
-        let unifiedNoiseKey = unifiedPeer.flatMap { peer in
-            peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
-                ? peer.noisePublicKey
-                : nil
-        }
-        let matchingFavorite = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)
-        let matchingRoute = nostrPeerRouteStore.route(forFingerprint: fingerprint)
-        let fallbackNoiseKey = CommandProcessor.fallbackNoiseKey(
-            for: peerID,
+        return applyMeshBlockState(
+            peerID,
+            blocked: true,
             fingerprint: fingerprint,
-            identityManager: identityManager
+            fallbackNickname: nickname
         )
-            ?? unifiedNoiseKey
-            ?? matchingFavorite?.noiseKey
-            ?? matchingRoute?.peerNoisePublicKey
-        let resolvedNickname = [
-            unifiedPeer?.nickname,
-            matchingFavorite?.relationship.peerNickname,
-            matchingRoute?.peerNickname
-        ].compactMap { candidate -> String? in
-            guard let trimmed = candidate?.trimmedOrNilIfEmpty, trimmed != "Unknown" else {
-                return nil
-            }
-            return trimmed
-        }.first ?? nickname
-        CommandProcessor.markIdentityBlockedAndClearFavorites(
-            fingerprint: fingerprint,
-            nickname: resolvedNickname,
-            fallbackNoiseKey: fallbackNoiseKey,
-            identityManager: identityManager
-        ) { [messageRouter] noiseKey in
-            messageRouter.cancelPendingFavoriteNotification(for: PeerID(hexData: noiseKey))
-            messageRouter.cancelPendingFavoriteNotification(for: PeerID(publicKey: noiseKey))
-        }
-        _ = unifiedPeerService.setBlocked(peerID, blocked: true)
-        (meshService as? MeshPublicArchiving)?.purgeArchivedPublicMessages(from: peerID)
-        nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
-        syncDirectNostrRoutes()
-        unifiedPeerService.refreshPeers()
-        return fingerprint
     }
 
     @discardableResult
     func unblockUser(_ peerID: PeerID, fingerprint: String) -> Bool {
-        _ = unifiedPeerService.setBlocked(peerID, blocked: false)
-        CommandProcessor.unblockIdentityAndAssociatedNostr(
-            fingerprint: fingerprint,
-            identityManager: identityManager
-        ) {
-            identityManager.setBlocked(fingerprint, isBlocked: false)
-        }
-        syncDirectNostrRoutes()
-        unifiedPeerService.refreshPeers()
-        return true
+        applyMeshBlockState(peerID, blocked: false, fingerprint: fingerprint) != nil
     }
 }

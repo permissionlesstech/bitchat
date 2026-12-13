@@ -40,14 +40,18 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     }
     
     func updateSocialIdentity(_ identity: SocialIdentity) {
-        lock.withLock {
+        let blockStateChanged = lock.withLock {
+            let wasBlocked = blockedFingerprints.contains(identity.fingerprint)
+                || socialIdentities[identity.fingerprint]?.isBlocked == true
             socialIdentities[identity.fingerprint] = identity
             if identity.isBlocked {
                 blockedFingerprints.insert(identity.fingerprint)
             } else {
                 blockedFingerprints.remove(identity.fingerprint)
             }
+            return wasBlocked != identity.isBlocked
         }
+        if blockStateChanged { Self.postBlockedUsersDidChange() }
     }
     
     func isBlocked(fingerprint: String) -> Bool {
@@ -57,7 +61,10 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     }
     
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
-        lock.withLock {
+        let blockStateChanged = lock.withLock {
+            let wasBlocked = blockedFingerprints.contains(fingerprint)
+                || socialIdentities[fingerprint]?.isBlocked == true
+            var changed = wasBlocked != isBlocked
             if var identity = socialIdentities[fingerprint] {
                 identity.isBlocked = isBlocked
                 socialIdentities[fingerprint] = identity
@@ -79,11 +86,13 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
                 blockedFingerprints.remove(fingerprint)
                 if let associated = blockedNostrByFingerprint.removeValue(forKey: fingerprint) {
                     for hex in associated where !blockedNostrByFingerprint.values.contains(where: { $0.contains(hex) }) {
-                        blockedNostrPubkeys.remove(hex)
+                        if blockedNostrPubkeys.remove(hex) != nil { changed = true }
                     }
                 }
             }
+            return changed
         }
+        if blockStateChanged { Self.postBlockedUsersDidChange() }
     }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
@@ -94,27 +103,43 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
         let key = pubkeyHexLowercased.lowercased()
-        lock.withLock {
+        let changed = lock.withLock {
             if isBlocked {
-                blockedNostrPubkeys.insert(key)
-            } else {
-                blockedNostrPubkeys.remove(key)
-                for (fp, var keys) in blockedNostrByFingerprint where keys.remove(key) != nil {
-                    if keys.isEmpty {
-                        blockedNostrByFingerprint.removeValue(forKey: fp)
-                    } else {
-                        blockedNostrByFingerprint[fp] = keys
-                    }
+                return blockedNostrPubkeys.insert(key).inserted
+            }
+            var changed = blockedNostrPubkeys.remove(key) != nil
+            for (fp, var keys) in blockedNostrByFingerprint where keys.remove(key) != nil {
+                changed = true
+                if keys.isEmpty {
+                    blockedNostrByFingerprint.removeValue(forKey: fp)
+                } else {
+                    blockedNostrByFingerprint[fp] = keys
                 }
             }
+            return changed
         }
+        if changed { Self.postBlockedUsersDidChange() }
     }
 
     func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
         let key = nostrPubkeyHex.lowercased()
-        lock.withLock {
-            blockedNostrPubkeys.insert(key)
-            blockedNostrByFingerprint[fingerprint, default: []].insert(key)
+        let changed = lock.withLock {
+            let inserted = blockedNostrPubkeys.insert(key).inserted
+            let linked = blockedNostrByFingerprint[fingerprint, default: []].insert(key).inserted
+            return inserted || linked
+        }
+        if changed { Self.postBlockedUsersDidChange() }
+    }
+
+    /// Mirrors `SecureIdentityStateManager`: block-state changes post the
+    /// block-list notification, synchronously on the main thread.
+    private static func postBlockedUsersDidChange() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+            }
         }
     }
     
