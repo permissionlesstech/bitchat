@@ -73,12 +73,15 @@ protocol MeshCourierTransporting: AnyObject {
     func sendCourierMessage(_ content: String, messageID: String, recipientNoiseKey: Data, via couriers: [PeerID]) -> Bool
     /// Forwards a carry-only sealed courier envelope across an attached
     /// external off-grid bridge (e.g. LoRa) even when no direct BLE courier
-    /// neighbor is present on the local island.
+    /// neighbor is present on the local island. Returns true only when the
+    /// external radio bridge actually accepts the packet into its queue.
+    @MainActor
     @discardableResult
     func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool
 }
 
 extension MeshCourierTransporting {
+    @MainActor
     @discardableResult
     func bridgeCourierMessageOverExternalRadio(_ content: String, messageID: String, recipientNoiseKey: Data) -> Bool {
         false
@@ -188,6 +191,7 @@ protocol MeshTriBandTransporting: AnyObject {
     func injectExternalMeshPacket(_ packet: BitchatPacket)
 
     /// Invoked on the main actor when an eligible local/relayed packet leaves
-    /// the mesh so an attached LoRa bridge can forward it long-range.
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? { get set }
+    /// the mesh so an attached LoRa bridge can forward it long-range. Returns
+    /// true when the radio bridge accepts the packet into its outbound queue.
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Bool)? { get set }
 }

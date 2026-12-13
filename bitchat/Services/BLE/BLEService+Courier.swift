@@ -65,10 +65,6 @@ extension BLEService {
 
         messageQueue.async { [weak self] in
             guard let self else { return }
-            if self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
-               let bridgedPacket = self.makeExternalLoRaCourierPacket(envelope) {
-                self.forwardPacketToLoRaBridgeIfEligible(bridgedPacket)
-            }
             for courier in connected {
                 SecureLogger.debug("📦 Depositing courier envelope with \(courier.id.prefix(8))… id=\(messageID.prefix(8))…", category: .courier)
                 self.sendPacketDirected(
@@ -81,6 +77,7 @@ extension BLEService {
         return true
     }
 
+    @MainActor
     @discardableResult
     func bridgeCourierMessageOverExternalRadio(
         _ content: String,
@@ -89,7 +86,7 @@ extension BLEService {
     ) -> Bool {
         guard !isPanicSuspended,
               localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
-              onOutboundMeshPacketForBridge != nil,
+              let sink = onOutboundMeshPacketForBridge,
               let envelope = sealBridgeCourierEnvelope(
                   content,
                   messageID: messageID,
@@ -99,8 +96,7 @@ extension BLEService {
               LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return false
         }
-        forwardPacketToLoRaBridgeIfEligible(packet)
-        return true
+        return sink(packet)
     }
 
     // MARK: Courier over the bridge
@@ -137,7 +133,7 @@ extension BLEService {
     @discardableResult
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool {
         guard let payload = envelope.encode() else { return false }
-        let packet = makeCourierPacket(payload, to: peerID)
+        let packet = makeCourierPacket(payload, to: peerID, signed: false)
         return onEngine {
             // Engine slot: the auth-link check and the directed send see one
             // consistent view of the identity domain.
@@ -186,7 +182,7 @@ extension BLEService {
         )
     }
 
-    private func makeCourierPacket(_ payload: Data, to peerID: PeerID) -> BitchatPacket {
+    private func makeCourierPacket(_ payload: Data, to peerID: PeerID, signed: Bool = true) -> BitchatPacket {
         let packet = BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
             senderID: myPeerIDData,
@@ -197,8 +193,11 @@ extension BLEService {
             ttl: messageTTL
         )
         // Signed so a courier can authenticate the depositor before carrying
-        // mail under their quota. Handover to the recipient doesn't need the
-        // packet signature — the inner Noise X seal authenticates the sender.
+        // mail under their quota. Delivery-only handover to a tag-matched
+        // recipient omits the gateway signature so undecryptable RF/bridge
+        // envelopes cannot fall back into the neighbor's carry quota under the
+        // gateway's identity — the inner Noise X seal authenticates the sender.
+        guard signed else { return packet }
         return noiseService.signPacket(packet) ?? packet
     }
 

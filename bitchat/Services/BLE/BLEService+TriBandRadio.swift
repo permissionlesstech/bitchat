@@ -85,7 +85,7 @@ extension BLEService {
         guard let sink = onOutboundMeshPacketForBridge else { return }
         guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else { return }
         notifyUI {
-            sink(packet)
+            _ = sink(packet)
         }
     }
 }

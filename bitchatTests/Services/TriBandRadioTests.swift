@@ -193,6 +193,7 @@ private final class MockLoRaBackend: LoRaRadioBackend {
 
     private(set) var transmittedFrames: [(chunk: Data, packetID: UInt32, proto: LoRaRadioProtocol)] = []
     private(set) var didDisconnect = false
+    var transmitSucceeds = true
     /// Simulates Meshtastic `PacketHistory` duplicate filtering by outer `MeshPacket.id`.
     var enforceMeshtasticPacketDedup = false
     private var seenMeshtasticOuterIDs: Set<UInt32> = []
@@ -228,6 +229,7 @@ private final class MockLoRaBackend: LoRaRadioBackend {
         packetID: UInt32,
         protocolUsed: LoRaRadioProtocol
     ) -> Bool {
+        guard transmitSucceeds else { return false }
         transmittedFrames.append((chunkBytes, packetID, protocolUsed))
         if let airPeer {
             // Round-trip through the real protocol framing (Meshtastic protobuf or KISS)!
@@ -296,7 +298,7 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
     var sentWiFiAccepts: [(Data, PeerID)] = []
     var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
     var injectedPackets: [BitchatPacket] = []
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket) -> Void)?
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket) -> Bool)?
 
     func setLocalCapability(_ capability: PeerCapabilities, enabled: Bool) {
         if enabled {
@@ -1584,7 +1586,7 @@ struct LoRaBridgeServiceTests {
             bobBLE.setLocalCapability(.loraBridge, enabled: enabled)
         }
         aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet in
-            _ = bridgeA?.enqueueForLoRaBridge(packet)
+            bridgeA?.enqueueForLoRaBridge(packet) ?? false
         }
         bridgeB.onInboundMeshPacket = { [weak bobBLE] packet in
             bobBLE?.injectExternalMeshPacket(packet)
@@ -1631,6 +1633,237 @@ struct LoRaBridgeServiceTests {
         // Remote LoRa sender MUST NOT refresh local BLE `lastSeen` or consume depositor carry quotas.
         let bobObservedAliceLastSeen = bobBLE.peerRegistry.read { $0.info(for: aliceBLE.myPeerID)?.lastSeen }
         #expect(bobObservedAliceLastSeen == staleLastSeen)
+        #expect(bobBLE.courierStore.isEmpty)
+    }
+
+    @Test func loraCourierBridgePropagatesQueueRejectionDeduplicatesWithBLECourierAndIsolatesGatewayQuotaOnForgedRF() async throws {
+        final class PacketBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [BitchatPacket] = []
+            func append(_ packet: BitchatPacket) {
+                lock.withLock { items.append(packet) }
+            }
+            func directedCourierPackets(to recipient: PeerID) -> [BitchatPacket] {
+                let target = Data(hexString: recipient.id)
+                return lock.withLock {
+                    items.filter { $0.type == MessageType.courierEnvelope.rawValue && $0.recipientID == target }
+                }
+            }
+            func courierPackets() -> [BitchatPacket] {
+                lock.withLock { items.filter { $0.type == MessageType.courierEnvelope.rawValue } }
+            }
+        }
+
+        final class CaptureDelegate: TransportEventDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var payloads: [(peerID: PeerID, type: NoisePayloadType, payload: Data)] = []
+            @MainActor
+            func didReceiveTransportEvent(_ event: TransportEvent) {
+                guard case let .noisePayloadReceived(peerID, type, payload, _) = event else { return }
+                lock.withLock { payloads.append((peerID, type, payload)) }
+            }
+            func count() -> Int { lock.withLock { payloads.count } }
+        }
+
+        func makeIsolatedBLEService() -> BLEService {
+            let keychain = MockKeychain()
+            let identityManager = MockIdentityManager(keychain)
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let service = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            service.courierStore = CourierStore(persistsToDisk: false)
+            return service
+        }
+
+        // 1. Queue-full propagation + BLE courier deduplication:
+        //    Fill all 24 LoRa outbound slots with critical group SOS packets so the
+        //    radio rejects a new courier packet. With zero BLE couriers, `onMessageCarried`
+        //    MUST NOT fire prematurely. Once the radio queue clears (or when a BLE courier
+        //    is also present), each DM submits at most ONE envelope to LoRa.
+        let aliceBLE = makeIsolatedBLEService()
+        let carolBLE = makeIsolatedBLEService()
+        let bobBLE = makeIsolatedBLEService()
+
+        let defaultsA = makeIsolatedDefaults()
+        let backendA = MockLoRaBackend()
+        // Keep TX backpressured (`transmitSucceeds = false`) so the 24-slot outbound queue stays full.
+        backendA.transmitSucceeds = false
+        let bridgeA = LoRaBridgeService(backend: backendA, userDefaults: defaultsA)
+        bridgeA.onAvailabilityChanged = { enabled in
+            aliceBLE.setLocalCapability(.loraBridge, enabled: enabled)
+        }
+        aliceBLE.onOutboundMeshPacketForBridge = { [weak bridgeA] packet in
+            bridgeA?.enqueueForLoRaBridge(packet) ?? false
+        }
+        bridgeA.setEnabled(true)
+        bridgeA.connectToRadio(deviceID: "lora-queue-gate")
+
+        for idx in 0..<LoRaBridgeService.Limits.maxPendingOutboundPackets {
+            let sos = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(1_800_000_000_000 + idx),
+                payload: Data("sos-\(idx)".utf8),
+                signature: nil,
+                ttl: 4
+            )
+            #expect(bridgeA.enqueueForLoRaBridge(sos))
+        }
+        #expect(bridgeA.pendingOutboundCount == LoRaBridgeService.Limits.maxPendingOutboundPackets)
+
+        let bobKey = bobBLE.noiseStaticPublicKeyData()
+        let bobShortID = PeerID(publicKey: bobKey)
+        let carolKey = carolBLE.noiseStaticPublicKeyData()
+        let directory = CourierDirectory(
+            noiseKey: { peerID in peerID == bobShortID ? bobKey : nil },
+            isTrustedCourier: { key in key == carolKey }
+        )
+        let router = MessageRouter(transports: [aliceBLE], courierDirectory: directory)
+        var carriedIDs: [String] = []
+        router.onMessageCarried = { id, _ in carriedIDs.append(id) }
+
+        // Queue full + zero BLE couriers -> MUST NOT falsely report carried!
+        router.sendPrivate("held until queue drains", to: bobShortID, recipientNickname: "bob", messageID: "pm-full-1")
+        #expect(carriedIDs.isEmpty)
+
+        // Clear the backpressured radio queue and run periodic sweep -> bridges ONCE,
+        // fires `onMessageCarried`, and a second sweep MUST NOT submit a duplicate!
+        bridgeA.setEnabled(false)
+        backendA.transmitSucceeds = true
+        bridgeA.setEnabled(true)
+        bridgeA.connectToRadio(deviceID: "lora-queue-gate")
+        #expect(bridgeA.pendingOutboundCount == 0)
+        let baselineBridged = bridgeA.packetsBridgedOutbound
+
+        router.retryBridgeCourierDeposits()
+        #expect(carriedIDs == ["pm-full-1"])
+        #expect(bridgeA.packetsBridgedOutbound == baselineBridged + 1)
+
+        router.retryBridgeCourierDeposits()
+        #expect(bridgeA.packetsBridgedOutbound == baselineBridged + 1)
+
+        // Now connect a trusted BLE courier (Carol) alongside the active LoRa bridge ->
+        // sending a second DM MUST submit only ONE copy to LoRa (not two) while also
+        // depositing a BLE courier copy with Carol!
+        let aliceOut = PacketBox()
+        aliceBLE._test_onOutboundPacket = aliceOut.append
+        aliceBLE._test_seedConnectedPeer(
+            carolBLE.myPeerID,
+            nickname: "carol",
+            noisePublicKey: carolKey
+        )
+
+        router.sendPrivate("dual-path dm", to: bobShortID, recipientNickname: "bob", messageID: "pm-dual-2")
+        let bleDeposited = await TestHelpers.waitUntil(
+            { !aliceOut.courierPackets().isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bleDeposited)
+        #expect(bridgeA.packetsBridgedOutbound == baselineBridged + 2) // +1 for pm-dual-2, never +2!
+        #expect(carriedIDs == ["pm-full-1", "pm-dual-2"])
+
+        // 2. Forged RF broadcast courier envelope with Bob's matching `recipientTag`
+        //    handed over by a gateway to Bob MUST stay unsigned (delivery-only) so
+        //    undecryptable ciphertext NEVER consumes the gateway's carry quota on Bob!
+        let gatewayBLE = makeIsolatedBLEService()
+        let gatewayOut = PacketBox()
+        gatewayBLE._test_onOutboundPacket = gatewayOut.append
+
+        let bobLinkOnGateway = "central-bob-on-gateway"
+        gatewayBLE._test_seedConnectedPeer(
+            bobBLE.myPeerID,
+            nickname: "bob",
+            noisePublicKey: bobKey
+        )
+        gatewayBLE._test_bindCentral(bobLinkOnGateway, to: bobBLE.myPeerID)
+        gatewayBLE._test_markNoiseAuthenticatedCentral(bobLinkOnGateway, to: bobBLE.myPeerID)
+
+        // Bob trusts Gateway as a favorite depositor — so a gateway-signed packet WOULD
+        // consume quota if `deliverBridgedEnvelope` signed its handover packet.
+        bobBLE.courierDepositPolicy = { _, _ in .favorite }
+        let bobCapture = CaptureDelegate()
+        bobBLE.eventDelegate = bobCapture
+
+        let matchingTag = CourierEnvelope.recipientTag(
+            noiseStaticKey: bobKey,
+            epochDay: CourierEnvelope.epochDay(for: Date())
+        )
+        let forgedEnvelope = CourierEnvelope(
+            recipientTag: matchingTag,
+            expiry: UInt64(Date().addingTimeInterval(3600).timeIntervalSince1970 * 1000),
+            ciphertext: Data(repeating: 0xDE, count: 140),
+            copies: 1
+        )
+        let forgedRFPacket = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data(repeating: 0x99, count: 8),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: try #require(forgedEnvelope.encode()),
+            signature: nil,
+            ttl: 2
+        )
+
+        gatewayBLE.injectExternalMeshPacket(forgedRFPacket)
+        let handedOverForged = await TestHelpers.waitUntil(
+            { gatewayOut.directedCourierPackets(to: bobBLE.myPeerID).count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(handedOverForged)
+        let forgedHandover = try #require(gatewayOut.directedCourierPackets(to: bobBLE.myPeerID).first)
+        #expect(forgedHandover.signature == nil)
+
+        bobBLE._test_handlePacket(
+            forgedHandover,
+            fromPeerID: gatewayBLE.myPeerID,
+            signingPublicKey: gatewayBLE.noiseSigningPublicKeyData()
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(bobBLE.courierStore.isEmpty)
+        #expect(bobCapture.count() == 0)
+
+        // Legitimate sealed RF envelope handed over through the exact same unsigned
+        // gateway delivery path still opens and delivers cleanly on Bob!
+        let validEnvelope = try #require(
+            aliceBLE.sealBridgeCourierEnvelope(
+                "authentic bridged message",
+                messageID: "rf-valid-1",
+                recipientNoiseKey: bobKey
+            )
+        )
+        let validRFPacket = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data(repeating: 0x77, count: 8),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000) + 1,
+            payload: try #require(validEnvelope.encode()),
+            signature: nil,
+            ttl: 2
+        )
+        gatewayBLE.injectExternalMeshPacket(validRFPacket)
+        let handedOverValid = await TestHelpers.waitUntil(
+            { gatewayOut.directedCourierPackets(to: bobBLE.myPeerID).count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(handedOverValid)
+        let validHandover = try #require(gatewayOut.directedCourierPackets(to: bobBLE.myPeerID).last)
+        #expect(validHandover.signature == nil)
+
+        bobBLE._test_handlePacket(
+            validHandover,
+            fromPeerID: gatewayBLE.myPeerID,
+            signingPublicKey: gatewayBLE.noiseSigningPublicKeyData()
+        )
+        let bobReceivedValid = await TestHelpers.waitUntil(
+            { bobCapture.count() == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bobReceivedValid)
         #expect(bobBLE.courierStore.isEmpty)
     }
 }

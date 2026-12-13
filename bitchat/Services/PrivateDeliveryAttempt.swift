@@ -16,6 +16,9 @@ struct PrivateDeliveryAttempt {
     /// Only a router-owned secure transmission needs another attempt after
     /// authentication. BLE drains its own pre-handshake queue.
     var sentOverSecureSession = false
+    /// Set once an attached external radio bridge (e.g. LoRa) accepts a sealed
+    /// courier copy so periodic sweeps retry only rejected/unbridged messages.
+    var externalRadioBridged = false
     var failover: Task<Void, Never>?
 
     var isPublishing: Bool {
