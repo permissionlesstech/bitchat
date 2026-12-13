@@ -257,10 +257,74 @@ struct DuoVerticalRailLayout: Equatable, Sendable {
     /// concentrically with the display's rounded bottom corner (matching
     /// Apple's native vertical bars at 24pt from the bottom and outer edges).
     static let bottomMargin: CGFloat = 24
+    /// Button diameter inside vertical rail capsules.
+    static let buttonSize: CGFloat = 40
+    /// Vertical spacing between adjacent buttons inside a rail capsule.
+    static let buttonSpacing: CGFloat = 2
+    /// Inner padding on all sides of a rail capsule.
+    static let capsulePadding: CGFloat = 4
+    /// Minimum height needed to display a scrollable contextual-actions capsule.
+    static let minimumActionsCapsuleHeight: CGFloat = 56
+    /// Minimum vertical separation between the contextual-actions capsule and
+    /// the bottom tab switcher capsule when both are visible.
+    static let minimumCapsuleGap: CGFloat = 10
     /// Minimum available rail height below `topClearance` needed to display
-    /// the bottom 4-tab switcher alongside contextual actions (collapses when
-    /// the software keyboard lifts the rail).
-    static let minimumHeightForTabs: CGFloat = 220
+    /// the bottom 4-tab switcher alongside contextual actions (`56 + 10 + 174`),
+    /// collapsing when the software keyboard lifts the rail.
+    static let minimumHeightForTabs: CGFloat = 240
+
+    /// Natural vertical height of a capsule holding `itemCount` circular buttons.
+    static func capsuleHeight(
+        itemCount: Int,
+        buttonSize: CGFloat = buttonSize
+    ) -> CGFloat {
+        guard itemCount > 0 else { return 0 }
+        return CGFloat(itemCount) * buttonSize
+            + CGFloat(max(0, itemCount - 1)) * buttonSpacing
+            + capsulePadding * 2
+    }
+
+    /// Minimum available height needed to render the bottom tab switcher capsule
+    /// without overflowing `bottomPadding`.
+    static func minimumHeightForTabs(
+        tabCount: Int,
+        hasActions: Bool,
+        buttonSize: CGFloat = buttonSize
+    ) -> CGFloat {
+        let tabsHeight = capsuleHeight(itemCount: tabCount, buttonSize: buttonSize)
+        guard tabsHeight > 0 else { return 0 }
+        return hasActions
+            ? (minimumActionsCapsuleHeight + minimumCapsuleGap + tabsHeight)
+            : tabsHeight
+    }
+
+    /// Whether the bottom tab switcher capsule fits within `availableHeight`.
+    static func showsTabSwitcher(
+        availableHeight: CGFloat,
+        tabCount: Int = 4,
+        hasActions: Bool,
+        buttonSize: CGFloat = buttonSize
+    ) -> Bool {
+        tabCount > 0 && availableHeight >= minimumHeightForTabs(
+            tabCount: tabCount,
+            hasActions: hasActions,
+            buttonSize: buttonSize
+        )
+    }
+
+    /// Maximum height allotted to the contextual-actions capsule so it never
+    /// collides with the bottom tab switcher or overflows `bottomPadding`.
+    static func actionsMaxHeight(
+        availableHeight: CGFloat,
+        tabCount: Int = 4,
+        showsTabs: Bool,
+        buttonSize: CGFloat = buttonSize
+    ) -> CGFloat {
+        let clampedHeight = max(0, availableHeight)
+        guard showsTabs else { return clampedHeight }
+        let reserved = capsuleHeight(itemCount: tabCount, buttonSize: buttonSize) + minimumCapsuleGap
+        return max(minimumActionsCapsuleHeight, clampedHeight - reserved)
+    }
 
     let edge: VerticalRailEdge
     /// Total safe-area width reserved by the system on `edge` (typically 84pt).

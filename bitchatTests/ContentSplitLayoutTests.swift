@@ -245,5 +245,136 @@ final class ContentSplitLayoutTests: XCTestCase {
             containerWidth: 393
         ))
     }
+
+    func test_verticalRailTabVisibilityPreventsCapsuleOverflowAcrossHeights() {
+        XCTAssertEqual(DuoVerticalRailLayout.capsuleHeight(itemCount: 4), 174, accuracy: 0.01)
+        XCTAssertEqual(DuoVerticalRailLayout.minimumHeightForTabs, 240, accuracy: 0.01)
+
+        // With actions present, 220..<240pt cannot fit 56pt actions + 10pt gap + 174pt 4-tab capsule.
+        XCTAssertFalse(DuoVerticalRailLayout.showsTabSwitcher(availableHeight: 220, tabCount: 4, hasActions: true))
+        XCTAssertFalse(DuoVerticalRailLayout.showsTabSwitcher(availableHeight: 239, tabCount: 4, hasActions: true))
+        XCTAssertTrue(DuoVerticalRailLayout.showsTabSwitcher(availableHeight: 240, tabCount: 4, hasActions: true))
+
+        // Without actions (e.g. split Settings tab), the 174pt 4-tab capsule fits without action reserve.
+        XCTAssertFalse(DuoVerticalRailLayout.showsTabSwitcher(availableHeight: 173, tabCount: 4, hasActions: false))
+        XCTAssertTrue(DuoVerticalRailLayout.showsTabSwitcher(availableHeight: 174, tabCount: 4, hasActions: false))
+
+        let tabHeight = DuoVerticalRailLayout.capsuleHeight(itemCount: 4)
+        for hasActions in [false, true] {
+            for height in stride(from: CGFloat(0), through: 500, by: 1) {
+                let showsTabs = DuoVerticalRailLayout.showsTabSwitcher(
+                    availableHeight: height,
+                    tabCount: 4,
+                    hasActions: hasActions
+                )
+                let showsActions = hasActions && height >= DuoVerticalRailLayout.minimumActionsCapsuleHeight
+                let actionsMax = DuoVerticalRailLayout.actionsMaxHeight(
+                    availableHeight: height,
+                    tabCount: 4,
+                    showsTabs: showsTabs
+                )
+                let gap: CGFloat = (showsActions && showsTabs) ? DuoVerticalRailLayout.minimumCapsuleGap : 0
+                let totalRequired = (showsActions ? actionsMax : 0) + gap + (showsTabs ? tabHeight : 0)
+                XCTAssertLessThanOrEqual(
+                    totalRequired,
+                    height + 0.01,
+                    "Rail overflowed availableHeight=\(height) (hasActions=\(hasActions), required=\(totalRequired))"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func test_verticalRailToggleItemsKeepStableIdentityWithSelectedState() {
+        let palette = ThemePalette.liquidGlass(.light)
+        let expectedFeedLabel = String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "")
+        let expectedInfoLabel = String(localized: "app_info.tab.info", defaultValue: "Info", comment: "")
+
+        let exploreStateItem = ContentNavigationRail.placesModeActionItem(
+            isFeedMode: false,
+            palette: palette,
+            action: {}
+        )
+        let feedStateItem = ContentNavigationRail.placesModeActionItem(
+            isFeedMode: true,
+            palette: palette,
+            action: {}
+        )
+        XCTAssertEqual(exploreStateItem.id, "places.mode")
+        XCTAssertEqual(exploreStateItem.accessibilityLabel, expectedFeedLabel)
+        XCTAssertEqual(exploreStateItem.systemImage, "rectangle.stack")
+        XCTAssertFalse(exploreStateItem.isSelected)
+
+        XCTAssertEqual(feedStateItem.id, "places.mode")
+        XCTAssertEqual(feedStateItem.accessibilityLabel, expectedFeedLabel)
+        XCTAssertEqual(feedStateItem.systemImage, "rectangle.stack.fill")
+        XCTAssertTrue(feedStateItem.isSelected)
+
+        let settingsStateItem = ContentNavigationRail.settingsPaneActionItem(
+            showingInfo: false,
+            palette: palette,
+            action: {}
+        )
+        let infoStateItem = ContentNavigationRail.settingsPaneActionItem(
+            showingInfo: true,
+            palette: palette,
+            action: {}
+        )
+        XCTAssertEqual(settingsStateItem.id, "settings.pane")
+        XCTAssertEqual(settingsStateItem.accessibilityLabel, expectedInfoLabel)
+        XCTAssertEqual(settingsStateItem.systemImage, "info.circle")
+        XCTAssertFalse(settingsStateItem.isSelected)
+
+        XCTAssertEqual(infoStateItem.id, "settings.pane")
+        XCTAssertEqual(infoStateItem.accessibilityLabel, expectedInfoLabel)
+        XCTAssertEqual(infoStateItem.systemImage, "info.circle.fill")
+        XCTAssertTrue(infoStateItem.isSelected)
+    }
+
+    @MainActor
+    func test_verticalRailNearbyPeopleActionPopulatesAccessibilityValue() {
+        let palette = ThemePalette.liquidGlass(.dark)
+
+        let bridgedItem = ContentNavigationRail.nearbyPeopleActionItem(
+            reachableMeshPeerCount: 2,
+            bridgedPeerCount: 3,
+            connectedMeshPeerCount: 1,
+            isSelected: true,
+            palette: palette,
+            action: {}
+        )
+        XCTAssertEqual(bridgedItem.id, "nearby.people")
+        XCTAssertEqual(bridgedItem.countLabel, 5)
+        XCTAssertTrue(bridgedItem.isSelected)
+        XCTAssertEqual(
+            bridgedItem.accessibilityValue,
+            String(
+                format: String(localized: "content.accessibility.bridged_count", defaultValue: "%lld more people across the bridge", comment: ""),
+                locale: .current,
+                3
+            )
+        )
+
+        let connectedValue = ContentNavigationRail.nearbyPeopleAccessibilityValue(
+            bridgedPeerCount: 0,
+            connectedMeshPeerCount: 2
+        )
+        XCTAssertEqual(
+            connectedValue,
+            String(localized: "content.accessibility.peers_connected", comment: "")
+        )
+        XCTAssertFalse(connectedValue.isEmpty)
+
+        let disconnectedValue = ContentNavigationRail.nearbyPeopleAccessibilityValue(
+            bridgedPeerCount: 0,
+            connectedMeshPeerCount: 0
+        )
+        XCTAssertEqual(
+            disconnectedValue,
+            String(localized: "content.accessibility.peers_none", comment: "")
+        )
+        XCTAssertFalse(disconnectedValue.isEmpty)
+        XCTAssertNotEqual(connectedValue, disconnectedValue)
+    }
     #endif
 }
