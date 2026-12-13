@@ -310,9 +310,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         guard !ephemeralCandidates.isEmpty else {
             return PushWakeupService.EphemeralPushFilter()
         }
-        guard groupStore.isInitialLoadSettled,
-              groupStore.hasCompleteRosterState,
-              nostrPeerRouteStore.isInitialLoadSettled else {
+        guard nostrBindingStoresLoaded else {
             return nil
         }
 
