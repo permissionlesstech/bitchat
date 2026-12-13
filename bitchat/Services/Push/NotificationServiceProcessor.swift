@@ -75,6 +75,9 @@ enum NotificationServiceProcessor {
     static let maxPlaintextBytes = 16 * 1024
     static let maxRumorLookbackSeconds = 86_400
     static let maxRumorClockSkewSeconds = 900
+    static let maxEventTags = 64
+    static let maxEventTagValues = 16
+    static let maxEventTagValueBytes = 1024
 
     static let strippedUntrustedUserInfoKeys: [String] = [
         "senderNostrPubkey",
@@ -788,7 +791,6 @@ enum NotificationServiceProcessor {
 
                 let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
                 let resolvedRumorID = decrypted.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-                    ?? incomingEventID.flatMap { $0.isEmpty ? nil : $0 }
                 let handoffID = UUID().uuidString
                 let handoff = PendingAuthenticatedHandoff(
                     id: handoffID,
@@ -1178,6 +1180,9 @@ enum NotificationServiceProcessor {
               sealContent.utf8.count <= maxCiphertextBytes,
               let sealID = sealDict["id"] as? String,
               let sealSigHex = sealDict["sig"] as? String,
+              isLowercaseHex(sealID, expectedUTF8Count: 64),
+              isLowercaseHex(sealPubHex, expectedUTF8Count: 64),
+              isLowercaseHex(sealSigHex, expectedUTF8Count: 128),
               let sealPubData = hexData(sealPubHex), sealPubData.count == 32,
               let sealSigData = hexData(sealSigHex), sealSigData.count == 64,
               verifyNostrEventSignature(
@@ -1206,14 +1211,15 @@ enum NotificationServiceProcessor {
               (rumorDict["kind"] as? Int) == 14,
               (rumorDict["sig"] == nil || rumorDict["sig"] is NSNull),
               let rumorPubHex = rumorDict["pubkey"] as? String,
-              rumorPubHex.lowercased() == sealPubHex.lowercased(),
+              rumorPubHex == sealPubHex,
+              let rumorTags = rumorDict["tags"] as? [[String]],
+              isWithinInboundTagLimits(rumorTags),
               let rawContent = rumorDict["content"] as? String,
               let createdAt = rumorDict["created_at"] as? Int else {
             return nil
         }
 
-        let rumorTags = rumorDict["tags"] as? [[String]] ?? []
-        let senderHex = rumorPubHex.lowercased()
+        let senderHex = rumorPubHex
         guard validRumorTags(
             rumorTags,
             isLegacy: outerIsLegacy,
@@ -1228,21 +1234,21 @@ enum NotificationServiceProcessor {
             return nil
         }
 
-        let claimedRumorID: String? = {
-            guard let raw = rumorDict["id"] as? String,
-                  let data = hexData(raw),
-                  data.count == 32 else {
-                return nil
-            }
-            return raw.lowercased()
-        }()
-        let rumorID = computeNostrEventID(
+        guard let rumorID = computeNostrEventID(
             pubkeyHex: senderHex,
             createdAt: createdAt,
             kind: 14,
             tags: rumorTags,
             content: rawContent
-        )?.idHex ?? claimedRumorID
+        )?.idHex else {
+            return nil
+        }
+        if let rawID = rumorDict["id"], !(rawID is NSNull) {
+            guard let claimedID = rawID as? String,
+                  claimedID.isEmpty || claimedID == rumorID else {
+                return nil
+            }
+        }
 
         if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
             return DecryptedPushDM(
@@ -1360,14 +1366,15 @@ enum NotificationServiceProcessor {
         content: String,
         signatureData: Data
     ) -> Bool {
-        guard let computed = computeNostrEventID(
+        guard isLowercaseHex(idHex, expectedUTF8Count: 64),
+              let computed = computeNostrEventID(
             pubkeyHex: pubkeyHex,
             createdAt: createdAt,
             kind: kind,
             tags: tags,
             content: content
         ),
-              computed.idHex == idHex.lowercased() else {
+              computed.idHex == idHex else {
             return false
         }
         return BitSecp256k1.verifySchnorr(
@@ -1375,6 +1382,31 @@ enum NotificationServiceProcessor {
             message: [UInt8](computed.digest),
             xonlyPublicKey: pubkeyData
         )
+    }
+
+    @inline(__always)
+    private static func isLowercaseHex(_ value: String, expectedUTF8Count: Int) -> Bool {
+        let utf8 = value.utf8
+        guard utf8.count == expectedUTF8Count else { return false }
+        for byte in utf8 {
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isLowerAlpha = byte >= 0x61 && byte <= 0x66
+            if !isDigit && !isLowerAlpha {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isWithinInboundTagLimits(_ tags: [[String]]) -> Bool {
+        guard tags.count <= maxEventTags else { return false }
+        for tag in tags {
+            guard tag.count <= maxEventTagValues,
+                  tag.allSatisfy({ $0.utf8.count <= maxEventTagValueBytes }) else {
+                return false
+            }
+        }
+        return true
     }
 
     private static func validRumorTags(
@@ -1388,7 +1420,7 @@ enum NotificationServiceProcessor {
             return tags.count == 1
                 && tags[0].count == 2
                 && tags[0][0] == "p"
-                && tags[0][1].lowercased() == recipientPubkeyHex
+                && tags[0][1] == recipientPubkeyHex
         }
         let pTags = tags.filter { $0.first == "p" }
         guard !pTags.isEmpty else { return false }
@@ -1684,7 +1716,8 @@ enum NotificationServiceProcessor {
             let valEnd = data.index(valStart, offsetBy: len)
             if type == 0x00 {
                 guard messageID == nil,
-                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8) else { return (nil, nil) }
+                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8),
+                      !decoded.isEmpty else { return (nil, nil) }
                 messageID = decoded
             } else if type == 0x01 || type == 0x02 {
                 guard content == nil,
@@ -1693,6 +1726,7 @@ enum NotificationServiceProcessor {
             }
             idx = valEnd
         }
+        guard let messageID, let content else { return (nil, nil) }
         return (messageID, content)
     }
 
