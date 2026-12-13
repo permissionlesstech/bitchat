@@ -838,7 +838,72 @@ struct IdentityRestoreMediaTeardownTests {
             #expect(rotatedSettled)
             #expect(rotatedOutcomeBox.load() == .rejected)
             #expect(conversations.conversationsByID[ConversationID(channelID: .mesh)]?.messages.isEmpty != false)
+
+            // 3. A post-swap `messageQueue` receive task queued immediately behind `reloadIdentityFromKeychain`
+            // saves its file AFTER the atomic in-engine media wipe, so the newly received file survives.
+            let preWipeFile = try #require(
+                fileStore.save(
+                    data: Data([0xAA, 0xBB]),
+                    preferredName: "pre_wipe.jpg",
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                )
+            )
+            #expect(FileManager.default.fileExists(atPath: preWipeFile.path))
+
+            let staticC = Curve25519.KeyAgreement.PrivateKey()
+            let signC = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(staticC.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signC.rawRepresentation, forKey: "ed25519SigningKey")
+
+            let postSwapFileBox = LockedURLBox()
+            ble.reloadIdentityFromKeychain()
+            ble.messageQueue.async {
+                let saved = fileStore.save(
+                    data: Data([0xCC, 0xDD]),
+                    preferredName: "post_swap.jpg",
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                )
+                postSwapFileBox.store(saved)
+            }
+            ble._test_fenceEngine()
+
+            #expect(!FileManager.default.fileExists(atPath: preWipeFile.path))
+            let postSwapURL = try #require(postSwapFileBox.load())
+            #expect(FileManager.default.fileExists(atPath: postSwapURL.path))
+
+            // 4. Buffered 80 ms public media messages in `publicMessagePipeline` are discarded on identity change.
+            let bufferedMediaMessage = BitchatMessage(
+                id: "buffered-public-media-a",
+                sender: "PeerA",
+                content: "[image]deleted_pre_restore.jpg",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeer
+            )
+            vm.publicMessagePipeline.enqueue(bufferedMediaMessage, to: ConversationID(channelID: .mesh))
+            #expect(vm.publicMessagePipeline.containsMessage(withID: "buffered-public-media-a"))
+            vm.resetMediaAndVoiceForIdentityChange()
+            #expect(!vm.publicMessagePipeline.containsMessage(withID: "buffered-public-media-a"))
+            vm.publicMessagePipeline.flushIfNeeded()
+            #expect(conversations.conversationsByID[ConversationID(channelID: .mesh)]?.messages.isEmpty != false)
         }
+    }
+}
+
+private final class LockedURLBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: URL?
+
+    func store(_ url: URL?) {
+        lock.withLock { value = url }
+    }
+
+    func load() -> URL? {
+        lock.withLock { value }
     }
 }
 
