@@ -426,7 +426,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
         // when the roster changes, so a tag on history too old to count must
         // not mark its absent author.
         if hasTeleportTag, !isSelf, countsAsPresence {
-            presence.scheduleMarkPeerTeleported(lowercasedPubkey, logged: true)
+            presence.markPeerTeleported(lowercasedPubkey)
         }
 
         if event.kind == NostrProtocol.EventKind.geohashPresence.rawValue {

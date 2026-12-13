@@ -4,8 +4,10 @@
 <dict>
 	<key>AppGroupID</key>
 	<string>$(APP_GROUP_ID)</string>
-	<key>AppIdentifierPrefix</key>
-	<string>$(AppIdentifierPrefix)</string>
+	<key>DevelopmentTeamID</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
+	<key>PushKeychainGroup</key>
+	<string>$(PUSH_KEYCHAIN_GROUP)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>

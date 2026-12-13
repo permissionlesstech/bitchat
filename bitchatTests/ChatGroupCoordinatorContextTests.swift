@@ -576,14 +576,27 @@ struct ChatGroupCoordinatorContextTests {
         let outboxKeychain = MockKeychain()
         let outboxURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("group-outbox-\(UUID().uuidString).sealed")
-        defer { try? FileManager.default.removeItem(at: outboxURL) }
+        let suiteName = "group-outbox-coordinator-\(UUID().uuidString)"
+        let outboxDefaults = try #require(UserDefaults(suiteName: suiteName))
+        outboxDefaults.removePersistentDomain(forName: suiteName)
+        let outboxCenter = NotificationCenter()
+        defer {
+            outboxDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: outboxURL)
+        }
 
         let creatorNostrHex = String(repeating: "11", count: 32)
         let memberNostrHex = String(repeating: "22", count: 32)
         let ownNostr = try NostrIdentity.generate()
         let context = MockChatGroupContext(identity: me)
         context.ownNostrIdentity = ownNostr
-        context.groupOutboxStore = GroupOutboxStore(keychain: outboxKeychain, persistsToDisk: true, fileURL: outboxURL)
+        context.groupOutboxStore = GroupOutboxStore(
+            keychain: outboxKeychain,
+            persistsToDisk: true,
+            fileURL: outboxURL,
+            defaults: outboxDefaults,
+            notificationCenter: outboxCenter
+        )
         context.dmRelayConnected = false
 
         var creatorMember = creator.member
@@ -611,7 +624,13 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.groupOutboxStore?.entries.count == 1)
 
         // Simulate app restart: reload outbox from encrypted disk store.
-        let reloadedOutbox = GroupOutboxStore(keychain: outboxKeychain, persistsToDisk: true, fileURL: outboxURL)
+        let reloadedOutbox = GroupOutboxStore(
+            keychain: outboxKeychain,
+            persistsToDisk: true,
+            fileURL: outboxURL,
+            defaults: outboxDefaults,
+            notificationCenter: outboxCenter
+        )
         #expect(reloadedOutbox.entries.count == 1)
         context.groupOutboxStore = reloadedOutbox
 
