@@ -133,6 +133,10 @@ final class GatewayService: ObservableObject {
     /// This device's own feed events that only a mesh gateway took, held
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
     private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
+    /// Verified third-party mesh peer uplink event IDs handed to the relay
+    /// layer, tracked so seed-only device rotation preserves neighbor uplinks
+    /// queued behind disconnected `.nostrGeo` sockets.
+    private var peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults
@@ -164,13 +168,33 @@ final class GatewayService: ObservableObject {
         onEnabledChanged?(enabled)
     }
 
+    /// Identity-replacement hook: drops queued uplinks/downlinks, held own
+    /// feed uplinks, and loop-prevention caches while preserving the user's
+    /// `isEnabled` preference.
+    func resetSessionForIdentityChange() {
+        relayEngine.resetForPanic()
+        heldOwnUplinks.removeAll()
+        peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+    }
+
+    func hasPublishedPeerCarriedUplink(eventID: String) -> Bool {
+        peerCarriedUplinkEventIDs.contains(eventID)
+    }
+
+    func pruneRetiredSeedOwnUplinks(retainedPrimaryPublicKeyHex: String?) {
+        let retainedHex = retainedPrimaryPublicKeyHex?.lowercased()
+        heldOwnUplinks.removeAll { item in
+            guard let retainedHex else { return true }
+            return item.event.pubkey.lowercased() != retainedHex
+        }
+    }
+
     /// Panic-wipe hook: disable gateway mode, clear its persisted toggle, and
     /// drop queued uplinks/downlinks and loop-prevention caches.
     func resetForPanic() {
         isEnabled = false
         defaults.removeObject(forKey: Self.enabledKey)
-        relayEngine.resetForPanic()
-        heldOwnUplinks.removeAll()
+        resetSessionForIdentityChange()
         onEnabledChanged?(false)
     }
 
@@ -234,6 +258,7 @@ final class GatewayService: ObservableObject {
 
         let accepted: Bool
         if relaysConnected?() ?? false {
+            peerCarriedUplinkEventIDs.insert(event.id)
             publish(event, geohash: carrier.geohash)
             accepted = true
         } else {
@@ -257,6 +282,7 @@ final class GatewayService: ObservableObject {
     func flushQueuedUplinks() {
         guard isEnabled, relaysConnected?() ?? false else { return }
         relayEngine.flushQueuedUplinks { event, geohash in
+            peerCarriedUplinkEventIDs.insert(event.id)
             publish(event, geohash: geohash)
         }
     }

@@ -831,6 +831,34 @@ final class LocationNotesManager: ObservableObject {
         errorMessage = nil
     }
 
+    /// Identity-change hook: drops pre-restore notes, reactions, deletions, and
+    /// cached pubkeys while keeping Combine observers alive and re-subscribing
+    /// an active feed under the newly restored identity or device seed.
+    func resetForIdentityChange() {
+        let shouldResubscribe = state != .idle || subscriptionID != nil
+        isSending = false
+        cancel()
+        expiryPruneTimer?.invalidate()
+        expiryPruneTimer = nil
+        notes.removeAll(keepingCapacity: false)
+        repliesByRootID.removeAll(keepingCapacity: false)
+        reactionsByNoteID.removeAll(keepingCapacity: false)
+        noteIDs.removeAll(keepingCapacity: false)
+        reactionEventIDs.removeAll(keepingCapacity: false)
+        reactionActorsByTarget.removeAll(keepingCapacity: false)
+        reactionEmojiOrderByTarget.removeAll(keepingCapacity: false)
+        ownReactionEventIDs.removeAll(keepingCapacity: false)
+        reactionMetaByEventID.removeAll(keepingCapacity: false)
+        deletedEventIDs.removeAll(keepingCapacity: false)
+        pendingDeletionsByTargetID.removeAll(keepingCapacity: false)
+        ownPubkey = (try? dependencies.deriveIdentity(geohash))?.publicKeyHex.lowercased()
+        ownPublicPubkey = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+        initialLoadComplete = false
+        if shouldResubscribe {
+            refresh()
+        }
+    }
+
     /// Panic-wipe hook: cancel relay subscriptions, stop timers, and erase
     /// in-memory notes, threads, reactions, and key state.
     func resetForPanic() {
