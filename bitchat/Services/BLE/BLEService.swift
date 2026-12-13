@@ -197,6 +197,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     let panicLifecycleLock = NSLock()
     var _isPanicSuspended: Bool
     var panicLifecycleGeneration: UInt64 = 0
+    var transportDeliveryGeneration: UInt64 = 0
     
     // MARK: - Identity
     
@@ -516,6 +517,26 @@ final class BLEService: NSObject, @unchecked Sendable {
         return !_isPanicSuspended && panicLifecycleGeneration == generation
     }
 
+    func advanceTransportDeliveryGeneration() {
+        panicLifecycleLock.lock()
+        transportDeliveryGeneration &+= 1
+        panicLifecycleLock.unlock()
+    }
+
+    func captureTransportDeliveryGeneration() -> (panic: UInt64, delivery: UInt64)? {
+        panicLifecycleLock.lock()
+        defer { panicLifecycleLock.unlock() }
+        return _isPanicSuspended ? nil : (panicLifecycleGeneration, transportDeliveryGeneration)
+    }
+
+    func isCurrentTransportDeliveryGeneration(_ token: (panic: UInt64, delivery: UInt64)) -> Bool {
+        panicLifecycleLock.lock()
+        defer { panicLifecycleLock.unlock() }
+        return !_isPanicSuspended
+            && panicLifecycleGeneration == token.panic
+            && transportDeliveryGeneration == token.delivery
+    }
+
     func initializeBluetoothManagersIfNeeded() {
         guard shouldInitializeBluetoothManagers,
               centralManager == nil,
@@ -657,6 +678,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             let pauseTokens: [UUID]
             let transfers: [(id: String, workItems: [DispatchWorkItem])]
             if identityChanged {
+                advanceTransportDeliveryGeneration()
                 pauseTokens = outboundFragmentTransfers.activeScanPauseTokens
                 transfers = outboundFragmentTransfers.removeAll()
                 fragmentAssemblyBuffer.removeAll()

@@ -655,4 +655,232 @@ struct IdentityRestoreMediaTeardownTests {
             }
         }
     }
+
+    @Test("Identity replacement aborts active VoiceRecordingViewModel capture before system PTT transmit-ended callback can finalize or send")
+    func identityReplacementAbortsOutgoingVoiceCaptureBeforeTransmitEndedCallback() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bitchat-restore-voice-abort-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+
+            let suite = "restore-voice-abort-\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suite))
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            let mockSession = MockAbortableVoiceCaptureSession(
+                outputURL: tempDir.appendingPathComponent("voice_0123456789abcdef.m4a")
+            )
+            var currentClock = Date(timeIntervalSince1970: 1_000)
+            let recordingVM = VoiceRecordingViewModel()
+            recordingVM.now = { currentClock }
+            recordingVM.sessionProvider = { mockSession }
+
+            recordingVM.start(shouldShow: true, target: .publicMesh, owner: ContentView.SystemPTTOwner.channel)
+            let startedRecording = await TestHelpers.waitUntil(
+                {
+                    if case .recording = recordingVM.state { return true }
+                    return false
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(startedRecording)
+            currentClock = currentClock.addingTimeInterval(2.0)
+
+            // Same-identity reload leaves active voice capture running.
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            #expect(recordingVM.isOwned(by: ContentView.SystemPTTOwner.channel))
+            #expect(mockSession.panicCancelCount == 0)
+
+            // Identity replacement aborts outgoing capture synchronously before any
+            // `onSystemTransmitEnded -> handleSystemPTTTransmitEnded` callback can finalize.
+            var sentNotes: [(URL, VoiceNoteTarget?)] = []
+            _ = try idBridge.importNostrIdentity(identityB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            ContentView.handleSystemPTTTransmitEnded(
+                voiceRecordingVM: recordingVM,
+                completion: { url, target in
+                    sentNotes.append((url, target))
+                }
+            )
+
+            #expect(recordingVM.state == .idle)
+            #expect(!recordingVM.isOwned(by: ContentView.SystemPTTOwner.channel))
+            #expect(mockSession.panicCancelCount == 1)
+            #expect(mockSession.finishCount == 0)
+            #expect(sentNotes.isEmpty)
+        }
+    }
+
+    @Test("BLEService.reloadIdentityFromKeychain fences pre-restore queued transport deliveries when BLE keys rotate and delivers them when keys are unchanged")
+    func bleReloadFencesQueuedTransportDeliveriesOnKeyChange() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bitchat-restore-ble-fence-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let keychain = MockKeychain()
+            let staticA = Curve25519.KeyAgreement.PrivateKey()
+            let signA = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(staticA.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signA.rawRepresentation, forKey: "ed25519SigningKey")
+
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let fileStore = BLEIncomingFileStore(baseDirectory: tempDir)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false,
+                incomingFileStore: fileStore
+            )
+            defer { ble.stopServices() }
+
+            let suite = "restore-ble-fence-\(UUID().uuidString)"
+            let storage = try #require(UserDefaults(suiteName: suite))
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: ble,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            _ = vm
+
+            let senderPeer = PeerID(str: "fedcba9876543210")
+
+            // 1. Same-key reload allows an already-queued MainActor transport delivery to land.
+            let sameKeyOutcomeBox = LockedOutcomeBox()
+            let sameKeyMessage = BitchatMessage(
+                id: "ble-same-key-msg",
+                sender: "PeerA",
+                content: "[image]same_key.jpg",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeer
+            )
+            ble._test_emitTransportEvent(
+                .messageReceived(sameKeyMessage),
+                completion: {},
+                finalization: { sameKeyOutcomeBox.store($0) }
+            )
+            ble.reloadIdentityFromKeychain()
+
+            let sameKeySettled = await TestHelpers.waitUntil(
+                { sameKeyOutcomeBox.load() != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(sameKeySettled)
+            #expect(sameKeyOutcomeBox.load() == .accepted)
+
+            // 2. Key-rotating reload fences a pre-restore queued delivery so it is rejected
+            // rather than repopulating the wiped ConversationStore with a deleted attachment.
+            let rotatedOutcomeBox = LockedOutcomeBox()
+            let stalePreRestoreMessage = BitchatMessage(
+                id: "ble-stale-pre-restore-media",
+                sender: "PeerA",
+                content: "[image]deleted_pre_restore.jpg",
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeer
+            )
+            ble._test_emitTransportEvent(
+                .messageReceived(stalePreRestoreMessage),
+                completion: {},
+                finalization: { rotatedOutcomeBox.store($0) }
+            )
+            conversations.clearAll()
+
+            let staticB = Curve25519.KeyAgreement.PrivateKey()
+            let signB = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(staticB.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signB.rawRepresentation, forKey: "ed25519SigningKey")
+            ble.reloadIdentityFromKeychain()
+
+            let rotatedSettled = await TestHelpers.waitUntil(
+                { rotatedOutcomeBox.load() != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(rotatedSettled)
+            #expect(rotatedOutcomeBox.load() == .rejected)
+            #expect(conversations.conversationsByID[ConversationID(channelID: .mesh)]?.messages.isEmpty != false)
+        }
+    }
+}
+
+@MainActor
+private final class MockAbortableVoiceCaptureSession: VoiceCaptureSession {
+    let isLive = true
+    let outputURL: URL
+    private(set) var panicCancelCount = 0
+    private(set) var finishCount = 0
+
+    init(outputURL: URL) {
+        self.outputURL = outputURL
+    }
+
+    func requestPermission() async -> Bool { true }
+
+    func start() async throws {
+        try Data("audio".utf8).write(to: outputURL)
+    }
+
+    func finish() async -> URL? {
+        finishCount += 1
+        return outputURL
+    }
+
+    func cancel() async {}
+
+    func panicCancelSynchronously() {
+        panicCancelCount += 1
+        try? FileManager.default.removeItem(at: outputURL)
+    }
+}
+
+private final class LockedOutcomeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TransportEventDeliveryOutcome?
+
+    func store(_ outcome: TransportEventDeliveryOutcome) {
+        lock.withLock { value = outcome }
+    }
+
+    func load() -> TransportEventDeliveryOutcome? {
+        lock.withLock { value }
+    }
 }
