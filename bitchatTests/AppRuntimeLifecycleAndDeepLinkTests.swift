@@ -268,6 +268,113 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.chatViewModel.torTransientStatus == nil)
     }
 
+    @Test("Tor banners stay suppressed when network activation is closed or app is backgrounded, and sync on foreground entry")
+    func torBannersStaySuppressedWhenActivationClosedOrBackgroundedAndSyncOnForegroundEntry() async throws {
+        let suiteName = "tor-banner-gate-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Closed activation gate (e.g. post-panic push revocation holding a temporary Tor lease):
+        // `.TorWillStart`, `.TorWillRestart`, and `.TorBootstrapDidStall` must not arm UI banners.
+        let closedCenter = NotificationCenter()
+        var closedDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        closedDeps.notificationCenter = closedCenter
+        closedDeps.activationAllowed = { false }
+        closedDeps.activationAllowedPublisher = { Just(false).eraseToAnyPublisher() }
+
+        let closedRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: closedDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        closedRuntime.chatViewModel.torTransientBannerDebounce = 0
+        closedRuntime.start()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        func flushMainDispatchQueue() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+
+        closedCenter.post(name: .TorWillStart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedCenter.post(name: .TorWillRestart, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+
+        closedCenter.post(name: .TorBootstrapDidStall, object: nil)
+        await flushMainDispatchQueue()
+        #expect(closedRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(closedRuntime.chatViewModel.torTransientStatus == nil)
+        #expect(!closedRuntime.chatViewModel.torBlocked)
+
+        // 2. Backgrounded runtime (cold background launch / silent-push wake) with activation open:
+        // Tor notifications stay off the UI until foreground entry, which syncs an in-flight bootstrap.
+        let bgCenter = NotificationCenter()
+        let isBackgrounded = Box(true)
+        let torReady = Box(false)
+        var bgDeps = makeDeps(
+            locationManager: makeLocationManager(),
+            torEnforced: true,
+            userTorEnabled: true,
+            torAutoStartAllowed: true,
+            torIsReady: false
+        )
+        bgDeps.notificationCenter = bgCenter
+        bgDeps.isApplicationBackgrounded = { isBackgrounded.withLock { $0 } }
+        bgDeps.torIsReady = { torReady.withLock { $0 } }
+        bgDeps.torIsReadyOrStarting = { true }
+
+        let bgRuntime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: bgDeps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        bgRuntime.chatViewModel.torTransientBannerDebounce = 0
+        bgRuntime.start()
+        #expect(bgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == nil)
+
+        bgCenter.post(name: .TorWillStart, object: nil)
+        bgCenter.post(name: .TorWillRestart, object: nil)
+        await flushMainDispatchQueue()
+
+        #expect(bgRuntime.chatViewModel.torPendingActivity == nil)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == nil)
+
+        // Entering foreground while Tor is still bootstrapping arms the transient `.starting` banner.
+        isBackgrounded.withLock { $0 = false }
+        bgRuntime.handleDidBecomeActiveNotification()
+        #expect(bgRuntime.chatViewModel.torPendingActivity == .starting)
+        #expect(bgRuntime.chatViewModel.torTransientStatus == .starting)
+
+        // Becoming ready clears it cleanly.
+        torReady.withLock { $0 = true }
+        bgCenter.post(name: .TorDidBecomeReady, object: nil)
+        let cleared = await TestHelpers.waitUntil({
+            bgRuntime.chatViewModel.torTransientStatus == nil && bgRuntime.chatViewModel.torPendingActivity == nil
+        })
+        #expect(cleared)
+    }
+
     @Test("PushNotificationExtensionBridge.recordSeenEventIDs deduplicates and enforces ring-buffer cap")
     func pushSeenEventIDsRingBuffer() {
         let suiteName = "push-seen-\(UUID().uuidString)"
