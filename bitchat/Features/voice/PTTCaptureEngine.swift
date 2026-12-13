@@ -86,6 +86,8 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// Called on the capture queue with normalized input loudness in `0...1`
     /// for live voice-level rings in the walkie-talkie UI.
     var onAudioLevel: (@Sendable (Float) -> Void)?
+    /// Called on the main actor when an audio-session interruption stops capture early.
+    @MainActor var onInterrupted: (@MainActor () -> Void)?
     private var lastLevelEmit = Date.distantPast
 
     enum CaptureError: Error {
@@ -256,6 +258,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         }
         releaseSessionToken()
         SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
+        onInterrupted?()
     }
 
     /// Touching `inputNode` on an engine that never started instantiates its

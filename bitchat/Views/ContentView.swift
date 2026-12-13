@@ -137,6 +137,9 @@ struct ContentView: View {
                 voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
                     uiModel?.makeVoiceCaptureSession(for: target) ?? VoiceNoteCaptureSession()
                 }
+                voiceRecordingVM.interruptedNoteHandler = { [weak uiModel] url, target in
+                    uiModel?.sendVoiceNote(at: url, target: target)
+                }
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
@@ -763,6 +766,9 @@ struct ContentView: View {
                 voiceRecordingVM: voiceRecordingVM
             )
         }
+        manager.isSystemCaptureOwned = { [weak voiceRecordingVM] in
+            voiceRecordingVM?.isOwned(by: SystemPTTOwner.channel) == true
+        }
         manager.onSystemTransmitEnded = { [weak voiceRecordingVM, weak uiModel] in
             guard let voiceRecordingVM, let uiModel else { return }
             Self.handleSystemPTTTransmitEnded(
@@ -774,13 +780,14 @@ struct ContentView: View {
     #endif
 
     @MainActor
+    @discardableResult
     static func handleSystemPTTTransmitBegan(
         target: VoiceNoteTarget?,
         voiceRecordingVM: VoiceRecordingViewModel
-    ) {
+    ) -> Bool {
         // Fail closed when no explicit Lock-Screen PTT target is bound so an
         // unpinned/restored callback can never fall back to the open UI chat.
-        guard let target else { return }
+        guard let target else { return false }
         if case .error = voiceRecordingVM.state {
             voiceRecordingVM.showAlert = false
         }
@@ -789,6 +796,7 @@ struct ContentView: View {
             target: target,
             owner: SystemPTTOwner.channel
         )
+        return voiceRecordingVM.isOwned(by: SystemPTTOwner.channel)
     }
 
     @MainActor

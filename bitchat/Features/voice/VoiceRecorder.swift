@@ -64,6 +64,7 @@ actor VoiceRecorder {
     private var currentURL: URL?
     private var sessionToken: AudioSessionCoordinator.Token?
     private var activeOwner: RecordingOwner?
+    private var activeInterruptionHandler: (@Sendable () -> Void)?
     /// True only while `startRecording()` is suspended in session acquire.
     /// A second start is rejected instead of superseding the first one.
     private var startInFlight = false
@@ -108,7 +109,10 @@ actor VoiceRecorder {
     // MARK: - Recording Lifecycle
 
     @discardableResult
-    func startRecording(owner: RecordingOwner) async throws -> URL {
+    func startRecording(
+        owner: RecordingOwner,
+        onInterrupted: (@Sendable () -> Void)? = nil
+    ) async throws -> URL {
         if activeOwner != nil {
             throw RecorderError.recordingInProgress
         }
@@ -118,6 +122,7 @@ actor VoiceRecorder {
         }
 
         activeOwner = owner
+        activeInterruptionHandler = onInterrupted
         startInFlight = true
 
         // The acquire suspends while the blocking session IPC runs on the
@@ -133,12 +138,16 @@ actor VoiceRecorder {
             }
             startInFlight = false
             activeOwner = nil
+            activeInterruptionHandler = nil
             throw error
         }
 
         // Actor reentrancy: release/cancel may have ended this hold while the
         // blocking session activation was still in progress.
         guard activeOwner === owner, startInFlight else {
+            if activeOwner === owner {
+                activeInterruptionHandler = nil
+            }
             sessionCoordinator.release(token)
             throw CancellationError()
         }
@@ -166,6 +175,7 @@ actor VoiceRecorder {
             recorder = nil
             currentURL = nil
             activeOwner = nil
+            activeInterruptionHandler = nil
             if let outputURL {
                 try? FileManager.default.removeItem(at: outputURL)
             }
@@ -180,6 +190,7 @@ actor VoiceRecorder {
         // though the UI normally routes quick releases through cancel().
         if startInFlight {
             activeOwner = nil
+            activeInterruptionHandler = nil
             startInFlight = false
             return nil
         }
@@ -189,6 +200,7 @@ actor VoiceRecorder {
             releaseSessionToken()
             currentURL = nil
             activeOwner = nil
+            activeInterruptionHandler = nil
             return sessionURL
         }
 
@@ -219,6 +231,7 @@ actor VoiceRecorder {
         self.recorder = nil
         currentURL = nil
         activeOwner = nil
+        activeInterruptionHandler = nil
 
         return sessionURL
     }
@@ -230,6 +243,7 @@ actor VoiceRecorder {
         // session acquire resumes later will observe the mismatch and release
         // its token without opening the microphone.
         activeOwner = nil
+        activeInterruptionHandler = nil
         startInFlight = false
         if let recorder, recorder.isRecording {
             recorder.stop()
@@ -270,6 +284,8 @@ actor VoiceRecorder {
         // recording. Conversely, an interruption delivered while acquire is
         // still suspended invalidates that acquire before it can open the mic.
         guard activeOwner === owner else { return }
+        let interruptionHandler = activeInterruptionHandler
+        activeInterruptionHandler = nil
         if startInFlight {
             activeOwner = nil
             startInFlight = false
@@ -280,6 +296,7 @@ actor VoiceRecorder {
             recorder.stop()
         }
         releaseSessionToken()
+        interruptionHandler?()
     }
 
     // MARK: - Helpers
