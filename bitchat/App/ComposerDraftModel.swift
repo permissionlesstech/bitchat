@@ -33,6 +33,7 @@ final class ComposerDraftModel {
     @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
     @ObservationIgnored private var autocompleteDebounceTask: Task<Void, Never>?
     @ObservationIgnored private let autocompleteDebounceDuration: Duration
+    @ObservationIgnored private nonisolated(unsafe) var resetObserver: NSObjectProtocol?
 
     init(
         id: UUID = UUID(),
@@ -40,9 +41,22 @@ final class ComposerDraftModel {
     ) {
         self.id = id
         self.autocompleteDebounceDuration = autocompleteDebounceDuration
+        resetObserver = NotificationCenter.default.addObserver(
+            forName: ComposerDraftStore.didResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clearReplyTarget()
+                self?.replaceText("")
+            }
+        }
     }
 
     deinit {
+        if let resetObserver {
+            NotificationCenter.default.removeObserver(resetObserver)
+        }
         autocompleteDebounceTask?.cancel()
         ComposerDraftStore.clear(scope: id)
     }

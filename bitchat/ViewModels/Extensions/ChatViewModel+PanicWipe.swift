@@ -373,4 +373,48 @@ extension ChatViewModel {
         PrivacyScreen.clearCachedSnapshots()
     }
     #endif
+
+    // MARK: - Identity Replacement Cleanup
+
+    /// Clears pre-restore local UI drafts, inbox pin/mute preferences, buffered
+    /// public message batches, staged share-extension handoffs, in-flight history
+    /// timers, and Notification Service Extension / Notification Center state
+    /// before the restored identity re-syncs its own extension bridge payload.
+    @MainActor
+    func resetLocalUIAndNotificationsForIdentityChange() {
+        panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.clear()
+
+        cancelPendingHistoryAndExpirationTasks()
+        publicMessagePipeline.reset()
+        lifecycleCoordinator.resetForPanic()
+        ComposerDraftStore.reset()
+        InboxPinnedChats.clear(in: userDefaults)
+        InboxMutedChats.clear(in: userDefaults)
+        if !TestEnvironment.isRunningTests, userDefaults !== UserDefaults.standard {
+            InboxPinnedChats.clear()
+            InboxMutedChats.clear()
+        }
+
+        autocompleteSuggestions.removeAll()
+        showAutocomplete = false
+        autocompleteRange = nil
+        selectedAutocompleteIndex = 0
+
+        NotificationCenter.default.post(
+            name: SharedContentImportModel.resetForIdentityChangeNotification,
+            object: nil
+        )
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            SharedContentStore(defaults: sharedDefaults).discardAll()
+        }
+    }
+
+    @MainActor
+    func cancelPendingHistoryAndExpirationTasks() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
+    }
 }
