@@ -1880,7 +1880,7 @@ struct PushGatewayTests {
         let targetKey = try BitSecp256k1.SchnorrPrivateKey()
         let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
         let regBody = try JSONSerialization.data(withJSONObject: [
-            "token": "deadbeef01020304",
+            "token": String(repeating: "deadbeef01020304", count: 4),
             "pubkey": targetPub,
             "bundle_id": "chat.bitchat"
         ])
