@@ -122,25 +122,52 @@ final class VoiceRecordingViewModel {
     /// synchronously before media deletion proceeds.
     @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
-    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var identityAbortNotificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var identityAbortObserver: NSObjectProtocol?
 
-    init(notificationCenter: NotificationCenter = .default) {
-        self.notificationCenter = notificationCenter
+    init(
+        notificationCenter: NotificationCenter = .default,
+        identityAbortSource: AnyObject? = nil
+    ) {
+        self.identityAbortNotificationCenter = notificationCenter
+        if let identityAbortSource {
+            bindIdentityAbort(source: identityAbortSource, notificationCenter: notificationCenter)
+        }
+    }
+
+    /// Scopes identity-replacement abort notifications to a specific source
+    /// (`ChatViewModel`) so standalone or sibling `VoiceRecordingViewModel`
+    /// instances are never aborted by unrelated identity reloads.
+    func bindIdentityAbort(
+        source: AnyObject?,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        if let identityAbortObserver {
+            identityAbortNotificationCenter.removeObserver(identityAbortObserver)
+            self.identityAbortObserver = nil
+        }
+        self.identityAbortNotificationCenter = notificationCenter
+        guard let source else { return }
         identityAbortObserver = notificationCenter.addObserver(
             forName: Self.abortForIdentityChangeNotification,
-            object: nil,
-            queue: .main
+            object: source,
+            queue: nil
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.panicWipe()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.panicWipe()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.panicWipe()
+                }
             }
         }
     }
 
     deinit {
         if let identityAbortObserver {
-            notificationCenter.removeObserver(identityAbortObserver)
+            identityAbortNotificationCenter.removeObserver(identityAbortObserver)
         }
         hintDismissTask?.cancel()
     }

@@ -707,6 +707,35 @@ struct IdentityRestoreMediaTeardownTests {
             #expect(defaultStarted)
             defer { defaultRecordingVM.panicWipe() }
 
+            let otherVM = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: ConversationStore(),
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let siblingRecordingVM = VoiceRecordingViewModel(
+                notificationCenter: isolatedCenter,
+                identityAbortSource: otherVM
+            )
+            let siblingMockSession = MockAbortableVoiceCaptureSession(
+                outputURL: tempDir.appendingPathComponent("voice_sibling_vm.m4a")
+            )
+            siblingRecordingVM.sessionProvider = { siblingMockSession }
+            siblingRecordingVM.start(shouldShow: true, target: .publicMesh)
+            let siblingStarted = await TestHelpers.waitUntil(
+                {
+                    if case .recording = siblingRecordingVM.state { return true }
+                    return false
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(siblingStarted)
+            defer { siblingRecordingVM.panicWipe() }
+
             let model = PrivateConversationModel(
                 chatViewModel: vm,
                 conversations: conversations,
@@ -719,7 +748,8 @@ struct IdentityRestoreMediaTeardownTests {
                 outputURL: tempDir.appendingPathComponent("voice_0123456789abcdef.m4a")
             )
             var currentClock = Date(timeIntervalSince1970: 1_000)
-            let recordingVM = VoiceRecordingViewModel(notificationCenter: isolatedCenter)
+            let recordingVM = VoiceRecordingViewModel()
+            model.bindVoiceRecording(recordingVM)
             recordingVM.now = { currentClock }
             recordingVM.sessionProvider = { mockSession }
 
@@ -756,8 +786,9 @@ struct IdentityRestoreMediaTeardownTests {
             #expect(mockSession.panicCancelCount == 1)
             #expect(mockSession.finishCount == 0)
             #expect(sentNotes.isEmpty)
-            // Unrelated recorder VMs observing NotificationCenter.default remain untouched.
+            // Unrelated recorder VMs (unbound on .default or bound to another ChatViewModel on the same center) remain untouched.
             #expect(defaultMockSession.panicCancelCount == 0)
+            #expect(siblingMockSession.panicCancelCount == 0)
         }
     }
 
@@ -935,6 +966,163 @@ struct IdentityRestoreMediaTeardownTests {
             )
             #expect(btStateSettled)
             #expect(vm.bluetoothState == .poweredOn)
+        }
+    }
+
+    @Test("BLEService.reloadIdentityFromKeychain defers teardown and preserves managed media when persisted keys are temporarily unavailable")
+    func bleReloadDefersTeardownAndPreservesManagedMediaWhenKeychainUnavailable() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bitchat-ble-restore-locked-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.removeItem(at: tempDir)
+                TransferProgressManager.shared.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let staticA = Curve25519.KeyAgreement.PrivateKey()
+            let signA = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(staticA.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(signA.rawRepresentation, forKey: "ed25519SigningKey")
+
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let fileStore = BLEIncomingFileStore(baseDirectory: tempDir)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false,
+                incomingFileStore: fileStore
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+            ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+            defer { ble.stopServices() }
+
+            let originalPeerID = ble.myPeerID
+            let originalStaticPub = ble.noiseStaticPublicKeyData()
+            let originalSigningPub = ble.noiseSigningPublicKeyData()
+
+            let peerID = PeerID(str: "fedcba9876543210")
+            let transferID = "ble-locked-transfer-1"
+            let now = Date()
+            let dummyPacket = BitchatPacket(
+                type: MessageType.fileTransfer.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: Data(repeating: 0x22, count: 8),
+                timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+                payload: Data(repeating: 0x44, count: 64),
+                signature: nil,
+                ttl: 3
+            )
+            let transferWorkItem = DispatchWorkItem {}
+            ble.onEngine {
+                let request = BLEOutboundFragmentTransferRequest(
+                    packet: dummyPacket,
+                    pad: false,
+                    maxChunk: nil,
+                    directedPeer: peerID,
+                    transferId: transferID
+                )
+                _ = ble.outboundFragmentTransfers.submit(request, maxConcurrentTransfers: 2)
+                _ = ble.outboundFragmentTransfers.activateReservedTransfer(
+                    id: transferID,
+                    totalFragments: 3,
+                    workItems: [transferWorkItem]
+                )
+            }
+            TransferProgressManager.shared.start(id: transferID, totalFragments: 3)
+            let progressStarted = await TestHelpers.waitUntil(
+                { TransferProgressManager.shared.snapshot(id: transferID) != nil },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(progressStarted)
+
+            let stableIncomingName = "img_\(UUID().uuidString).jpg"
+            let savedURL = try #require(
+                fileStore.save(
+                    data: Data("persona-a-protected-attachment".utf8),
+                    preferredName: stableIncomingName,
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                )
+            )
+            let receiptMessageID = try #require(
+                PrivateMediaMessageIdentity.stableID(
+                    senderPeerID: peerID,
+                    recipientPeerID: ble.myPeerID,
+                    fileName: stableIncomingName
+                )
+            )
+            #expect(fileStore.commitPrivateMediaFile(messageID: receiptMessageID, storedURL: savedURL))
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+
+            // 1. Transient `.deviceLocked` on `noiseStaticKey` defers reload and preserves files + receipts.
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedReadErrorKeys = ["noiseStaticKey"]
+            ble.reloadIdentityFromKeychain()
+
+            #expect(ble.myPeerID == originalPeerID)
+            #expect(ble.noiseStaticPublicKeyData() == originalStaticPub)
+            #expect(ble.noiseSigningPublicKeyData() == originalSigningPub)
+            #expect(ble.onEngine { ble.outboundFragmentTransfers.activeCount } == 1)
+            #expect(!transferWorkItem.isCancelled)
+            #expect(TransferProgressManager.shared.snapshot(id: transferID) != nil)
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+            if case .accepted = fileStore.privateMediaReceiptState(messageID: receiptMessageID) {
+                // Expected.
+            } else {
+                Issue.record("Expected private media receipt to survive transient noiseStaticKey read failure")
+            }
+
+            // 2. Transient `.authenticationFailed` on `ed25519SigningKey` also defers reload and preserves files.
+            keychain.simulatedReadError = .authenticationFailed
+            keychain.simulatedReadErrorKeys = ["ed25519SigningKey"]
+            ble.reloadIdentityFromKeychain()
+
+            #expect(ble.myPeerID == originalPeerID)
+            #expect(ble.noiseStaticPublicKeyData() == originalStaticPub)
+            #expect(ble.noiseSigningPublicKeyData() == originalSigningPub)
+            #expect(ble.onEngine { ble.outboundFragmentTransfers.activeCount } == 1)
+            #expect(!transferWorkItem.isCancelled)
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+
+            // 3. Recovering Keychain access on the same persisted keys reloads cleanly without wiping media.
+            keychain.simulatedReadError = nil
+            keychain.simulatedReadErrorKeys = nil
+            ble.reloadIdentityFromKeychain()
+
+            #expect(ble.myPeerID == originalPeerID)
+            #expect(ble.noiseStaticPublicKeyData() == originalStaticPub)
+            #expect(ble.noiseSigningPublicKeyData() == originalSigningPub)
+            #expect(ble.onEngine { ble.outboundFragmentTransfers.activeCount } == 1)
+            #expect(!transferWorkItem.isCancelled)
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+            if case .accepted = fileStore.privateMediaReceiptState(messageID: receiptMessageID) {
+                // Expected.
+            } else {
+                Issue.record("Expected private media receipt to remain .accepted after Keychain recovery on same keys")
+            }
+
+            // 4. Persisted key replacement still defers while locked, then wipes media once Keychain unlocks.
+            let signB = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(signB.rawRepresentation, forKey: "ed25519SigningKey")
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedReadErrorKeys = ["ed25519SigningKey"]
+            ble.reloadIdentityFromKeychain()
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+
+            keychain.simulatedReadError = nil
+            keychain.simulatedReadErrorKeys = nil
+            ble.reloadIdentityFromKeychain()
+
+            #expect(ble.noiseSigningPublicKeyData() == signB.publicKey.rawRepresentation)
+            #expect(ble.onEngine { ble.outboundFragmentTransfers.activeCount } == 0)
+            #expect(transferWorkItem.isCancelled)
+            #expect(!FileManager.default.fileExists(atPath: savedURL.path))
+            #expect(fileStore.privateMediaReceiptState(messageID: receiptMessageID) == .absent)
         }
     }
 }

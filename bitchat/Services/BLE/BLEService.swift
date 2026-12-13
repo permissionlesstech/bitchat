@@ -653,10 +653,22 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain() {
         let reloadResult: (
+            reloaded: Bool,
             identityChanged: Bool,
             transfers: [(id: String, workItems: [DispatchWorkItem])],
             pauseTokens: [UUID]
         ) = onEngine {
+            // Defer live reload if either persisted identity key is temporarily
+            // unavailable (e.g. `.deviceLocked`, `.authenticationFailed`) so an
+            // ephemeral fallback key is never mistaken for an identity change
+            // that would authorize wiping managed attachments or receipt state.
+            guard let reloaded = NoiseEncryptionService.makeFromPersistedIdentity(
+                keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
+                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
+            ) else {
+                return (false, false, [], [])
+            }
             let previousStaticKey = noiseService.staticIdentityPublicKey.rawRepresentation
             let previousSigningKey = noiseService.signingPublicKey.rawRepresentation
             noisePacketHandler.resetForPanic()
@@ -667,11 +679,6 @@ final class BLEService: NSObject, @unchecked Sendable {
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
-            let reloaded = NoiseEncryptionService(
-                keychain: keychain,
-                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
-                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
-            )
             let identityChanged =
                 reloaded.staticIdentityPublicKey.rawRepresentation != previousStaticKey
                 || reloaded.signingPublicKey.rawRepresentation != previousSigningKey
@@ -700,8 +707,9 @@ final class BLEService: NSObject, @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
-            return (identityChanged, transfers, pauseTokens)
+            return (true, identityChanged, transfers, pauseTokens)
         }
+        guard reloadResult.reloaded else { return }
         if reloadResult.identityChanged {
             for entry in reloadResult.transfers {
                 entry.workItems.forEach { $0.cancel() }

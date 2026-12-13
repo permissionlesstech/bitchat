@@ -30,7 +30,7 @@ extension ChatViewModel {
         // which synchronously invokes `onSystemTransmitEnded -> voiceRecordingVM.finish(...)`.
         notificationCenter.post(
             name: VoiceRecordingViewModel.abortForIdentityChangeNotification,
-            object: nil
+            object: self
         )
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()

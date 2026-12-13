@@ -388,6 +388,13 @@ final class PrivateConversationModel {
         return isEnabled
     }
 
+    func bindVoiceRecording(_ voiceRecordingVM: VoiceRecordingViewModel) {
+        voiceRecordingVM.bindIdentityAbort(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
