@@ -73,23 +73,25 @@ final class ChatOutgoingCoordinator {
 
     func resetForPanic() {}
 
-    func sendMessage(_ content: String) {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return }
+    /// Returns true once the command or message has been handed off locally.
+    /// Transport acknowledgements are tracked separately.
+    @discardableResult
+    func sendMessage(_ content: String) -> Bool {
+        guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
 
         if content.hasPrefix("/") {
             Task { @MainActor [weak context = self.context] in
                 context?.handleCommand(content)
             }
-            return
+            return true
         }
 
         if context.selectedPrivateChatPeer != nil {
             context.updatePrivateChatPeerIfNeeded()
 
-            if let selectedPeer = context.selectedPrivateChatPeer {
-                context.sendPrivateMessage(content, to: selectedPeer)
-            }
-            return
+            guard let selectedPeer = context.selectedPrivateChatPeer else { return false }
+            context.sendPrivateMessage(content, to: selectedPeer)
+            return true
         }
 
         let mentions = context.parseMentions(from: content)
@@ -97,8 +99,9 @@ final class ChatOutgoingCoordinator {
         switch context.activeChannel {
         case .mesh:
             sendMeshPublicMessage(originalContent: content, trimmed: trimmed, mentions: mentions)
+            return true
         case .location(let channel):
-            sendGeohashPublicMessage(trimmed, mentions: mentions, channel: channel)
+            return sendGeohashPublicMessage(trimmed, mentions: mentions, channel: channel)
         }
     }
 
@@ -149,7 +152,7 @@ private extension ChatOutgoingCoordinator {
         context.bridgeOutgoingPublicMessage(trimmed, senderPeerID: context.myPeerID, timestamp: message.timestamp)
     }
 
-    func sendGeohashPublicMessage(_ trimmed: String, mentions: [String], channel: GeohashChannel) {
+    func sendGeohashPublicMessage(_ trimmed: String, mentions: [String], channel: GeohashChannel) -> Bool {
         let identity: NostrIdentity
         let event: NostrEvent
         let teleported = context.isTeleported
@@ -167,7 +170,7 @@ private extension ChatOutgoingCoordinator {
             context.addSystemMessage(
                 String(localized: "system.location.send_failed", comment: "System message when a location channel send fails")
             )
-            return
+            return false
         }
 
         let displaySender = context.nickname + "#" + String(identity.publicKeyHex.suffix(4))
@@ -192,6 +195,7 @@ private extension ChatOutgoingCoordinator {
             identity: identity,
             teleported: teleported
         ))
+        return true
     }
 
     func appendLocalEcho(_ message: BitchatMessage, to conversationID: ConversationID) {

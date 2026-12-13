@@ -247,20 +247,13 @@ private extension ChatViewModelBootstrapper {
     }
 
     func bindFeatureObjectChanges() {
-        // Teleport markers describe people present now, so they follow the
-        // roster (pruned against it as it is when this runs, not the
-        // delivered snapshot). Nicknames don't: they name the authors of
-        // messages on screen, including replayed history from people no
-        // longer present, so they stay for the channel (cleared on switch,
-        // bounded by the store's capacity).
+        // The tracker publishes on the main actor. Prune against that
+        // publication immediately: a delayed empty roster from a channel
+        // switch could otherwise erase a new badge before the next batch
+        // publishes. Keep nicknames for authors of replayed messages.
         viewModel.participantTracker.$visiblePeople
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] _ in
-                MainActor.assumeIsolated {
-                    guard let viewModel else { return }
-                    let visible = Set(viewModel.participantTracker.visiblePeople.map(\.id))
-                    viewModel.locationPresenceStore.retainTeleportedGeo(keeping: visible)
-                }
+            .sink { [weak viewModel] people in
+                viewModel?.locationPresenceStore.retainTeleportedGeo(keeping: Set(people.map(\.id)))
             }
             .store(in: &viewModel.cancellables)
 

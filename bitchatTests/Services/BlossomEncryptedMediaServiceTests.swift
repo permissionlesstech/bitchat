@@ -716,7 +716,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-cache-key-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let plaintext = Data("confidential-shared-plaintext-payload".utf8)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
                 let genuine = EncryptedRemoteMediaDescriptor(
@@ -799,7 +799,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-remove-legacy-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let plaintext = Data("remove-both-v2-and-legacy".utf8)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
                 let descriptor = EncryptedRemoteMediaDescriptor(
@@ -922,7 +922,7 @@ struct BlossomEncryptedMediaServiceTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
             try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let keepPlaintext = Data("keep-v2-attachment".utf8)
                 let dropPlaintext = Data("drop-v2-attachment".utf8)
                 let keepSealed = try EncryptedRemoteMedia.seal(plaintext: keepPlaintext)
