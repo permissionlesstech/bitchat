@@ -783,9 +783,15 @@ final class LoRaBridgeService: ObservableObject {
         airtimeBudgetSnapshot.utilizationFraction
     }
 
+    /// Monotonic continuous-uptime clock (`CLOCK_MONOTONIC`) unaffected by NTP
+    /// or manual wall-clock adjustments while continuing to advance across sleep.
+    nonisolated static func monotonicNow() -> Date {
+        Date(timeIntervalSinceReferenceDate: TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000)
+    }
+
     init(
         backend: (any LoRaRadioBackend)? = nil,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping () -> Date = LoRaBridgeService.monotonicNow,
         userDefaults: UserDefaults = .standard
     ) {
         self.backend = backend ?? LiveCoreBluetoothLoRaBackend()
@@ -1132,11 +1138,7 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     private func pruneAirtimeWindow() {
-        let current = now()
-        for index in sentFrameTimestamps.indices where sentFrameTimestamps[index] > current {
-            sentFrameTimestamps[index] = current
-        }
-        let cutoff = current.addingTimeInterval(-Limits.airtimeWindowSeconds)
+        let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         sentFrameTimestamps.removeAll { $0 < cutoff }
         let count = sentFrameTimestamps.count
         if recentFramesInLastMinute != count {
@@ -1205,7 +1207,8 @@ final class LoRaBridgeService: ObservableObject {
     private func scheduleNextDrain() {
         let delay: TimeInterval
         if let oldest = sentFrameTimestamps.first {
-            delay = max(1.0, Limits.airtimeWindowSeconds - now().timeIntervalSince(oldest) + 0.1)
+            let elapsed = max(0, now().timeIntervalSince(oldest))
+            delay = min(Limits.airtimeWindowSeconds + 0.1, max(1.0, Limits.airtimeWindowSeconds - elapsed + 0.1))
         } else {
             delay = 5.0
         }
