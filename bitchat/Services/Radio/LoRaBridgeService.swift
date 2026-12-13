@@ -739,8 +739,9 @@ final class LoRaBridgeService: ObservableObject {
     private var drainTask: Task<Void, Never>?
     private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
     private var airtimeExpiryTask: Task<Void, Never>?
-    private var scheduledAirtimeExpiryState: (oldest: Date, scheduledAt: Date)?
+    private var scheduledAirtimeExpiryAnchor: Date?
     private var airtimeExpiryGeneration: UInt64 = 0
+    private var isDispatchingAirtimeExpiry = false
 
     // MARK: - Wiring (closure-injected)
 
@@ -1131,7 +1132,11 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     private func pruneAirtimeWindow() {
-        let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
+        let current = now()
+        for index in sentFrameTimestamps.indices where sentFrameTimestamps[index] > current {
+            sentFrameTimestamps[index] = current
+        }
+        let cutoff = current.addingTimeInterval(-Limits.airtimeWindowSeconds)
         sentFrameTimestamps.removeAll { $0 < cutoff }
         let count = sentFrameTimestamps.count
         if recentFramesInLastMinute != count {
@@ -1144,7 +1149,7 @@ final class LoRaBridgeService: ObservableObject {
         airtimeExpiryGeneration &+= 1
         airtimeExpiryTask?.cancel()
         airtimeExpiryTask = nil
-        scheduledAirtimeExpiryState = nil
+        scheduledAirtimeExpiryAnchor = nil
     }
 
     private func scheduleAirtimeWindowExpiryIfNeeded() {
@@ -1152,7 +1157,7 @@ final class LoRaBridgeService: ObservableObject {
             cancelAirtimeWindowExpiry()
             return
         }
-        if let existing = scheduledAirtimeExpiryState, existing.oldest == oldest {
+        if scheduledAirtimeExpiryAnchor == oldest {
             return
         }
 
@@ -1160,21 +1165,24 @@ final class LoRaBridgeService: ObservableObject {
         let generation = airtimeExpiryGeneration
         airtimeExpiryTask?.cancel()
         airtimeExpiryTask = nil
+        scheduledAirtimeExpiryAnchor = oldest
 
         let current = now()
-        scheduledAirtimeExpiryState = (oldest: oldest, scheduledAt: current)
-        let remaining = Limits.airtimeWindowSeconds - current.timeIntervalSince(oldest)
-        let delay = max(0.05, remaining + 0.05)
+        let elapsed = max(0, current.timeIntervalSince(oldest))
+        let remaining = max(0, Limits.airtimeWindowSeconds - elapsed)
+        let delay = min(Limits.airtimeWindowSeconds + 0.05, max(0.05, remaining + 0.05))
 
         if let scheduleAirtimeExpiry {
+            isDispatchingAirtimeExpiry = true
+            defer { isDispatchingAirtimeExpiry = false }
             scheduleAirtimeExpiry(delay) { [weak self] in
                 guard let self,
                       self.airtimeExpiryGeneration == generation,
                       self.isEnabled else {
                     return
                 }
-                if self.now() > current {
-                    self.scheduledAirtimeExpiryState = nil
+                if !self.isDispatchingAirtimeExpiry {
+                    self.scheduledAirtimeExpiryAnchor = nil
                 }
                 self.pruneAirtimeWindow()
             }
@@ -1189,9 +1197,7 @@ final class LoRaBridgeService: ObservableObject {
                   self.isEnabled else {
                 return
             }
-            if self.now() > current {
-                self.scheduledAirtimeExpiryState = nil
-            }
+            self.scheduledAirtimeExpiryAnchor = nil
             self.pruneAirtimeWindow()
         }
     }
