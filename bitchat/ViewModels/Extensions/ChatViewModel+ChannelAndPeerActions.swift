@@ -310,11 +310,11 @@ extension ChatViewModel {
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
     func verifiedGroupMemberNostrBinding(
         for member: GroupMember,
-        in group: BitchatGroup
+        in group: BitchatGroup,
+        myFingerprint: String? = nil
     ) -> (pubkeyHex: String, noisePublicKey: Data)? {
-        let myFingerprint = myNoiseFingerprint()
-        guard member.fingerprint != myFingerprint,
-              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
+        guard let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
+              member.fingerprint != (myFingerprint ?? myNoiseFingerprint()) else {
             return nil
         }
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
@@ -346,6 +346,49 @@ extension ChatViewModel {
         return verified
     }
 
+    /// Builds a single per-refresh lookup table of verified group-member Nostr
+    /// bindings so `UnifiedPeerService.updatePeers()` performs O(1) contact checks.
+    func verifiedGroupMemberNostrBindingSnapshot() -> UnifiedPeerService.VerifiedNostrBindingSnapshot {
+        let groups = groupStore.groups
+        guard !groups.isEmpty else { return .empty }
+        var byFingerprint: [String: [String]] = [:]
+        var byShortPeerID: [PeerID: [String]] = [:]
+        var cachedMyFingerprint: String?
+        for group in groups {
+            for member in group.members {
+                guard groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != nil else {
+                    continue
+                }
+                let localFP = cachedMyFingerprint ?? {
+                    let fp = myNoiseFingerprint()
+                    cachedMyFingerprint = fp
+                    return fp
+                }()
+                guard let verified = verifiedGroupMemberNostrBinding(
+                    for: member,
+                    in: group,
+                    myFingerprint: localFP
+                ) else {
+                    continue
+                }
+                if !(byFingerprint[member.fingerprint]?.contains(verified.pubkeyHex) ?? false) {
+                    byFingerprint[member.fingerprint, default: []].append(verified.pubkeyHex)
+                }
+                if member.fingerprint.count >= 16 {
+                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                    if !(byShortPeerID[shortID]?.contains(verified.pubkeyHex) ?? false) {
+                        byShortPeerID[shortID, default: []].append(verified.pubkeyHex)
+                    }
+                }
+            }
+        }
+        guard !byFingerprint.isEmpty else { return .empty }
+        return UnifiedPeerService.VerifiedNostrBindingSnapshot(
+            byFingerprint: byFingerprint,
+            byShortPeerID: byShortPeerID
+        )
+    }
+
     /// Cryptographically proven Nostr pubkeys (`SignedNostrBinding`) for `peerID`
     /// across shared groups, retained even when a key is Nostr-blocked so BLE
     /// favorite controls and toggles still enforce the Nostr blocklist after
@@ -354,23 +397,46 @@ extension ChatViewModel {
         for peerID: PeerID,
         resolvedFingerprint: String? = nil
     ) -> [String] {
-        let targetNoiseKey = peerID.noiseKey.flatMap {
-            $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
-        }
-        let targetShort = (peerID.prefix == .empty || peerID.prefix == .noise) ? peerID.toShort() : nil
+        let targetNoiseKey: Data? = (peerID.prefix == .empty || peerID.prefix == .noise) && peerID.isNoiseKeyHex
+            ? peerID.noiseKey.flatMap {
+                $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+            }
+            : nil
+        let effectiveFingerprint = resolvedFingerprint
+            ?? targetNoiseKey.map { unifiedPeerService.cachedFingerprint(forNoiseKey: $0) }
+        let targetShortID: PeerID? = (effectiveFingerprint == nil && (peerID.prefix == .empty || peerID.prefix == .noise))
+            ? peerID.toShort()
+            : nil
+        guard effectiveFingerprint != nil || targetShortID != nil else { return [] }
+
         var result: [String] = []
+        var cachedMyFingerprint: String?
         for group in groupStore.groups {
             for member in group.members {
-                let matchesFingerprint = resolvedFingerprint.map { member.fingerprint == $0 } ?? false
-                let matchesShort = targetShort.map { PeerID(str: String(member.fingerprint.prefix(16))) == $0 } ?? false
-                guard matchesFingerprint || matchesShort || targetNoiseKey != nil,
-                      let verified = verifiedGroupMemberNostrBinding(for: member, in: group) else {
+                if let effectiveFingerprint {
+                    guard member.fingerprint == effectiveFingerprint else { continue }
+                } else if let targetShortID {
+                    guard String(member.fingerprint.prefix(16)) == targetShortID.id else { continue }
+                }
+                guard groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != nil else {
                     continue
                 }
-                let matchesPeer = matchesFingerprint
-                    || targetNoiseKey == verified.noisePublicKey
-                    || (targetShort != nil && PeerID(publicKey: verified.noisePublicKey) == targetShort)
-                if matchesPeer, !result.contains(verified.pubkeyHex) {
+                let localFP = cachedMyFingerprint ?? {
+                    let fp = myNoiseFingerprint()
+                    cachedMyFingerprint = fp
+                    return fp
+                }()
+                guard let verified = verifiedGroupMemberNostrBinding(
+                    for: member,
+                    in: group,
+                    myFingerprint: localFP
+                ) else {
+                    continue
+                }
+                if let targetNoiseKey, verified.noisePublicKey != targetNoiseKey {
+                    continue
+                }
+                if !result.contains(verified.pubkeyHex) {
                     result.append(verified.pubkeyHex)
                 }
             }
