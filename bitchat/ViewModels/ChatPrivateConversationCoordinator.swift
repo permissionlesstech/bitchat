@@ -727,8 +727,9 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
+        let inboundKey = NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: id.publicKeyHex)
         let isFirstSeen = markInboundGeoDMSeen(messageId, recipientPubkeyHex: id.publicKeyHex)
-        if !isFirstSeen, context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) {
+        if !isFirstSeen, !hasDeferredDeliveryAck(for: inboundKey), !context.hasPendingPushHandoffAck(messageId) {
             return
         }
 
@@ -796,7 +797,7 @@ final class ChatPrivateConversationCoordinator {
                         consumesPushHandoffAck: true
                     )
                 }
-            } else if !isFirstSeen, !context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) {
+            } else if hasDeferredDeliveryAck(for: inboundKey) {
                 sendDeliveryAckIfNeeded(
                     to: messageId,
                     senderPubKey: senderPubkey,
@@ -1063,6 +1064,10 @@ final class ChatPrivateConversationCoordinator {
         pendingDeliveryAcks.removeAll { $0.key == key }
         guard context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
         context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
+    }
+
+    private func hasDeferredDeliveryAck(for key: NostrInboundDMKey) -> Bool {
+        pendingDeliveryAcks.contains { $0.key == key }
     }
 
     private func queueDeferredDeliveryAck(

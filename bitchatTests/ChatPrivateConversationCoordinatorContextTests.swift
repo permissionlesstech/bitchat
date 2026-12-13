@@ -2594,6 +2594,17 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.isEmpty)
+        // A second distinct gift-wrap replay of the same restored-history / BLE-delivered message
+        // must ALSO emit zero DELIVERED ACKs since activation never deferred an ACK for it.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "hist-1", content: "old msg"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now.addingTimeInterval(-600),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
 
         // 2. Deleted message: relay replay must NOT emit a DELIVERED ACK.
         context.deletedMessageIDs.insert("deleted-1")
