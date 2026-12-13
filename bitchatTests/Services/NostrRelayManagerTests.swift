@@ -3891,6 +3891,84 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(torRestarted)
     }
 
+    func test_stalledTorRestartCooldown_doublesAfterEachRestartUpToCap() {
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 0), 120)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 1), 120)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 2), 240)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 3), 480)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 4), 960)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: 5), 1800)
+        XCTAssertEqual(NostrRelayManager.stalledTorRestartCooldown(afterConsecutiveRestarts: Int.max), 1800)
+    }
+
+    func test_torDMRelayFailures_waitLongerBeforeEachFurtherStalledTorRestart() async {
+        var rotatedContexts: [TorURLSession.IsolationContext] = []
+        var stalledTorRestarts = 0
+        let context = makeContext(
+            permission: .authorized,
+            activationAllowed: false,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            rotateSessionForContext: { rotatedContexts.append($0) },
+            restartTorForStalledCircuits: { stalledTorRestarts += 1 }
+        )
+
+        let timeoutError = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = timeoutError
+        }
+        // Two restarts already failed to bring a DM relay back; the last one
+        // was 200s ago: past the first 120s cooldown, short of the 240s one.
+        context.manager.consecutiveStalledTorRestarts = 2
+        context.manager.lastStalledTorRestartAt = context.clock.now.addingTimeInterval(-200)
+        context.activationAllowed.value = true
+
+        context.manager.connect()
+        let wave1 = await waitUntil {
+            rotatedContexts.count == 1 && context.scheduler.scheduled.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(wave1)
+
+        for _ in 0..<self.expectedDefaultRelayCount {
+            context.scheduler.runNext()
+        }
+        let wave2 = await waitUntil {
+            rotatedContexts.count == 2 && context.scheduler.scheduled.count == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(wave2)
+        XCTAssertEqual(stalledTorRestarts, 0)
+
+        context.clock.now = context.clock.now.addingTimeInterval(41)
+        for _ in 0..<self.expectedDefaultRelayCount {
+            context.scheduler.runNext()
+        }
+        let restarted = await waitUntil {
+            rotatedContexts.count == 3 && stalledTorRestarts == 1
+        }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(context.manager.consecutiveStalledTorRestarts, 3)
+    }
+
+    func test_dmRelayConnect_resetsStalledTorRestartBackoff() async {
+        let context = makeContext(
+            permission: .authorized,
+            activationAllowed: false,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true
+        )
+        context.manager.consecutiveStalledTorRestarts = 4
+        context.manager.lastStalledTorRestartAt = context.clock.now
+        context.activationAllowed.value = true
+
+        context.manager.connect()
+        let connected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(connected)
+        XCTAssertEqual(context.manager.consecutiveStalledTorRestarts, 0)
+        XCTAssertNil(context.manager.lastStalledTorRestartAt)
+    }
+
     func test_sendEventImmediately_kicksRecoveryWhenAllDMRelaysFailedOrDisconnected() async throws {
         var rotatedContexts: [TorURLSession.IsolationContext] = []
         let context = makeContext(
@@ -3932,6 +4010,49 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.isDMRelayConnected && rotatedContexts.count > rotationsBeforeSend
         }
         XCTAssertTrue(recovered)
+    }
+
+    func test_sendEventImmediately_dmRecoveryKickLeavesOtherContextsBackoffAlone() async throws {
+        let geoRelay = "wss://geo-backoff.example"
+        let context = makeContext(
+            permission: .authorized,
+            activationAllowed: false,
+            userTorEnabled: true,
+            torEnforced: true,
+            torIsReady: true,
+            rotateSessionForContext: { _ in }
+        )
+
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs + [geoRelay] {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        context.activationAllowed.value = true
+        context.manager.connect()
+        context.manager.ensureConnections(to: [geoRelay], isolationContext: .nostrGeo("9q8yy"))
+        let allFailed = await waitUntil {
+            !context.manager.isDMRelayConnected &&
+            context.manager.relays.filter { $0.isolationContext == .nostrDM }
+                .allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts } &&
+            context.manager.relays.first(where: { $0.url == geoRelay })?.reconnectAttempts
+                == TransportConfig.nostrRelayMaxReconnectAttempts
+        }
+        XCTAssertTrue(allFailed)
+
+        // The network heals for every relay; only the DM send may retry.
+        for relay in NostrRelayManager.builtInRelayURLs + [geoRelay] {
+            context.sessionFactory.pingErrorByURL[relay] = nil
+        }
+        let geoRequestsBefore = context.sessionFactory.requestedURLs.filter { $0 == geoRelay }.count
+        let event = try makeSignedEvent(content: "wake dm relays only")
+        context.manager.sendEventImmediately(event, isolationContext: .nostrDM) { _ in }
+
+        let dmRecovered = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmRecovered)
+        let geo = context.manager.relays.first(where: { $0.url == geoRelay })
+        XCTAssertEqual(geo?.isConnected, false)
+        XCTAssertEqual(geo?.reconnectAttempts, TransportConfig.nostrRelayMaxReconnectAttempts)
+        XCTAssertEqual(context.sessionFactory.requestedURLs.filter { $0 == geoRelay }.count, geoRequestsBefore)
     }
 
     func test_standingDefaultDMRelay_schedulesCooldownRecoveryAfterPermanentDNSFailure() async {

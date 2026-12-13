@@ -24,7 +24,11 @@ enum NotificationServiceProcessor {
     static var fallbackBody: String {
         localized("push.fallback.new_private_message", fallback: "New private message")
     }
+    static var suppressedFallbackBody: String {
+        localized("push.fallback.sync_activity", fallback: "Activity updated")
+    }
     static let genericPrivateThreadID = "bitchat-private"
+    static let suppressedThreadID = "bitchat-sync"
 
     static func localized(_ key: String, fallback: String, bundle: Bundle = .main) -> String {
         NSLocalizedString(key, tableName: nil, bundle: bundle, value: fallback, comment: "")
@@ -38,9 +42,11 @@ enum NotificationServiceProcessor {
     static let mutedPubkeysKey = "pushExt.mutedPubkeys"
     static let deliveredEventIDsKey = "pushExt.deliveredEventIDs"
     static let seenEventIDsKey = "pushExt.seenEventIDs"
+    static let suppressedRequestIDsKey = "pushExt.suppressedRequestIDs"
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = "pushExt.sealedMetadata"
     static let panicGenerationKey = "pushExt.panicGeneration"
+    static let maxSuppressedRequestIDs = 64
 
     struct SealedExtensionMetadata: Codable, Equatable, Sendable {
         var peerNames: [String: String]
@@ -173,6 +179,49 @@ enum NotificationServiceProcessor {
             return raw
         }
         return "group.\(fallbackBundleID)"
+    }
+
+    /// Resolves the shared push Keychain access group (`<TeamID>.<PushKeychainGroup>`).
+    /// `$(AppIdentifierPrefix)` is not expanded in `Info.plist` by Xcode, so builds pass
+    /// `DevelopmentTeamID` (`$(DEVELOPMENT_TEAM)`) and `PushKeychainGroup` (`$(PUSH_KEYCHAIN_GROUP)`).
+    static func resolvePushKeychainAccessGroup(
+        mainBundleID: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?,
+        pushKeychainGroup: String?
+    ) -> String? {
+        let prefix: String? = {
+            if let raw = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               !raw.contains("$(") {
+                return raw.hasSuffix(".") ? raw : "\(raw)."
+            }
+            if let team = developmentTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty,
+               !team.contains("$("),
+               team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return "\(team)."
+            }
+            return nil
+        }()
+        guard let prefix else { return nil }
+        let suffix: String
+        if let rawGroup = pushKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            suffix = rawGroup
+        } else {
+            suffix = "\(mainBundleID).push"
+        }
+        return "\(prefix)\(suffix)"
+    }
+
+    /// Returns whether the Notification Service Extension is entitled to
+    /// `com.apple.developer.usernotifications.filtering`.
+    /// Without that restricted entitlement, passing an empty `UNNotificationContent()`
+    /// causes iOS to reject the modification and display the original loud APNs alert.
+    static func supportsNotificationFiltering(infoValue: Any?) -> Bool {
+        (infoValue as? Bool) == true
     }
 
     /// Resolves the main app bundle ID from an extension's bundle identifier
@@ -393,13 +442,147 @@ enum NotificationServiceProcessor {
     }
 
     /// Returns a genuinely empty `UNNotificationContent()` when `shouldSuppressNotification`
-    /// is true so iOS's `com.apple.developer.usernotifications.filtering` entitlement
-    /// drops background remote alerts for blocked/muted/already-seen/control envelopes.
-    static func deliveryContent(for processedContent: UNMutableNotificationContent) -> UNNotificationContent {
+    /// is true and the extension holds `com.apple.developer.usernotifications.filtering`.
+    /// When the restricted filtering entitlement is unavailable, returns a non-empty
+    /// passive/silent replacement so iOS does not reject the empty content and fall back
+    /// to displaying the original loud `time-sensitive` APNs alert.
+    static func deliveryContent(
+        for processedContent: UNMutableNotificationContent,
+        supportsNotificationFiltering: Bool = true
+    ) -> UNNotificationContent {
         if shouldSuppressNotification(processedContent) {
-            return UNNotificationContent()
+            if supportsNotificationFiltering {
+                return UNNotificationContent()
+            }
+            let quiet = UNMutableNotificationContent()
+            quiet.title = fallbackTitle
+            quiet.subtitle = ""
+            quiet.body = suppressedFallbackBody
+            quiet.sound = nil
+            quiet.badge = nil
+            quiet.interruptionLevel = .passive
+            quiet.relevanceScore = 0
+            quiet.threadIdentifier = suppressedThreadID
+            quiet.userInfo = ["bitchat_silent_control": true]
+            return quiet
         }
         return processedContent
+    }
+
+    /// Thread-safe per-request completion registry for `UNNotificationServiceExtension`.
+    /// Apple may reuse one `NotificationService` instance across overlapping push
+    /// deliveries, so handlers and pre-sanitized timeout fallbacks must be tracked per
+    /// `UNNotificationRequest.identifier` rather than in a single shared slot.
+    final class DeliveryRegistry: @unchecked Sendable {
+        private struct Entry {
+            let fallbackContent: UNNotificationContent
+            let contentHandler: (UNNotificationContent) -> Void
+        }
+
+        private let lock = NSLock()
+        private var pendingByRequestID: [String: Entry] = [:]
+
+        init() {}
+
+        func register(
+            requestID: String,
+            fallbackContent: UNNotificationContent,
+            contentHandler: @escaping (UNNotificationContent) -> Void
+        ) {
+            let displaced: Entry? = lock.withLock {
+                pendingByRequestID.updateValue(
+                    Entry(fallbackContent: fallbackContent, contentHandler: contentHandler),
+                    forKey: requestID
+                )
+            }
+            if let displaced {
+                displaced.contentHandler(displaced.fallbackContent)
+            }
+        }
+
+        func deliverOnce(requestID: String, content: UNNotificationContent) {
+            let entry: Entry? = lock.withLock {
+                pendingByRequestID.removeValue(forKey: requestID)
+            }
+            entry?.contentHandler(content)
+        }
+
+        func expireAll() {
+            let drained: [Entry] = lock.withLock {
+                let entries = Array(pendingByRequestID.values)
+                pendingByRequestID.removeAll()
+                return entries
+            }
+            for entry in drained {
+                entry.contentHandler(entry.fallbackContent)
+            }
+        }
+    }
+
+    /// Atomically pops previously delivered suppressed notification identifiers (so the
+    /// extension can remove stale quiet cards from Notification Center) and records
+    /// `currentRequestID` when the current push is a non-filtered suppressed control.
+    static func takeAndRecordSuppressedRequestIDs(
+        currentRequestID: String,
+        isCurrentSuppressed: Bool,
+        in sharedDefaults: UserDefaults?,
+        lockFileURL: URL? = nil
+    ) -> [String] {
+        guard let sharedDefaults else { return [] }
+        let trimmedID = currentRequestID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = withSharedStateLock(
+            defaults: sharedDefaults,
+            lockFileURL: lockFileURL
+        ) { _ -> [String] in
+            _ = sharedDefaults.synchronize()
+            let existing = sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? []
+            let stale = existing.filter { !$0.isEmpty && $0 != trimmedID }
+            if isCurrentSuppressed && !trimmedID.isEmpty {
+                var next = [trimmedID]
+                if next.count > maxSuppressedRequestIDs {
+                    next = Array(next.suffix(maxSuppressedRequestIDs))
+                }
+                sharedDefaults.set(next, forKey: suppressedRequestIDsKey)
+            } else if !existing.isEmpty {
+                sharedDefaults.removeObject(forKey: suppressedRequestIDsKey)
+            }
+            _ = sharedDefaults.synchronize()
+            return stale
+        }
+        switch result {
+        case .acquired(let stale):
+            return stale
+        case .lockFailed:
+            return []
+        }
+    }
+
+    /// Drains all tracked suppressed notification request identifiers so the main app
+    /// can clear any lingering passive sync cards from Notification Center.
+    static func drainSuppressedRequestIDs(
+        in sharedDefaults: UserDefaults?,
+        lockFileURL: URL? = nil
+    ) -> [String] {
+        guard let sharedDefaults else { return [] }
+        let result = withSharedStateLock(
+            defaults: sharedDefaults,
+            lockFileURL: lockFileURL
+        ) { _ -> [String] in
+            _ = sharedDefaults.synchronize()
+            let existing = (sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? [])
+                .filter { !$0.isEmpty }
+            if !existing.isEmpty {
+                sharedDefaults.removeObject(forKey: suppressedRequestIDsKey)
+                _ = sharedDefaults.synchronize()
+            }
+            return existing
+        }
+        switch result {
+        case .acquired(let ids):
+            return ids
+        case .lockFailed:
+            return []
+        }
     }
 
     private enum Phase1ReadOutcome {
@@ -759,27 +942,187 @@ enum NotificationServiceProcessor {
         return collapsed.count > 240 ? String(collapsed.prefix(240)) + "…" : collapsed
     }
 
-    static func containsCashuBearerToken(_ text: String) -> Bool {
-        for prefix in ["cashuA", "cashuB"] {
-            var searchStart = text.startIndex
-            while let range = text.range(of: prefix, range: searchStart..<text.endIndex) {
-                var idx = range.upperBound
-                var validCount = 0
-                while idx < text.endIndex && validCount < 12 {
-                    let ch = text[idx]
-                    guard ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "+" || ch == "/" || ch == "=") else {
-                        break
-                    }
-                    validCount += 1
-                    idx = text.index(after: idx)
+    /// Fast UTF-8 prefilter so plain-text search can skip token scanning when a string
+    /// contains neither `cashuA`/`cashuB`, a `cashu:` URI scheme, nor percent-encoded `c`.
+    static func mightContainCashuBearerToken(_ text: String) -> Bool {
+        text.utf8.withContiguousStorageIfAvailable(scanCashuHint)
+            ?? Array(text.utf8).withUnsafeBufferPointer(scanCashuHint)
+    }
+
+    private static func scanCashuHint(_ utf8: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = utf8.count
+        guard count >= 12 else { return false }
+        var i = 0
+        while i < count {
+            let b0 = utf8[i]
+            if b0 == UInt8(ascii: "%"), i + 2 < count,
+               utf8[i + 1] == UInt8(ascii: "6") || utf8[i + 1] == UInt8(ascii: "4"),
+               utf8[i + 2] == UInt8(ascii: "3") {
+                return true
+            }
+            if i + 5 < count,
+               (b0 | 0x20) == UInt8(ascii: "c"),
+               (utf8[i + 1] | 0x20) == UInt8(ascii: "a"),
+               (utf8[i + 2] | 0x20) == UInt8(ascii: "s"),
+               (utf8[i + 3] | 0x20) == UInt8(ascii: "h"),
+               (utf8[i + 4] | 0x20) == UInt8(ascii: "u") {
+                let next = utf8[i + 5]
+                if (b0 == UInt8(ascii: "c")
+                    && utf8[i + 1] == UInt8(ascii: "a")
+                    && utf8[i + 2] == UInt8(ascii: "s")
+                    && utf8[i + 3] == UInt8(ascii: "h")
+                    && utf8[i + 4] == UInt8(ascii: "u")
+                    && (next == UInt8(ascii: "A") || next == UInt8(ascii: "B")))
+                    || next == UInt8(ascii: ":") {
+                    return true
                 }
-                if validCount >= 12 {
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static let leadingTokenPunctuation = Set("\"'([{<>*_~`“‘«—–")
+    private static let trailingTokenPunctuation = Set("\"'.,;:!?)]}>*~`”’»")
+    private static let maxCashuPercentDecodeBytes = 160_000
+
+    static func containsCashuBearerToken(_ text: String) -> Bool {
+        guard mightContainCashuBearerToken(text) else { return false }
+        for rawSlice in text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+            let word = trimWrapperPunctuation(rawSlice)
+            guard word.utf8.count >= 12 else { continue }
+            if hasCaseInsensitiveASCIIPrefix(word, "http://") || hasCaseInsensitiveASCIIPrefix(word, "https://") {
+                // Skip HTTP(S) authority and path segments (e.g. `github.com/cashuBTC/nuts/...`),
+                // inspecting only query/fragment values where web-wallet redeem links place tokens.
+                guard let qfIndex = word.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
+                    continue
+                }
+                let suffix = word[word.index(after: qfIndex)...]
+                for part in suffix.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "&" || $0 == "=" }) {
+                    let candidate = decodePercentIfBounded(trimWrapperPunctuation(part))
+                    if hasBareCashuToken(in: candidate[...]) {
+                        return true
+                    }
+                }
+                continue
+            }
+            if hasCaseInsensitiveASCIIPrefix(word, "cashu://") {
+                let stripped = word.dropFirst(8)
+                let decoded = trimWrapperPunctuation(decodePercentIfBounded(stripped)[...])
+                if startsWithCashuPayload(decoded) {
+                    return true
+                }
+                continue
+            }
+            if hasCaseInsensitiveASCIIPrefix(word, "cashu:") {
+                let stripped = word.dropFirst(6)
+                let decoded = trimWrapperPunctuation(decodePercentIfBounded(stripped)[...])
+                if startsWithCashuPayload(decoded) {
+                    return true
+                }
+                continue
+            }
+            if hasBareCashuToken(in: word) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func trimWrapperPunctuation(_ slice: Substring) -> Substring {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end, leadingTokenPunctuation.contains(slice[start]) {
+            start = slice.index(after: start)
+        }
+        while end > start {
+            let prev = slice.index(before: end)
+            guard trailingTokenPunctuation.contains(slice[prev]) else { break }
+            end = prev
+        }
+        return slice[start..<end]
+    }
+
+    private static func hasCaseInsensitiveASCIIPrefix(_ slice: Substring, _ lowerPrefix: StaticString) -> Bool {
+        let prefixCount = lowerPrefix.utf8CodeUnitCount
+        guard slice.utf8.count >= prefixCount else { return false }
+        return lowerPrefix.withUTF8Buffer { pBuf in
+            var idx = slice.utf8.startIndex
+            for i in 0..<prefixCount {
+                let b = slice.utf8[idx]
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                if lower != pBuf[i] { return false }
+                idx = slice.utf8.index(after: idx)
+            }
+            return true
+        }
+    }
+
+    private static func decodePercentIfBounded(_ slice: Substring) -> String {
+        guard slice.utf8.count <= maxCashuPercentDecodeBytes,
+              slice.utf8.contains(UInt8(ascii: "%")),
+              let decoded = String(slice).removingPercentEncoding else {
+            return String(slice)
+        }
+        return decoded
+    }
+
+    private static func hasBareCashuToken(in slice: Substring) -> Bool {
+        for prefix in ["cashuA", "cashuB"] {
+            var searchStart = slice.startIndex
+            while let range = slice.range(of: prefix, range: searchStart..<slice.endIndex) {
+                let atValidBoundary: Bool
+                if range.lowerBound == slice.startIndex {
+                    atValidBoundary = true
+                } else {
+                    let prev = slice[slice.index(before: range.lowerBound)]
+                    // Markdown, typographic quotes and Unicode dashes can
+                    // wrap a token; URL/path separators and token characters
+                    // do not start a bare token.
+                    atValidBoundary = prev == "`" || prev == "=" ||
+                        (prev.isPunctuation && !"/\\_.-".contains(prev))
+                }
+                if atValidBoundary, startsWithCashuPayload(slice[range.lowerBound...]) {
                     return true
                 }
                 searchStart = range.upperBound
             }
         }
         return false
+    }
+
+    private static func startsWithCashuPayload(_ slice: Substring) -> Bool {
+        let isV3: Bool
+        if slice.hasPrefix("cashuA") {
+            isV3 = true
+        } else if slice.hasPrefix("cashuB") {
+            isV3 = false
+        } else {
+            return false
+        }
+        let body = slice.dropFirst(6)
+        // Standard-Base64 V3 JSON tokens (`{"...` -> `ey...` / `ew...`) may contain `/`;
+        // V4 CBOR (`cashuB`) is Base64URL and path-like `/` segments (`cashuBTC/nuts/...`) are never tokens.
+        let allowSlash = isV3 && (body.hasPrefix("ey") || body.hasPrefix("ew"))
+        var idx = body.startIndex
+        var validCount = 0
+        while idx < body.endIndex && validCount < 12 {
+            let ch = body[idx]
+            let isAllowed = ch.isASCII && (
+                ch.isLetter
+                    || ch.isNumber
+                    || ch == "-"
+                    || ch == "_"
+                    || ch == "+"
+                    || ch == "="
+                    || ch == "."
+                    || (allowSlash && ch == "/")
+            )
+            guard isAllowed else { break }
+            validCount += 1
+            idx = body.index(after: idx)
+        }
+        return validCount >= 12
     }
 
     /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
@@ -947,7 +1290,9 @@ enum NotificationServiceProcessor {
         if rawContent.utf8.count > maxPlaintextBytes {
             // Preserve authenticated sender metadata so blocked/muted/already-seen
             // suppression still runs even when full content exceeds handoff limits.
-            let truncated = String(rawContent.prefix(512))
+            // Slice well past a quoted reply header + 240-char preview window so a
+            // Cashu token near the preview boundary cannot be truncated mid-prefix.
+            let truncated = String(rawContent.prefix(2048))
             let preview = sanitizePreviewText(truncated)
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,

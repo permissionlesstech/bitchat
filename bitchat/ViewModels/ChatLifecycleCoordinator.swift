@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatLifecycleCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatLifecycleCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatLifecycleCoordinatorContextTests`).
 @MainActor
 protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContext {
     // MARK: Chat & receipt state
@@ -133,7 +132,7 @@ extension ChatViewModel: ChatLifecycleContext {
 @MainActor
 final class ChatLifecycleCoordinator {
     static let screenshotDebounceSeconds: TimeInterval = 1.5
-    private unowned let context: any ChatLifecycleContext
+    private weak var context: (any ChatLifecycleContext)?
     private let now: () -> Date
     private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
     private var activeReadPassGeneration: UInt64 = 0
@@ -148,6 +147,7 @@ final class ChatLifecycleCoordinator {
     }
 
     func handleDidBecomeActive() {
+        guard let context else { return }
         context.refreshBluetoothState()
         activeReadPassGeneration &+= 1
         pendingActiveReadPeer = nil
@@ -161,13 +161,12 @@ final class ChatLifecycleCoordinator {
 
         pendingActiveReadPeer = peerID
         let generation = activeReadPassGeneration
-        let context = self.context
-        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self, weak context] in
+        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self] in
             guard let self,
                   self.activeReadPassGeneration == generation,
                   let scheduledPeerID = self.pendingActiveReadPeer else { return }
             self.pendingActiveReadPeer = nil
-            guard let context,
+            guard let context = self.context,
                   context.isAppActive,
                   context.selectedPrivateChatPeer == scheduledPeerID else { return }
             context.markPrivateMessagesAsRead(from: scheduledPeerID)
@@ -181,6 +180,7 @@ final class ChatLifecycleCoordinator {
     }
 
     func handleScreenshotCaptured() {
+        guard let context else { return }
         let currentTime = now()
         pruneExpiredScreenshotNotifications(at: currentTime)
 
@@ -228,16 +228,19 @@ final class ChatLifecycleCoordinator {
     }
 
     func saveIdentityState() {
+        guard let context else { return }
         context.forceSaveIdentity()
         context.verifyIdentityKeyExists()
     }
 
     func applicationWillTerminate() {
+        guard let context else { return }
         context.stopMeshServices()
         saveIdentityState()
     }
 
     func markPrivateMessagesAsRead(from peerID: PeerID) {
+        guard let context else { return }
         context.markChatAsRead(from: peerID)
 
         // Group chats are keyed under a virtual group_ peerID; no member IS the
@@ -361,6 +364,7 @@ final class ChatLifecycleCoordinator {
     }
 
     func getPrivateChatMessages(for peerID: PeerID) -> [BitchatMessage] {
+        guard let context else { return [] }
         var combined: [BitchatMessage] = []
         var visited: Set<PeerID> = [peerID]
         combined.append(contentsOf: context.privateMessages(for: peerID))
@@ -398,6 +402,9 @@ private extension ChatLifecycleCoordinator {
     }
 
     func resolvedReadAliases(for peerID: PeerID) -> ResolvedReadAliases {
+        guard let context else {
+            return ResolvedReadAliases(noiseKeyPeerID: nil, shortAlias: nil, nostrAlias: nil)
+        }
         let contextAliases = context.peerUnreadAliases(for: peerID)
         let noiseKeyPeerID: PeerID? = contextAliases.noiseKeyPeerID ?? {
             if (peerID.prefix == .empty || peerID.prefix == .noise),
@@ -423,7 +430,7 @@ private extension ChatLifecycleCoordinator {
     /// Returns whether the notice actually went out, so the caller can keep
     /// the local echo honest.
     func sendPrivateScreenshotNotificationIfPossible(_ message: String, to peerID: PeerID) -> Bool {
-        guard let peerNickname = context.peerNickname(for: peerID) else { return false }
+        guard let context, let peerNickname = context.peerNickname(for: peerID) else { return false }
 
         let sessionState = context.noiseSessionState(for: peerID)
         switch sessionState {
@@ -446,6 +453,7 @@ private extension ChatLifecycleCoordinator {
     }
 
     func appendPrivateScreenshotNotice(for peerID: PeerID) {
+        guard let context else { return }
         let notice = BitchatMessage(
             sender: "system",
             content: String(localized: "system.screenshot.you", defaultValue: "you took a screenshot", comment: "Local system line after your screenshot notice was sent to the DM peer"),

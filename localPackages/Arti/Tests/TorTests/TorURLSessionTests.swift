@@ -207,6 +207,103 @@ struct TorURLSessionTests {
         #expect(manager.currentPassword(for: .nostrDM) == manager.currentEpochNonce)
     }
 
+    @Test func normalizedHeadersAreAppliedToTorAndDirectSessions() {
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
+        defer { manager.rebuild() }
+        manager.setProxyMode(useTor: true)
+
+        let contexts = TorURLSession.IsolationContext.allCases + [
+            .nostrGeo("9q8yy"),
+            .nostrGeo("u4pruyd")
+        ]
+        for context in contexts {
+            let headers = manager.session(for: context).configuration.httpAdditionalHeaders
+            #expect(headers?["User-Agent"] as? String == "bitchat")
+            #expect(headers?["Accept-Language"] as? String == "en-US,en;q=0.9")
+            #expect(headers?.count == 2)
+        }
+
+        manager.rotateSession(for: .nostrDM)
+        let rotatedHeaders = manager.session(for: .nostrDM).configuration.httpAdditionalHeaders
+        #expect(rotatedHeaders?["User-Agent"] as? String == "bitchat")
+        #expect(rotatedHeaders?["Accept-Language"] as? String == "en-US,en;q=0.9")
+
+        manager.rebuild()
+        let rebuiltHeaders = manager.session(for: .directory).configuration.httpAdditionalHeaders
+        #expect(rebuiltHeaders?["User-Agent"] as? String == "bitchat")
+        #expect(rebuiltHeaders?["Accept-Language"] as? String == "en-US,en;q=0.9")
+
+        manager.setProxyMode(useTor: false)
+        for context in [TorURLSession.IsolationContext.defaultContext, .nostrDM] {
+            let cfg = manager.session(for: context).configuration
+            #expect(cfg.urlCache == nil)
+            #expect(cfg.httpCookieAcceptPolicy == .never)
+            #expect(cfg.httpShouldSetCookies == false)
+            #expect(cfg.waitsForConnectivity == true)
+            #expect(cfg.httpAdditionalHeaders?["User-Agent"] as? String == "bitchat")
+            #expect(cfg.httpAdditionalHeaders?["Accept-Language"] as? String == "en-US,en;q=0.9")
+            #expect(cfg.httpAdditionalHeaders?.count == 2)
+        }
+    }
+
+    @Test func torAndDirectSessionsTransmitNormalizedHeadersOnHTTPAndWebSocket() async throws {
+        let (socksListener, socksBox) = try startHeaderProbeListener(socks5: true)
+        defer { socksListener.cancel() }
+        let (directListener, directBox) = try startHeaderProbeListener(socks5: false)
+        defer { directListener.cancel() }
+
+        let listenersReady = await waitUntilHeaderProbe {
+            socksBox.currentPort() != nil && directBox.currentPort() != nil
+        }
+        try #require(listenersReady)
+        let socksPort = try #require(socksBox.currentPort())
+        let directPort = try #require(directBox.currentPort())
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(socksPort))
+        defer { manager.rebuild() }
+        manager.setProxyMode(useTor: true)
+
+        let torHTTPURL = try #require(URL(string: "http://example.invalid/test"))
+        let torHTTP = manager.session(for: .nostrDM).dataTask(with: URLRequest(url: torHTTPURL))
+        torHTTP.resume()
+        let torHTTPCaptured = await waitUntilHeaderProbe { socksBox.snapshotRequests().count >= 1 }
+        torHTTP.cancel()
+        try #require(torHTTPCaptured)
+
+        let torWSURL = try #require(URL(string: "ws://example.invalid/ws"))
+        let torWS = manager.session(for: .nostrGeo("9q8yy")).webSocketTask(with: torWSURL)
+        torWS.resume()
+        let torWSCaptured = await waitUntilHeaderProbe { socksBox.snapshotRequests().count >= 2 }
+        torWS.cancel(with: .goingAway, reason: nil)
+        try #require(torWSCaptured)
+
+        manager.setProxyMode(useTor: false)
+
+        let directHTTPURL = try #require(URL(string: "http://127.0.0.1:\(directPort)/test"))
+        let directHTTP = manager.session(for: .defaultContext).dataTask(with: URLRequest(url: directHTTPURL))
+        directHTTP.resume()
+        let directHTTPCaptured = await waitUntilHeaderProbe { directBox.snapshotRequests().count >= 1 }
+        directHTTP.cancel()
+        try #require(directHTTPCaptured)
+
+        let directWSURL = try #require(URL(string: "ws://127.0.0.1:\(directPort)/ws"))
+        let directWS = manager.session(for: .nostrDM).webSocketTask(with: directWSURL)
+        directWS.resume()
+        let directWSCaptured = await waitUntilHeaderProbe { directBox.snapshotRequests().count >= 2 }
+        directWS.cancel(with: .goingAway, reason: nil)
+        try #require(directWSCaptured)
+
+        let allCaptured = socksBox.snapshotRequests() + directBox.snapshotRequests()
+        #expect(allCaptured.count == 4)
+        for raw in allCaptured {
+            let headers = parseHTTPHeaderFields(from: raw)
+            #expect(headers["user-agent"] == ["bitchat"])
+            #expect(headers["accept-language"] == ["en-US,en;q=0.9"])
+            #expect(!raw.contains("CFNetwork"))
+            #expect(!raw.contains("Darwin"))
+        }
+    }
+
     @Test @MainActor
     func slowColdBootstrapPastInitialDeadlinesRecoversLiveArtiAutomatically() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -300,4 +397,246 @@ private func waitUntilMainActor(
         try? await Task.sleep(nanoseconds: 10_000_000)
     }
     return condition()
+}
+
+private final class HeaderProbeCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var port: UInt16?
+    private var requests: [String] = []
+
+    func setPort(_ port: UInt16) {
+        lock.lock()
+        self.port = port
+        lock.unlock()
+    }
+
+    func currentPort() -> UInt16? {
+        lock.lock()
+        defer { lock.unlock() }
+        return port
+    }
+
+    func appendRequest(_ raw: String) {
+        lock.lock()
+        requests.append(raw)
+        lock.unlock()
+    }
+
+    func snapshotRequests() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
+}
+
+private func receiveAtLeast(
+    _ count: Int,
+    on conn: NWConnection,
+    buffer: Data = Data(),
+    completion: @escaping @Sendable (Data?) -> Void
+) {
+    if buffer.count >= count {
+        completion(buffer)
+        return
+    }
+    conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { chunk, _, isComplete, err in
+        guard err == nil else {
+            completion(nil)
+            return
+        }
+        var next = buffer
+        if let chunk {
+            next.append(chunk)
+        }
+        if next.count >= count {
+            completion(next)
+            return
+        }
+        if isComplete || chunk == nil || chunk?.isEmpty == true {
+            completion(nil)
+            return
+        }
+        receiveAtLeast(count, on: conn, buffer: next, completion: completion)
+    }
+}
+
+private func receiveUntilHeaderEnd(
+    on conn: NWConnection,
+    buffer: Data = Data(),
+    completion: @escaping @Sendable (Data?) -> Void
+) {
+    let terminator = Data("\r\n\r\n".utf8)
+    if buffer.range(of: terminator) != nil {
+        completion(buffer)
+        return
+    }
+    conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { chunk, _, isComplete, err in
+        guard err == nil else {
+            completion(nil)
+            return
+        }
+        var next = buffer
+        if let chunk {
+            next.append(chunk)
+        }
+        if next.range(of: terminator) != nil {
+            completion(next)
+            return
+        }
+        if isComplete || chunk == nil || chunk?.isEmpty == true || next.count > 65536 {
+            completion(nil)
+            return
+        }
+        receiveUntilHeaderEnd(on: conn, buffer: next, completion: completion)
+    }
+}
+
+private func handleProbeHTTPRequest(
+    conn: NWConnection,
+    initialBuffer: Data,
+    box: HeaderProbeCaptureBox
+) {
+    receiveUntilHeaderEnd(on: conn, buffer: initialBuffer) { data in
+        guard let data, let raw = String(data: data, encoding: .utf8) else {
+            conn.cancel()
+            return
+        }
+        box.appendRequest(raw)
+        let response = Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        conn.send(content: response, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
+private func handleProbeSOCKS5Connection(conn: NWConnection, box: HeaderProbeCaptureBox) {
+    receiveAtLeast(2, on: conn) { greetingPrefix in
+        guard let greetingPrefix, greetingPrefix[0] == 0x05 else {
+            conn.cancel()
+            return
+        }
+        let greetingLength = 2 + Int(greetingPrefix[1])
+        receiveAtLeast(greetingLength, on: conn, buffer: greetingPrefix) { greeting in
+            guard greeting != nil else {
+                conn.cancel()
+                return
+            }
+            conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { sendErr in
+                guard sendErr == nil else {
+                    conn.cancel()
+                    return
+                }
+                receiveAtLeast(2, on: conn) { authHeader in
+                    guard let authHeader, authHeader[0] == 0x01 else {
+                        conn.cancel()
+                        return
+                    }
+                    let ulen = Int(authHeader[1])
+                    receiveAtLeast(2 + ulen + 1, on: conn, buffer: authHeader) { authWithPlen in
+                        guard let authWithPlen else {
+                            conn.cancel()
+                            return
+                        }
+                        let plen = Int(authWithPlen[2 + ulen])
+                        let totalAuth = 3 + ulen + plen
+                        receiveAtLeast(totalAuth, on: conn, buffer: authWithPlen) { authFull in
+                            guard let authFull else {
+                                conn.cancel()
+                                return
+                            }
+                            let afterAuth = Data(authFull.dropFirst(totalAuth))
+                            conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { authSendErr in
+                                guard authSendErr == nil else {
+                                    conn.cancel()
+                                    return
+                                }
+                                receiveAtLeast(5, on: conn, buffer: afterAuth) { reqPrefix in
+                                    guard let reqPrefix, reqPrefix[0] == 0x05, reqPrefix[1] == 0x01 else {
+                                        conn.cancel()
+                                        return
+                                    }
+                                    let atyp = reqPrefix[3]
+                                    let reqLength: Int
+                                    switch atyp {
+                                    case 0x01:
+                                        reqLength = 10
+                                    case 0x03:
+                                        reqLength = 4 + 1 + Int(reqPrefix[4]) + 2
+                                    case 0x04:
+                                        reqLength = 22
+                                    default:
+                                        conn.cancel()
+                                        return
+                                    }
+                                    receiveAtLeast(reqLength, on: conn, buffer: reqPrefix) { reqFull in
+                                        guard let reqFull else {
+                                            conn.cancel()
+                                            return
+                                        }
+                                        let leftover = Data(reqFull.dropFirst(reqLength))
+                                        let reply = Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                        conn.send(content: reply, completion: .contentProcessed { replyErr in
+                                            guard replyErr == nil else {
+                                                conn.cancel()
+                                                return
+                                            }
+                                            handleProbeHTTPRequest(conn: conn, initialBuffer: leftover, box: box)
+                                        })
+                                    }
+                                }
+                            })
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+private func parseHTTPHeaderFields(from rawRequest: String) -> [String: [String]] {
+    let headerBlock = rawRequest.components(separatedBy: "\r\n\r\n").first ?? rawRequest
+    let lines = headerBlock.components(separatedBy: "\r\n").dropFirst()
+    var result: [String: [String]] = [:]
+    for line in lines {
+        guard let colon = line.firstIndex(of: ":") else { continue }
+        let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        result[name, default: []].append(value)
+    }
+    return result
+}
+
+private func waitUntilHeaderProbe(
+    timeout: TimeInterval = 3.0,
+    condition: @Sendable () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return condition()
+}
+
+private func startHeaderProbeListener(socks5: Bool) throws -> (NWListener, HeaderProbeCaptureBox) {
+    let box = HeaderProbeCaptureBox()
+    let queue = DispatchQueue(label: socks5 ? "tor.test.header-probe.socks5" : "tor.test.header-probe.direct")
+    let params = NWParameters.tcp
+    params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    let listener = try NWListener(using: params)
+    listener.stateUpdateHandler = { state in
+        if case .ready = state, let port = listener.port?.rawValue {
+            box.setPort(port)
+        }
+    }
+    listener.newConnectionHandler = { conn in
+        conn.start(queue: queue)
+        if socks5 {
+            handleProbeSOCKS5Connection(conn: conn, box: box)
+        } else {
+            handleProbeHTTPRequest(conn: conn, initialBuffer: Data(), box: box)
+        }
+    }
+    listener.start(queue: queue)
+    return (listener, box)
 }
