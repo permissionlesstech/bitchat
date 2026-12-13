@@ -31,7 +31,7 @@ The `REQUEST_SYNC` packet payload (TLV encoded) has been updated to include:
 ### RequestSyncManager
 A new component (`Sync/RequestSyncManager.swift`) responsible for:
 *   **Tracking**: Stores `peerID -> (requestedAt, lastActivityAt)` mappings for pending unicast sync requests, plus `lastBroadcastRequest` for discovery broadcast rounds.
-*   **Validation**: `isValidResponse(from: PeerID, isRSR: Bool, recordActivity: Bool)` checks if an incoming RSR packet matches a pending request to that peer within the 30-second activity window (sliding up to `maxResponseLifetime = 300 s` via `recordResponseActivity(from:)` after ingress, duplicate, and handler validation succeed so multi-fragment synced media transfers do not time out mid-stream while forged, stale, or replayed RSR frames cannot hold the window open), or a discovery broadcast request within a fixed 30-second window.
+*   **Validation**: `isValidResponse(from: PeerID, isRSR: Bool, recordActivity: Bool)` checks if an incoming RSR packet matches a pending request to that peer within the 30-second activity window (sliding up to `maxResponseLifetime = 300 s` via `recordResponseActivity(from:)` only when validated BLE sync-ingress provenance, duplicate suppression, and handler checks all succeed so multi-fragment synced media transfers do not time out mid-stream while forged, stale, replayed, unbound unauthenticated, or external-bridge RSR frames cannot hold the window open), or a discovery broadcast request within a fixed 30-second window.
 *   **Cleanup**: Periodically removes expired requests.
 
 ### GossipSyncManager Updates

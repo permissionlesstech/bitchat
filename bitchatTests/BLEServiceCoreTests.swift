@@ -494,6 +494,64 @@ struct BLEServiceCoreTests {
         // At t = 86s (+31s after t = 55s, only +11s after the duplicate at t = 75s), the window has expired.
         syncClock += 11
         #expect(!ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
+
+        // 3. Re-register at t = 86s; external LoRa injection (`injectExternalMeshPacket`),
+        // direct pipeline calls without validated sync-ingress provenance, and unbound BLE
+        // links carrying unauthenticated outer envelopes (`.groupMessage`) claiming `responderPeerID`
+        // must never slide `responderPeerID`'s BLE unicast sync window.
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+        syncClock += 24
+        let validGroupEnvelope = try GroupMessageEnvelope(
+            groupID: Data(repeating: 0xAA, count: 16),
+            epoch: 1,
+            nonce: Data(repeating: 0x11, count: 12),
+            ciphertext: Data(repeating: 0x22, count: 32)
+        ).encode()
+
+        let externalLoRaGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_000,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL,
+            isRSR: true
+        )
+        ble.injectExternalMeshPacket(externalLoRaGroupRSR)
+
+        let unvalidatedDirectGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_001,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: 0,
+            isRSR: true
+        )
+        ble._test_handlePacket(
+            unvalidatedDirectGroupRSR,
+            fromPeerID: responderPeerID,
+            preseedPeer: false
+        )
+
+        let unboundSpoofedGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_002,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: 0,
+            isRSR: true
+        )
+        ble._test_ingestFrame(unboundSpoofedGroupRSR, link: .central("central-unbound-group-spoof"))
+        await ble._test_drainAllPipelines()
+
+        // At t = 117s (+31s after t = 86s, only +7s after the spoofed arrivals at t = 110s), the window has expired.
+        syncClock += 7
+        #expect(!ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
     }
 
     @Test

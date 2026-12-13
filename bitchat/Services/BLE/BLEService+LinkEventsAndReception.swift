@@ -912,7 +912,8 @@ extension BLEService {
             from: context.receivedFromPeerID,
             precomputedMessageID: messageID,
             boundPeerID: linkBoundPeerID,
-            ingressLink: link
+            ingressLink: link,
+            validatedSyncResponderID: context.syncActivityResponderID
         )
     }
 
@@ -921,7 +922,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        validatedSyncResponderID: PeerID? = nil
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -952,7 +954,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    validatedSyncResponderID: validatedSyncResponderID
                 )
             }
             return
@@ -975,7 +978,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    validatedSyncResponderID: validatedSyncResponderID
                 )
             }
         } else {
@@ -984,7 +988,8 @@ extension BLEService {
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
                 boundPeerID: boundPeerID,
-                ingressLink: inheritedIngressLink
+                ingressLink: inheritedIngressLink,
+                validatedSyncResponderID: validatedSyncResponderID
             )
         }
     }
@@ -994,7 +999,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        validatedSyncResponderID: PeerID? = nil
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -1129,8 +1135,8 @@ extension BLEService {
             return
         }
         
-        if packet.isRSR {
-            requestSyncManager.recordResponseActivity(from: boundPeerID ?? peerID)
+        if packet.isRSR, let validatedSyncResponderID {
+            requestSyncManager.recordResponseActivity(from: validatedSyncResponderID)
         }
         
         if !packet.isRSR, forwardAlongRouteIfNeeded(packet) {

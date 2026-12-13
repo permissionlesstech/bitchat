@@ -9,6 +9,17 @@ enum BLEIngressLinkID: Hashable, Equatable {
 struct BLEIngressPacketContext: Equatable {
     let receivedFromPeerID: PeerID
     let validationPeerID: PeerID
+    let syncActivityResponderID: PeerID?
+
+    init(
+        receivedFromPeerID: PeerID,
+        validationPeerID: PeerID,
+        syncActivityResponderID: PeerID? = nil
+    ) {
+        self.receivedFromPeerID = receivedFromPeerID
+        self.validationPeerID = validationPeerID
+        self.syncActivityResponderID = syncActivityResponderID
+    }
 }
 
 struct BLEIngressLinkRecord: Equatable {
@@ -172,9 +183,22 @@ struct BLEIngressLinkRegistry {
 
         let receivedFromPeerID = boundPeerID ?? claimedSenderID
         let validationPeerID = packet.isRSR ? receivedFromPeerID : claimedSenderID
+        let syncActivityResponderID: PeerID?
+        if packet.isRSR {
+            if let boundPeerID {
+                syncActivityResponderID = boundPeerID
+            } else if claimedSenderID != localPeerID, authenticatesOuterSender(packet) {
+                syncActivityResponderID = claimedSenderID
+            } else {
+                syncActivityResponderID = nil
+            }
+        } else {
+            syncActivityResponderID = nil
+        }
         return .success(BLEIngressPacketContext(
             receivedFromPeerID: receivedFromPeerID,
-            validationPeerID: validationPeerID
+            validationPeerID: validationPeerID,
+            syncActivityResponderID: syncActivityResponderID
         ))
     }
 
@@ -207,6 +231,20 @@ struct BLEIngressLinkRegistry {
 
     private static func isSelfAuthoredSyncResponse(_ packet: BitchatPacket) -> Bool {
         packet.isRSR && packet.ttl == 0
+    }
+
+    private static func authenticatesOuterSender(_ packet: BitchatPacket) -> Bool {
+        guard let messageType = MessageType(rawValue: packet.type) else {
+            return false
+        }
+        switch messageType {
+        case .announce, .message, .fileTransfer, .boardPost, .prekeyBundle:
+            return true
+        case .groupMessage, .fragment, .leave, .noiseHandshake, .noiseEncrypted,
+             .requestSync, .courierEnvelope, .ping, .pong, .nostrCarrier,
+             .voiceFrame, .announceV2:
+            return false
+        }
     }
 }
 
