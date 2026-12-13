@@ -299,6 +299,7 @@ final class UWBRangingService: ObservableObject {
     static let shared = UWBRangingService()
 
     static let maxActiveSessions = 6
+    static let defaultTokenExchangeTimeoutSeconds: TimeInterval = 8.0
 
     private struct PeerSessionMeta {
         var purpose: UWBRangingPurpose
@@ -327,8 +328,10 @@ final class UWBRangingService: ObservableObject {
     private let backend: any UWBSessionBackend
     private let now: () -> Date
     private let userDefaults: UserDefaults
+    private let tokenExchangeTimeoutSeconds: TimeInterval
     private var sessions: [PeerID: PeerSessionMeta] = [:]
     private var verificationProgress: VerificationProgress?
+    private var tokenExchangeTimeoutTask: Task<Void, Never>?
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
 
@@ -358,7 +361,8 @@ final class UWBRangingService: ObservableObject {
     init(
         backend: (any UWBSessionBackend)? = nil,
         now: @escaping () -> Date = Date.init,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        tokenExchangeTimeoutSeconds: TimeInterval = UWBRangingService.defaultTokenExchangeTimeoutSeconds
     ) {
         if let backend {
             self.backend = backend
@@ -371,7 +375,12 @@ final class UWBRangingService: ObservableObject {
         }
         self.now = now
         self.userDefaults = userDefaults
+        self.tokenExchangeTimeoutSeconds = tokenExchangeTimeoutSeconds
         self.isEnabled = TriBandRadioSettings.isUWBEnabled(in: userDefaults)
+    }
+
+    deinit {
+        tokenExchangeTimeoutTask?.cancel()
     }
 
     // MARK: - Controls
@@ -485,11 +494,32 @@ final class UWBRangingService: ObservableObject {
             remoteTokenData: nil,
             closeSampleTimestamps: []
         )
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
         sendHandshakePayload?(prepared.handshakeData, shortPeer)
+        if case .awaitingToken(shortPeer) = verificationState {
+            let timeoutNs = UInt64(max(0.02, tokenExchangeTimeoutSeconds) * 1_000_000_000)
+            tokenExchangeTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled,
+                      let self,
+                      case .awaitingToken(shortPeer) = self.verificationState else {
+                    return
+                }
+                self.stopSession(for: shortPeer, notifyPeer: false)
+                self.verificationState = .failed(reason: String(
+                    localized: "verification.uwb.error.token_timeout",
+                    defaultValue: "Peer did not respond to Ultra Wideband verification (UWB may be off on their device).",
+                    comment: "Error message when a peer does not respond to a UWB verification token exchange before timeout"
+                ))
+            }
+        }
         return true
     }
 
     func cancelProximityVerification() {
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
         if let peerID = verificationProgress?.peerID {
             stopSession(for: peerID, notifyPeer: true)
         }
@@ -505,7 +535,12 @@ final class UWBRangingService: ObservableObject {
               confirmedSASCode == expectedSAS else {
             return nil
         }
-        stopSession(for: peerID, notifyPeer: true)
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
+        // Tear down only our local NISession without sending `.stop`, so a peer
+        // phone still finishing its 3rd sub-35 cm reading or awaiting user tap
+        // does not have its confirmation card reset prematurely.
+        stopSession(for: peerID, notifyPeer: false)
         verificationProgress = nil
         verificationState = .idle
         return (peerID, fingerprint)
@@ -518,6 +553,8 @@ final class UWBRangingService: ObservableObject {
         activeSessionPeers.remove(shortPeer)
         activeSamples.removeValue(forKey: shortPeer)
         if verificationProgress?.peerID == shortPeer {
+            tokenExchangeTimeoutTask?.cancel()
+            tokenExchangeTimeoutTask = nil
             verificationProgress = nil
             if case .readyToConfirm = verificationState {
                 // Keep ready state until UI dismisses or consumes it.
@@ -536,6 +573,8 @@ final class UWBRangingService: ObservableObject {
     }
 
     func stopAllSessions(notifyPeers: Bool) {
+        tokenExchangeTimeoutTask?.cancel()
+        tokenExchangeTimeoutTask = nil
         let peers = Array(sessions.keys)
         for peer in peers {
             stopSession(for: peer, notifyPeer: notifyPeers)
@@ -563,11 +602,33 @@ final class UWBRangingService: ObservableObject {
         }
 
         if payload.purpose == .stop {
+            let wasAwaitingToken = (verificationState == .awaitingToken(peerID: shortPeer))
             stopSession(for: shortPeer, notifyPeer: false)
+            if wasAwaitingToken {
+                verificationState = .failed(reason: String(
+                    localized: "verification.uwb.error.peer_unavailable",
+                    defaultValue: "Peer declined or does not have Ultra Wideband enabled.",
+                    comment: "Error message when the remote peer declines or has UWB disabled during proximity verification"
+                ))
+            }
             return
         }
 
-        guard shouldAdvertiseCapability else { return }
+        guard shouldAdvertiseCapability else {
+            // In Everyday Mode, reply `.stop` so an initiator does not wait out
+            // the token-exchange timeout when UWB is off or unsupported here.
+            // Stay silent in Stealth Mode so UWB handshakes cannot probe state.
+            if payload.purpose == .proximityVerify,
+               PrivacyModeSettings.currentMode(in: userDefaults) != .stealth,
+               let stopPayload = UWBHandshakePayload(
+                   purpose: .stop,
+                   discoveryTokenData: Data(),
+                   timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+               ) {
+                sendHandshakePayload?(stopPayload.encode(), shortPeer)
+            }
+            return
+        }
 
         if payload.purpose == .proximityVerify {
             guard payload.challengeNonce != nil else {
@@ -598,6 +659,8 @@ final class UWBRangingService: ObservableObject {
                     progress.remoteNonce = remoteNonce
                     progress.remoteTokenData = payload.discoveryTokenData
                     verificationProgress = progress
+                    tokenExchangeTimeoutTask?.cancel()
+                    tokenExchangeTimeoutTask = nil
                     if case .awaitingToken(shortPeer) = verificationState {
                         verificationState = .ranging(
                             peerID: shortPeer,

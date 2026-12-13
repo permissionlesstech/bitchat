@@ -798,6 +798,190 @@ struct UWBRangingServiceTests {
         #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == nil)
         #expect(publishedSnapshots.last?.isEmpty == true)
     }
+
+    @Test func disabledResponderDeclinesImmediatelyAndStealthResponderTimesOutCleanly() async throws {
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let aliceFP = String(repeating: "a", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+
+        // Case 1: Responder in Everyday Mode has UWB disabled (default) -> sends immediate `.stop`
+        // so initiator transitions out of `.awaitingToken` without waiting for timeout.
+        let defaultsA1 = makeIsolatedDefaults()
+        let defaultsB1 = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA1)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB1)
+
+        let alice1 = UWBRangingService(
+            backend: MockUWBBackend(),
+            userDefaults: defaultsA1,
+            tokenExchangeTimeoutSeconds: 10.0
+        )
+        let bob1 = UWBRangingService(
+            backend: MockUWBBackend(),
+            userDefaults: defaultsB1,
+            tokenExchangeTimeoutSeconds: 10.0
+        )
+        alice1.setEnabled(true)
+        bob1.setEnabled(false)
+
+        alice1.localFingerprintProvider = { aliceFP }
+        alice1.peerFingerprintProvider = { _ in bobFP }
+        alice1.hasEstablishedNoiseSession = { _ in true }
+
+        alice1.sendHandshakePayload = { payload, _ in
+            bob1.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob1.sendHandshakePayload = { payload, _ in
+            alice1.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        #expect(alice1.startProximityVerification(with: bobID))
+        if case .failed = alice1.verificationState {
+            #expect(alice1.activeSessionPeers.isEmpty)
+        } else {
+            Issue.record("Expected immediate .failed when Everyday responder has UWB disabled, got \(alice1.verificationState)")
+        }
+
+        // Case 2: Responder in Stealth Mode stays silent -> initiator's bounded token-exchange
+        // timeout clears `.awaitingToken` and stops the local NISession.
+        let defaultsA2 = makeIsolatedDefaults()
+        let defaultsB2 = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA2)
+        PrivacyModeSettings.setMode(.stealth, in: defaultsB2)
+
+        let backendA2 = MockUWBBackend()
+        let alice2 = UWBRangingService(
+            backend: backendA2,
+            userDefaults: defaultsA2,
+            tokenExchangeTimeoutSeconds: 0.05
+        )
+        let bob2 = UWBRangingService(
+            backend: MockUWBBackend(),
+            userDefaults: defaultsB2,
+            tokenExchangeTimeoutSeconds: 0.05
+        )
+        alice2.setEnabled(true)
+
+        alice2.localFingerprintProvider = { aliceFP }
+        alice2.peerFingerprintProvider = { _ in bobFP }
+        alice2.hasEstablishedNoiseSession = { _ in true }
+
+        var bobSentPayloads = 0
+        alice2.sendHandshakePayload = { payload, _ in
+            bob2.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob2.sendHandshakePayload = { _, _ in
+            bobSentPayloads += 1
+        }
+
+        #expect(alice2.startProximityVerification(with: bobID))
+        #expect(bobSentPayloads == 0)
+        #expect(alice2.verificationState == .awaitingToken(peerID: bobID))
+
+        for _ in 0..<40 {
+            if case .failed = alice2.verificationState { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        if case .failed = alice2.verificationState {
+            #expect(alice2.activeSessionPeers.isEmpty)
+            #expect(backendA2.invalidatedPeers.contains(bobID))
+        } else {
+            Issue.record("Expected .awaitingToken timeout failure, got \(alice2.verificationState)")
+        }
+    }
+
+    @Test func fasterPhoneConfirmingSASDoesNotAbortSlowerPhoneBeforeThirdSample() {
+        let defaultsA = makeIsolatedDefaults()
+        let defaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaultsA)
+        PrivacyModeSettings.setMode(.everyday, in: defaultsB)
+
+        var currentTime = Date(timeIntervalSince1970: 1_765_500_000)
+        let backendA = MockUWBBackend()
+        let backendB = MockUWBBackend()
+        backendA.tokenToReturn = Data("alice-token".utf8)
+        backendB.tokenToReturn = Data("bob-token".utf8)
+
+        let alice = UWBRangingService(backend: backendA, now: { currentTime }, userDefaults: defaultsA)
+        let bob = UWBRangingService(backend: backendB, now: { currentTime }, userDefaults: defaultsB)
+        alice.setEnabled(true)
+        bob.setEnabled(true)
+
+        let aliceID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let aliceFP = String(repeating: "a", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+
+        alice.localFingerprintProvider = { aliceFP }
+        alice.peerFingerprintProvider = { _ in bobFP }
+        alice.hasEstablishedNoiseSession = { _ in true }
+        bob.localFingerprintProvider = { bobFP }
+        bob.peerFingerprintProvider = { _ in aliceFP }
+        bob.hasEstablishedNoiseSession = { _ in true }
+
+        alice.sendHandshakePayload = { payload, _ in
+            bob.handleInboundHandshakePayload(payload, from: aliceID)
+        }
+        bob.sendHandshakePayload = { payload, _ in
+            alice.handleInboundHandshakePayload(payload, from: bobID)
+        }
+
+        #expect(alice.startProximityVerification(with: bobID))
+
+        // Responder opened Verify Identity from #mesh (`selectedPeerID == nil`) ->
+        // VerificationSheetView MUST still surface the active incoming UWB session!
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: nil,
+            verificationState: bob.verificationState,
+            isHardwareActive: bob.shouldAdvertiseCapability,
+            isPeerVerified: { _ in false }
+        ) == aliceID)
+
+        // Alice receives 3 sub-35cm readings while Bob only has 2 so far.
+        for i in 0..<3 {
+            backendA.emitSample(for: bobID, distance: 0.18)
+            if i < 2 {
+                backendB.emitSample(for: aliceID, distance: 0.19)
+            }
+            currentTime = currentTime.addingTimeInterval(0.3)
+        }
+
+        guard case let .readyToConfirm(_, _, _, sasAlice) = alice.verificationState else {
+            Issue.record("Expected Alice readyToConfirm, got \(alice.verificationState)")
+            return
+        }
+        if case let .ranging(_, _, bobCount, _) = bob.verificationState {
+            #expect(bobCount == 2)
+        } else {
+            Issue.record("Expected Bob still ranging at 2/3 samples, got \(bob.verificationState)")
+        }
+
+        // Alice confirms first -> MUST NOT send `.stop` that resets Bob's 2/3 progress!
+        let aliceConfirmed = alice.consumeConfirmedProximityVerification(confirmedSASCode: sasAlice)
+        #expect(aliceConfirmed?.fingerprint == bobFP)
+        if case let .ranging(_, _, bobCountAfterAliceConfirm, _) = bob.verificationState {
+            #expect(bobCountAfterAliceConfirm == 2)
+        } else {
+            Issue.record("Alice confirming reset Bob prematurely: \(bob.verificationState)")
+        }
+
+        // Bob receives his 3rd close sample -> converges on the identical SAS and confirms cleanly.
+        backendB.emitSample(for: aliceID, distance: 0.17)
+        guard case let .readyToConfirm(_, _, _, sasBob) = bob.verificationState else {
+            Issue.record("Expected Bob readyToConfirm after 3rd sample, got \(bob.verificationState)")
+            return
+        }
+        #expect(sasBob == sasAlice)
+        #expect(VerificationSheetView.resolvedUWBVerificationPeerID(
+            selectedPeerID: nil,
+            verificationState: bob.verificationState,
+            isHardwareActive: bob.shouldAdvertiseCapability,
+            isPeerVerified: { _ in false }
+        ) == aliceID)
+        let bobConfirmed = bob.consumeConfirmedProximityVerification(confirmedSASCode: sasBob)
+        #expect(bobConfirmed?.fingerprint == aliceFP)
+    }
 }
 
 // MARK: - Band 2: P2P Wi-Fi Bulk Tests
@@ -1527,14 +1711,20 @@ struct TriBandRadioCoordinatorTests {
         let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
 
         let transport = MockTriBandTransport()
-        var verifiedPeers: [PeerID] = []
+        var verifiedPeers: [(PeerID, String)] = []
+        var allowVerificationCommit = true
+        let expectedPeerFP = String(repeating: "f", count: 64)
         coordinator.configure(
             transport: transport,
             localFingerprint: { String(repeating: "a", count: 64) },
             isPeerBlocked: { _ in false },
             hasEstablishedNoiseSession: { _ in true },
-            peerFingerprint: { _ in String(repeating: "f", count: 64) },
-            onPeerVerifiedByUWB: { verifiedPeers.append($0) }
+            peerFingerprint: { _ in expectedPeerFP },
+            onPeerVerifiedByUWB: { peerID, confirmedFP in
+                guard allowVerificationCommit else { return false }
+                verifiedPeers.append((peerID, confirmedFP))
+                return true
+            }
         )
 
         // Enable all three bands
@@ -1547,6 +1737,42 @@ struct TriBandRadioCoordinatorTests {
         #expect(transport.advertised.contains(.wifiBulk))
         #expect(transport.advertised.contains(.loraBridge))
 
+        // Drive UWB Point-to-Verify through coordinator commit and confirm exact SAS-bound fingerprint passes through
+        let peer = PeerID(str: "0102030405060708")
+        #expect(uwb.startProximityVerification(with: peer))
+        let reply = UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("peer-token".utf8),
+            challengeNonce: Data(repeating: 0x33, count: 16),
+            timestampMs: 1_765_000_000_000
+        )!
+        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        if case let .readyToConfirm(_, _, _, sasCode) = uwb.verificationState {
+            #expect(coordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode))
+            #expect(verifiedPeers.count == 1)
+            #expect(verifiedPeers.first?.0 == peer)
+            #expect(verifiedPeers.first?.1 == expectedPeerFP)
+        } else {
+            Issue.record("Expected readyToConfirm before panic test")
+        }
+
+        // If the live-session check rejects commit (e.g. rotated/disconnected session), coordinator returns false
+        allowVerificationCommit = false
+        #expect(uwb.startProximityVerification(with: peer))
+        uwb.handleInboundHandshakePayload(reply.encode(), from: peer)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        uwbBackend.emitSample(for: peer, distance: 0.20)
+        if case let .readyToConfirm(_, _, _, sasCode2) = uwb.verificationState {
+            #expect(!coordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode2))
+            #expect(verifiedPeers.count == 1)
+        } else {
+            Issue.record("Expected second readyToConfirm")
+        }
+
         // Panic wipe tears down all three bands and withdraws every capability bit
         coordinator.resetForPanic()
         #expect(transport.advertised.isEmpty)
@@ -1555,6 +1781,5 @@ struct TriBandRadioCoordinatorTests {
         #expect(!uwb.isEnabled)
         #expect(!wifi.isEnabled)
         #expect(!lora.isEnabled)
-        #expect(verifiedPeers.isEmpty)
     }
 }
