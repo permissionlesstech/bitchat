@@ -82,9 +82,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// already recorded one — the caller must skip sending.
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
     func recordPendingPushHandoffAck(_ messageID: String)
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool
     /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @discardableResult
@@ -188,7 +190,9 @@ extension ChatPrivateConversationContext {
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool { false }
     func recordPendingPushHandoffAck(_ messageID: String) {}
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool { false }
     @discardableResult
     func consumePendingPushHandoffAck(_ messageID: String) -> Bool { false }
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }

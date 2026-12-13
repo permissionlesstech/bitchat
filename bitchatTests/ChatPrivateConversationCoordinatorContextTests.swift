@@ -71,8 +71,18 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         ).inserted
     }
 
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool {
+        sentGeoDeliveryAcks.contains(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
     func recordPendingPushHandoffAck(_ messageID: String) {
         pendingPushHandoffAckIDs.insert(messageID)
+    }
+
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.contains(messageID)
     }
 
     @discardableResult
@@ -2675,5 +2685,35 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(!context.sentGeoDeliveryAcks.contains(
             NostrInboundDMKey(messageID: "gated-in-1", recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex)
         ))
+
+        // Reopening Nostr outbound and running recovery flush immediately emits both deferred DELIVERED ACKs
+        // and consumes the preserved push-handoff ACK marker.
+        context.nostrOutboundAllowed = true
+        coordinator.flushPendingGeohashDMs()
+        #expect(Set(context.geoDeliveryAcks.map(\.messageID)) == ["handoff-pre-1", "gated-in-1"])
+        #expect(!context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+
+        // Deduplicated sender retry after a gated receive also emits its withheld DELIVERED ACK once without duplicating the row.
+        context.nostrOutboundAllowed = false
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-retry-1", content: "needs retry ack"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(!context.geoDeliveryAcks.map(\.messageID).contains("gated-retry-1"))
+        context.nostrOutboundAllowed = true
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-retry-1", content: "needs retry ack"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(context.geoDeliveryAcks.filter { $0.messageID == "gated-retry-1" }.count == 1)
+        #expect(context.privateMessages(for: convKey).filter { $0.id == "gated-retry-1" }.count == 1)
     }
 }

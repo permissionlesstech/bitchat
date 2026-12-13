@@ -19,6 +19,7 @@ struct ChatViewModelFriendInviteTests {
 
     private func makeViewModel(
         transport: MockTransport,
+        idBridge: NostrIdentityBridge = NostrIdentityBridge(keychain: MockKeychainHelper()),
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { true }
     ) -> (ChatViewModel, SecureIdentityStateManager) {
@@ -30,7 +31,7 @@ struct ChatViewModelFriendInviteTests {
         let ud = UserDefaults(suiteName: "friend-invite-ud-\(UUID().uuidString)")!
         let vm = ChatViewModel(
             keychain: keychain,
-            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            idBridge: idBridge,
             identityManager: identityManager,
             transport: transport,
             locationManager: LocationChannelManager(storage: storage),
@@ -105,7 +106,8 @@ struct ChatViewModelFriendInviteTests {
     @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
     func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
-            let localNostr = try NostrIdentity.generate()
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let localNostr = try #require(try idBridge.getCurrentNostrIdentity())
             let remoteNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
             let remoteSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
             let remoteNostr = try NostrIdentity.generate()
@@ -115,15 +117,18 @@ struct ChatViewModelFriendInviteTests {
                 signingPublicKey: remoteSigningKey,
                 nostrIdentity: remoteNostr
             ))
+            let transport = MockTransport()
             defer {
                 FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: remoteNoiseKey)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: transport.noiseStaticPublicKeyData())
             }
 
             var sentEvents = 0
+            var capturedEvents: [NostrEvent] = []
             var confirmedSends = 0
             let nostrTransport = NostrTransport(
                 keychain: MockKeychain(),
-                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                idBridge: idBridge,
                 dependencies: NostrTransport.Dependencies(
                     notificationCenter: NotificationCenter(),
                     loadFavorites: { FavoritesPersistenceService.shared.favorites },
@@ -131,7 +136,10 @@ struct ChatViewModelFriendInviteTests {
                     favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
                     currentIdentity: { localNostr },
                     registerPendingGiftWrap: { _ in },
-                    sendEvent: { _ in sentEvents += 1 },
+                    sendEvent: { event in
+                        capturedEvents.append(event)
+                        sentEvents += 1
+                    },
                     sendEventImmediately: { _, completion in
                         confirmedSends += 1
                         completion(true)
@@ -143,9 +151,9 @@ struct ChatViewModelFriendInviteTests {
             )
 
             var allowNostr = false
-            let transport = MockTransport()
             let (vm, _) = makeViewModel(
                 transport: transport,
+                idBridge: idBridge,
                 nostrTransport: nostrTransport,
                 nostrActivationAllowed: { allowNostr }
             )
@@ -199,6 +207,37 @@ struct ChatViewModelFriendInviteTests {
 
             vm.messageRouter.retryUnconfirmedNostrMessages(onRelayReconnect: true)
             #expect(await TestHelpers.waitUntil({ sentEvents == 1 }, timeout: TestConstants.settleTimeout))
+
+            // Verify the flushed Nostr event preserved the signed identity bundle so an inviter
+            // who never met the acceptor over BLE can verify and register the acceptor's Noise key.
+            let giftWrap = try #require(capturedEvents.first)
+            let (content, senderPubkey, _) = try NostrProtocol.decryptPrivateMessage(
+                giftWrap: giftWrap,
+                recipientIdentity: remoteNostr
+            )
+            #expect(content.hasPrefix("bitchat1:"))
+            let packetBytes = try #require(Base64URLCoding.decode(String(content.dropFirst("bitchat1:".count))))
+            let packet = try #require(BitchatPacket.from(packetBytes))
+            let noisePayload = try #require(NoisePayload.decode(packet.payload))
+            let pm = try #require(PrivateMessagePacket.decode(from: noisePayload.data))
+            let parsedBundle = FriendInvite.parseFavoriteAcceptancePayload(
+                pm.content,
+                expectedSenderPubkeyHex: senderPubkey,
+                nickname: "LocalBob"
+            )
+            #expect(parsedBundle?.noisePublicKey == transport.noiseStaticPublicKeyData())
+            #expect(parsedBundle?.signingPublicKey == transport.noiseSigningPublicKeyData())
+
+            let inviterTransport = MockTransport()
+            let (inviterVM, _) = makeViewModel(transport: inviterTransport)
+            inviterVM.privateConversationCoordinator.handleFavoriteNotification(
+                pm.content,
+                from: PeerID(nostr_: localNostr.publicKeyHex),
+                senderNickname: "LocalBob",
+                senderNostrPubkeyHex: localNostr.publicKeyHex,
+                isGeohashDM: false
+            )
+            #expect(inviterVM.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: transport.noiseStaticPublicKeyData()) == localNostr.publicKeyHex)
 
             var unlockedMsgOutcome: Bool?
             vm.sendGroupMessageViaNostrConfirmed(Data([0x07]), toPubkeyHex: remoteNostr.publicKeyHex) {

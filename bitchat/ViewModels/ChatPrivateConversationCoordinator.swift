@@ -39,7 +39,20 @@ final class ChatPrivateConversationCoordinator {
         let createdAt: Date
         var attempts: Int = 0
     }
+    private struct PendingDeliveryAck {
+        let key: NostrInboundDMKey
+        let messageID: String
+        let senderPubKey: String
+        let identity: NostrIdentity
+        let conversationPeerID: PeerID?
+        let messageTimestamp: Date?
+        let isGeohashDM: Bool
+        var consumesPushHandoffAck: Bool
+        let queuedAt: Date
+    }
+    private static let pendingDeliveryAckCap = 256
     private var pendingGeohashDMs: [PendingGeoDM] = []
+    private var pendingDeliveryAcks: [PendingDeliveryAck] = []
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
@@ -60,6 +73,7 @@ final class ChatPrivateConversationCoordinator {
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
         pendingGeohashDMs.removeAll()
+        pendingDeliveryAcks.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         seenInboundGeoDMs.removeAll()
@@ -515,6 +529,7 @@ final class ChatPrivateConversationCoordinator {
     /// Flushes queued GeoDMs over connected DM relays, advancing `.sending` → `.sent`
     /// only after a relay explicitly confirms NIP-01 `OK`.
     func flushPendingGeohashDMs(now: Date = Date()) {
+        flushPendingDeliveryAcks(now: now)
         guard !pendingGeohashDMs.isEmpty, let context else { return }
 
         // Expire items older than 24 hours.
@@ -712,7 +727,10 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        guard markInboundGeoDMSeen(messageId, recipientPubkeyHex: id.publicKeyHex) else { return }
+        let isFirstSeen = markInboundGeoDMSeen(messageId, recipientPubkeyHex: id.publicKeyHex)
+        if !isFirstSeen, context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) {
+            return
+        }
 
         SecureLogger.info("GeoDM: recv PM <- sender=\(senderPubkey.prefix(8))… mid=\(messageId.prefix(8))…", category: .session)
 
@@ -727,6 +745,7 @@ final class ChatPrivateConversationCoordinator {
         // emit a redundant kind-1059 DELIVERED ACK for favorite control frames.
         if !isGeohashDM,
            pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
+            guard isFirstSeen else { return }
             handleFavoriteNotification(
                 pm.content,
                 from: convKey,
@@ -751,11 +770,41 @@ final class ChatPrivateConversationCoordinator {
         if peerThreadsContainMessage(messageId, in: conversationPeerID, aliasesOf: convKey, accountPubkey: senderPubkey) {
             // Only emit a DELIVERED ACK when this message was pre-inserted via
             // NSE push handoff (which could not send wire ACKs before relays
-            // reconnected); skip redundant ACKs for already-persisted history or
-            // BLE-delivered duplicates so reconnects never cause ACK push storms.
-            if context.isNostrOutboundAllowed,
-               context.consumePendingPushHandoffAck(messageId) {
-                sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+            // reconnected) or when an earlier gated delivery withheld its ACK;
+            // skip redundant ACKs for already-persisted history or BLE-delivered
+            // duplicates so reconnects never cause ACK push storms.
+            if context.hasPendingPushHandoffAck(messageId) {
+                if context.isNostrOutboundAllowed {
+                    if context.consumePendingPushHandoffAck(messageId) {
+                        sendDeliveryAckIfNeeded(
+                            to: messageId,
+                            senderPubKey: senderPubkey,
+                            from: id,
+                            in: conversationPeerID,
+                            messageTimestamp: messageTimestamp,
+                            isGeohashDM: isGeohashDM
+                        )
+                    }
+                } else {
+                    queueDeferredDeliveryAck(
+                        messageID: messageId,
+                        senderPubKey: senderPubkey,
+                        from: id,
+                        in: conversationPeerID,
+                        messageTimestamp: messageTimestamp,
+                        isGeohashDM: isGeohashDM,
+                        consumesPushHandoffAck: true
+                    )
+                }
+            } else if !isFirstSeen, !context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) {
+                sendDeliveryAckIfNeeded(
+                    to: messageId,
+                    senderPubKey: senderPubkey,
+                    from: id,
+                    in: conversationPeerID,
+                    messageTimestamp: messageTimestamp,
+                    isGeohashDM: isGeohashDM
+                )
             }
             // If this message was already inserted ahead of relay replay (e.g.
             // via the Notification Service Extension handoff on tap) while the
@@ -775,10 +824,19 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
+        guard isFirstSeen else { return }
+
         // Ack only once block, control, deletion, and duplicate checks pass.
         // Outbox retries of a message we've already acked are dropped by the
         // dedup guard, and markGeoDeliveryAckSent dedups sends per identity.
-        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+        sendDeliveryAckIfNeeded(
+            to: messageId,
+            senderPubKey: senderPubkey,
+            from: id,
+            in: conversationPeerID,
+            messageTimestamp: messageTimestamp,
+            isGeohashDM: isGeohashDM
+        )
 
         let message = processActionMessage(
             BitchatMessage(
@@ -976,11 +1034,110 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    func sendDeliveryAckIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity) {
-        guard let context,
-              context.isNostrOutboundAllowed,
-              context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
+    func sendDeliveryAckIfNeeded(
+        to messageId: String,
+        senderPubKey: String,
+        from id: NostrIdentity,
+        in conversationPeerID: PeerID? = nil,
+        messageTimestamp: Date? = nil,
+        isGeohashDM: Bool = true
+    ) {
+        guard let context else { return }
+        let key = NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: id.publicKeyHex)
+        guard !context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) else {
+            pendingDeliveryAcks.removeAll { $0.key == key }
+            return
+        }
+        guard context.isNostrOutboundAllowed else {
+            queueDeferredDeliveryAck(
+                messageID: messageId,
+                senderPubKey: senderPubKey,
+                from: id,
+                in: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM,
+                consumesPushHandoffAck: false
+            )
+            return
+        }
+        pendingDeliveryAcks.removeAll { $0.key == key }
+        guard context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
         context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
+    }
+
+    private func queueDeferredDeliveryAck(
+        messageID: String,
+        senderPubKey: String,
+        from identity: NostrIdentity,
+        in conversationPeerID: PeerID?,
+        messageTimestamp: Date?,
+        isGeohashDM: Bool,
+        consumesPushHandoffAck: Bool
+    ) {
+        let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+        if let idx = pendingDeliveryAcks.firstIndex(where: { $0.key == key }) {
+            if consumesPushHandoffAck {
+                pendingDeliveryAcks[idx].consumesPushHandoffAck = true
+            }
+            return
+        }
+        if pendingDeliveryAcks.count >= Self.pendingDeliveryAckCap {
+            pendingDeliveryAcks.removeFirst()
+        }
+        pendingDeliveryAcks.append(
+            PendingDeliveryAck(
+                key: key,
+                messageID: messageID,
+                senderPubKey: senderPubKey,
+                identity: identity,
+                conversationPeerID: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM,
+                consumesPushHandoffAck: consumesPushHandoffAck,
+                queuedAt: Date()
+            )
+        )
+    }
+
+    private func flushPendingDeliveryAcks(now: Date = Date()) {
+        guard let context, !pendingDeliveryAcks.isEmpty else { return }
+        pendingDeliveryAcks.removeAll { now.timeIntervalSince($0.queuedAt) > 24 * 60 * 60 }
+        guard !pendingDeliveryAcks.isEmpty, context.isNostrOutboundAllowed else { return }
+
+        let queued = pendingDeliveryAcks
+        pendingDeliveryAcks.removeAll()
+        for item in queued {
+            if context.isNostrBlocked(pubkeyHexLowercased: item.senderPubKey.lowercased())
+                || (item.conversationPeerID?.noiseKey != nil && context.isPeerBlocked(item.conversationPeerID!)) {
+                continue
+            }
+            if let peer = item.conversationPeerID,
+               let timestamp = item.messageTimestamp,
+               context.isDeletedPrivateMessage(
+                   messageID: item.messageID,
+                   peerID: peer,
+                   senderPubkey: item.senderPubKey,
+                   timestamp: timestamp
+               ) {
+                continue
+            }
+            if !item.isGeohashDM,
+               let currentIdentity = context.currentNostrIdentity(),
+               currentIdentity.publicKeyHex.lowercased() != item.identity.publicKeyHex.lowercased() {
+                continue
+            }
+            if item.consumesPushHandoffAck {
+                guard context.consumePendingPushHandoffAck(item.messageID) else { continue }
+            }
+            sendDeliveryAckIfNeeded(
+                to: item.messageID,
+                senderPubKey: item.senderPubKey,
+                from: item.identity,
+                in: item.conversationPeerID,
+                messageTimestamp: item.messageTimestamp,
+                isGeohashDM: item.isGeohashDM
+            )
+        }
     }
 
     /// Sends a READ for `messageId` from `id` unless `peerID`'s thread

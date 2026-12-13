@@ -830,6 +830,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         pendingPushHandoffAckIDs.insert(messageID)
     }
 
+    @MainActor
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.contains(messageID)
+    }
+
     /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @MainActor

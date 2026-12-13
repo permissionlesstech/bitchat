@@ -532,8 +532,18 @@ final class MessageRouter {
         favorites.removeAll()
     }
 
-    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        favorites.send(to: peerID, isFavorite: isFavorite)
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
+        favorites.send(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubHint: recipientNpubHint,
+            customFavoritePayload: customFavoritePayload
+        )
     }
 
     private func canTransmit(
