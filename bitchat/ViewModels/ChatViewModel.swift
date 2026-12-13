@@ -944,6 +944,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         nostrTransport: NostrTransport? = nil,
+        geohashNostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
@@ -985,7 +986,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             locationManager: locationManager,
             userDefaults: userDefaults,
             readReceiptsDefaults: readReceiptsDefaults,
-            outboxStore: MessageOutboxStore(keychain: keychain),
+            outboxStore: MessageOutboxStore(keychain: keychain, persistsToDisk: !TestEnvironment.isRunningTests),
+            geohashNostrTransport: geohashNostrTransport,
             nostrTransport: nostrTransport,
             nostrActivationAllowed: nostrActivationAllowed,
             panicRecoveryOperations: panicRecoveryOperations,
@@ -1008,6 +1010,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
+        geohashNostrTransport: NostrTransport? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         nostrTransport: NostrTransport? = nil,
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
@@ -1036,6 +1039,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.panicNetworkLifecycle = panicNetworkLifecycle
         self.panicNotificationOperations = panicNotificationOperations
         self.isNostrActivationAllowed = nostrActivationAllowed
+        self.geohashNostrTransportStorage = geohashNostrTransport
         self.groupStore = GroupStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests,

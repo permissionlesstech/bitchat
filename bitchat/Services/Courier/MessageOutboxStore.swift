@@ -109,7 +109,7 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     private let fileStore: AppSupportFileStore
     private var pages: MessageOutboxPages
-    private var fileURL: URL? { fileStore.fileURL }
+    var fileURL: URL? { fileStore.fileURL }
     private let keychain: KeychainManagerProtocol
     private let readData: (URL) throws -> Data
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
@@ -162,6 +162,7 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     init(
         keychain: KeychainManagerProtocol,
+        persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
         writeData: @escaping (Data, URL, Data.WritingOptions) throws -> Void = {
@@ -171,6 +172,7 @@ final class MessageOutboxStore: @unchecked Sendable {
     ) {
         self.keychain = keychain
         self.fileStore = AppSupportFileStore(
+            persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "courier",
             fileName: "outbox.sealed",
