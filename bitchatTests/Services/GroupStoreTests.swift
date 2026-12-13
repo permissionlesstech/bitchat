@@ -578,6 +578,44 @@ struct GroupStoreTests {
         #expect(store.groups.isEmpty)
     }
 
+    /// Identity restore runs `wipe()`, then `restoreFromBackup`. If the wipe's
+    /// key scrub failed, the restored group stays in RAM until the retry saves it.
+    @Test func restoreAfterFailedWipeScrubKeepsGroupUntilRetry() async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let old = try #require(store.createGroup(named: "old", creator: makeMember(seed: 0xC1)))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKeyName = "groupKey-\(old.groupID.hexEncodedString())"
+        let backup = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let restored = try #require(backup.createGroup(named: "restored", creator: makeMember(seed: 0xC2)))
+        let restoredKey = try #require(backup.key(forGroupID: restored.groupID))
+        let restoredKeyName = "groupKey-\(restored.groupID.hexEncodedString())"
+
+        keychain.simulatedIdentityDeleteFailure = true
+        store.wipe()
+        #expect(store.restoreFromBackup(restored, key: restoredKey))
+        #expect(store.groups.map(\.groupID) == [restored.groupID])
+        #expect(keychain.getIdentityKey(forKey: oldKeyName) != nil)
+        #expect(keychain.getIdentityKey(forKey: restoredKeyName) == nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let saved = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return keychain.getIdentityKey(forKey: oldKeyName) == nil
+                && keychain.getIdentityKey(forKey: restoredKeyName) != nil
+        }
+        #expect(saved)
+        let reloaded = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        #expect(reloaded.groups.map(\.groupID) == [restored.groupID])
+    }
+
     @Test func removeGroupDeletesItsKey() throws {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)

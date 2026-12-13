@@ -128,8 +128,8 @@ final class GroupStore: ObservableObject {
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
     private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
-    /// True when a RAM-only key scrub failed (keychain locked or blocked).
-    /// See `retryKeyScrubIfPending()`.
+    /// True when a key scrub (RAM-only switch or `wipe()`) failed because the
+    /// keychain was locked or blocked. See `retryKeyScrubIfPending()`.
     private var keyScrubPending = false
     private var lastPersistenceEnabled: Bool
     private var cachedEncryptionKey: SymmetricKey?
@@ -465,8 +465,10 @@ final class GroupStore: ObservableObject {
         }
         if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             retryKeyScrubIfPending(repersistEverydayState: false)
-            guard !keyScrubPending,
-                  keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
+            // While the scrub is pending, keep the key in RAM only. The retry
+            // saves it after the stale keys are deleted.
+            if !keyScrubPending,
+               !keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) {
                 SecureLogger.error("Failed to store group key in keychain", category: .security)
                 return false
             }
@@ -813,9 +815,8 @@ final class GroupStore: ObservableObject {
         keyScrubPending = !(storeKeyDeleted && groupKeysDeleted)
     }
 
-    /// Finishes a failed RAM-only key scrub once the keychain unlocks. If the
-    /// store has returned to Everyday Mode, live in-memory group keys are
-    /// re-saved after the stale pre-Stealth keys are deleted.
+    /// Finishes a failed key scrub once the keychain unlocks. In Everyday Mode,
+    /// live in-memory group keys are saved again after the stale keys are deleted.
     private func retryKeyScrubIfPending(repersistEverydayState: Bool = true) {
         guard keyScrubPending else { return }
         cachedEncryptionKey = nil
@@ -908,7 +909,7 @@ final class GroupStore: ObservableObject {
             return
         }
         guard !keyScrubPending else {
-            SecureLogger.warning("⚠️ Skipping group store save while pending RAM-only key scrub has not completed", category: .security)
+            SecureLogger.warning("⚠️ Skipping group store save while a key scrub is pending", category: .security)
             return
         }
         if isInitialLoadPending {
