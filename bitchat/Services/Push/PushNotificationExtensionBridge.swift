@@ -361,13 +361,33 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        _ = NotificationServiceProcessor.withSharedStateLock(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { _ in
+        withPreferenceWriteLock(tightening: hide, store: store, lockFileURL: resolvedLockURL) {
             _ = store.synchronize()
             store.set(hide, forKey: hidePreviewsKey)
             _ = store.synchronize()
+        }
+    }
+
+    /// Runs a preference write under the shared lock. A write that tightens
+    /// privacy is never skipped: when the lock file cannot be taken it still
+    /// runs under the in-process lock, like `clearAll`. A loosening write
+    /// fails closed.
+    private static func withPreferenceWriteLock(
+        tightening: Bool,
+        store: UserDefaults,
+        lockFileURL: URL?,
+        _ body: () -> Void
+    ) {
+        if tightening {
+            NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
+        } else {
+            _ = NotificationServiceProcessor.withSharedStateLock(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
         }
     }
 
@@ -379,11 +399,10 @@ enum PushNotificationExtensionBridge {
         let store = defaults ?? sharedDefaults
         guard let store else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        _ = NotificationServiceProcessor.withSharedStateLock(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { _ in
+        withPreferenceWriteLock(tightening: !persist, store: store, lockFileURL: resolvedLockURL) {
             _ = store.synchronize()
+            // Preference first, removal second: an extension commit that is in
+            // flight re-reads the preference after its own writes.
             store.set(persist, forKey: persistHistoryKey)
             SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
             if !persist {
@@ -393,7 +412,11 @@ enum PushNotificationExtensionBridge {
         }
     }
 
-    static func clearAll(in defaults: UserDefaults? = nil, lockFileURL: URL? = nil) {
+    static func clearAll(
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil,
+        lockWaitLimit: TimeInterval = NotificationServiceProcessor.boundedLockWait
+    ) {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
             #if DEBUG
@@ -404,12 +427,16 @@ enum PushNotificationExtensionBridge {
         if store == nil && !isDefaultContainer { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
         // Panic wipe must remain fail-safe even if the lock file cannot be opened
-        // or locked: still advance UserDefaults panic generation and wipe state.
+        // or locked, or another process holds it past `lockWaitLimit`: still
+        // advance UserDefaults panic generation and wipe state.
         NotificationServiceProcessor.withSharedStateLockAllowingFailure(
             defaults: store,
-            lockFileURL: resolvedLockURL
+            lockFileURL: resolvedLockURL,
+            maxWait: lockWaitLimit
         ) { lockFD in
             _ = store?.synchronize()
+            // Generation first, removal second: an extension commit that is in
+            // flight re-reads the generation after its own writes.
             _ = NotificationServiceProcessor.advancePanicGenerationLocked(
                 in: store,
                 lockFileFD: lockFD ?? -1
