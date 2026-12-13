@@ -758,8 +758,8 @@ final class WiFiBulkTransferService: ObservableObject {
                 }
 
                 self.outboundTransfers[transferID]?.startupTask = nil
-                self.sendOfferPayload?(offer.encode(), shortPeer)
                 self.armOfferTimeout(for: transferID)
+                self.sendOfferPayload?(offer.encode(), shortPeer)
             } catch {
                 self.backend.cancel(transferID: transferID)
                 guard !Task.isCancelled, self.outboundTransfers[transferID] != nil else {
@@ -906,6 +906,10 @@ final class WiFiBulkTransferService: ObservableObject {
             return
         }
 
+        if accept.accepted {
+            guard pending.startupTask == nil, !pending.accepted else { return }
+        }
+
         pending.timeoutTask?.cancel()
         pending.timeoutTask = nil
 
@@ -915,7 +919,6 @@ final class WiFiBulkTransferService: ObservableObject {
             return
         }
 
-        guard !pending.accepted else { return }
         pending.accepted = true
         // Arm the overall transfer deadline once the peer accepts.
         let id = accept.transferID
@@ -966,7 +969,7 @@ final class WiFiBulkTransferService: ObservableObject {
     // MARK: - Internals
 
     private func armOfferTimeout(for transferID: String) {
-        guard var pending = outboundTransfers[transferID] else { return }
+        guard var pending = outboundTransfers[transferID], !pending.accepted else { return }
         let timeoutNs = UInt64(max(0.05, offerTimeoutSeconds) * 1_000_000_000)
         pending.timeoutTask?.cancel()
         pending.timeoutTask = Task { @MainActor [weak self] in

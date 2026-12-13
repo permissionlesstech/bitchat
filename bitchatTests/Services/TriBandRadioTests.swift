@@ -1287,6 +1287,67 @@ struct WiFiBulkTransferServiceTests {
         receiver2.cancelTransfer("tcc-hang")
     }
 
+    @Test func duplicateAcceptWithoutConnectionPreservesTransferDeadlineAndFallsBackToBLE() async throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = LoopbackWiFiBulkBackend()
+        let sender = WiFiBulkTransferService(
+            backend: backend,
+            userDefaults: defaults,
+            offerTimeoutSeconds: 0.25,
+            transferTimeoutSeconds: 0.08
+        )
+        sender.setEnabled(true)
+
+        let bob = PeerID(str: "2222222222222222")
+        let file = BitchatFilePacket(
+            fileName: "stalled-peer.jpg",
+            fileSize: 32_768,
+            mimeType: "image/jpeg",
+            content: Data(repeating: 0x42, count: 32_768)
+        )
+
+        let acceptBytes = try #require(
+            WiFiBulkAcceptPayload(
+                transferID: "dup-accept-1",
+                accepted: true,
+                selectedTransportKind: .awdlBonjour
+            )?.encode()
+        )
+
+        // Deliver two back-to-back `accepted: true` frames without ever opening a
+        // receiver socket (covering both synchronous-during-sendOffer and post-offer
+        // duplicate delivery). The transfer deadline MUST stay armed and fall back to BLE.
+        var offerSent = false
+        sender.sendOfferPayload = { _, _ in
+            offerSent = true
+            sender.handleInboundAcceptPayload(acceptBytes, from: bob)
+        }
+
+        var fallbackCount = 0
+        #expect(sender.startBulkSend(
+            file,
+            to: bob,
+            transferID: "dup-accept-1",
+            onFallbackToBLE: { fallbackCount += 1 }
+        ))
+
+        for _ in 0..<20 where !offerSent {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(offerSent)
+        // Second duplicate `accepted: true` after `armOfferTimeout` has completed.
+        sender.handleInboundAcceptPayload(acceptBytes, from: bob)
+        #expect(sender.activeTransferCount == 1)
+
+        for _ in 0..<40 where fallbackCount == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fallbackCount == 1)
+        #expect(sender.activeTransferCount == 0)
+        #expect(backend.cancelledTransferIDs.contains("dup-accept-1"))
+    }
+
     @Test func liveNetworkBackendReportsAWDLBonjourTransport() {
         let liveBackend = LiveNetworkWiFiBulkBackend()
         #expect(!liveBackend.isWiFiAwareSupported)
