@@ -13,6 +13,8 @@ import SwiftUI
 @Observable
 @MainActor
 final class ComposerDraftModel {
+    nonisolated static let resetForIdentityChangeNotification = Notification.Name("bitchat.composerDraftResetForIdentityChange")
+
     var messageText = ""
     var replyTarget: MessageReplyTarget?
 
@@ -33,29 +35,60 @@ final class ComposerDraftModel {
     @ObservationIgnored private(set) var activeDraftKey: ComposerDraftStore.Key = .mesh
     @ObservationIgnored private var autocompleteDebounceTask: Task<Void, Never>?
     @ObservationIgnored private let autocompleteDebounceDuration: Duration
+    @ObservationIgnored private nonisolated(unsafe) var resetNotificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var resetObserver: NSObjectProtocol?
 
     init(
         id: UUID = UUID(),
-        autocompleteDebounceDuration: Duration = .milliseconds(150)
+        autocompleteDebounceDuration: Duration = .milliseconds(150),
+        notificationCenter: NotificationCenter = .default,
+        identityResetSource: AnyObject? = nil
     ) {
         self.id = id
         self.autocompleteDebounceDuration = autocompleteDebounceDuration
-        resetObserver = NotificationCenter.default.addObserver(
-            forName: ComposerDraftStore.didResetNotification,
-            object: nil,
-            queue: .main
+        self.resetNotificationCenter = notificationCenter
+        if let identityResetSource {
+            bindIdentityChangeReset(source: identityResetSource, notificationCenter: notificationCenter)
+        }
+    }
+
+    /// Scopes live composer draft clearing on identity replacement to a bound
+    /// `ChatViewModel` so panic-wipe window unregistration (`setPanicPreparation(nil, id:)`)
+    /// and standalone unit-test drafts are never affected by global broadcasts.
+    func bindIdentityChangeReset(
+        source: AnyObject?,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        if let resetObserver {
+            resetNotificationCenter.removeObserver(resetObserver)
+            self.resetObserver = nil
+        }
+        self.resetNotificationCenter = notificationCenter
+        guard let source else { return }
+        resetObserver = notificationCenter.addObserver(
+            forName: Self.resetForIdentityChangeNotification,
+            object: source,
+            queue: nil
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.clearReplyTarget()
-                self?.replaceText("")
+            let resetAction: @MainActor @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                self.clearReplyTarget()
+                ComposerDraftStore.clear(scope: self.id)
+                self.replaceText("")
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(resetAction)
+            } else {
+                Task { @MainActor in
+                    resetAction()
+                }
             }
         }
     }
 
     deinit {
         if let resetObserver {
-            NotificationCenter.default.removeObserver(resetObserver)
+            resetNotificationCenter.removeObserver(resetObserver)
         }
         autocompleteDebounceTask?.cancel()
         ComposerDraftStore.clear(scope: id)

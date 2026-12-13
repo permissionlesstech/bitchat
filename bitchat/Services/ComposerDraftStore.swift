@@ -24,7 +24,6 @@ enum ComposerDraftStore {
     static let maxDraftLength = 8_000
     /// Cap how many conversations keep a draft; oldest entries fall off first.
     static let maxDraftCount = 64
-    static let didResetNotification = Notification.Name("bitchat.composerDraftStoreDidReset")
 
     private nonisolated(unsafe) static var cache = BoundedCache<String, String>(capacity: maxDraftCount)
     private static let lock = NSLock()
@@ -107,13 +106,6 @@ enum ComposerDraftStore {
 
     static func reset() {
         lock.withLock { cache.removeAll(keepingCapacity: false) }
-        if Thread.isMainThread {
-            NotificationCenter.default.post(name: didResetNotification, object: nil)
-        } else {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: didResetNotification, object: nil)
-            }
-        }
     }
 
     /// Test helper: replace the in-memory map (and return the previous one).

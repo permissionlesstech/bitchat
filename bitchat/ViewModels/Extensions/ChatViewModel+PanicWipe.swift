@@ -381,7 +381,7 @@ extension ChatViewModel {
     /// timers, and Notification Service Extension / Notification Center state
     /// before the restored identity re-syncs its own extension bridge payload.
     @MainActor
-    func resetLocalUIAndNotificationsForIdentityChange() {
+    func resetLocalUIAndNotificationsForIdentityChange(notificationCenter: NotificationCenter = .default) {
         let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         panicNotificationOperations.fenceExtension()
         panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
@@ -391,6 +391,10 @@ extension ChatViewModel {
         publicMessagePipeline.reset()
         lifecycleCoordinator.resetForPanic()
         ComposerDraftStore.reset()
+        notificationCenter.post(
+            name: ComposerDraftModel.resetForIdentityChangeNotification,
+            object: self
+        )
         InboxPinnedChats.clear(in: userDefaults)
         InboxMutedChats.clear(in: userDefaults)
         if !TestEnvironment.isRunningTests, userDefaults !== UserDefaults.standard {
@@ -403,9 +407,9 @@ extension ChatViewModel {
         autocompleteRange = nil
         selectedAutocompleteIndex = 0
 
-        NotificationCenter.default.post(
+        notificationCenter.post(
             name: SharedContentImportModel.resetForIdentityChangeNotification,
-            object: nil,
+            object: self,
             userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
         )
         if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
