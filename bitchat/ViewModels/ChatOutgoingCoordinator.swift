@@ -185,9 +185,7 @@ private extension ChatOutgoingCoordinator {
             mentions: mentions.isEmpty ? nil : mentions
         )
 
-        context.appendPublicMessage(message, to: ConversationID(channelID: .location(channel)))
-        let contentKey = context.normalizedContentKey(message.content)
-        context.recordContentKey(contentKey, timestamp: message.timestamp)
+        appendLocalEcho(message, to: ConversationID(channelID: .location(channel)))
 
         context.sendGeohash(context: (
             channel: channel,
@@ -201,7 +199,11 @@ private extension ChatOutgoingCoordinator {
     func appendLocalEcho(_ message: BitchatMessage, to conversationID: ConversationID) {
         context.appendPublicMessage(message, to: conversationID)
 
-        let contentKey = context.normalizedContentKey(message.content)
+        let contentKey = PublicMessagePipeline.contentKey(
+            for: message,
+            normalizedContent: context.normalizedContentKey(message.content),
+            in: conversationID
+        )
         context.recordContentKey(contentKey, timestamp: message.timestamp)
     }
 }
