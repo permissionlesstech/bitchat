@@ -145,41 +145,136 @@ extension String {
 
     private static func hasASCIIPrefixLightningColon(_ slice: Substring) -> Bool {
         let utf8 = slice.utf8
-        guard utf8.count >= 10 else { return false }
-        let expected: [UInt8] = [
-            UInt8(ascii: "l"), UInt8(ascii: "i"), UInt8(ascii: "g"), UInt8(ascii: "h"),
-            UInt8(ascii: "t"), UInt8(ascii: "n"), UInt8(ascii: "i"), UInt8(ascii: "n"),
-            UInt8(ascii: "g"), UInt8(ascii: ":")
-        ]
+        let end = utf8.endIndex
         var idx = utf8.startIndex
-        for i in 0..<9 {
-            if (utf8[idx] | 0x20) != expected[i] { return false }
+        @inline(__always)
+        func matchLower(_ expected: UInt8) -> Bool {
+            guard idx < end, (utf8[idx] | 0x20) == expected else { return false }
+            utf8.formIndex(after: &idx)
+            return true
+        }
+        guard matchLower(UInt8(ascii: "l")),
+              matchLower(UInt8(ascii: "i")),
+              matchLower(UInt8(ascii: "g")),
+              matchLower(UInt8(ascii: "h")),
+              matchLower(UInt8(ascii: "t")),
+              matchLower(UInt8(ascii: "n")),
+              matchLower(UInt8(ascii: "i")),
+              matchLower(UInt8(ascii: "n")),
+              matchLower(UInt8(ascii: "g")),
+              idx < end, utf8[idx] == UInt8(ascii: ":") else {
+            return false
+        }
+        return true
+    }
+
+    private static func isIdentifierScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isAlphabetic || scalar.properties.isJoinControl {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .decimalNumber, .letterNumber, .otherNumber,
+             .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isValidLightningSchemeStart(at index: String.Index, in source: String) -> Bool {
+        if index == source.startIndex { return true }
+        let scalars = source.unicodeScalars
+        let prevIdx = scalars.index(before: index)
+        let prev = scalars[prevIdx]
+        if prev != "_" {
+            return !isIdentifierScalar(prev)
+        }
+        // Allow standalone `_lightning:` and `__lightning:` emphasis openers while rejecting `foo_lightning:`.
+        if prevIdx == scalars.startIndex { return true }
+        let prev2Idx = scalars.index(before: prevIdx)
+        let prev2 = scalars[prev2Idx]
+        if prev2 != "_" {
+            return !isIdentifierScalar(prev2)
+        }
+        if prev2Idx == scalars.startIndex { return true }
+        let prev3 = scalars[scalars.index(before: prev2Idx)]
+        return prev3 != "_" && !isIdentifierScalar(prev3)
+    }
+
+    private static func findNextLightningScheme(in source: String, from start: String.Index) -> String.Index? {
+        let utf8 = source.utf8
+        let end = utf8.endIndex
+        var idx = start
+        while idx < end {
+            if (utf8[idx] | 0x20) == UInt8(ascii: "l"),
+               hasASCIIPrefixLightningColon(source[idx...]),
+               isValidLightningSchemeStart(at: idx, in: source) {
+                return idx
+            }
             utf8.formIndex(after: &idx)
         }
-        return utf8[idx] == expected[9]
+        return nil
     }
 
-    private static func hasURLScheme(_ body: Substring) -> Bool {
-        guard let separator = body.range(of: "://") else { return false }
-        let scheme = body[..<separator.lowerBound]
-        guard let first = scheme.first, first.isASCII, first.isLetter else { return false }
-        return scheme.dropFirst().allSatisfy { ch in
-            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".")
+    private static func hasLeadingURLScheme(_ slice: Substring) -> Bool {
+        let utf8 = slice.utf8
+        let end = utf8.endIndex
+        var idx = utf8.startIndex
+        guard idx < end else { return false }
+        let first = utf8[idx]
+        guard (first >= UInt8(ascii: "a") && first <= UInt8(ascii: "z"))
+                || (first >= UInt8(ascii: "A") && first <= UInt8(ascii: "Z")) else {
+            return false
         }
+        utf8.formIndex(after: &idx)
+        while idx < end {
+            let b = utf8[idx]
+            if (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                || (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z"))
+                || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || b == UInt8(ascii: "+") || b == UInt8(ascii: "-") || b == UInt8(ascii: ".") {
+                utf8.formIndex(after: &idx)
+                continue
+            }
+            if b == UInt8(ascii: ":") {
+                utf8.formIndex(after: &idx)
+                guard idx < end, utf8[idx] == UInt8(ascii: "/") else { return false }
+                utf8.formIndex(after: &idx)
+                return idx < end && utf8[idx] == UInt8(ascii: "/")
+            }
+            return false
+        }
+        return false
     }
 
-    private static func usesURLTrailingDelimiterRules(_ payload: Substring) -> Bool {
-        if let queryIndex = payload.firstIndex(of: "?") {
-            if hasURLScheme(payload[..<queryIndex]) {
+    private static func hasAdjacentLightningOpener(_ slice: Substring) -> Bool {
+        let utf8 = slice.utf8
+        var idx = utf8.startIndex
+        for _ in 0..<4 {
+            if hasASCIIPrefixLightningColon(slice[idx...]) {
                 return true
             }
-            let query = payload[payload.index(after: queryIndex)...]
-            return query.contains { ch in
-                !lightningNonURLTrailingDelimiters.contains(ch)
-                    && ch != ")" && ch != "]" && ch != "}"
+            guard idx < utf8.endIndex else { return false }
+            let b = utf8[idx]
+            if b == UInt8(ascii: "*") || b == UInt8(ascii: "_") || b == UInt8(ascii: "~")
+                || b == UInt8(ascii: "'") || b == UInt8(ascii: "(") || b == UInt8(ascii: "[")
+                || b == UInt8(ascii: "{") {
+                utf8.formIndex(after: &idx)
+            } else {
+                return false
             }
         }
-        return hasURLScheme(payload)
+        return hasASCIIPrefixLightningColon(slice[idx...])
+    }
+
+    private static let underscoreCloserFollowDelimiters = Set(
+        ".,;:!?)>]}'\"`”’“‘…»›—–\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}"
+    )
+
+    private static func isUnderscoreCloserBoundary(at afterClose: String.Index, in raw: Substring) -> Bool {
+        guard afterClose < raw.endIndex else { return true }
+        let next = raw[afterClose]
+        return next.isWhitespace || next.isNewline || underscoreCloserFollowDelimiters.contains(next)
     }
 
     private static func isLightningAddress(_ body: Substring) -> Bool {
@@ -217,26 +312,13 @@ extension String {
         return true
     }
 
-    private static func isOnlyTrailingProseOrAdjacentScheme(_ tail: Substring) -> Bool {
-        if tail.isEmpty { return true }
-        if let first = tail.first,
-           (first == "," || first == ";" || first == "—" || first == "–"),
-           hasASCIIPrefixLightningColon(tail[tail.index(after: tail.startIndex)...]) {
-            return true
-        }
-        return tail.allSatisfy { ch in
-            lightningNonURLTrailingDelimiters.contains(ch)
-                || lightningAlwaysStopDelimiters.contains(ch)
-                || ch == ")" || ch == "]" || ch == "}"
-        }
-    }
-
     private static func trimLightningTrailingDelimiters(
         _ raw: Substring,
         payloadStart: String.Index,
-        usesURLRules: Bool,
         outerContext: LightningOuterContext?
-    ) -> (trimmed: Substring, stoppedAtIndex: String.Index?) {
+    ) -> (trimmed: Substring, scanEnd: String.Index) {
+        var usesURLRules = hasLeadingURLScheme(raw[payloadStart...])
+        var seenQuestionMark = false
         var parenDepth = 0
         var bracketDepth = 0
         var braceDepth = 0
@@ -246,6 +328,10 @@ extension String {
         var index = payloadStart
         while index < raw.endIndex {
             let ch = raw[index]
+            if ch.isWhitespace || ch.isNewline {
+                stoppedAtIndex = index
+                break
+            }
             if lightningAlwaysStopDelimiters.contains(ch) {
                 stoppedAtIndex = raw.index(after: index)
                 break
@@ -253,10 +339,10 @@ extension String {
 
             let nextIndex = raw.index(after: index)
 
-            // Split adjacent `lightning:` URIs separated by `,`, `;`, or em/en-dash without spaces.
-            if parenDepth == 0, bracketDepth == 0, braceDepth == 0,
-               (ch == "," || ch == ";" || ch == "—" || ch == "–"),
-               hasASCIIPrefixLightningColon(raw[nextIndex...]) {
+            // Split adjacent `lightning:` URIs separated by non-identifier delimiters without spaces.
+            if (!usesURLRules || (ch != "=" && ch != "/")),
+               ch != "_", !ch.unicodeScalars.contains(where: isIdentifierScalar),
+               hasAdjacentLightningOpener(raw[nextIndex...]) {
                 stoppedAtIndex = nextIndex
                 break
             }
@@ -265,36 +351,39 @@ extension String {
             if let outerContext {
                 switch outerContext {
                 case .doubleAsterisk where ch == "*" && raw[nextIndex...].first == "*":
-                    stoppedAtIndex = raw.index(after: nextIndex)
-                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    let afterClose = raw.index(after: nextIndex)
+                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), afterClose)
                 case .doubleTilde where ch == "~" && raw[nextIndex...].first == "~":
-                    stoppedAtIndex = raw.index(after: nextIndex)
-                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    let afterClose = raw.index(after: nextIndex)
+                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), afterClose)
                 case .doubleUnderscore where ch == "_" && raw[nextIndex...].first == "_":
                     let afterClose = raw.index(after: nextIndex)
-                    if isOnlyTrailingProseOrAdjacentScheme(raw[afterClose...]) {
-                        stoppedAtIndex = afterClose
-                        return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    if isUnderscoreCloserBoundary(at: afterClose, in: raw) {
+                        return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), afterClose)
                     }
                 case .singleAsterisk where ch == "*":
-                    stoppedAtIndex = nextIndex
-                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), nextIndex)
                 case .singleQuote where ch == "'":
-                    stoppedAtIndex = nextIndex
-                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), nextIndex)
                 case .singleUnderscore where ch == "_":
-                    if isOnlyTrailingProseOrAdjacentScheme(raw[nextIndex...]) {
-                        stoppedAtIndex = nextIndex
-                        return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), stoppedAtIndex)
+                    if isUnderscoreCloserBoundary(at: nextIndex, in: raw) {
+                        return (trimLoneTrailingQuestionMark(raw[..<lastKeptEnd], preserveLiteral: false), nextIndex)
                     }
                 default:
                     break
                 }
             }
 
+            if !usesURLRules && !seenQuestionMark,
+               (ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "{" || ch == "}") {
+                stoppedAtIndex = nextIndex
+                break
+            }
+
             let keep: Bool
             switch ch {
             case "(":
+                if seenQuestionMark && !usesURLRules { usesURLRules = true }
                 parenDepth += 1
                 keep = false
             case ")":
@@ -307,6 +396,7 @@ extension String {
                 parenDepth -= 1
                 keep = true
             case "[":
+                if seenQuestionMark && !usesURLRules { usesURLRules = true }
                 bracketDepth += 1
                 keep = false
             case "]":
@@ -319,6 +409,7 @@ extension String {
                 bracketDepth -= 1
                 keep = true
             case "{":
+                if seenQuestionMark && !usesURLRules { usesURLRules = true }
                 braceDepth += 1
                 keep = false
             case "}":
@@ -331,8 +422,14 @@ extension String {
                 braceDepth -= 1
                 keep = true
             default:
+                if ch == "?" {
+                    seenQuestionMark = true
+                } else if seenQuestionMark, !usesURLRules,
+                          !lightningNonURLTrailingDelimiters.contains(ch) {
+                    usesURLRules = true
+                }
                 if usesURLRules {
-                    let keepProse = (outerContext == .literalDelimiter && stoppedAtIndex == nil)
+                    let keepProse = (outerContext == .literalDelimiter)
                     keep = keepProse || !lightningURLProseTrailingDelimiters.contains(ch)
                 } else {
                     keep = !lightningNonURLTrailingDelimiters.contains(ch)
@@ -344,9 +441,12 @@ extension String {
             index = nextIndex
         }
 
+        let scanEnd = stoppedAtIndex ?? raw.endIndex
+
         // When a URL/query payload is explicitly wrapped in `<...>`, `` `...` ``, or `"..."` and
         // closed by that delimiter, preserve literal trailing `.`/`,` inside the wrapper.
-        if usesURLRules, outerContext == .literalDelimiter, let stop = stoppedAtIndex {
+        if usesURLRules, outerContext == .literalDelimiter,
+           let stop = stoppedAtIndex, stop > payloadStart {
             let delimiterStart = raw.index(before: stop)
             if delimiterStart > payloadStart, lightningAlwaysStopDelimiters.contains(raw[delimiterStart]) {
                 return (raw[..<delimiterStart], stop)
@@ -357,7 +457,7 @@ extension String {
             raw[..<lastKeptEnd],
             preserveLiteral: false
         )
-        return (trimmed, stoppedAtIndex)
+        return (trimmed, scanEnd)
     }
 
     private static func trimLoneTrailingQuestionMark(
@@ -401,44 +501,36 @@ extension String {
     }
 
     private struct NormalizedLightningCandidate {
-        let link: String
+        let link: String?
         let trimmedUTF16Length: Int
-        let nextSearchOffsetDelta: Int?
+        let nextCursor: String.Index
     }
 
     private static func normalizeLightningURI(
         in source: String,
-        matchStart: String.Index,
-        matchEnd: String.Index
-    ) -> NormalizedLightningCandidate? {
-        let raw = source[matchStart..<matchEnd]
-        guard hasASCIIPrefixLightningColon(raw) else { return nil }
+        matchStart: String.Index
+    ) -> NormalizedLightningCandidate {
+        let raw = source[matchStart...]
         let payloadStart = raw.utf8.index(raw.utf8.startIndex, offsetBy: 10)
         guard payloadStart < raw.endIndex,
               let firstScalar = raw[payloadStart...].unicodeScalars.first,
               !firstScalar.properties.isGraphemeExtend,
               firstScalar.properties.canonicalCombiningClass == .notReordered else {
-            return nil
+            return NormalizedLightningCandidate(link: nil, trimmedUTF16Length: 0, nextCursor: payloadStart)
         }
 
-        let rawPayload = raw[payloadStart...]
-        let usesURLRules = usesURLTrailingDelimiterRules(rawPayload)
         let context = outerContext(before: matchStart, in: source)
-        let (trimmed, stoppedAtIndex) = trimLightningTrailingDelimiters(
+        let (trimmed, scanEnd) = trimLightningTrailingDelimiters(
             raw,
             payloadStart: payloadStart,
-            usesURLRules: usesURLRules,
             outerContext: context
         )
-        let earlyStopDelta = stoppedAtIndex.map { raw[..<$0].utf16.count }
-        let rawUTF16Count = raw.utf16.count
-        func rejected() -> NormalizedLightningCandidate? {
-            earlyStopDelta.map { NormalizedLightningCandidate(link: "", trimmedUTF16Length: 0, nextSearchOffsetDelta: $0) }
+        func rejected() -> NormalizedLightningCandidate {
+            NormalizedLightningCandidate(link: nil, trimmedUTF16Length: 0, nextCursor: scanEnd)
         }
-        func accepted(_ link: String, trimmedLen: Int, forceDelta: Int? = nil) -> NormalizedLightningCandidate? {
+        func accepted(_ link: String, trimmedLen: Int) -> NormalizedLightningCandidate {
             guard URL(string: link) != nil else { return rejected() }
-            let delta = forceDelta ?? earlyStopDelta ?? (trimmedLen < rawUTF16Count ? trimmedLen : nil)
-            return NormalizedLightningCandidate(link: link, trimmedUTF16Length: trimmedLen, nextSearchOffsetDelta: delta)
+            return NormalizedLightningCandidate(link: link, trimmedUTF16Length: trimmedLen, nextCursor: scanEnd)
         }
 
         guard trimmed.endIndex > payloadStart else { return rejected() }
@@ -455,7 +547,7 @@ extension String {
         let trimmedUTF16 = trimmed.utf16.count
 
         // 1. URL-form Lightning payload (`lnurlp://`, `https://`, etc. — not preceded by `lightning://`).
-        if !hasDoubleSlash, hasURLScheme(body) {
+        if !hasDoubleSlash, hasLeadingURLScheme(body) {
             guard let normalizedURL = normalizeValidatedLightningURL(body: body, query: query) else {
                 return rejected()
             }
@@ -484,16 +576,12 @@ extension String {
                     return rejected()
                 }
                 let prefixLength = schemeHeaderUTF16 + cleanPrefix.utf16.count
-                return accepted("lightning:\(lowerPrefix)", trimmedLen: prefixLength, forceDelta: prefixLength)
+                return accepted("lightning:\(lowerPrefix)", trimmedLen: prefixLength)
             }
             if let query {
                 let (rebuiltQuery, droppedTailUTF16, _) = rebuildFallbackQuery(query)
                 let trimmedLen = trimmedUTF16 - droppedTailUTF16
-                return accepted(
-                    "lightning:\(lowerBody)?\(rebuiltQuery)",
-                    trimmedLen: trimmedLen,
-                    forceDelta: droppedTailUTF16 > 0 ? trimmedLen : nil
-                )
+                return accepted("lightning:\(lowerBody)?\(rebuiltQuery)", trimmedLen: trimmedLen)
             }
             return accepted("lightning:\(lowerBody)", trimmedLen: trimmedUTF16)
         }
@@ -503,11 +591,7 @@ extension String {
             let (rebuiltQuery, droppedTailUTF16, hasValidFallback) = rebuildFallbackQuery(query)
             guard hasValidFallback else { return rejected() }
             let trimmedLen = trimmedUTF16 - droppedTailUTF16
-            return accepted(
-                "lightning:?\(rebuiltQuery)",
-                trimmedLen: trimmedLen,
-                forceDelta: droppedTailUTF16 > 0 ? trimmedLen : nil
-            )
+            return accepted("lightning:?\(rebuiltQuery)", trimmedLen: trimmedLen)
         }
 
         return rejected()
@@ -557,7 +641,7 @@ extension String {
         let body = queryIndex.map { value[..<$0] } ?? value
         let query = queryIndex.map { value[value.index(after: $0)...] }
 
-        if hasURLScheme(body) {
+        if hasLeadingURLScheme(body) {
             guard let normalizedURL = normalizeValidatedLightningURL(body: body, query: query) else {
                 return nil
             }
@@ -621,40 +705,22 @@ extension String {
         var candidates: [(location: Int, link: String)] = []
         var schemeRanges: [NSRange] = []
 
-        // Collect `lightning:` URIs first so overlapping BOLT11/LNURL matches
-        // inside a valid `lightning:...` token (e.g. URI or fallback query) are skipped.
-        // Resumes from the trimmed end when a token stops early at punctuation or markup.
-        var searchLocation = 0
-        while searchLocation < fullLength,
-              let match = MessageFormattingEngine.Patterns.lightningScheme.firstMatch(
-                  in: self,
-                  options: [],
-                  range: NSRange(location: searchLocation, length: fullLength - searchLocation)
-              ),
-              match.numberOfRanges > 0 {
-            let range = match.range(at: 0)
-            guard let swiftRange = Range(range, in: self) else {
-                searchLocation = range.location + Swift.max(1, range.length)
-                continue
+        // Collect `lightning:` URIs first in a single linear pass so overlapping
+        // BOLT11/LNURL matches inside a valid `lightning:...` token are skipped,
+        // and adjacent `lightning:` URIs without whitespace are scanned in O(N).
+        var cursor = startIndex
+        var cursorUTF16 = 0
+        while cursor < endIndex,
+              let matchStart = Self.findNextLightningScheme(in: self, from: cursor) {
+            cursorUTF16 += self[cursor..<matchStart].utf16.count
+            let candidate = Self.normalizeLightningURI(in: self, matchStart: matchStart)
+            if let link = candidate.link, candidate.trimmedUTF16Length > 0 {
+                let trimmedRange = NSRange(location: cursorUTF16, length: candidate.trimmedUTF16Length)
+                schemeRanges.append(trimmedRange)
+                candidates.append((cursorUTF16, link))
             }
-            if let candidate = Self.normalizeLightningURI(
-                in: self,
-                matchStart: swiftRange.lowerBound,
-                matchEnd: swiftRange.upperBound
-            ) {
-                if !candidate.link.isEmpty, candidate.trimmedUTF16Length > 0 {
-                    let trimmedRange = NSRange(location: range.location, length: candidate.trimmedUTF16Length)
-                    schemeRanges.append(trimmedRange)
-                    candidates.append((range.location, candidate.link))
-                }
-                if let delta = candidate.nextSearchOffsetDelta, delta > 0, range.location + delta < range.location + range.length {
-                    searchLocation = range.location + delta
-                } else {
-                    searchLocation = range.location + range.length
-                }
-            } else {
-                searchLocation = range.location + range.length
-            }
+            cursorUTF16 += self[matchStart..<candidate.nextCursor].utf16.count
+            cursor = candidate.nextCursor
         }
 
         // `schemeRanges` is sorted ascending and disjoint (from NSRegularExpression),
