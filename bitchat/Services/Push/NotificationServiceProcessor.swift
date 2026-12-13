@@ -1326,7 +1326,7 @@ enum NotificationServiceProcessor {
             rumorID: rumorID,
             embeddedMessageID: nil,
             createdAt: createdAt,
-            fullContent: trimmed,
+            fullContent: rawContent,
             previewText: preview,
             isSilentControl: false
         )
