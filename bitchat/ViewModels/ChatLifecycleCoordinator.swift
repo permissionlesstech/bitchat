@@ -49,6 +49,8 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// The peer's current entry in the unified peer service, if known.
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
     func noiseSessionState(for peerID: PeerID) -> LazyHandshakeState
+    func isPeerBlocked(_ peerID: PeerID) -> Bool
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func stopMeshServices()
     /// Re-reads the transport's current Bluetooth state and updates the alert UI.
     func refreshBluetoothState()
@@ -105,11 +107,23 @@ extension ChatViewModel: ChatLifecycleContext {
 
     @discardableResult
     func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+        let normalizedHex = FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+            ?? recipientHex.lowercased()
         guard canSendGeohashReadReceipt,
+              !normalizedHex.isEmpty,
+              !isNostrBlocked(pubkeyHexLowercased: normalizedHex),
+              !nostrKeyMapping.contains(where: { key, value in
+                  value.caseInsensitiveCompare(normalizedHex) == .orderedSame && isPeerBlocked(key)
+              }),
               let identity = currentNostrIdentity() else {
             return false
         }
-        sendNostrReadReceipt(messageID, toRecipientHex: recipientHex, from: identity, isGeohashDM: false)
+        if let mappedNoiseKey = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: normalizedHex)
+            ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalizedHex),
+           isPeerBlocked(PeerID(hexData: mappedNoiseKey)) {
+            return false
+        }
+        sendNostrReadReceipt(messageID, toRecipientHex: normalizedHex, from: identity, isGeohashDM: false)
         return true
     }
 
@@ -289,6 +303,10 @@ final class ChatLifecycleCoordinator {
             }
             guard context.canSendGeohashReadReceipt,
                   let recipientHex = context.nostrKeyMapping[peerID],
+                  !context.isNostrBlocked(
+                      pubkeyHexLowercased: FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+                          ?? recipientHex.lowercased()
+                  ),
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
@@ -377,6 +395,15 @@ final class ChatLifecycleCoordinator {
             } else if context.geohashForGeoDM(readThread) == nil,
                       context.geohashForGeoDM(peerID) == nil,
                       let recipientHex = context.nostrKeyMapping[readThread] ?? context.nostrKeyMapping[peerID],
+                      !isAccountReadFallbackBlocked(
+                          peerID: peerID,
+                          recipientPeerID: recipientPeerID,
+                          senderPeerID: senderPeerID,
+                          readThread: readThread,
+                          aliases: resolvedAliases,
+                          recipientHex: recipientHex,
+                          in: context
+                      ),
                       NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
                       context.sendAccountReadReceipt(message.id, toRecipientHex: recipientHex) {
                 context.markReadReceiptSent(message.id, in: readThread)
@@ -446,6 +473,39 @@ private extension ChatLifecycleCoordinator {
             shortAlias: shortAlias,
             nostrAlias: contextAliases.nostrPeerID
         )
+    }
+
+    func isAccountReadFallbackBlocked(
+        peerID: PeerID,
+        recipientPeerID: PeerID,
+        senderPeerID: PeerID,
+        readThread: PeerID,
+        aliases: ResolvedReadAliases,
+        recipientHex: String,
+        in context: any ChatLifecycleContext
+    ) -> Bool {
+        let normalizedHex = FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+            ?? recipientHex.lowercased()
+        if !normalizedHex.isEmpty,
+           context.isNostrBlocked(pubkeyHexLowercased: normalizedHex) {
+            return true
+        }
+        var checked: Set<PeerID> = []
+        let candidates: [PeerID?] = [
+            peerID,
+            recipientPeerID,
+            senderPeerID,
+            readThread,
+            aliases.noiseKeyPeerID,
+            aliases.shortAlias,
+            aliases.nostrAlias
+        ]
+        for candidate in candidates.compactMap({ $0 }) where checked.insert(candidate).inserted {
+            if context.isPeerBlocked(candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Returns whether the notice actually went out, so the caller can keep

@@ -1616,10 +1616,9 @@ struct NostrTransportTests {
         // Only 1 event left `directLane` ("direct-read-1") + 1 from the independent geohash lane ("geo-parallel").
         #expect(Set(dispatched.withLock { $0.map(\.id) }) == ["direct-read-1", "geo-parallel"])
 
-        // Advance `directLane` once while `firstAccount` is still active -> "acct-queued-2" sends on `.nostrDM`.
-        while probe.scheduledActionCount > 0 {
-            _ = probe.runNextScheduledAction()
-        }
+        // Advance only the two initial lane timers (`directLane` + `mappedGeo`) while `firstAccount` is still active ->
+        // "acct-queued-2" sends on `.nostrDM` without draining the newly scheduled follow-up timer prematurely.
+        try #require(probe.drainCurrentScheduledActions() == 2)
         let secondDirectSent = await TestHelpers.waitUntil(
             { dispatched.withLock { $0.count == 3 } && probe.scheduledActionCount == 1 },
             timeout: TestConstants.settleTimeout
@@ -1633,6 +1632,11 @@ struct NostrTransportTests {
         // it MUST drop rather than sign with `firstAccount` or open `.nostrGeo("dm-...")`.
         behavior = .present(rotatedAccount)
         try #require(probe.runNextScheduledAction())
+        let thirdTickProcessed = await TestHelpers.waitUntil(
+            { probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(thirdTickProcessed)
         try await Task.sleep(nanoseconds: 40_000_000)
         #expect(dispatched.withLock { $0.count == 3 })
         #expect(!dispatched.withLock { $0.contains { $0.id == "acct-queued-before-rotate" } })
@@ -1829,6 +1833,19 @@ private final class NostrTransportProbe: @unchecked Sendable {
         guard let action else { return false }
         action()
         return true
+    }
+
+    @discardableResult
+    func drainCurrentScheduledActions() -> Int {
+        let actions: [(@Sendable () -> Void)]
+        lock.lock()
+        actions = scheduledActionsStorage
+        scheduledActionsStorage.removeAll()
+        lock.unlock()
+        for action in actions {
+            action()
+        }
+        return actions.count
     }
 }
 
