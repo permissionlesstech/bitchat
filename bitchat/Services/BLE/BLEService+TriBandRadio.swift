@@ -18,9 +18,21 @@ import Foundation
 extension BLEService {
     func peerAdvertisesCapability(_ capability: PeerCapabilities, peerID: PeerID) -> Bool {
         let shortPeer = peerID.toShort()
-        return peerRegistry.read { registry in
-            registry.info(for: shortPeer)?.capabilities.contains(capability) ?? false
+        let registryCapability = peerRegistry.read { registry -> Bool? in
+            registry.info(for: shortPeer)?.capabilities.contains(capability)
         }
+        if let registryCapability {
+            return registryCapability
+        }
+        let currentGen = noiseService.sessionGeneration(for: shortPeer)
+        let sessionInputs = privateMediaSessions.policyInputs(for: shortPeer)
+        if let currentGen,
+           sessionInputs.sessionGeneration == currentGen,
+           let authenticated = sessionInputs.authenticatedState,
+           authenticated.sessionGeneration == currentGen {
+            return authenticated.capabilities.contains(capability)
+        }
+        return false
     }
 
     func reachablePeers(advertising capability: PeerCapabilities) -> [PeerID] {

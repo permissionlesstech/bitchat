@@ -152,6 +152,24 @@
         "encodedHex" : "21010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
         "name" : "authenticated_peer_state",
         "typeByte" : 33
+      },
+      {
+        "bodyHex" : "010001010200010203000b6e692d746f6b656e2d76310400100102030405060708090a0b0c0d0e0f10050010aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0600080000019af232b200",
+        "encodedHex" : "23010001010200010203000b6e692d746f6b656e2d76310400100102030405060708090a0b0c0d0e0f10050010aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0600080000019af232b200",
+        "name" : "uwb_handshake",
+        "typeByte" : 35
+      },
+      {
+        "bodyHex" : "0100010102000b74782d7665632d3030303103001362632d30313032303330343035303630373038040002a5b4050001020600040000c0000700203333333333333333333333333333333333333333333333333333333333333333080020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f090008636c69702e6a7067",
+        "encodedHex" : "240100010102000b74782d7665632d3030303103001362632d30313032303330343035303630373038040002a5b4050001020600040000c0000700203333333333333333333333333333333333333333333333333333333333333333080020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f090008636c69702e6a7067",
+        "name" : "wifi_bulk_offer",
+        "typeByte" : 36
+      },
+      {
+        "bodyHex" : "0100010102000b74782d7665632d303030310300010104000102",
+        "encodedHex" : "250100010102000b74782d7665632d303030310300010104000102",
+        "name" : "wifi_bulk_accept",
+        "typeByte" : 37
       }
     ],
     "legacyPrivateFileAliasHex" : "09deadbeef"
@@ -311,6 +329,26 @@
         "encodedHex" : "8003",
         "name" : "bridge_private_media_and_receipts",
         "rawValue" : 896
+      },
+      {
+        "encodedHex" : "02",
+        "name" : "wifi_bulk",
+        "rawValue" : 2
+      },
+      {
+        "encodedHex" : "0008",
+        "name" : "uwb_ranging",
+        "rawValue" : 2048
+      },
+      {
+        "encodedHex" : "0010",
+        "name" : "lora_bridge",
+        "rawValue" : 4096
+      },
+      {
+        "encodedHex" : "0218",
+        "name" : "tri_band_all",
+        "rawValue" : 6146
       }
     ]
   },
@@ -326,6 +364,58 @@
     "messageID" : "msg-vec-0001"
   },
   "schemaVersion" : 1,
+  "triBandRadio" : {
+    "loraChunkFrame" : {
+      "chunkIndex" : 0,
+      "chunkTotal" : 1,
+      "crc16" : 350,
+      "encodedHex" : "4243109abcdef00001015e534f532d4e4f5254482d47415445",
+      "isCompressed" : false,
+      "packetID" : 2596069104,
+      "payloadHex" : "534f532d4e4f5254482d47415445"
+    },
+    "uwbHandshake" : {
+      "challengeNonceHex" : "0102030405060708090a0b0c0d0e0f10",
+      "discoveryTokenHex" : "6e692d746f6b656e2d7631",
+      "encodedHex" : "010001010200010203000b6e692d746f6b656e2d76310400100102030405060708090a0b0c0d0e0f10050010aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0600080000019af232b200",
+      "groupIDHex" : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "purposeByte" : 2,
+      "timestampMillis" : 1765000000000,
+      "version" : 1
+    },
+    "wifiBulkAcceptCases" : [
+      {
+        "accepted" : true,
+        "declineReasonByte" : null,
+        "encodedHex" : "0100010102000b74782d7665632d303030310300010104000102",
+        "name" : "accepted_awdl",
+        "selectedTransportKindByte" : 2,
+        "transferID" : "tx-vec-0001",
+        "version" : 1
+      },
+      {
+        "accepted" : false,
+        "declineReasonByte" : 4,
+        "encodedHex" : "0100010102000b74782d7665632d303030310300010005000104",
+        "name" : "declined_transport_unavailable",
+        "selectedTransportKindByte" : null,
+        "transferID" : "tx-vec-0001",
+        "version" : 1
+      }
+    ],
+    "wifiBulkOffer" : {
+      "encodedHex" : "0100010102000b74782d7665632d3030303103001362632d30313032303330343035303630373038040002a5b4050001020600040000c0000700203333333333333333333333333333333333333333333333333333333333333333080020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f090008636c69702e6a7067",
+      "filenameHint" : "clip.jpg",
+      "payloadSHA256Hex" : "3333333333333333333333333333333333333333333333333333333333333333",
+      "payloadSize" : 49152,
+      "port" : 42420,
+      "serviceToken" : "bc-0102030405060708",
+      "transferID" : "tx-vec-0001",
+      "transferKeyHex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "transportKindByte" : 2,
+      "version" : 1
+    }
+  },
   "wirePayloadInterop" : {
     "cases" : [
       {

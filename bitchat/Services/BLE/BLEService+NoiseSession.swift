@@ -434,6 +434,7 @@ extension BLEService {
                 peerRegistry.mutate {
                     $0.bindAuthenticatedSigningPublicKey(
                         state.signingPublicKey,
+                        capabilities: state.capabilities,
                         for: normalizedPeerID
                     )
                 }

@@ -81,6 +81,52 @@ struct WireFormatAppVectorTests {
             let innerFrameHex: String
             let fragmentPayloadsHex: [String]
         }
+        struct TriBandRadioSection: Decodable {
+            struct UWBHandshakeVector: Decodable {
+                let version: UInt8
+                let purposeByte: UInt8
+                let discoveryTokenHex: String
+                let challengeNonceHex: String
+                let groupIDHex: String
+                let timestampMillis: UInt64
+                let encodedHex: String
+            }
+            struct WiFiBulkOfferVector: Decodable {
+                let version: UInt8
+                let transferID: String
+                let serviceToken: String
+                let port: UInt16
+                let transportKindByte: UInt8
+                let payloadSize: UInt32
+                let payloadSHA256Hex: String
+                let transferKeyHex: String
+                let filenameHint: String
+                let encodedHex: String
+            }
+            struct WiFiBulkAcceptVector: Decodable {
+                let name: String
+                let version: UInt8
+                let transferID: String
+                let accepted: Bool
+                let selectedTransportKindByte: UInt8?
+                let declineReasonByte: UInt8?
+                let encodedHex: String
+            }
+            struct LoRaChunkFrameVector: Decodable {
+                let isCompressed: Bool
+                let packetID: UInt32
+                let chunkIndex: UInt8
+                let chunkTotal: UInt8
+                let crc16: UInt16
+                let payloadHex: String
+                let encodedHex: String
+            }
+
+            let uwbHandshake: UWBHandshakeVector
+            let wifiBulkOffer: WiFiBulkOfferVector
+            let wifiBulkAcceptCases: [WiFiBulkAcceptVector]
+            let loraChunkFrame: LoRaChunkFrameVector
+        }
 
         let announcementPacket: AnnouncementSection
         let authenticatedPeerStatePacket: AuthenticatedPeerStateSection
@@ -88,6 +134,7 @@ struct WireFormatAppVectorTests {
         let noisePayload: NoisePayloadSection
         let filePacket: FilePacketSection
         let fragmentation: FragmentationSection
+        let triBandRadio: TriBandRadioSection
     }
 
     private static func loadVectors() throws -> Vectors {
@@ -242,5 +289,84 @@ struct WireFormatAppVectorTests {
             }
         }
         #expect(reassembled == expectedInnerFrame)
+    }
+
+    @Test func triBandRadioPayloadsAndLoRaChunkFrameMatchVectors() throws {
+        let vectors = try Self.loadVectors().triBandRadio
+
+        // 1. UWBHandshakePayload (0x23)
+        let uwbVec = vectors.uwbHandshake
+        let uwbPurpose = try #require(UWBRangingPurpose(rawValue: uwbVec.purposeByte))
+        let uwbToken = try #require(Data(hexString: uwbVec.discoveryTokenHex))
+        let uwbNonce = try #require(Data(hexString: uwbVec.challengeNonceHex))
+        let uwbGroup = try #require(Data(hexString: uwbVec.groupIDHex))
+        let uwbExpected = try #require(Data(hexString: uwbVec.encodedHex))
+        let uwbPayload = try #require(UWBHandshakePayload(
+            version: uwbVec.version,
+            purpose: uwbPurpose,
+            discoveryTokenData: uwbToken,
+            challengeNonce: uwbNonce,
+            groupID: uwbGroup,
+            timestampMs: uwbVec.timestampMillis
+        ))
+        #expect(uwbPayload.encode() == uwbExpected)
+        #expect(UWBHandshakePayload.decode(uwbExpected) == uwbPayload)
+
+        // 2. WiFiBulkOfferPayload (0x24)
+        let offerVec = vectors.wifiBulkOffer
+        let offerKind = try #require(WiFiBulkTransportKind(rawValue: offerVec.transportKindByte))
+        let offerSHA = try #require(Data(hexString: offerVec.payloadSHA256Hex))
+        let offerKey = try #require(Data(hexString: offerVec.transferKeyHex))
+        let offerExpected = try #require(Data(hexString: offerVec.encodedHex))
+        let offerPayload = try #require(WiFiBulkOfferPayload(
+            version: offerVec.version,
+            transferID: offerVec.transferID,
+            serviceToken: offerVec.serviceToken,
+            port: offerVec.port,
+            transportKind: offerKind,
+            payloadSize: offerVec.payloadSize,
+            payloadSHA256: offerSHA,
+            transferKey: offerKey,
+            filenameHint: offerVec.filenameHint
+        ))
+        #expect(offerPayload.encode() == offerExpected)
+        #expect(WiFiBulkOfferPayload.decode(offerExpected) == offerPayload)
+
+        // 3. WiFiBulkAcceptPayload (0x25)
+        for acceptVec in vectors.wifiBulkAcceptCases {
+            let selectedKind = try acceptVec.selectedTransportKindByte.map {
+                try #require(WiFiBulkTransportKind(rawValue: $0))
+            }
+            let declineReason = try acceptVec.declineReasonByte.map {
+                try #require(WiFiBulkDeclineReason(rawValue: $0))
+            }
+            let acceptExpected = try #require(Data(hexString: acceptVec.encodedHex))
+            let acceptPayload = try #require(WiFiBulkAcceptPayload(
+                version: acceptVec.version,
+                transferID: acceptVec.transferID,
+                accepted: acceptVec.accepted,
+                selectedTransportKind: selectedKind,
+                declineReason: declineReason
+            ))
+            #expect(acceptPayload.encode() == acceptExpected, "encode \(acceptVec.name)")
+            #expect(WiFiBulkAcceptPayload.decode(acceptExpected) == acceptPayload, "decode \(acceptVec.name)")
+        }
+
+        // 4. LoRaChunkFrame ("BC" v1 envelope + CRC-16/CCITT-FALSE)
+        let loraVec = vectors.loraChunkFrame
+        let loraPayload = try #require(Data(hexString: loraVec.payloadHex))
+        let loraExpected = try #require(Data(hexString: loraVec.encodedHex))
+        let loraFrame = LoRaChunkFrame(
+            isCompressed: loraVec.isCompressed,
+            packetID: loraVec.packetID,
+            chunkIndex: loraVec.chunkIndex,
+            chunkTotal: loraVec.chunkTotal,
+            payload: loraPayload
+        )
+        #expect(loraFrame.encode() == loraExpected)
+        let decodedLoRa = try #require(LoRaChunkFrame.decode(loraExpected))
+        #expect(decodedLoRa == loraFrame)
+        let crcSlice = loraExpected[loraExpected.index(loraExpected.startIndex, offsetBy: 9)..<loraExpected.index(loraExpected.startIndex, offsetBy: 11)]
+        #expect(crcSlice.readBigEndian(UInt16.self) == loraVec.crc16)
     }
 }
