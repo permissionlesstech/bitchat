@@ -20,7 +20,6 @@ enum BLEOutboundFragmentPlanner {
     /// Current Android receivers reject fragment sets above 256. Private
     /// media v1 treats that deployed ceiling as a cross-platform contract.
     static let privateMediaV1MaxFragments = 256
-    private static let minimumChunkSize = 64
     private static let fragmentIDLength = 8
 
     static func makePlan(
@@ -63,8 +62,9 @@ enum BLEOutboundFragmentPlanner {
 
         let fullCount = fullData.count
         let chunkSize = sizing.chunkSize
-        guard fullCount > 0 else { return nil }
+        guard fullCount > 0, chunkSize > 0 else { return nil }
         let totalFragments = (fullCount + chunkSize - 1) / chunkSize
+        guard totalFragments <= BLEFragmentHeader.maxTotalFragments else { return nil }
 
         // Source-routed packets must preserve their final recipientID on every
         // fragment (SOURCE_ROUTING.md §5) even when `directedPeer` names an
@@ -132,6 +132,7 @@ enum BLEOutboundFragmentPlanner {
             defaultChunkSize: defaultChunkSize,
             bleMaxMTU: bleMaxMTU
         )
+        guard sizing.chunkSize > 0 else { return false }
         let totalFragments = (fullData.count + sizing.chunkSize - 1) / sizing.chunkSize
         return totalFragments <= privateMediaV1MaxFragments
     }
@@ -142,20 +143,15 @@ enum BLEOutboundFragmentPlanner {
         defaultChunkSize: Int,
         bleMaxMTU: Int
     ) -> (fragmentVersion: UInt8, chunkSize: Int) {
-        var fragmentVersion: UInt8 = 1
-        var calculatedChunk = defaultChunkSize
-
-        if let route = packet.route, !route.isEmpty {
-            fragmentVersion = 2
-            let routeSize = 1 + (route.count * 8)
-            let overhead = 16 + 8 + 8 + routeSize + 13 + 16
-            calculatedChunk = max(minimumChunkSize, bleMaxMTU - overhead)
+        // Never raise a negotiated limit to a fixed minimum. On a narrow
+        // link even a 64-byte chunk can exceed the write/notify budget.
+        guard let route = packet.route, !route.isEmpty else {
+            return (1, requestedMaxChunk ?? defaultChunkSize)
         }
-
-        return (
-            fragmentVersion: fragmentVersion,
-            chunkSize: max(minimumChunkSize, requestedMaxChunk ?? calculatedChunk)
+        let routedLimit = BLEOutboundPacketPolicy.fragmentChunkSize(
+            forLinkLimit: bleMaxMTU, routeCount: route.count
         )
+        return (2, min(requestedMaxChunk ?? defaultChunkSize, routedLimit))
     }
 
     private static func makeFragmentPacket(

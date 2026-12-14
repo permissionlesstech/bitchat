@@ -2,11 +2,6 @@ import BitFoundation
 import Foundation
 
 enum BLEOutboundPacketPolicy {
-    /// Directed v1 frame: 14-byte header (`BinaryProtocol.v1HeaderSize`), 8-byte
-    /// sender, 8-byte recipient, 13-byte fragment header. A 13-byte packet
-    /// header leaves every full fragment one byte over the link limit.
-    private static let fragmentFrameOverhead = BinaryProtocol.v1HeaderSize + BinaryProtocol.senderIDSize + BinaryProtocol.recipientIDSize + 13
-
     static func messageID(for packet: BitchatPacket) -> String {
         BLEIngressLinkRegistry.messageID(for: packet)
     }
@@ -50,8 +45,21 @@ enum BLEOutboundPacketPolicy {
         }
     }
 
-    static func fragmentChunkSize(forLinkLimit limit: Int) -> Int {
-        max(64, limit - fragmentFrameOverhead)
+    /// Budget for a directed frame even when broadcasting. A v2 source
+    /// route adds a hop count and the full list of intermediate peer IDs.
+    /// Compression can save just one byte before the original-length field
+    /// is added (2 bytes in v1, 4 in v2). Reserve that possible expansion.
+    static func fragmentFrameOverhead(routeCount: Int) -> Int {
+        let routed = routeCount > 0
+        let headerSize = routed ? BinaryProtocol.v1HeaderSize + 2 : BinaryProtocol.v1HeaderSize
+        let routeSize = routed ? 1 + routeCount * BinaryProtocol.senderIDSize : 0
+        return headerSize + BinaryProtocol.senderIDSize + BinaryProtocol.recipientIDSize
+            + routeSize + 13 + (routed ? 3 : 1)
+    }
+
+    static func fragmentChunkSize(forLinkLimit limit: Int, routeCount: Int = 0) -> Int {
+        let overhead = fragmentFrameOverhead(routeCount: routeCount)
+        return limit > overhead ? limit - overhead : 0
     }
 
     private static func fragmentTotalCount(from payload: Data) -> Int {

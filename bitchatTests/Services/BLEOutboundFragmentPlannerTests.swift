@@ -84,9 +84,120 @@ struct BLEOutboundFragmentPlannerTests {
         let firstHeader = try #require(BLEFragmentHeader(packet: plan.fragmentPackets[0]))
 
         #expect(plan.fragmentVersion == 2)
-        #expect(plan.chunkSize == 64)
+        #expect(plan.chunkSize == BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 128, routeCount: route.count))
         #expect(firstHeader.fragmentData.count <= 64)
+        for fragment in plan.fragmentPackets {
+            let data = try #require(fragment.toBinaryData(padding: false))
+            #expect(data.count <= 128)
+        }
         #expect(plan.fragmentPackets.allSatisfy { $0.route == route && $0.isRSR })
+    }
+
+    @Test(arguments: [182, 244, 512])
+    func directedMediaFitsOnlyTheSelectedNextHop(limit: Int) throws {
+        let recipient = PeerID(str: "8877665544332211")
+        let relay = PeerID(str: "1011121314151617")
+        for routed in [false, true] {
+            let target = routed ? relay : recipient
+            let packet = BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(hexString: "0011223344556677")!,
+                recipientID: Data(hexString: recipient.id),
+                timestamp: 1234,
+                payload: makePayload(count: 8192),
+                signature: nil,
+                ttl: 7,
+                version: 2,
+                route: routed ? [Data(hexString: relay.id)!] : nil
+            )
+            let links = BLEOutboundLinkPlanner.plan(
+                packet: packet,
+                dataCount: nil,
+                peripheralIDs: ["next"],
+                peripheralWriteLimits: [limit],
+                centralIDs: ["unrelated"],
+                centralNotifyLimits: [96],
+                ingressRecord: nil,
+                excludedLinks: [],
+                peripheralPeerBindings: ["next": target],
+                directedOnlyPeer: routed ? relay : nil
+            )
+            let chunk = try #require(links.fragmentChunkSize)
+            #expect(chunk == BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: limit, routeCount: routed ? 1 : 0))
+            let plan = try #require(BLEOutboundFragmentPlanner.makePlan(
+                packet: packet, pad: true, maxChunk: chunk, directedPeer: target,
+                defaultChunkSize: TransportConfig.bleDefaultFragmentSize, bleMaxMTU: 512
+            ))
+            try verifyTrain(plan, packet: packet, limit: limit)
+        }
+    }
+
+    @Test
+    func broadcastFileFitsTheSmallestSubscriberAcrossFullFragmentFanout() throws {
+        let packet = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(hexString: "0011223344556677")!,
+            recipientID: nil,
+            timestamp: 1234,
+            payload: makePayload(count: 8192),
+            signature: nil,
+            ttl: 7
+        )
+        let links = BLEOutboundLinkPlanner.plan(
+            packet: packet,
+            dataCount: nil,
+            peripheralIDs: ["p1", "too-small-for-header"],
+            peripheralWriteLimits: [244, 20],
+            centralIDs: ["a", "b", "c", "d", "e"],
+            centralNotifyLimits: [512, 512, 512, 512, 182],
+            ingressRecord: nil,
+            excludedLinks: [],
+            directedOnlyPeer: nil
+        )
+        #expect(links.selectedLinks.centralIDs.count == 5)
+        #expect(links.selectedLinks.peripheralIDs == ["p1"])
+        let chunk = try #require(links.fragmentChunkSize)
+        #expect(chunk == BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 182))
+        let plan = try #require(BLEOutboundFragmentPlanner.makePlan(
+            packet: packet, pad: false, maxChunk: chunk, directedPeer: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize, bleMaxMTU: 512
+        ))
+        try verifyTrain(plan, packet: packet, limit: 182)
+    }
+
+    private func verifyTrain(_ plan: BLEOutboundFragmentPlan, packet: BitchatPacket, limit: Int) throws {
+        var restored = Data()
+        for fragment in plan.fragmentPackets {
+            let bytes = try #require(fragment.toBinaryData(padding: false))
+            #expect(bytes.count <= limit)
+            let decoded = try #require(BinaryProtocol.decode(bytes))
+            #expect(decoded.recipientID == packet.recipientID)
+            #expect(decoded.route == packet.route)
+            let header = try #require(BLEFragmentHeader(packet: decoded))
+            restored.append(header.fragmentData)
+        }
+        let inner = try #require(BinaryProtocol.decode(restored))
+        #expect(inner.payload == packet.payload)
+    }
+
+    @Test
+    func narrowLinkRespectsReceiverAndLegacyFragmentCeilings() throws {
+        let packet = makePacket(payload: makePayload(count: 48 * 1024))
+        let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 182)
+        #expect(!BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
+            packet: packet, pad: false, maxChunk: chunk,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize, bleMaxMTU: 512
+        ))
+        #expect(BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
+            packet: packet, pad: false, maxChunk: nil,
+            defaultChunkSize: TransportConfig.bleDefaultFragmentSize, bleMaxMTU: 512
+        ))
+        for tooSmall in [0, 1] {
+            #expect(BLEOutboundFragmentPlanner.makePlan(
+                packet: packet, pad: false, maxChunk: tooSmall, directedPeer: nil,
+                defaultChunkSize: TransportConfig.bleDefaultFragmentSize, bleMaxMTU: 512
+            ) == nil)
+        }
     }
 
     @Test("invalid fragment IDs do not produce a plan")

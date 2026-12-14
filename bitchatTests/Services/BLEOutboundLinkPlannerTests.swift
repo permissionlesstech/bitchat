@@ -4,6 +4,50 @@ import Testing
 @testable import bitchat
 
 struct BLEOutboundLinkPlannerTests {
+    @Test(arguments: [true, false], [160, 512])
+    func tinySubscriberCannotSuppressOtherBroadcastLinks(announce: Bool, bytes: Int) {
+        let plan = BLEOutboundLinkPlanner.plan(
+            packet: makePacket(type: announce ? .announce : .message), dataCount: bytes,
+            peripheralIDs: ["small-write", "write"], peripheralWriteLimits: [20, 244],
+            centralIDs: ["small-notify", "notify"], centralNotifyLimits: [20, 182],
+            ingressRecord: nil, excludedLinks: [], directedOnlyPeer: nil
+        )
+        #expect(plan.selectedLinks.peripheralIDs == ["write"])
+        #expect(plan.selectedLinks.centralIDs == ["notify"])
+        let chunk = bytes <= 182 ? nil : BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 182)
+        #expect(plan.fragmentChunkSize == chunk)
+    }
+
+    @Test
+    func smallUnfragmentedPacketStillUsesNarrowLink() {
+        let plan = BLEOutboundLinkPlanner.plan(
+            packet: makePacket(type: .leave), dataCount: 32,
+            peripheralIDs: ["write"], peripheralWriteLimits: [32],
+            centralIDs: ["notify"], centralNotifyLimits: [31],
+            ingressRecord: nil, excludedLinks: [], directedOnlyPeer: nil
+        )
+        #expect(plan.selectedLinks.peripheralIDs == ["write"])
+        #expect(plan.selectedLinks.centralIDs.isEmpty)
+        #expect(plan.fragmentChunkSize == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func encryptedSendUsesFittingRoleBeforeFragmenting(usableWrite: Bool) {
+        let peer = PeerID(str: "1122334455667788")
+        let plan = BLEOutboundLinkPlanner.plan(
+            packet: makePacket(type: .noiseEncrypted, recipient: peer), dataCount: 300,
+            peripheralIDs: ["write", "unrelated"], peripheralWriteLimits: [usableWrite ? 182 : 20, 512],
+            centralIDs: ["notify"], centralNotifyLimits: [usableWrite ? 20 : 182],
+            ingressRecord: nil, excludedLinks: [],
+            peripheralPeerBindings: ["write": peer], centralPeerBindings: ["notify": peer],
+            directedOnlyPeer: peer
+        )
+        #expect(plan.selectedLinks.peripheralIDs == (usableWrite ? ["write"] : []))
+        #expect(plan.selectedLinks.centralIDs == (usableWrite ? [] : ["notify"]))
+        #expect(plan.fragmentChunkSize == BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: 182))
+        #expect(!plan.shouldSpoolDirectedPacket)
+    }
+
     @Test
     func recipientIDSuppliesDirectedHintAndUsesAllAvailableLinks() throws {
         let recipient = PeerID(str: "1122334455667788")
@@ -79,16 +123,16 @@ struct BLEOutboundLinkPlannerTests {
     }
 
     @Test
-    func fragmentPacketsBypassFragmentationPlanning() {
+    func relayedFragmentsUseOnlyLinksThatFitWithoutNesting() {
         let packet = makePacket(type: .fragment)
 
         let plan = BLEOutboundLinkPlanner.plan(
             packet: packet,
-            dataCount: 512,
-            peripheralIDs: ["p1"],
-            peripheralWriteLimits: [64],
-            centralIDs: ["c1"],
-            centralNotifyLimits: [64],
+            dataCount: 244,
+            peripheralIDs: ["p1", "p2"],
+            peripheralWriteLimits: [244, 182],
+            centralIDs: ["c1", "c2"],
+            centralNotifyLimits: [243, 512],
             ingressRecord: nil,
             excludedLinks: [],
             directedOnlyPeer: nil
@@ -96,7 +140,30 @@ struct BLEOutboundLinkPlannerTests {
 
         #expect(plan.fragmentChunkSize == nil)
         #expect(plan.selectedLinks.peripheralIDs == Set(["p1"]))
-        #expect(plan.selectedLinks.centralIDs == Set(["c1"]))
+        #expect(plan.selectedLinks.centralIDs == Set(["c2"]))
+    }
+
+    @Test(arguments: [182, 512])
+    func directedFragmentUsesFittingReverseLinkOrDeclinesHandoff(notifyLimit: Int) {
+        let recipient = PeerID(str: "1122334455667788")
+        let plan = BLEOutboundLinkPlanner.plan(
+            packet: makePacket(type: .fragment, recipient: recipient),
+            dataCount: 512,
+            peripheralIDs: ["preferred", "other"],
+            peripheralWriteLimits: [244, 512],
+            centralIDs: ["reverse"],
+            centralNotifyLimits: [notifyLimit],
+            ingressRecord: nil,
+            excludedLinks: [],
+            peripheralPeerBindings: ["preferred": recipient],
+            centralPeerBindings: ["reverse": recipient],
+            preferredPeripheralPerPeer: [recipient: "preferred"],
+            directedOnlyPeer: recipient
+        )
+        #expect(plan.selectedLinks.peripheralIDs.isEmpty)
+        #expect(plan.selectedLinks.centralIDs == (notifyLimit == 512 ? ["reverse"] : []))
+        #expect(plan.fragmentChunkSize == nil)
+        #expect(!plan.shouldSpoolDirectedPacket)
     }
 
     @Test
