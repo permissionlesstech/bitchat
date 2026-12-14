@@ -1881,7 +1881,7 @@ struct ViewSmokeTests {
         let jumpedOnRestore = await TestHelpers.waitUntil({
             host.view.layoutIfNeeded()
             return sv.contentOffset.y >= maxYBefore - 100
-        }, timeout: 0.45)
+        }, timeout: TestConstants.negativeWaitWindow)
         #expect(!jumpedOnRestore, "Restoring the draft should preserve the unread landing")
 
         // Edit alone must follow, without focus or reply selection masking it.
