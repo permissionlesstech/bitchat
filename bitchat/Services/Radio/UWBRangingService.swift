@@ -505,6 +505,10 @@ final class UWBRangingService: ObservableObject {
               confirmedSASCode == expectedSAS else {
             return nil
         }
+        guard !(isPeerBlocked?(peerID.toShort()) ?? false) else {
+            handlePeerBlocked(peerID)
+            return nil
+        }
         stopSession(for: peerID, notifyPeer: true)
         verificationProgress = nil
         verificationState = .idle
@@ -550,6 +554,22 @@ final class UWBRangingService: ObservableObject {
 
     func handlePeerDisconnected(_ peerID: PeerID) {
         stopSession(for: peerID, notifyPeer: false)
+    }
+
+    func handlePeerBlocked(_ peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        stopSession(for: shortPeer, notifyPeer: false)
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            if activePeer == shortPeer {
+                verificationProgress = nil
+                verificationState = .idle
+            }
+        case .idle, .failed:
+            break
+        }
     }
 
     // MARK: - Inbound Noise Payload (0x23)
@@ -810,21 +830,26 @@ final class UWBRangingService: ObservableObject {
         distanceMeters: Float?,
         direction: UWBDirectionVector?
     ) {
-        guard let meta = sessions[peerID], let distance = distanceMeters, distance.isFinite, distance >= 0 else {
+        let shortPeer = peerID.toShort()
+        guard !(isPeerBlocked?(shortPeer) ?? false) else {
+            handlePeerBlocked(shortPeer)
+            return
+        }
+        guard let meta = sessions[shortPeer], let distance = distanceMeters, distance.isFinite, distance >= 0 else {
             return
         }
         let timestamp = now()
         let sample = UWBRangingSample(
-            peerID: peerID,
+            peerID: shortPeer,
             distanceMeters: distance,
             direction: direction,
             timestamp: timestamp
         )
-        activeSamples[peerID] = sample
+        activeSamples[shortPeer] = sample
         onRangingSampleUpdated?(sample)
 
         if meta.purpose == .proximityVerify {
-            evaluateProximityVerificationSample(peerID: peerID, distanceMeters: distance, timestamp: timestamp)
+            evaluateProximityVerificationSample(peerID: shortPeer, distanceMeters: distance, timestamp: timestamp)
         }
     }
 

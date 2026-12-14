@@ -14,6 +14,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import Combine
 import Foundation
 
@@ -151,6 +152,23 @@ final class CrewRadarStore: ObservableObject {
             uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
         }
         rescheduleExpiryTimerIfNeeded()
+    }
+
+    func removeUWBSample(forFingerprint fingerprint: String? = nil, peerID: PeerID? = nil) {
+        let shortPeer = peerID?.toShort()
+        let filtered = uwbSamplesByFingerprint.filter { key, sample in
+            if let fingerprint, !fingerprint.isEmpty, key == fingerprint {
+                return false
+            }
+            if let shortPeer, sample.peerID.toShort() == shortPeer {
+                return false
+            }
+            return true
+        }
+        if filtered != uwbSamplesByFingerprint {
+            uwbSamplesByFingerprint = filtered
+            rescheduleExpiryTimerIfNeeded()
+        }
     }
 
     func recordTelemetry(

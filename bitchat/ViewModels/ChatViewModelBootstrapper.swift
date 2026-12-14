@@ -844,6 +844,9 @@ private extension ChatViewModelBootstrapper {
             },
             onPeerVerifiedByUWB: { [weak viewModel] peerID in
                 viewModel?.verifyFingerprint(for: peerID)
+            },
+            onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
+                viewModel?.failBlockedWiFiMediaTransfers([transferID])
             }
         )
     }

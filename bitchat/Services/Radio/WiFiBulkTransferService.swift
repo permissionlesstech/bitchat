@@ -570,6 +570,7 @@ final class WiFiBulkTransferService: ObservableObject {
     private let userDefaults: UserDefaults
     private let offerTimeoutSeconds: TimeInterval
     private let transferTimeoutSeconds: TimeInterval
+    private let transferProgressManager: TransferProgressManager
 
     private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
     private var inboundTransfers: [String: InboundPendingTransfer] = [:]
@@ -583,6 +584,7 @@ final class WiFiBulkTransferService: ObservableObject {
     var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
+    var onBlockedOutboundTransferCancelled: (@MainActor (_ transferID: String) -> Void)?
 
     var isWiFiAwareSupported: Bool { backend.isWiFiAwareSupported }
 
@@ -595,13 +597,15 @@ final class WiFiBulkTransferService: ObservableObject {
         now: @escaping () -> Date = Date.init,
         userDefaults: UserDefaults = .standard,
         offerTimeoutSeconds: TimeInterval = Limits.offerTimeoutSeconds,
-        transferTimeoutSeconds: TimeInterval = Limits.transferTimeoutSeconds
+        transferTimeoutSeconds: TimeInterval = Limits.transferTimeoutSeconds,
+        transferProgressManager: TransferProgressManager = .shared
     ) {
         self.backend = backend ?? LiveNetworkWiFiBulkBackend()
         self.now = now
         self.userDefaults = userDefaults
         self.offerTimeoutSeconds = offerTimeoutSeconds
         self.transferTimeoutSeconds = transferTimeoutSeconds
+        self.transferProgressManager = transferProgressManager
         self.isEnabled = TriBandRadioSettings.isWiFiBulkEnabled(in: userDefaults)
     }
 
@@ -701,7 +705,7 @@ final class WiFiBulkTransferService: ObservableObject {
         )
         refreshActiveCount()
 
-        TransferProgressManager.shared.start(id: transferID, totalFragments: 1)
+        transferProgressManager.start(id: transferID, totalFragments: 1)
 
         let expectedReceiverAuth = WiFiBulkFrameCrypto.receiverAuthProof(
             transferKey: transferKey,
@@ -712,10 +716,16 @@ final class WiFiBulkTransferService: ObservableObject {
         let startupTask = Task { @MainActor [weak self] in
             guard let self else { return }
             // Gate 1: Do not start a Bonjour/AWDL listener if cancellation,
-            // Stealth Mode, or panic teardown already ran before this task began.
+            // Stealth Mode, peer blocking, or panic teardown already ran before
+            // this task began.
             guard !Task.isCancelled,
                   self.shouldAdvertiseCapability,
+                  !(self.isPeerBlocked?(shortPeer) ?? false),
                   self.outboundTransfers[transferID] != nil else {
+                if self.isPeerBlocked?(shortPeer) ?? false,
+                   self.outboundTransfers[transferID] != nil {
+                    self.cancelOutboundBlockedTransfer(transferID)
+                }
                 return
             }
             do {
@@ -732,14 +742,19 @@ final class WiFiBulkTransferService: ObservableObject {
                     }
                 )
 
-                // Gate 2: If ownership or capability was lost while awaiting
-                // listener startup, explicitly tear down the newly registered
-                // listener so it never advertises orphaned.
+                // Gate 2: If ownership, capability, or peer block state changed
+                // while awaiting listener startup, explicitly tear down the newly
+                // registered listener so it never advertises orphaned.
                 guard !Task.isCancelled,
                       self.shouldAdvertiseCapability,
+                      !(self.isPeerBlocked?(shortPeer) ?? false),
                       self.outboundTransfers[transferID] != nil else {
                     self.backend.cancel(transferID: transferID)
-                    if self.outboundTransfers[transferID] != nil {
+                    if self.isPeerBlocked?(shortPeer) ?? false {
+                        if self.outboundTransfers[transferID] != nil {
+                            self.cancelOutboundBlockedTransfer(transferID)
+                        }
+                    } else if self.outboundTransfers[transferID] != nil {
                         self.failOutboundToBLE(transferID: transferID)
                     }
                     return
@@ -765,6 +780,10 @@ final class WiFiBulkTransferService: ObservableObject {
             } catch {
                 self.backend.cancel(transferID: transferID)
                 guard !Task.isCancelled, self.outboundTransfers[transferID] != nil else {
+                    return
+                }
+                if self.isPeerBlocked?(shortPeer) ?? false {
+                    self.cancelOutboundBlockedTransfer(transferID)
                     return
                 }
                 SecureLogger.debug("WiFiBulk: listener failed for \(transferID.prefix(8))…, falling back to BLE: \(error)", category: .ble)
@@ -829,6 +848,7 @@ final class WiFiBulkTransferService: ObservableObject {
             }
             guard !Task.isCancelled,
                   self.shouldAdvertiseCapability,
+                  !(self.isPeerBlocked?(shortPeer) ?? false),
                   self.inboundTransfers[transferID] != nil else {
                 return
             }
@@ -842,6 +862,7 @@ final class WiFiBulkTransferService: ObservableObject {
                 )
                 guard !Task.isCancelled,
                       self.shouldAdvertiseCapability,
+                      !(self.isPeerBlocked?(shortPeer) ?? false),
                       self.inboundTransfers[transferID] != nil else {
                     self.backend.cancel(transferID: transferID)
                     return
@@ -888,6 +909,10 @@ final class WiFiBulkTransferService: ObservableObject {
 
     func handleInboundAcceptPayload(_ rawData: Data, from peerID: PeerID) {
         let shortPeer = peerID.toShort()
+        if isPeerBlocked?(shortPeer) ?? false {
+            handlePeerBlocked(shortPeer)
+            return
+        }
         guard let accept = WiFiBulkAcceptPayload.decode(rawData),
               var pending = outboundTransfers[accept.transferID],
               pending.peerID == shortPeer else {
@@ -909,14 +934,19 @@ final class WiFiBulkTransferService: ObservableObject {
         let deadlineNs = UInt64(max(0.05, transferTimeoutSeconds) * 1_000_000_000)
         pending.timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: deadlineNs)
-            guard !Task.isCancelled else { return }
-            self?.failOutboundToBLE(transferID: id)
+            guard !Task.isCancelled, let self else { return }
+            if self.isPeerBlocked?(shortPeer) ?? false {
+                self.cancelOutboundBlockedTransfer(id)
+            } else {
+                self.failOutboundToBLE(transferID: id)
+            }
         }
         outboundTransfers[id] = pending
     }
 
     func cancelTransfer(_ transferID: String) {
-        if let pending = outboundTransfers.removeValue(forKey: transferID) {
+        let removedOutbound = outboundTransfers.removeValue(forKey: transferID)
+        if let pending = removedOutbound {
             pending.startupTask?.cancel()
             pending.timeoutTask?.cancel()
         }
@@ -926,6 +956,9 @@ final class WiFiBulkTransferService: ObservableObject {
         }
         backend.cancel(transferID: transferID)
         refreshActiveCount()
+        if removedOutbound != nil {
+            transferProgressManager.cancel(id: transferID)
+        }
     }
 
     func handlePeerDisconnected(_ peerID: PeerID) {
@@ -940,6 +973,20 @@ final class WiFiBulkTransferService: ObservableObject {
         }
     }
 
+    @discardableResult
+    func handlePeerBlocked(_ peerID: PeerID) -> [String] {
+        let shortPeer = peerID.toShort()
+        let matchingOutbound = outboundTransfers.compactMap { $0.value.peerID == shortPeer ? $0.key : nil }
+        for id in matchingOutbound {
+            cancelOutboundBlockedTransfer(id)
+        }
+        let matchingInbound = inboundTransfers.compactMap { $0.value.peerID == shortPeer ? $0.key : nil }
+        for id in matchingInbound {
+            cancelTransfer(id)
+        }
+        return matchingOutbound
+    }
+
     // MARK: - Panic Wipe
 
     func resetForPanic() {
@@ -951,6 +998,16 @@ final class WiFiBulkTransferService: ObservableObject {
     }
 
     // MARK: - Internals
+
+    private func cancelOutboundBlockedTransfer(_ transferID: String) {
+        cancelTransfer(transferID)
+        onBlockedOutboundTransferCancelled?(transferID)
+    }
+
+    private func finishBlockedOutboundProgress(_ transferID: String) {
+        transferProgressManager.cancel(id: transferID)
+        onBlockedOutboundTransferCancelled?(transferID)
+    }
 
     private func armOfferTimeout(for transferID: String) {
         guard var pending = outboundTransfers[transferID] else { return }
@@ -976,6 +1033,12 @@ final class WiFiBulkTransferService: ObservableObject {
         pending.timeoutTask?.cancel()
         refreshActiveCount()
 
+        guard !(isPeerBlocked?(pending.peerID) ?? false) else {
+            backend.cancel(transferID: transferID)
+            finishBlockedOutboundProgress(transferID)
+            return
+        }
+
         switch result {
         case .success:
             let elapsed = max(0.001, now().timeIntervalSince(pending.startedAt))
@@ -986,7 +1049,7 @@ final class WiFiBulkTransferService: ObservableObject {
                 direction: .sent
             )
             completedBurstCount += 1
-            TransferProgressManager.shared.recordFragmentSent(id: transferID)
+            transferProgressManager.recordFragmentSent(id: transferID)
             pending.onSucceeded()
         case .failure(let error):
             SecureLogger.debug("WiFiBulk: stream send failed for \(transferID.prefix(8))…, falling back to BLE: \(error)", category: .ble)
@@ -1001,13 +1064,17 @@ final class WiFiBulkTransferService: ObservableObject {
         pending.timeoutTask?.cancel()
         backend.cancel(transferID: transferID)
         refreshActiveCount()
+        guard !(isPeerBlocked?(pending.peerID) ?? false) else {
+            finishBlockedOutboundProgress(transferID)
+            return
+        }
         pending.onFallbackToBLE()
     }
 
     private func cancelAllTransfers(triggerFallbacks: Bool) {
-        let pending = Array(outboundTransfers.values)
+        let pending = Array(outboundTransfers)
         outboundTransfers.removeAll()
-        for item in pending {
+        for (_, item) in pending {
             item.startupTask?.cancel()
             item.timeoutTask?.cancel()
         }
@@ -1019,8 +1086,12 @@ final class WiFiBulkTransferService: ObservableObject {
         backend.cancelAll()
         refreshActiveCount()
         if triggerFallbacks {
-            for item in pending {
-                item.onFallbackToBLE()
+            for (transferID, item) in pending {
+                if isPeerBlocked?(item.peerID) ?? false {
+                    finishBlockedOutboundProgress(transferID)
+                } else {
+                    item.onFallbackToBLE()
+                }
             }
         }
     }

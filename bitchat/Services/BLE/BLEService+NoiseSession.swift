@@ -531,6 +531,10 @@ extension BLEService {
         // routing ID; callers (e.g. couriered DMs, offline-favorite threads)
         // may pass the full 64-hex noise key.
         let peerID = peerID.toShort()
+        if NoisePayloadType.isTriBandControl(rawValue: typedPayload.first),
+           isMeshPeerBlocked(peerID) {
+            return
+        }
         guard noiseService.hasEstablishedSession(with: peerID) else {
             enqueuePendingTypedPayload(typedPayload, for: peerID)
             SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .noise)

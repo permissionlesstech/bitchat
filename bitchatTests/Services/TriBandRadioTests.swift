@@ -91,6 +91,9 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     /// When true, `receiveFromPeer` suspends until cancelled to simulate a
     /// peer that opens TCP and stops sending without closing the socket.
     var stallReceiveForever = false
+    /// Optional async hook invoked right before `receiveFromPeer` returns a
+    /// completed stream, allowing tests to flip block state mid-flight.
+    var beforeReceiveReturn: (@Sendable (_ transferID: String) async -> Void)?
 
     func startSenderListener(
         transferID: String,
@@ -164,6 +167,10 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         guard stream.count <= maxEncryptedBytes else {
             completion?(.failure(WiFiBulkLinkError.payloadTooLarge))
             throw WiFiBulkLinkError.payloadTooLarge
+        }
+        let hook = lock.withLock { beforeReceiveReturn }
+        if let hook {
+            await hook(transferID)
         }
         onProgress(1.0)
         completion?(.success(()))
@@ -294,6 +301,7 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
     var sentUWB: [(Data, PeerID)] = []
     var sentWiFiOffers: [(Data, PeerID)] = []
     var sentWiFiAccepts: [(Data, PeerID)] = []
+    var cancelledPendingPayloads: [PeerID] = []
     var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
     var injectedPackets: [BitchatPacket] = []
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (BitchatPacket) -> Void)?
@@ -324,6 +332,10 @@ private final class MockTriBandTransport: MeshTriBandTransporting, @unchecked Se
 
     func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID) {
         sentWiFiAccepts.append((payload, peerID))
+    }
+
+    func cancelPendingTriBandPayloads(for peerID: PeerID) {
+        cancelledPendingPayloads.append(peerID)
     }
 
     func deliverExternalPrivateFile(_ filePacket: BitchatFilePacket, from peerID: PeerID, transferID: String) {
@@ -798,6 +810,131 @@ struct UWBRangingServiceTests {
         #expect(store.nextExpiryDate(for: groupID, memberFingerprints: [memberFP]) == nil)
         #expect(publishedSnapshots.last?.isEmpty == true)
     }
+
+    @Test func blockingPeerStopsSessionSilentlyDropsLateMeasurementsAndClearsVerification() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        var currentTime = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, now: { currentTime }, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let bob = PeerID(str: "bbbbbbbbbbbbbbbb")
+        let carol = PeerID(str: "cccccccccccccccc")
+        let localFP = String(repeating: "1", count: 64)
+        let bobFP = String(repeating: "b", count: 64)
+        let carolFP = String(repeating: "c", count: 64)
+
+        var blockedPeers: Set<PeerID> = []
+        var sentHandshakes: [(Data, PeerID)] = []
+        var emittedSamples: [UWBRangingSample] = []
+
+        service.isPeerBlocked = { blockedPeers.contains($0.toShort()) }
+        service.hasEstablishedNoiseSession = { _ in true }
+        service.localFingerprintProvider = { localFP }
+        service.peerFingerprintProvider = { peerID in
+            peerID.toShort() == bob ? bobFP : carolFP
+        }
+        service.sendHandshakePayload = { payload, peerID in
+            sentHandshakes.append((payload, peerID))
+        }
+        service.onRangingSampleUpdated = { sample in
+            emittedSamples.append(sample)
+        }
+
+        // Start Crew Radar sessions for both peers and emit initial samples.
+        let groupID = Data(repeating: 0x12, count: 16)
+        #expect(service.startCrewRanging(with: bob, groupID: groupID))
+        #expect(service.startCrewRanging(with: carol, groupID: groupID))
+        backend.emitSample(for: bob, distance: 1.8)
+        backend.emitSample(for: carol, distance: 2.4)
+        #expect(service.activeSessionPeers == [bob, carol])
+        #expect(service.activeSamples[bob] != nil)
+        #expect(service.activeSamples[carol] != nil)
+        #expect(emittedSamples.count == 2)
+
+        // Block Bob: active session stops silently (no `.stop` handshake sent),
+        // while Carol's session and updates keep working normally.
+        let handshakesBeforeBlock = sentHandshakes.count
+        blockedPeers.insert(bob)
+        service.handlePeerBlocked(bob)
+
+        #expect(!service.activeSessionPeers.contains(bob))
+        #expect(service.activeSamples[bob] == nil)
+        #expect(backend.invalidatedPeers.contains(bob))
+        #expect(sentHandshakes.count == handshakesBeforeBlock)
+
+        backend.emitSample(for: carol, distance: 2.1)
+        #expect(service.activeSessionPeers == [carol])
+        #expect(service.activeSamples[carol]?.distanceMeters == 2.1)
+        #expect(emittedSamples.count == 3)
+
+        // Unblock Bob, start a session, then flip `isPeerBlocked` before calling `handlePeerBlocked`
+        // to simulate a late/in-flight NISession update after block: `handleMeasurement` MUST
+        // re-check `isPeerBlocked`, drop the measurement, and tear down the session silently.
+        blockedPeers.remove(bob)
+        #expect(service.startCrewRanging(with: bob, groupID: groupID))
+        let countBeforeLateMeasurement = sentHandshakes.count
+        let emittedBeforeLateMeasurement = emittedSamples.count
+        blockedPeers.insert(bob)
+        backend.emitSample(for: bob, distance: 1.2)
+        #expect(!service.activeSessionPeers.contains(bob))
+        #expect(service.activeSamples[bob] == nil)
+        #expect(emittedSamples.count == emittedBeforeLateMeasurement)
+        #expect(sentHandshakes.count == countBeforeLateMeasurement)
+
+        // Unblock Bob, drive Point-to-Verify to `.readyToConfirm`, then block Bob:
+        // `.readyToConfirm` MUST be cleared and SAS confirmation MUST fail silently.
+        blockedPeers.remove(bob)
+        #expect(service.startProximityVerification(with: bob))
+        let reply = UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("bob-verify-token".utf8),
+            challengeNonce: Data(repeating: 0x44, count: 16),
+            timestampMs: 1_765_000_000_000
+        )!
+        service.handleInboundHandshakePayload(reply.encode(), from: bob)
+        for _ in 0..<3 {
+            backend.emitSample(for: bob, distance: 0.20)
+            currentTime = currentTime.addingTimeInterval(0.3)
+        }
+        guard case let .readyToConfirm(_, _, _, sasCode) = service.verificationState else {
+            Issue.record("Expected readyToConfirm before block, got \(service.verificationState)")
+            return
+        }
+
+        let handshakesBeforeVerifyBlock = sentHandshakes.count
+        blockedPeers.insert(bob)
+        #expect(service.consumeConfirmedProximityVerification(confirmedSASCode: sasCode) == nil)
+        #expect(service.verificationState == .idle)
+        #expect(sentHandshakes.count == handshakesBeforeVerifyBlock)
+
+        // Also confirm `handlePeerBlocked` clears `.readyToConfirm` directly.
+        blockedPeers.remove(bob)
+        #expect(service.startProximityVerification(with: bob))
+        let reply2 = UWBHandshakePayload(
+            purpose: .proximityVerify,
+            discoveryTokenData: Data("bob-verify-token-2".utf8),
+            challengeNonce: Data(repeating: 0x45, count: 16),
+            timestampMs: 1_765_000_000_000
+        )!
+        service.handleInboundHandshakePayload(reply2.encode(), from: bob)
+        for _ in 0..<3 {
+            backend.emitSample(for: bob, distance: 0.20)
+            currentTime = currentTime.addingTimeInterval(0.3)
+        }
+        guard case let .readyToConfirm(_, _, _, sasCode2) = service.verificationState else {
+            Issue.record("Expected readyToConfirm before handlePeerBlocked, got \(service.verificationState)")
+            return
+        }
+        let handshakesBeforeDirectVerifyBlock = sentHandshakes.count
+        blockedPeers.insert(bob)
+        service.handlePeerBlocked(bob)
+        #expect(service.verificationState == .idle)
+        #expect(service.consumeConfirmedProximityVerification(confirmedSASCode: sasCode2) == nil)
+        #expect(sentHandshakes.count == handshakesBeforeDirectVerifyBlock)
+    }
 }
 
 // MARK: - Band 2: P2P Wi-Fi Bulk Tests
@@ -1112,6 +1249,242 @@ struct WiFiBulkTransferServiceTests {
         }
         #expect(senderSucceeded)
         #expect(receivedFile?.content == imageBytes)
+    }
+
+    @Test func blockingPeerCancelsOutboundAndInboundWithoutBLEFallbackAndDropsBlockedDelivery() async throws {
+        // Part A: Outbound transfer cancelled on block without BLE fallback, while another peer stays active.
+        let senderDefaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: senderDefaults)
+        let senderBackend = LoopbackWiFiBulkBackend()
+        senderBackend.delayListenerStartNanoseconds = 60_000_000
+        let progressManager = TransferProgressManager()
+        let sender = WiFiBulkTransferService(
+            backend: senderBackend,
+            userDefaults: senderDefaults,
+            offerTimeoutSeconds: 30.0,
+            transferTimeoutSeconds: 30.0,
+            transferProgressManager: progressManager
+        )
+        sender.setEnabled(true)
+
+        let cancelledProgressLock = OSAllocatedUnfairLock(initialState: [String]())
+        let progressCancellable = progressManager.publisher.sink { event in
+            if case .cancelled(let id, _, _) = event {
+                cancelledProgressLock.withLock { $0.append(id) }
+            }
+        }
+        defer { progressCancellable.cancel() }
+
+        let bob = PeerID(str: "2222222222222222")
+        let carol = PeerID(str: "3333333333333333")
+        var blockedPeers: Set<PeerID> = []
+        sender.isPeerBlocked = { blockedPeers.contains($0.toShort()) }
+        sender.peerSupportsWiFiBulk = { _ in true }
+        sender.hasEstablishedNoiseSession = { _ in true }
+
+        var sentOffers: [(Data, PeerID)] = []
+        sender.sendOfferPayload = { data, peerID in
+            sentOffers.append((data, peerID))
+        }
+        var blockedCancelledCallbackIDs: [String] = []
+        sender.onBlockedOutboundTransferCancelled = { transferID in
+            blockedCancelledCallbackIDs.append(transferID)
+        }
+
+        let payload = Data(repeating: 0x5A, count: 24_000)
+        let packet = BitchatFilePacket(
+            fileName: "burst.bin",
+            fileSize: UInt64(payload.count),
+            mimeType: "application/octet-stream",
+            content: payload
+        )
+
+        var bobFallback = false
+        var carolFallback = false
+        #expect(sender.startBulkSend(
+            packet,
+            to: bob,
+            transferID: "outbound-bob",
+            onFallbackToBLE: { bobFallback = true }
+        ))
+        #expect(sender.startBulkSend(
+            packet,
+            to: carol,
+            transferID: "outbound-carol",
+            onFallbackToBLE: { carolFallback = true }
+        ))
+        #expect(progressManager.snapshot(id: "outbound-bob") != nil)
+        #expect(progressManager.snapshot(id: "outbound-carol") != nil)
+
+        let bobListenerStarted = await TestHelpers.waitUntil({
+            senderBackend.startedListenerTransferIDs.contains("outbound-bob")
+        })
+        #expect(bobListenerStarted)
+
+        blockedPeers.insert(bob)
+        let cancelledIDs = sender.handlePeerBlocked(bob)
+
+        #expect(cancelledIDs == ["outbound-bob"])
+        #expect(blockedCancelledCallbackIDs == ["outbound-bob"])
+        #expect(sender.activeTransferCount == 1)
+        #expect(senderBackend.cancelledTransferIDs.contains("outbound-bob"))
+
+        let bobProgressCancelled = await TestHelpers.waitUntil({
+            progressManager.snapshot(id: "outbound-bob") == nil
+                && cancelledProgressLock.withLock { $0.contains("outbound-bob") }
+        })
+        #expect(bobProgressCancelled)
+        #expect(progressManager.snapshot(id: "outbound-carol") != nil)
+
+        let carolOfferSent = await TestHelpers.waitUntil({
+            sentOffers.contains { $0.1 == carol }
+        })
+        #expect(carolOfferSent)
+        #expect(!bobFallback)
+        #expect(!carolFallback)
+        #expect(!sentOffers.contains { $0.1 == bob })
+        #expect(!cancelledProgressLock.withLock { $0.contains("outbound-carol") })
+
+        // Verify Gate 2 async `isPeerBlocked` check cancels without BLE fallback and notifies callback.
+        let dave = PeerID(str: "4444444444444444")
+        var daveFallback = false
+        #expect(sender.startBulkSend(
+            packet,
+            to: dave,
+            transferID: "outbound-dave-gate2",
+            onFallbackToBLE: { daveFallback = true }
+        ))
+        let daveListenerStarted = await TestHelpers.waitUntil({
+            senderBackend.startedListenerTransferIDs.contains("outbound-dave-gate2")
+        })
+        #expect(daveListenerStarted)
+        blockedPeers.insert(dave)
+        let daveCancelledAtGate2 = await TestHelpers.waitUntil({
+            blockedCancelledCallbackIDs.contains("outbound-dave-gate2")
+                && progressManager.snapshot(id: "outbound-dave-gate2") == nil
+        })
+        #expect(daveCancelledAtGate2)
+        #expect(!daveFallback)
+        #expect(!sentOffers.contains { $0.1 == dave })
+
+        // Verify startBulkSend fails closed synchronously once peer is blocked.
+        #expect(!sender.startBulkSend(
+            packet,
+            to: dave,
+            transferID: "outbound-dave-after-block",
+            onFallbackToBLE: { daveFallback = true }
+        ))
+
+        // Late decline from already-blocked Bob must NOT trigger BLE fallback.
+        if let decline = WiFiBulkAcceptPayload(transferID: "outbound-bob", accepted: false, declineReason: .busy) {
+            sender.handleInboundAcceptPayload(decline.encode(), from: bob)
+        }
+        #expect(!bobFallback)
+
+        // Part B: In-flight inbound transfer re-checks `isPeerBlocked` before delivering `onReceivedPrivateFile`.
+        let senderDefaultsB = makeIsolatedDefaults()
+        let receiverDefaultsB = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: senderDefaultsB)
+        PrivacyModeSettings.setMode(.everyday, in: receiverDefaultsB)
+
+        let sharedBackend = LoopbackWiFiBulkBackend()
+        let senderB = WiFiBulkTransferService(
+            backend: sharedBackend,
+            userDefaults: senderDefaultsB,
+            offerTimeoutSeconds: 30.0,
+            transferTimeoutSeconds: 30.0
+        )
+        let receiverB = WiFiBulkTransferService(
+            backend: sharedBackend,
+            userDefaults: receiverDefaultsB,
+            offerTimeoutSeconds: 30.0,
+            transferTimeoutSeconds: 30.0
+        )
+        senderB.setEnabled(true)
+        receiverB.setEnabled(true)
+
+        let alice = PeerID(str: "1111111111111111")
+        var blockedInboundPeers: Set<PeerID> = []
+        receiverB.isPeerBlocked = { blockedInboundPeers.contains($0.toShort()) }
+        senderB.peerSupportsWiFiBulk = { _ in true }
+        senderB.hasEstablishedNoiseSession = { _ in true }
+
+        struct ReceiveGateState: Sendable {
+            var entered = false
+            var continuation: CheckedContinuation<Void, Never>?
+        }
+        let gateLock = OSAllocatedUnfairLock(initialState: ReceiveGateState())
+        sharedBackend.beforeReceiveReturn = { transferID in
+            guard transferID == "inbound-race-tx" else { return }
+            await withCheckedContinuation { continuation in
+                gateLock.withLock {
+                    $0.entered = true
+                    $0.continuation = continuation
+                }
+            }
+        }
+
+        var deliveredFiles: [(BitchatFilePacket, PeerID, String)] = []
+        receiverB.onReceivedPrivateFile = { file, from, id in
+            deliveredFiles.append((file, from, id))
+        }
+        senderB.sendOfferPayload = { offerData, _ in
+            receiverB.handleInboundOfferPayload(offerData, from: alice)
+        }
+        receiverB.sendAcceptPayload = { acceptData, _ in
+            senderB.handleInboundAcceptPayload(acceptData, from: bob)
+        }
+
+        #expect(senderB.startBulkSend(
+            packet,
+            to: bob,
+            transferID: "inbound-race-tx",
+            onFallbackToBLE: {}
+        ))
+
+        let reachedReturnGate = await TestHelpers.waitUntil({
+            gateLock.withLock { $0.entered && $0.continuation != nil }
+        })
+        #expect(reachedReturnGate)
+
+        // Block Alice right as the encrypted stream finishes downloading, before decryption/delivery.
+        blockedInboundPeers.insert(alice)
+        let resumeContinuation = gateLock.withLock { state -> CheckedContinuation<Void, Never>? in
+            let cont = state.continuation
+            state.continuation = nil
+            return cont
+        }
+        resumeContinuation?.resume()
+
+        let inboundFinished = await TestHelpers.waitUntil({ receiverB.activeTransferCount == 0 })
+        #expect(inboundFinished)
+        #expect(deliveredFiles.isEmpty)
+        #expect(receiverB.completedBurstCount == 0)
+        #expect(receiverB.lastTransferStats == nil)
+        #expect(sharedBackend.cancelledTransferIDs.contains("inbound-race-tx"))
+        #expect(receiverB.shouldAttemptBulkUpgrade(for: packet, to: alice) == false)
+
+        // Part C: `handlePeerBlocked` also immediately cancels a stalled inbound transfer and frees its slot.
+        let stalledBackend = LoopbackWiFiBulkBackend()
+        stalledBackend.stallReceiveForever = true
+        let stalledReceiver = WiFiBulkTransferService(
+            backend: stalledBackend,
+            userDefaults: makeIsolatedDefaults(),
+            transferTimeoutSeconds: 30.0
+        )
+        let stalledOffer = WiFiBulkOfferPayload(
+            transferID: "stalled-inbound-alice",
+            serviceToken: "bc-stalled-alice",
+            transportKind: .awdlBonjour,
+            payloadSize: 32_768,
+            payloadSHA256: Data(repeating: 0xBB, count: 32),
+            transferKey: Data(repeating: 0xAA, count: 32)
+        )!.encode()
+        stalledReceiver.handleInboundOfferPayload(stalledOffer, from: alice)
+        #expect(stalledReceiver.activeTransferCount == 1)
+        stalledReceiver.handlePeerBlocked(alice)
+        #expect(stalledReceiver.activeTransferCount == 0)
+        #expect(stalledBackend.cancelledTransferIDs.contains("stalled-inbound-alice"))
     }
 }
 
@@ -1556,5 +1929,446 @@ struct TriBandRadioCoordinatorTests {
         #expect(!wifi.isEnabled)
         #expect(!lora.isEnabled)
         #expect(verifiedPeers.isEmpty)
+    }
+
+    @Test func handlePeerBlockedStopsUWBCancelsWiFiBulkAndClearsBlockedCrewRadarSample() async {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        let uwbBackend = MockUWBBackend()
+        let wifiBackend = LoopbackWiFiBulkBackend()
+        wifiBackend.delayListenerStartNanoseconds = 60_000_000
+        let loraBackend = MockLoRaBackend()
+
+        let fixedNow = Date(timeIntervalSince1970: 1_765_000_000)
+        let uwb = UWBRangingService(backend: uwbBackend, now: { fixedNow }, userDefaults: defaults)
+        let wifi = WiFiBulkTransferService(
+            backend: wifiBackend,
+            now: { fixedNow },
+            userDefaults: defaults,
+            offerTimeoutSeconds: 30.0,
+            transferTimeoutSeconds: 30.0
+        )
+        let lora = LoRaBridgeService(backend: loraBackend, userDefaults: defaults)
+        let radarStore = CrewRadarStore(now: { fixedNow })
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: uwb,
+            wifiBulkService: wifi,
+            loraBridgeService: lora,
+            crewRadarStore: radarStore
+        )
+
+        let bobKey = Data(repeating: 0xBB, count: 32)
+        let carolKey = Data(repeating: 0xCC, count: 32)
+        let bobFull = PeerID(hexData: bobKey)
+        let bobShort = bobFull.toShort()
+        let carolShort = PeerID(hexData: carolKey).toShort()
+        let bobFP = bobKey.sha256Fingerprint()
+        let carolFP = carolKey.sha256Fingerprint()
+
+        var blockedPeers: Set<PeerID> = []
+        let transport = MockTriBandTransport()
+        transport.peerCapabilities[bobShort] = [.uwbRanging, .wifiBulk]
+        transport.peerCapabilities[carolShort] = [.uwbRanging, .wifiBulk]
+
+        var blockedCancelledIDs: [String] = []
+        coordinator.configure(
+            transport: transport,
+            localFingerprint: { String(repeating: "a", count: 64) },
+            isPeerBlocked: { blockedPeers.contains($0.toShort()) },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { peerID in
+                switch peerID.toShort() {
+                case bobShort: return bobFP
+                case carolShort: return carolFP
+                default: return nil
+                }
+            },
+            onPeerVerifiedByUWB: { _ in },
+            onBlockedOutboundTransferCancelled: { transferID in
+                blockedCancelledIDs.append(transferID)
+            }
+        )
+
+        uwb.setEnabled(true)
+        wifi.setEnabled(true)
+
+        let groupID = Data(repeating: 0x77, count: 16)
+        #expect(uwb.startCrewRanging(with: bobShort, groupID: groupID))
+        #expect(uwb.startCrewRanging(with: carolShort, groupID: groupID))
+        uwbBackend.emitSample(for: bobShort, distance: 1.5)
+        uwbBackend.emitSample(for: carolShort, distance: 3.0)
+        #expect(radarStore.activeUWBSample(forFingerprint: bobFP)?.distanceMeters == 1.5)
+        #expect(radarStore.activeUWBSample(forFingerprint: carolFP)?.distanceMeters == 3.0)
+
+        let filePacket = BitchatFilePacket(
+            fileName: "photo.jpg",
+            fileSize: 24_000,
+            mimeType: "image/jpeg",
+            content: Data(repeating: 0x2A, count: 24_000)
+        )
+        var bobFallback = false
+        #expect(wifi.startBulkSend(
+            filePacket,
+            to: bobShort,
+            transferID: "coord-bob-tx",
+            onFallbackToBLE: { bobFallback = true }
+        ))
+        let listenerStarted = await TestHelpers.waitUntil({
+            wifiBackend.startedListenerTransferIDs.contains("coord-bob-tx")
+        })
+        #expect(listenerStarted)
+
+        let uwbCountBeforeBlock = transport.sentUWB.count
+        blockedPeers.insert(bobShort)
+        // Call with full 64-hex PeerID to verify alias normalization clears short-keyed sessions and radar samples.
+        let returnedCancelledIDs = coordinator.handlePeerBlocked(bobFull)
+
+        #expect(returnedCancelledIDs == ["coord-bob-tx"])
+        #expect(blockedCancelledIDs == ["coord-bob-tx"])
+
+        #expect(!uwb.activeSessionPeers.contains(bobShort))
+        #expect(uwb.activeSessionPeers.contains(carolShort))
+        #expect(transport.sentUWB.count == uwbCountBeforeBlock)
+        #expect(transport.cancelledPendingPayloads == [bobShort])
+        #expect(wifi.activeTransferCount == 0)
+        #expect(wifiBackend.cancelledTransferIDs.contains("coord-bob-tx"))
+        #expect(!bobFallback)
+        #expect(radarStore.activeUWBSample(forFingerprint: bobFP) == nil)
+        #expect(radarStore.activeUWBSample(forFingerprint: carolFP)?.distanceMeters == 3.0)
+
+        // Verify `BLENoiseSessionQueues.removeTriBandPayloads` strips Tri-Band control payloads
+        // for the blocked peer without dropping unrelated peers or non-Tri-Band control messages.
+        var queues = BLENoiseSessionQueues()
+        queues.appendTypedPayload(NoisePayload(type: .uwbHandshake, data: Data([0x01])).encode(), for: bobShort)
+        queues.appendTypedPayload(NoisePayload(type: .wifiBulkOffer, data: Data([0x02])).encode(), for: bobShort)
+        queues.appendTypedPayload(NoisePayload(type: .wifiBulkAccept, data: Data([0x03])).encode(), for: bobShort)
+        queues.appendTypedPayload(NoisePayload(type: .readReceipt, data: Data([0x04])).encode(), for: bobShort)
+        queues.appendTypedPayload(NoisePayload(type: .uwbHandshake, data: Data([0x05])).encode(), for: carolShort)
+
+        queues.removeTriBandPayloads(for: bobFull)
+        let remainingBob = queues.takeTypedPayloads(for: bobShort)
+        #expect(remainingBob.count == 1)
+        #expect(remainingBob.first?.payload.first == NoisePayloadType.readReceipt.rawValue)
+        #expect(queues.takeTypedPayloads(for: carolShort).count == 1)
+    }
+
+    @Test func chatViewModelMeshBlockAndCommandBlockTriggerTriBandTeardown() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suite = "chat.triband.block.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defaults.removePersistentDomain(forName: suite)
+            defer {
+                TriBandRadioCoordinator.shared.resetForPanic()
+                TransferProgressManager.shared.resetForPanic()
+                CrewRadarStore.shared.wipe()
+                defaults.removePersistentDomain(forName: suite)
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let transport = MockTransport()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                panicMediaWipe: {}
+            )
+
+            let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+            let carolID = PeerID(str: "cccccccccccccccc")
+            let bobFP = String(repeating: "b", count: 64)
+            let carolFP = String(repeating: "c", count: 64)
+
+            transport.peerFingerprints[bobID] = bobFP
+            transport.peerFingerprints[carolID] = carolFP
+            transport.privateMediaPolicies[bobID] = .encrypted
+            transport.privateMediaPolicies[carolID] = .encrypted
+            transport.privateMediaReceiptSessionGenerations[bobID] = UUID()
+            transport.privateMediaReceiptSessionGenerations[carolID] = UUID()
+            transport.simulateConnect(bobID, nickname: "bob")
+            transport.simulateConnect(carolID, nickname: "carol")
+
+            let peersLoaded = await TestHelpers.waitUntil({
+                viewModel.getPeerIDForNickname("bob") == bobID
+                    && viewModel.getPeerIDForNickname("carol") == carolID
+            })
+            #expect(peersLoaded)
+
+            let triBandTransport = MockTriBandTransport()
+            triBandTransport.peerCapabilities[bobID] = [.wifiBulk]
+            triBandTransport.peerCapabilities[carolID] = [.wifiBulk]
+            TriBandRadioCoordinator.shared.configure(
+                transport: triBandTransport,
+                localFingerprint: { String(repeating: "a", count: 64) },
+                isPeerBlocked: { [weak viewModel] peerID in
+                    viewModel?.isPeerBlocked(peerID) ?? false
+                },
+                hasEstablishedNoiseSession: { [weak viewModel] peerID in
+                    viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
+                },
+                peerFingerprint: { [weak viewModel] peerID in
+                    viewModel?.getFingerprint(for: peerID)
+                },
+                onPeerVerifiedByUWB: { [weak viewModel] peerID in
+                    viewModel?.verifyFingerprint(for: peerID)
+                },
+                onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
+                    viewModel?.failBlockedWiFiMediaTransfers([transferID])
+                }
+            )
+
+            let t1 = Date()
+            CrewRadarStore.shared.recordUWBSample(
+                UWBRangingSample(peerID: bobID, distanceMeters: 1.4, direction: nil, timestamp: t1),
+                forFingerprint: bobFP
+            )
+            CrewRadarStore.shared.recordUWBSample(
+                UWBRangingSample(peerID: carolID, distanceMeters: 2.8, direction: nil, timestamp: t1),
+                forFingerprint: carolFP
+            )
+
+            // 1. UI mesh block (`setMeshPeerBlocked(..., blocked: true, ...)`) clears Bob's UWB radar sample
+            //    and queued Tri-Band control payloads without disturbing Carol.
+            viewModel.blockMeshPeer(peerID: bobID, displayName: "bob")
+            #expect(identityManager.isBlocked(fingerprint: bobFP))
+            #expect(CrewRadarStore.shared.activeUWBSample(forFingerprint: bobFP) == nil)
+            #expect(CrewRadarStore.shared.activeUWBSample(forFingerprint: carolFP) != nil)
+            #expect(triBandTransport.cancelledPendingPayloads.contains(bobID))
+
+            // 2. Unblocking Bob does not disturb Carol's radar sample, and `/block @bob`
+            //    via CommandProcessor (`blockUser`) also triggers Tri-Band teardown.
+            viewModel.unblockMeshPeer(peerID: bobID, displayName: "bob")
+            #expect(!identityManager.isBlocked(fingerprint: bobFP))
+            #expect(CrewRadarStore.shared.activeUWBSample(forFingerprint: carolFP) != nil)
+
+            let t2 = Date()
+            CrewRadarStore.shared.recordUWBSample(
+                UWBRangingSample(peerID: bobID, distanceMeters: 1.9, direction: nil, timestamp: t2),
+                forFingerprint: bobFP
+            )
+            CrewRadarStore.shared.recordUWBSample(
+                UWBRangingSample(peerID: carolID, distanceMeters: 2.8, direction: nil, timestamp: t2),
+                forFingerprint: carolFP
+            )
+            let result = viewModel.commandProcessor.process("/block @bob")
+            if case .success = result {
+            } else {
+                Issue.record("Expected /block @bob to succeed, got \(result)")
+            }
+            #expect(identityManager.isBlocked(fingerprint: bobFP))
+            #expect(CrewRadarStore.shared.activeUWBSample(forFingerprint: bobFP) == nil)
+            #expect(CrewRadarStore.shared.activeUWBSample(forFingerprint: carolFP) != nil)
+
+            // 3. Outbound Wi-Fi Bulk transfers (both retained `<= 4 MiB` and unretained) fail cleanly
+            //    on peer block: unretained bubbles are NOT deleted, retained retry records do NOT fire
+            //    over BLE on reconnect/re-auth (while blocked OR after unblock), and Carol stays active.
+            viewModel.unblockMeshPeer(peerID: bobID, displayName: "bob")
+            let wifiDefaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: wifiDefaults)
+            let wifiBackend = LoopbackWiFiBulkBackend()
+            wifiBackend.delayListenerStartNanoseconds = 60_000_000
+            let wifi = WiFiBulkTransferService(
+                backend: wifiBackend,
+                userDefaults: wifiDefaults,
+                offerTimeoutSeconds: 30.0,
+                transferTimeoutSeconds: 30.0,
+                transferProgressManager: .shared
+            )
+            wifi.setEnabled(true)
+            let coordinator = TriBandRadioCoordinator(
+                uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: wifiDefaults),
+                wifiBulkService: wifi,
+                loraBridgeService: LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: wifiDefaults),
+                crewRadarStore: CrewRadarStore()
+            )
+            coordinator.configure(
+                transport: triBandTransport,
+                localFingerprint: { String(repeating: "a", count: 64) },
+                isPeerBlocked: { [weak viewModel] peerID in
+                    viewModel?.isPeerBlocked(peerID) ?? false
+                },
+                hasEstablishedNoiseSession: { [weak viewModel] peerID in
+                    viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
+                },
+                peerFingerprint: { [weak viewModel] peerID in
+                    viewModel?.getFingerprint(for: peerID)
+                },
+                onPeerVerifiedByUWB: { _ in },
+                onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
+                    viewModel?.failBlockedWiFiMediaTransfers([transferID])
+                }
+            )
+
+            let bobRetainedFile = "img_\(UUID().uuidString).jpg"
+            let carolRetainedFile = "img_\(UUID().uuidString).jpg"
+            let bobRetainedPacket = BitchatFilePacket(
+                fileName: bobRetainedFile,
+                fileSize: 20_000,
+                mimeType: "image/jpeg",
+                content: Data(repeating: 0x7E, count: 20_000)
+            )
+            let bobUnretainedPacket = BitchatFilePacket(
+                fileName: "unretained.bin",
+                fileSize: 20_000,
+                mimeType: "application/octet-stream",
+                content: Data(repeating: 0x7C, count: 20_000)
+            )
+            let carolPacket = BitchatFilePacket(
+                fileName: carolRetainedFile,
+                fileSize: 20_000,
+                mimeType: "image/jpeg",
+                content: Data(repeating: 0x7F, count: 20_000)
+            )
+            let bobRetainedMsgID = try #require(PrivateMediaMessageIdentity.stableID(
+                for: bobRetainedPacket,
+                senderPeerID: viewModel.myPeerID,
+                recipientPeerID: bobID
+            ))
+            let carolMsgID = try #require(PrivateMediaMessageIdentity.stableID(
+                for: carolPacket,
+                senderPeerID: viewModel.myPeerID,
+                recipientPeerID: carolID
+            ))
+            let bobUnretainedMsgID = "msg-bob-wifi-unretained"
+            let bobRetainedTxID = "tx-bob-wifi-retained"
+            let bobUnretainedTxID = "tx-bob-wifi-unretained"
+            let carolTxID = "tx-carol-wifi-retained"
+
+            viewModel.seedPrivateChat([
+                BitchatMessage(
+                    id: bobRetainedMsgID,
+                    sender: viewModel.nickname,
+                    content: "[IMAGE] \(bobRetainedFile)",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "bob",
+                    senderPeerID: viewModel.myPeerID,
+                    deliveryStatus: .sending
+                ),
+                BitchatMessage(
+                    id: bobUnretainedMsgID,
+                    sender: viewModel.nickname,
+                    content: "[FILE] unretained.bin",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "bob",
+                    senderPeerID: viewModel.myPeerID,
+                    deliveryStatus: .sending
+                )
+            ], for: bobID)
+            viewModel.seedPrivateChat([
+                BitchatMessage(
+                    id: carolMsgID,
+                    sender: viewModel.nickname,
+                    content: "[IMAGE] \(carolRetainedFile)",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "carol",
+                    senderPeerID: viewModel.myPeerID,
+                    deliveryStatus: .sending
+                )
+            ], for: carolID)
+
+            viewModel.mediaTransferCoordinator.registerTransfer(transferId: bobRetainedTxID, messageID: bobRetainedMsgID)
+            viewModel.mediaTransferCoordinator.retainForReconnectRetryIfEligible(
+                bobRetainedPacket,
+                peerID: bobID,
+                messageID: bobRetainedMsgID,
+                activeTransferID: bobRetainedTxID
+            )
+            viewModel.mediaTransferCoordinator.registerTransfer(transferId: bobUnretainedTxID, messageID: bobUnretainedMsgID)
+            viewModel.mediaTransferCoordinator.registerTransfer(transferId: carolTxID, messageID: carolMsgID)
+            viewModel.mediaTransferCoordinator.retainForReconnectRetryIfEligible(
+                carolPacket,
+                peerID: carolID,
+                messageID: carolMsgID,
+                activeTransferID: carolTxID
+            )
+
+            var bobFallback = false
+            #expect(wifi.startBulkSend(bobRetainedPacket, to: bobID, transferID: bobRetainedTxID, onFallbackToBLE: { bobFallback = true }))
+            #expect(wifi.startBulkSend(bobUnretainedPacket, to: bobID, transferID: bobUnretainedTxID, onFallbackToBLE: { bobFallback = true }))
+            #expect(wifi.startBulkSend(carolPacket, to: carolID, transferID: carolTxID, onFallbackToBLE: {}))
+
+            let progressActive = await TestHelpers.waitUntil({
+                if case .partiallyDelivered = viewModel.privateChats[bobID]?.first(where: { $0.id == bobRetainedMsgID })?.deliveryStatus,
+                   case .partiallyDelivered = viewModel.privateChats[bobID]?.first(where: { $0.id == bobUnretainedMsgID })?.deliveryStatus {
+                    return TransferProgressManager.shared.snapshot(id: bobRetainedTxID) != nil
+                        && TransferProgressManager.shared.snapshot(id: bobUnretainedTxID) != nil
+                        && TransferProgressManager.shared.snapshot(id: carolTxID) != nil
+                }
+                return false
+            })
+            #expect(progressActive)
+
+            let cancelledLock = OSAllocatedUnfairLock(initialState: Set<String>())
+            let cancelSink = TransferProgressManager.shared.publisher.sink { event in
+                if case .cancelled(let id, _, _) = event {
+                    cancelledLock.withLock { _ = $0.insert(id) }
+                }
+            }
+            defer { cancelSink.cancel() }
+
+            viewModel.blockMeshPeer(peerID: bobID, displayName: "bob")
+            let cancelledFromCoordinator = coordinator.handlePeerBlocked(bobID)
+            #expect(Set(cancelledFromCoordinator) == [bobRetainedTxID, bobUnretainedTxID])
+            #expect(!bobFallback)
+
+            // Wait for TransferProgressManager's async `.cancelled` events to drain through DispatchQueue.main.
+            let cancelledDrained = await TestHelpers.waitUntil({
+                cancelledLock.withLock {
+                    $0.contains(bobRetainedTxID) && $0.contains(bobUnretainedTxID)
+                }
+                    && TransferProgressManager.shared.snapshot(id: bobRetainedTxID) == nil
+                    && TransferProgressManager.shared.snapshot(id: bobUnretainedTxID) == nil
+            })
+            #expect(cancelledDrained)
+            await Task.yield()
+
+            #expect(viewModel.mediaTransferCoordinator.reconnectRetryRecords[bobRetainedMsgID] == nil)
+            #expect(viewModel.mediaTransferCoordinator.messageIDToTransferId[bobRetainedMsgID] == nil)
+            #expect(viewModel.mediaTransferCoordinator.messageIDToTransferId[bobUnretainedMsgID] == nil)
+            if case .failed = viewModel.privateChats[bobID]?.first(where: { $0.id == bobRetainedMsgID })?.deliveryStatus {
+            } else {
+                Issue.record("Expected retained Wi-Fi bulk transfer to become .failed on block")
+            }
+            if case .failed = viewModel.privateChats[bobID]?.first(where: { $0.id == bobUnretainedMsgID })?.deliveryStatus {
+            } else {
+                Issue.record("Expected unretained Wi-Fi bulk transfer to remain visible as .failed on block")
+            }
+
+            // Reconnect/reauth while STILL blocked, and after unblock within 120s, must NOT re-send via BLE.
+            transport.privateMediaReceiptSessionGenerations[bobID] = UUID()
+            viewModel.mediaTransferCoordinator.peerDidReconnect(bobID)
+            viewModel.mediaTransferCoordinator.peerDidAuthenticate(bobID)
+            let settledBlocked = await TestHelpers.waitUntil({
+                viewModel.mediaTransferCoordinator.peersResolvingReconnectRetry[bobID] == nil
+            })
+            #expect(settledBlocked)
+            #expect(transport.sentPrivateFiles.isEmpty)
+
+            viewModel.unblockMeshPeer(peerID: bobID, displayName: "bob")
+            transport.privateMediaReceiptSessionGenerations[bobID] = UUID()
+            viewModel.mediaTransferCoordinator.peerDidReconnect(bobID)
+            viewModel.mediaTransferCoordinator.peerDidAuthenticate(bobID)
+            let settledUnblocked = await TestHelpers.waitUntil({
+                viewModel.mediaTransferCoordinator.peersResolvingReconnectRetry[bobID] == nil
+            })
+            #expect(settledUnblocked)
+            #expect(transport.sentPrivateFiles.isEmpty)
+
+            // Carol's Wi-Fi bulk transfer and retained retry state stay intact.
+            #expect(viewModel.mediaTransferCoordinator.reconnectRetryRecords[carolMsgID] != nil)
+            #expect(viewModel.mediaTransferCoordinator.messageIDToTransferId[carolMsgID] == carolTxID)
+            #expect(TransferProgressManager.shared.snapshot(id: carolTxID) != nil)
+        }
     }
 }
