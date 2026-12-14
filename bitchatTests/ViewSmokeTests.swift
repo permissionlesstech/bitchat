@@ -247,6 +247,14 @@ private func makeTemporaryImageURL() throws -> URL {
 @MainActor
 struct ViewSmokeTests {
     #if os(iOS)
+    private func findScrollView(in view: UIView) -> UIScrollView? {
+        if let sv = view as? UIScrollView { return sv }
+        for subview in view.subviews {
+            if let found = findScrollView(in: subview) { return found }
+        }
+        return nil
+    }
+
     @Test("Places filtering and chat navigation fit the same compact header")
     func compactSearchHeaders() {
         let feed = ChatSearchBar.feedFilter(query: .constant("meetup"), onClose: {})
@@ -1034,14 +1042,6 @@ struct ViewSmokeTests {
         #expect(featureModels.publicChatModel.activeChannel == .location(channel))
         #expect(featureModels.publicChatModel.messages.count == 2)
 
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
-
         func assertSingleTopInset(for hostController: UIHostingController<some View>, label: String) {
             let scrollView = findScrollView(in: hostController.view)
             #expect(scrollView != nil, "\(label): expected UIScrollView")
@@ -1144,14 +1144,6 @@ struct ViewSmokeTests {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         try? await Task.sleep(nanoseconds: 150_000_000)
-
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
 
         func assertPinnedUnderHeader(_ label: String, maxExtraTop: CGFloat = 80) {
             host.view.setNeedsLayout()
@@ -1590,14 +1582,6 @@ struct ViewSmokeTests {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
 
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
-
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
@@ -1674,14 +1658,6 @@ struct ViewSmokeTests {
         try? await Task.sleep(nanoseconds: 550_000_000)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
 
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
@@ -1777,14 +1753,6 @@ struct ViewSmokeTests {
         state.jumpRequestID += 1
         try? await Task.sleep(nanoseconds: 80_000_000)
 
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
-
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
@@ -1872,14 +1840,6 @@ struct ViewSmokeTests {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
 
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
-
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
@@ -1907,22 +1867,39 @@ struct ViewSmokeTests {
                     arrived = .now
                     return false
                 }
-                return start.duration(to: .now) >= .milliseconds(100)
+                // Let the final 340 ms composer checkpoint pass before moving back into history.
+                return start.duration(to: .now) >= .milliseconds(400)
             }
             #expect(settled, "Expected bottom after \(action) (offsetY=\(sv.contentOffset.y), maxY=\(bottom))")
         }
 
-        // 1. Typing a reply in the composer scrolls the list to the bottom.
+        // A saved draft appearing after the list mounts isn't typing.
+        let key = ComposerDraftStore.Key.privateChat(stableID: peerID.id)
+        ComposerDraftStore.save("On my", for: key, scope: draftModel.id)
+        draftModel.switchDraft(to: key)
+        #expect(draftModel.messageText == "On my")
+        let jumpedOnRestore = await TestHelpers.waitUntil({
+            host.view.layoutIfNeeded()
+            return sv.contentOffset.y >= maxYBefore - 100
+        }, timeout: 0.45)
+        #expect(!jumpedOnRestore, "Restoring the draft should preserve the unread landing")
+
+        // Edit alone must follow, without focus or reply selection masking it.
+        draftModel.textFieldText = "On my way!"
+        await expectSettledAtBottom(after: "typing alone")
+
+        func returnToHistory() async {
+            sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            #expect(sv.contentOffset.y < maxYBefore - 100)
+        }
+        await returnToHistory()
         draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
-        draftModel.replaceText("On my way!")
-        await expectSettledAtBottom(after: "typing a reply")
+        await expectSettledAtBottom(after: "selecting reply alone")
 
-        // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
-        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 80_000_000)
-
+        await returnToHistory()
         let replyText = draftModel.takeMessageToSend() ?? "On my way!"
         viewModel.conversations.append(
             BitchatMessage(

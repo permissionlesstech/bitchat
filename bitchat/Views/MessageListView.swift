@@ -1563,8 +1563,8 @@ private struct ComposerDraftScrollObserver: View {
         Color.clear
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
-            .onChange(of: draftModel.messageText) { oldText, newText in
-                guard isActiveTarget, !newText.isEmpty, newText != oldText else { return }
+            .onChange(of: draftModel.typingRevision) {
+                guard isActiveTarget else { return }
                 onComposerTrigger(.typing)
             }
             .onChange(of: draftModel.replyTarget) { oldTarget, newTarget in

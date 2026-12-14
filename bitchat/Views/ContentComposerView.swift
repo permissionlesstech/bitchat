@@ -251,7 +251,7 @@ private struct ComposerTextField: View {
 
     var body: some View {
         let text = draftModel.messageText
-        TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
+        TextField("", text: $draftModel.textFieldText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
             .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
     }
@@ -272,7 +272,7 @@ private extension ContentComposerView {
             ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
         } else {
             // Older SwiftUI text fields expose the draft text without the selection.
-            TextField("", text: $draftModel.messageText, prompt: prompt)
+            TextField("", text: $draftModel.textFieldText, prompt: prompt)
                 .focused(isTextFieldFocused)
                 .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
         }
