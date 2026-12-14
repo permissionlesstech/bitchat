@@ -1763,6 +1763,233 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             }
         }
     }
+
+    nonisolated private static func makeRuntimeTestVoiceRecorder(
+        coordinator: AudioSessionCoordinator,
+        factory: any VoiceAudioRecorderCreating & Sendable,
+        outputDirectory: URL
+    ) -> VoiceRecorder {
+        VoiceRecorder(
+            sessionCoordinator: coordinator,
+            recorderFactory: factory,
+            permissionGranted: { true },
+            paddingInterval: 0,
+            outputDirectory: outputDirectory
+        )
+    }
+
+    @MainActor
+    @Test("AppRuntime cancels active and suspended outgoing voice captures on ephemeral terminate while preserving drafts and Everyday PTT channel")
+    func applicationWillTerminateCancelsOutgoingVoiceCapturesBeforeWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-voice-term-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-voice-term-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+            }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { false }
+            )
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+
+            final class RuntimeTestSession: SessionApplying, @unchecked Sendable {
+                private let lock = NSLock()
+                private let gate = DispatchSemaphore(value: 0)
+                private let gateFirst: Bool
+                private var gated = false
+                private var _calls: [Bool] = []
+                private var _didEnterGate = false
+
+                init(gateFirst: Bool = false) { self.gateFirst = gateFirst }
+
+                var calls: [Bool] { lock.withLock { _calls } }
+                var didEnterGate: Bool { lock.withLock { _didEnterGate } }
+
+                func setCategory(_ category: AudioSessionCoordinator.Category) throws {}
+
+                func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {
+                    let shouldWait = lock.withLock { () -> Bool in
+                        _calls.append(active)
+                        guard active, gateFirst, !gated else { return false }
+                        gated = true
+                        _didEnterGate = true
+                        return true
+                    }
+                    if shouldWait {
+                        gate.wait()
+                    }
+                }
+
+                func releaseGate() {
+                    gate.signal()
+                }
+            }
+
+            final class RuntimeTestRecorder: VoiceAudioRecording, @unchecked Sendable {
+                private let lock = NSLock()
+                private var _isRecording = false
+                private var _stopCount = 0
+
+                var isRecording: Bool { lock.withLock { _isRecording } }
+                var stopCount: Int { lock.withLock { _stopCount } }
+
+                func prepareToRecord() -> Bool { true }
+                func record(forDuration duration: TimeInterval) -> Bool {
+                    lock.withLock { _isRecording = true }
+                    return true
+                }
+                func stop() {
+                    lock.withLock {
+                        _stopCount += 1
+                        _isRecording = false
+                    }
+                }
+            }
+
+            final class RuntimeTestRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
+                private let lock = NSLock()
+                private var _recorders: [RuntimeTestRecorder] = []
+                private var _urls: [URL] = []
+
+                var recorders: [RuntimeTestRecorder] { lock.withLock { _recorders } }
+                var urls: [URL] { lock.withLock { _urls } }
+
+                func makeRecorder(url: URL) throws -> any VoiceAudioRecording {
+                    try Data([0x01]).write(to: url)
+                    let recorder = RuntimeTestRecorder()
+                    lock.withLock {
+                        _recorders.append(recorder)
+                        _urls.append(url)
+                    }
+                    return recorder
+                }
+            }
+
+            @MainActor
+            final class AutoGrantSession: VoiceCaptureSession {
+                private let wrapped: VoiceCaptureSession
+                var isLive: Bool { wrapped.isLive }
+                init(_ wrapped: VoiceCaptureSession) { self.wrapped = wrapped }
+                func requestPermission() async -> Bool { true }
+                func start() async throws { try await wrapped.start() }
+                func finish() async -> URL? { await wrapped.finish() }
+                func cancel() async { await wrapped.cancel() }
+                func panicCancelSynchronously() { wrapped.panicCancelSynchronously() }
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager()),
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "voicenotes/outgoing"
+            )
+
+            let draftModel = ComposerDraftModel()
+            draftModel.replaceText("ram-only draft")
+
+            let activeSession = RuntimeTestSession()
+            let activeCoordinator = AudioSessionCoordinator(session: activeSession)
+            let activeFactory = RuntimeTestRecorderFactory()
+            let activeVoiceRecorder = Self.makeRuntimeTestVoiceRecorder(
+                coordinator: activeCoordinator,
+                factory: activeFactory,
+                outputDirectory: outgoingVoiceDir
+            )
+            let activeVM = VoiceRecordingViewModel()
+            activeVM.sessionProvider = { AutoGrantSession(VoiceNoteCaptureSession(recorder: activeVoiceRecorder)) }
+
+            let suspendedSession = RuntimeTestSession(gateFirst: true)
+            defer { suspendedSession.releaseGate() }
+            let suspendedCoordinator = AudioSessionCoordinator(session: suspendedSession)
+            let suspendedFactory = RuntimeTestRecorderFactory()
+            let suspendedVoiceRecorder = Self.makeRuntimeTestVoiceRecorder(
+                coordinator: suspendedCoordinator,
+                factory: suspendedFactory,
+                outputDirectory: outgoingVoiceDir
+            )
+            let suspendedVM = VoiceRecordingViewModel()
+            suspendedVM.sessionProvider = { AutoGrantSession(VoiceNoteCaptureSession(recorder: suspendedVoiceRecorder)) }
+
+            let secondWindowID = UUID()
+            runtime.appChromeModel.setLocalMediaWipePreparation({ [weak activeVM] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: activeVM)
+            }, id: draftModel.id)
+            runtime.appChromeModel.setLocalMediaWipePreparation({ [weak suspendedVM] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: suspendedVM)
+            }, id: secondWindowID)
+            defer {
+                runtime.appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
+                runtime.appChromeModel.setLocalMediaWipePreparation(nil, id: secondWindowID)
+            }
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                activeVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                #expect(await TestHelpers.waitUntil({
+                    if case .recording = activeVM.state {
+                        return activeFactory.recorders.count == 1
+                    }
+                    return false
+                }))
+                let runningRecorder = try #require(activeFactory.recorders.first)
+                let activeURL = try #require(activeFactory.urls.first)
+                #expect(FileManager.default.fileExists(atPath: activeURL.path))
+
+                suspendedVM.start(shouldShow: true, target: .publicMesh, owner: ContentView.SystemPTTOwner.channel)
+                #expect(await TestHelpers.waitUntil({ suspendedSession.didEnterGate }))
+                #expect(suspendedVM.state == .preparing)
+
+                #if os(iOS)
+                let everydayPTTChannel = SystemPTTChannelInfo(
+                    channelKey: "mesh.public",
+                    displayName: "Nearby (#mesh)",
+                    target: .publicMesh
+                )
+                SystemPTTChannelManager.shared.joinChannel(everydayPTTChannel)
+                defer { SystemPTTChannelManager.shared.leaveCurrentChannel() }
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                #endif
+
+                runtime.applicationWillTerminate()
+                #if os(iOS)
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                SystemPTTChannelManager.shared.leaveCurrentChannel()
+                #endif
+                suspendedSession.releaseGate()
+                await activeCoordinator.drain()
+                await suspendedCoordinator.drain()
+
+                #expect(runningRecorder.stopCount == 1)
+                #expect(!runningRecorder.isRecording)
+                #expect(!FileManager.default.fileExists(atPath: activeURL.path))
+                #expect(activeVM.state == .idle)
+                #expect(suspendedVM.state == .idle)
+                #expect(await TestHelpers.waitUntil({
+                    suspendedSession.calls == [true, false]
+                }))
+                #expect(suspendedFactory.recorders.isEmpty)
+                let remaining = (try? FileManager.default.contentsOfDirectory(
+                    at: outgoingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(remaining.isEmpty)
+                #expect(draftModel.messageText == "ram-only draft")
+            }
+        }
+    }
 }
 
 private actor WakeAsyncGate {

@@ -375,6 +375,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
+    /// Per-window hooks that synchronously cancel active outgoing voice capture
+    /// before local media wipes (`clearPersistedPrivateHistory` and ephemeral
+    /// `applicationWillTerminate`), keyed by window ID so closing one window
+    /// never clears another window's hook.
+    var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
     let groupOutboxStore: GroupOutboxStore?

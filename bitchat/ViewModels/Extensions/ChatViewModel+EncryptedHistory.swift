@@ -180,6 +180,21 @@ extension ChatViewModel {
         )
     }
 
+    func setLocalMediaWipePreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
+        if let preparation {
+            localMediaWipePreparations[id] = preparation
+        } else {
+            localMediaWipePreparations.removeValue(forKey: id)
+        }
+    }
+
+    func prepareForLocalMediaWipe() {
+        let preparations = Array(localMediaWipePreparations.values)
+        for preparation in preparations {
+            preparation()
+        }
+    }
+
     func clearPersistedPrivateHistory() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
@@ -187,6 +202,7 @@ extension ChatViewModel {
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         mediaTransferCoordinator.cancelPendingImagePreparation()
         liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+        prepareForLocalMediaWipe()
         if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
             VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
             localMediaStore.clearAllMedia()

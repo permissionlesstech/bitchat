@@ -154,6 +154,9 @@ struct ContentView: View {
                         clearImagePreview: { sheets.isImagePreviewPresented = false }
                     )
                 }, id: draftModel.id)
+                appChromeModel.setLocalMediaWipePreparation({ [weak voiceRecordingVM] in
+                    Self.prepareForLocalMediaWipe(voiceRecordingVM: voiceRecordingVM)
+                }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
                     isTextFieldFocused = true
@@ -292,6 +295,7 @@ struct ContentView: View {
                 draftModel.cancelAutocompleteDebounce()
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
+                appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
             }
     }
 
@@ -818,6 +822,16 @@ struct ContentView: View {
         // persisted drafts — otherwise the next inactive/background
         // transition would write the pre-wipe draft back.
         draftModel?.resetForPanic()
+    }
+
+    @MainActor
+    static func prepareForLocalMediaWipe(
+        voiceRecordingVM: VoiceRecordingViewModel?
+    ) {
+        // Cancel active, suspended-acquire, or finalizing outgoing voice
+        // capture synchronously before local media deletion proceeds, without
+        // wiping composer drafts or leaving Everyday Mode System PTT channels.
+        voiceRecordingVM?.panicWipe()
     }
 }
 

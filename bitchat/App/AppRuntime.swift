@@ -692,6 +692,7 @@ final class AppRuntime {
                     .suspendForPanicReset()
                 chatViewModel.mediaTransferCoordinator.resetForPanic()
                 chatViewModel.liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+                chatViewModel.prepareForLocalMediaWipe()
                 VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
                 localMediaStore.clearAllMedia()
             } else {
