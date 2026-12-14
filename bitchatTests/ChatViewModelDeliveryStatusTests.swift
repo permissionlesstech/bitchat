@@ -494,6 +494,7 @@ struct ChatViewModelDeliveryStatusTests {
 
         // The clear reached the durable snapshot: the next relaunch restores
         // nothing.
+        await viewModel.messageRouter.waitForOutboxWrites()
         #expect(MessageOutboxStore(keychain: keychain, fileURL: fileURL).load().isEmpty)
     }
 

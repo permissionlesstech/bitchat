@@ -23,7 +23,7 @@ import UIKit
 /// in the Keychain (after-first-unlock, this device only), on top of iOS file
 /// protection. Wiped on panic alongside the courier store.
 final class MessageOutboxStore: @unchecked Sendable {
-    struct QueuedMessage: Codable, Equatable {
+    struct QueuedMessage: Codable, Equatable, Sendable {
         let content: String
         let nickname: String
         let messageID: String
@@ -115,6 +115,25 @@ final class MessageOutboxStore: @unchecked Sendable {
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
     private let beforeRecoveryNotification: () -> Void
     private let lock = NSLock()
+    private let writer = DispatchQueue(label: "chat.bitchat.outbox.writer", qos: .userInitiated)
+    struct Removal: Sendable {
+        let messageID: String
+        let peers: Set<PeerID>?
+    }
+
+    /// At most one snapshot is being written and one newer snapshot is
+    /// waiting. Superseded snapshots can go, but receipts for mail hidden by
+    /// protected data and ordered first-send callbacks must survive batching.
+    private struct Commit: Sendable {
+        var snapshot: Snapshot
+        var changed = false
+        var removals: [Removal] = []
+        var completions: [@MainActor @Sendable () -> Void] = []
+    }
+
+    @MainActor private var activeCommitID: UUID?
+    @MainActor private var pendingCommit: Commit?
+    @MainActor private var deferredClaim: (@MainActor () -> Void)?
     private var diskState: DiskState = .unknown
     private var cachedSnapshot: Snapshot = [:]
     /// Mutations made after a protected-data load failed. They are merged
@@ -186,7 +205,9 @@ final class MessageOutboxStore: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.retryDeferredLoad()
+            self?.writer.async { [weak self] in
+                self?.retryDeferredLoad()
+            }
         }
         #endif
     }
@@ -199,7 +220,101 @@ final class MessageOutboxStore: @unchecked Sendable {
         #endif
     }
 
-    // MARK: - API (call from the router's actor; IO is small and atomic)
+    // MARK: - Router writes
+
+    @MainActor
+    func scheduleSave(
+        _ snapshot: Snapshot,
+        changed: Bool = true,
+        removal: Removal? = nil,
+        completion: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        if pendingCommit == nil { pendingCommit = Commit(snapshot: snapshot) }
+        pendingCommit?.snapshot = snapshot
+        if changed { pendingCommit?.changed = true }
+        if let removal { pendingCommit?.removals.append(removal) }
+        if let completion { pendingCommit?.completions.append(completion) }
+        startNextCommit()
+    }
+
+    @MainActor
+    private func startNextCommit() {
+        guard activeCommitID == nil, let commit = pendingCommit else { return }
+        pendingCommit = nil
+        let id = UUID()
+        activeCommitID = id
+        writer.async { [self] in
+            // An unknown receipt only needs a write if a locked launch can
+            // still hide its target. Even that check takes the store lock,
+            // so make it here, never on the UI actor during a write.
+            if hasDeferredDiskState {
+                for removal in commit.removals {
+                    if let peers = removal.peers {
+                        recordRemoval(messageID: removal.messageID, for: peers)
+                    } else {
+                        recordRemoval(messageID: removal.messageID)
+                    }
+                }
+                save(commit.snapshot)
+            } else if commit.changed {
+                save(commit.snapshot)
+            }
+            DispatchQueue.main.async { [self, completions = commit.completions] in
+                guard activeCommitID == id else { return }
+                if let claim = deferredClaim {
+                    if pendingCommit != nil {
+                        // A newer snapshot or removal arrived during recovery.
+                        // Keep handoffs in order behind that final merge.
+                        pendingCommit?.completions.insert(contentsOf: completions, at: 0)
+                        activeCommitID = nil
+                        startNextCommit()
+                        return
+                    }
+                    // Merge before releasing the initial sends. Recovery
+                    // flushes must not immediately resend a new handoff.
+                    deferredClaim = nil
+                    claim()
+                }
+                for completion in completions where activeCommitID == id { completion() }
+                guard activeCommitID == id else { return }
+                activeCommitID = nil
+                startNextCommit()
+            }
+        }
+    }
+
+    /// Keep recovery's unseen rows protected until every snapshot captured
+    /// before the merge has finished. Otherwise an older save can erase them
+    /// or a stale recovery can reintroduce a message acknowledged meanwhile.
+    @MainActor
+    private func deliverWhenIdle(generation: UInt64, handler: @escaping @MainActor @Sendable (Snapshot) -> Void) {
+        let claim = { @MainActor [weak self] in
+            if let latest = self?.claimPendingRecovery(generation: generation) {
+                handler(latest)
+            }
+        }
+        if activeCommitID != nil {
+            deferredClaim = claim
+        } else {
+            claim()
+        }
+    }
+
+    @MainActor
+    func wipe() {
+        activeCommitID = nil
+        pendingCommit = nil
+        deferredClaim = nil
+        // Panic is a synchronous barrier. No pre-wipe writer may recreate
+        // the deleted file or encryption key after the wipe returns.
+        writer.sync { clearStorage() }
+    }
+
+    #if DEBUG
+    @MainActor var hasPendingWrites: Bool { activeCommitID != nil }
+    #endif
+
+    // MARK: - Synchronous storage primitives
 
     /// True while protected-data deferral or recovery may still hide durable
     /// entries not yet visible in `MessageRouter`'s in-memory outbox.
@@ -319,8 +434,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         lock.unlock()
         if let unreported {
             Task { @MainActor [weak self] in
-                guard let latest = self?.claimPendingRecovery(generation: unreported.generation) else { return }
-                handler(latest)
+                self?.deliverWhenIdle(generation: unreported.generation, handler: handler)
             }
         }
     }
@@ -485,7 +599,7 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     /// Panic wipe: drop the queued mail and the key that could ever read it.
-    func wipe() {
+    private func clearStorage() {
         lock.lock()
         diskState = .loaded
         cachedSnapshot = [:]
@@ -753,8 +867,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         lock.unlock()
         guard let handler else { return }
         Task { @MainActor [weak self] in
-            guard let latest = self?.claimPendingRecovery(generation: generation) else { return }
-            handler(latest)
+            self?.deliverWhenIdle(generation: generation, handler: handler)
         }
     }
 

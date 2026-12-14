@@ -220,8 +220,12 @@ struct BLEPendingDeliveryTests {
     @Test(arguments: [false, true])
     func repeatedFlushBeforeHandshake(acknowledged: Bool) async throws {
         let mesh = SimulatedMesh()
-        let sender = mesh.addNode(nickname: "Sender").service
-        let receiver = mesh.addNode(nickname: "Receiver").service
+        // The first outbox handoff starts Noise before the simulated link
+        // opens. The MainActor can be parked at the drain below for longer
+        // than the real handshake timeout on a loaded parallel runner.
+        // Keep the handshake pending while testing coalescing and acks.
+        let sender = mesh.addNode(nickname: "Sender", handshakeTimeout: TestConstants.unlosableInterval).service
+        let receiver = mesh.addNode(nickname: "Receiver", handshakeTimeout: TestConstants.unlosableInterval).service
         let peer = receiver.myPeerID
         let recorder = SendRecorder()
         sender.eventDelegate = recorder

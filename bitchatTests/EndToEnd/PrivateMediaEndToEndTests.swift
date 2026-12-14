@@ -12,6 +12,22 @@ import Testing
 @Suite("Private media end to end", .serialized)
 struct PrivateMediaEndToEndTests {
     @Test
+    func fullFragmentQueueRejectsPlaceholderWithVisibleReason() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = makeService(baseDirectory: root)
+        let id = UUID().uuidString
+        let rejections = TransferCancellationRecorder()
+        let subscription = TransferProgressManager.shared.publisher.sink { rejections.record($0) }
+        defer { subscription.cancel() }
+        #expect(!service.handleFragmentTransferSubmitResult(.queueFull(transferId: id)))
+        #expect(await TestHelpers.waitUntil(
+            { rejections.reason(for: id)?.isEmpty == false },
+            timeout: TestConstants.settleTimeout
+        ))
+    }
+
+    @Test
     func privateMediaCancellationTombstonesAreCountBounded() async {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("private-media-tombstone-bound-\(UUID().uuidString)", isDirectory: true)
