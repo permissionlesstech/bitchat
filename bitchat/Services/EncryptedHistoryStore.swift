@@ -114,9 +114,9 @@ final class EncryptedHistoryStore: ObservableObject {
         var scopedReadReceipts: [ScopedReadReceipt]
         /// The subset of `scopedReadReceipts` whose READ was withheld.
         var scopedWithheldReadReceipts: [ScopedReadReceipt]
-        /// BitChat message IDs pre-inserted via NSE push handoff that still owe
+        /// BitChat messages pre-inserted via NSE push handoff that still owe
         /// their initial Nostr `DELIVERED` ACK once live relay replay arrives.
-        var pendingPushHandoffAckIDs: [String]
+        var pendingPushHandoffAcks: [PendingPushHandoffAck]
         /// Deleted message IDs of mesh and Noise-key threads.
         var deletedMessageIDs: [String]
         /// Deleted messages of `nostr_` threads, per thread.
@@ -136,7 +136,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: [String] = [],
             scopedReadReceipts: [ScopedReadReceipt] = [],
             scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
-            pendingPushHandoffAckIDs: [String] = [],
+            pendingPushHandoffAcks: [PendingPushHandoffAck] = [],
             deletedMessageIDs: [String] = [],
             deletedThreadMessages: [ThreadTombstone] = [],
             deletedBeforeByKey: [String: Date] = [:]
@@ -153,7 +153,7 @@ final class EncryptedHistoryStore: ObservableObject {
             self.withheldReadReceipts = withheldReadReceipts
             self.scopedReadReceipts = scopedReadReceipts
             self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
-            self.pendingPushHandoffAckIDs = pendingPushHandoffAckIDs
+            self.pendingPushHandoffAcks = pendingPushHandoffAcks
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedThreadMessages = deletedThreadMessages
             self.deletedBeforeByKey = deletedBeforeByKey
@@ -172,7 +172,7 @@ final class EncryptedHistoryStore: ObservableObject {
             case withheldReadReceipts
             case scopedReadReceipts
             case scopedWithheldReadReceipts
-            case pendingPushHandoffAckIDs
+            case pendingPushHandoffAcks
             case deletedMessageIDs
             case deletedThreadMessages
             case deletedBeforeByKey
@@ -196,16 +196,40 @@ final class EncryptedHistoryStore: ObservableObject {
             self.scopedWithheldReadReceipts = try container.decodeIfPresent(
                 [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
             ) ?? []
-            self.pendingPushHandoffAckIDs = try container.decodeIfPresent(
-                [String].self, forKey: .pendingPushHandoffAckIDs
+            self.pendingPushHandoffAcks = try container.decodeIfPresent(
+                [PendingPushHandoffAck].self, forKey: .pendingPushHandoffAcks
             ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedThreadMessages = try container.decodeIfPresent(
                 [ThreadTombstone].self, forKey: .deletedThreadMessages
             ) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
+            if !container.contains(.pendingPushHandoffAcks) {
+                let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+                let ids = try legacy.decodeIfPresent([String].self, forKey: .pendingPushHandoffAckIDs) ?? []
+                migratePendingPushHandoffAcks(Set(ids))
+            }
             if !container.contains(.scopedReadReceipts) {
                 movePlainReadRecordsIntoNostrThreads()
+            }
+        }
+
+        private enum LegacyKeys: String, CodingKey { case pendingPushHandoffAckIDs }
+
+        /// v2.2.2 saved only bare IDs. Don't guess between account threads
+        /// or attach a marker to a location DM with the same ID.
+        private mutating func migratePendingPushHandoffAcks(_ ids: Set<String>) {
+            guard !ids.isEmpty else { return }
+            var candidates: [String: [String]] = [:]
+            for (thread, messages) in messagesByPeerID where geoDMGeohashByPeerID[thread] == nil {
+                for message in messages where ids.contains(message.id) {
+                    candidates[message.id, default: []].append(thread)
+                }
+            }
+            for (id, threads) in candidates where threads.count == 1 {
+                pendingPushHandoffAcks.append(PendingPushHandoffAck(
+                    threadID: threads[0], messageID: id, recipientPubkeyHex: nil
+                ))
             }
         }
 
@@ -255,7 +279,6 @@ final class EncryptedHistoryStore: ObservableObject {
 
     nonisolated static let maxMessagesPerConversation = 500
     nonisolated static let maxDeletedMessageIDs = 512
-    nonisolated static let maxPendingPushHandoffAckIDs = 256
     nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
     private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
     #if os(iOS)
@@ -797,7 +820,7 @@ final class EncryptedHistoryStore: ObservableObject {
         withheldReadReceipts: Set<String> = [],
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
-        pendingPushHandoffAckIDs: Set<String> = [],
+        pendingPushHandoffAcks: Set<PendingPushHandoffAck> = [],
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -817,7 +840,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     withheldReadReceipts: withheldReadReceipts,
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-                    pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                    pendingPushHandoffAcks: pendingPushHandoffAcks,
                     now: now
                 )
             }
@@ -840,7 +863,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            pendingPushHandoffAcks: pendingPushHandoffAcks,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -855,7 +878,7 @@ final class EncryptedHistoryStore: ObservableObject {
         withheldReadReceipts: Set<String>,
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
-        pendingPushHandoffAckIDs: Set<String>,
+        pendingPushHandoffAcks: Set<PendingPushHandoffAck>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -863,10 +886,9 @@ final class EncryptedHistoryStore: ObservableObject {
         var firstUnreadMessageIDByPeerID: [String: String] = [:]
         var mappedKeys: [String: String] = [:]
         var mappedGeohashes: [String: String] = [:]
-        let trackPendingHandoffIDs = !pendingPushHandoffAckIDs.isEmpty
+        let trackPendingHandoffIDs = !pendingPushHandoffAcks.isEmpty
         let trackPlainReadIDs = !sentReadReceipts.isEmpty || !withheldReadReceipts.isEmpty
         let trackScopedReadIDs = !scopedReadReceipts.isEmpty || !scopedWithheldReadReceipts.isEmpty
-        var persistedMessageIDs = Set<String>()
         var plainThreadIDs = Set<String>()
         var persistedIDsByThreadID: [String: Set<String>] = [:]
 
@@ -891,18 +913,17 @@ final class EncryptedHistoryStore: ObservableObject {
             detached.reserveCapacity(bounded.count)
             let scopedThreadID = ScopedReadReceipt.threadID(for: peerID)
             let recordPlain = trackPlainReadIDs && scopedThreadID == nil
-            let recordScoped = trackScopedReadIDs && scopedThreadID != nil
-            var scopedThreadMessageIDs: Set<String>? = recordScoped ? Set<String>(minimumCapacity: bounded.count) : nil
+            // READ records need only `nostr_` threads. A pending push ACK can
+            // belong to any direct thread.
+            let recordThread = trackPendingHandoffIDs || (trackScopedReadIDs && scopedThreadID != nil)
+            var threadMessageIDs = Set<String>(minimumCapacity: recordThread ? bounded.count : 0)
 
             for message in bounded {
-                if trackPendingHandoffIDs {
-                    persistedMessageIDs.insert(message.id)
-                }
                 if recordPlain {
                     plainThreadIDs.insert(message.id)
                 }
-                if recordScoped {
-                    scopedThreadMessageIDs?.insert(message.id)
+                if recordThread {
+                    threadMessageIDs.insert(message.id)
                 }
                 detached.append(
                     BitchatMessage(
@@ -922,8 +943,8 @@ final class EncryptedHistoryStore: ObservableObject {
                 )
             }
             messagesByPeerID[rawPeerID] = detached
-            if let scopedThreadID, let scopedThreadMessageIDs {
-                persistedIDsByThreadID[scopedThreadID] = scopedThreadMessageIDs
+            if recordThread {
+                persistedIDsByThreadID[rawPeerID] = threadMessageIDs
             }
 
             if conversation.isUnread {
@@ -966,9 +987,8 @@ final class EncryptedHistoryStore: ObservableObject {
         let retainedScopedWithheld = scopedWithheldReadReceipts.isEmpty ? [] : ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
             Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
         ))
-        let retainedPendingPushHandoffAcks = pendingPushHandoffAckIDs.isEmpty ? [] : Array(
-            pendingPushHandoffAckIDs.intersection(persistedMessageIDs).sorted()
-                .suffix(Self.maxPendingPushHandoffAckIDs)
+        let retainedPendingPushHandoffAcks = pendingPushHandoffAcks.isEmpty ? [] : PendingPushHandoffAck.retained(
+            pendingPushHandoffAcks, messageIDsByThreadID: persistedIDsByThreadID
         )
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
@@ -988,7 +1008,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: retainedWithheldReceipts,
             scopedReadReceipts: retainedScopedReceipts,
             scopedWithheldReadReceipts: retainedScopedWithheld,
-            pendingPushHandoffAckIDs: retainedPendingPushHandoffAcks,
+            pendingPushHandoffAcks: retainedPendingPushHandoffAcks,
             deletedMessageIDs: deletedMessageIDs,
             deletedThreadMessages: deletedThreadMessages,
             deletedBeforeByKey: activeDeletedBefore
@@ -1175,11 +1195,8 @@ final class EncryptedHistoryStore: ObservableObject {
         let keptScopedWithheld = ScopedReadReceipt.retained(
             snapshot.scopedWithheldReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
         )
-        let retainedAllMessageIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
-        let keptPendingPushHandoffAcks = Array(
-            snapshot.pendingPushHandoffAckIDs
-                .filter { retainedAllMessageIDs.contains($0) }
-                .suffix(maxPendingPushHandoffAckIDs)
+        let keptPendingPushHandoffAcks = PendingPushHandoffAck.retained(
+            snapshot.pendingPushHandoffAcks, messageIDsByThreadID: retainedIDsByThreadID
         )
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
@@ -1201,7 +1218,7 @@ final class EncryptedHistoryStore: ObservableObject {
             withheldReadReceipts: keptWithheldReceipts,
             scopedReadReceipts: keptScopedReceipts,
             scopedWithheldReadReceipts: keptScopedWithheld,
-            pendingPushHandoffAckIDs: keptPendingPushHandoffAcks,
+            pendingPushHandoffAcks: keptPendingPushHandoffAcks,
             deletedMessageIDs: keptDeletedIDs,
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
@@ -1279,8 +1296,8 @@ final class EncryptedHistoryStore: ObservableObject {
             Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
         )
         let mergedPendingPushHandoffAcks = Array(
-            Set(disk.pendingPushHandoffAckIDs).union(live.pendingPushHandoffAckIDs)
-        ).sorted()
+            Set(disk.pendingPushHandoffAcks).union(live.pendingPushHandoffAcks)
+        )
         let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
         var seenThreadTombstones = Set<ThreadTombstone>()
         let mergedDeletedThreadMessages = (disk.deletedThreadMessages + live.deletedThreadMessages)
@@ -1303,7 +1320,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 withheldReadReceipts: mergedWithheld,
                 scopedReadReceipts: mergedScoped,
                 scopedWithheldReadReceipts: mergedScopedWithheld,
-                pendingPushHandoffAckIDs: mergedPendingPushHandoffAcks,
+                pendingPushHandoffAcks: mergedPendingPushHandoffAcks,
                 deletedMessageIDs: mergedDeletedIDs,
                 deletedThreadMessages: mergedDeletedThreadMessages,
                 deletedBeforeByKey: mergedDeletedBefore
