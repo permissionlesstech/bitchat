@@ -14,6 +14,10 @@ struct BLEOutboundFragmentTransferRequest {
     /// same file resent through another path (gossip-sync replay, retry)
     /// arrives with a different explicit transferId but identical payload.
     let contentKey: String?
+    /// Optional pre-serialized wire bytes for `(packet, pad)` so callers
+    /// that already encoded the packet for MTU checks or preflight validation
+    /// avoid compressing and encoding it a second time during fragmentation.
+    let preEncodedData: Data?
 
     init(
         packet: BitchatPacket,
@@ -22,7 +26,8 @@ struct BLEOutboundFragmentTransferRequest {
         directedPeer: PeerID?,
         transferId: String?,
         requireDirectPeerLink: Bool = false,
-        requireNoiseAuthenticatedPeerLink: Bool = false
+        requireNoiseAuthenticatedPeerLink: Bool = false,
+        preEncodedData: Data? = nil
     ) {
         self.packet = packet
         self.pad = pad
@@ -36,6 +41,7 @@ struct BLEOutboundFragmentTransferRequest {
             : nil
         self.contentKey = payloadHash
         self.resolvedTransferId = transferId ?? payloadHash
+        self.preEncodedData = preEncodedData
     }
 }
 

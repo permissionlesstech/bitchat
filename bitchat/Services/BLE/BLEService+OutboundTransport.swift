@@ -60,10 +60,11 @@ extension BLEService {
         // Android client that adopts the encrypted 0x20 path but still caps its
         // reassembler can advertise its own ceiling instead of relying on the
         // capability/type proxy above.
+        var preEncodedData: Data?
         if let transferId,
            PeerID(hexData: packetToSend.recipientID) != nil,
            packetToSend.type == MessageType.fileTransfer.rawValue {
-            guard BLEOutboundFragmentPlanner.isPrivateMediaV1Compatible(
+            guard let compatibleData = BLEOutboundFragmentPlanner.encodeIfPrivateMediaV1Compatible(
                 packet: packetToSend,
                 pad: padForBLE,
                 maxChunk: nil,
@@ -87,6 +88,7 @@ extension BLEService {
                 }
                 return
             }
+            preEncodedData = compatibleData
         }
 
         // Route planning and fragment preflight can take enough time for a
@@ -118,7 +120,8 @@ extension BLEService {
                 maxChunk: nil,
                 directedOnlyPeer: originatedFirstHop,
                 transferId: transferId,
-                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission
+                requiresPrivateMediaAdmission: requiresPrivateMediaAdmission,
+                preEncodedData: preEncodedData
             )
             return
         }
@@ -198,13 +201,13 @@ extension BLEService {
         if let peripheralMaxLen = directPeripheralState?.peripheral.maximumWriteValueLength(for: .withoutResponse),
            data.count > peripheralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID, preEncodedData: data)
             return
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
            data.count > centralMaxLen {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID, preEncodedData: data)
             return
         }
 
@@ -479,7 +482,8 @@ extension BLEService {
                 maxChunk: chunk,
                 directedOnlyPeer: directedOnlyPeer,
                 requireDirectPeerLink: requireDirectPeerLink || requireNoiseAuthenticatedPeerLink,
-                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink
+                requireNoiseAuthenticatedPeerLink: requireNoiseAuthenticatedPeerLink,
+                preEncodedData: data
             )
         }
 
