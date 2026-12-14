@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import MapKit
 import XCTest
@@ -281,6 +282,48 @@ final class LocationStateManagerTests: XCTestCase {
         model.selectPlaceChannel(remoteChannel)
         let clearedWhenLocal = await waitUntil { !manager.teleported && !model.teleported }
         XCTAssertTrue(clearedWhenLocal)
+    }
+
+    func test_teleport_staysTeleportedWhenModelMirrorLagsRevocation() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        let sanFrancisco = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [sanFrancisco])
+        let fixLoaded = await waitUntil { model.availableChannels.contains { $0.geohash == "9q" } }
+        XCTAssertTrue(fixLoaded)
+
+        // Teleport in the hop after revocation empties the manager's list,
+        // before the model's mirror follows and while it still lists #9q.
+        var mirrorStillListedCell = false
+        let tap = manager.$availableChannels
+            .filter(\.isEmpty)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                    _ = model.teleport(to: "9q")
+                }
+            }
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+
+        let regionCell = GeohashChannel(level: .region, geohash: "9q")
+        let selected = await waitUntil {
+            manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
+        }
+        tap.cancel()
+        XCTAssertTrue(selected)
+        XCTAssertTrue(mirrorStillListedCell)
+        // No regional fix is left, so the teleport must stay marked remote.
+        XCTAssertTrue(manager.teleported)
     }
 
     func test_permissionRevocation_dropsPreRevocationNamesAfterRegrant() async {
