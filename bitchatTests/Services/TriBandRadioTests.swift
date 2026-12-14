@@ -494,6 +494,46 @@ struct TriBandWireProtocolTests {
         let nonPrivate = Data([0x12, 0x08, 0x22, 0x06, 0x08, 0x01, 0x12, 0x02, 0x68, 0x69])
         #expect(MeshtasticBLEFrameCodec.decodeFromRadio(nonPrivate) == nil)
     }
+
+    @Test func loraChunkFrameDecodesNonZeroStartIndexSlicesAndVerifiesCRC() throws {
+        let frame = LoRaChunkFrame(
+            isCompressed: false,
+            packetID: 0xCAFE_BABE,
+            chunkIndex: 1,
+            chunkTotal: 3,
+            payload: Data("slice-crc-payload".utf8)
+        )
+        let encoded = try #require(frame.encode())
+        // Embed inside a larger Data buffer so `Data.SubSequence` has a non-zero startIndex.
+        var padded = Data([0xAA, 0xBB, 0xCC])
+        padded.append(encoded)
+        padded.append(contentsOf: [0xDD, 0xEE])
+        let slice = Data(padded[3..<(3 + encoded.count)])
+        #expect(LoRaChunkFrame.decode(slice) == frame)
+
+        // Corrupt a header byte (chunkIndex) -> streaming CRC must reject
+        var badHeader = encoded
+        badHeader[7] = 0
+        #expect(LoRaChunkFrame.decode(badHeader) == nil)
+
+        // Stable packet ID matches direct raw preimage hash
+        let packet = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: Data([8, 7, 6, 5, 4, 3, 2, 1]),
+            timestamp: 1_765_000_123_456,
+            payload: Data("stable-id-test".utf8),
+            signature: nil,
+            ttl: 4
+        )
+        var manualPreimage = Data()
+        manualPreimage.append(packet.type)
+        manualPreimage.append(packet.senderID)
+        manualPreimage.append(packet.recipientID!)
+        manualPreimage.appendBigEndian(packet.timestamp)
+        manualPreimage.append(packet.payload)
+        #expect(LoRaFrameCodec.stablePacketID(for: packet) == LoRaFrameCodec.stablePacketID(for: manualPreimage))
+    }
 }
 
 // MARK: - Band 1: UWB Tests
@@ -1506,6 +1546,85 @@ struct LoRaBridgeServiceTests {
         #expect(bridge.recentFramesInLastMinute == 0)
         #expect(bridgeEmissions == 1)
     }
+
+    @Test func relayPolicyChecksTypeAndTTLBeforeEncodingAndBoundsSeenPacketIDs() throws {
+        let sender = Data([1, 2, 3, 4, 5, 6, 7, 8])
+
+        // Zero TTL and ineligible types must be rejected across all policy entry points.
+        let zeroTTL = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: sender,
+            recipientID: nil,
+            timestamp: 1_800_700_000_000,
+            payload: Data("ttl-zero".utf8),
+            signature: nil,
+            ttl: 0
+        )
+        #expect(LoRaRelayPolicy.admittedPayload(for: zeroTTL) == nil)
+        #expect(LoRaRelayPolicy.admissionPriority(for: zeroTTL) == nil)
+
+        // Oversized compact message (incompressible payload > maxCompactMessageBytes) must be rejected.
+        let oversizedPayload = Data((0..<800).map { i in UInt8((i * 73 ^ (i >> 2) ^ 0xA5) & 0xFF) })
+        let oversizedChat = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: sender,
+            recipientID: nil,
+            timestamp: 1_800_700_000_001,
+            payload: oversizedPayload,
+            signature: nil,
+            ttl: 5
+        )
+        #expect(LoRaRelayPolicy.admittedPayload(for: oversizedChat) == nil)
+
+        // Eligible group message returns both priority and exact unpadded wire bytes in one pass.
+        let groupMsg = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: sender,
+            recipientID: nil,
+            timestamp: 1_800_700_000_002,
+            payload: Data("group-sos".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        let admitted = try #require(LoRaRelayPolicy.admittedPayload(for: groupMsg))
+        #expect(admitted.priority == .critical)
+        #expect(admitted.rawBytes == groupMsg.toBinaryData(padding: false))
+        #expect(LoRaRelayPolicy.admissionPriority(
+            forType: groupMsg.type,
+            ttl: groupMsg.ttl,
+            encodedByteCount: admitted.rawBytes.count
+        ) == .critical)
+
+        // Bounded FIFO seen-packet-ID tracking evicts oldest entries past capacity.
+        let defaults = makeIsolatedDefaults()
+        let backend = MockLoRaBackend()
+        let bridge = LoRaBridgeService(backend: backend, userDefaults: defaults)
+        bridge.scheduleDrain = { _, _ in }
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-cap")
+
+        var firstPacketID: UInt32 = 0
+        var lastPacketID: UInt32 = 0
+        let total = LoRaBridgeService.Limits.maxTrackedPacketIDs + 5
+        for i in 0..<total {
+            let pkt = BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: sender,
+                recipientID: nil,
+                timestamp: UInt64(1_800_700_100_000 + i),
+                payload: Data("pkt-\(i)".utf8),
+                signature: nil,
+                ttl: 5
+            )
+            let id = LoRaFrameCodec.stablePacketID(for: pkt)
+            if i == 0 { firstPacketID = id }
+            if i == total - 1 { lastPacketID = id }
+            #expect(bridge.enqueueForLoRaBridge(pkt))
+        }
+        #expect(bridge.trackedSeenPacketIDCount == LoRaBridgeService.Limits.maxTrackedPacketIDs)
+        #expect(!bridge.hasSeenPacketID(firstPacketID))
+        #expect(bridge.hasSeenPacketID(lastPacketID))
+    }
 }
 
 // MARK: - Coordinator & Panic Wipe Tests
@@ -1550,11 +1669,53 @@ struct TriBandRadioCoordinatorTests {
         // Panic wipe tears down all three bands and withdraws every capability bit
         coordinator.resetForPanic()
         #expect(transport.advertised.isEmpty)
+        #expect(transport.onOutboundMeshPacketForBridge == nil)
         #expect(loraBackend.didDisconnect)
         #expect(uwbBackend.invalidateAllCount >= 1)
         #expect(!uwb.isEnabled)
         #expect(!wifi.isEnabled)
         #expect(!lora.isEnabled)
         #expect(verifiedPeers.isEmpty)
+    }
+
+    @Test func outboundLoRaBridgeHookIsAttachedOnlyWhileBridgeIsEnabledAndConnected() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        let uwb = UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults)
+        let wifi = WiFiBulkTransferService(backend: LoopbackWiFiBulkBackend(), userDefaults: defaults)
+        let lora = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults)
+        let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
+
+        let transport = MockTriBandTransport()
+        coordinator.configure(
+            transport: transport,
+            localFingerprint: { String(repeating: "a", count: 64) },
+            isPeerBlocked: { _ in false },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { _ in String(repeating: "f", count: 64) },
+            onPeerVerifiedByUWB: { _ in }
+        )
+
+        // Initially disabled and disconnected -> no outbound mesh hook installed.
+        #expect(transport.onOutboundMeshPacketForBridge == nil)
+
+        // Enabled without an active radio connection -> hook remains nil.
+        lora.setEnabled(true)
+        #expect(transport.onOutboundMeshPacketForBridge == nil)
+
+        // Connected while enabled -> hook attaches and forwards eligible packets.
+        lora.connectToRadio(deviceID: "lora-hook-1")
+        #expect(transport.onOutboundMeshPacketForBridge != nil)
+
+        // Disconnecting detaches the hook so BLE sends pay zero encoding/MainActor cost.
+        lora.disconnectRadio()
+        #expect(transport.onOutboundMeshPacketForBridge == nil)
+
+        // Reconnecting re-attaches, and disabling detaches.
+        lora.connectToRadio(deviceID: "lora-hook-1")
+        #expect(transport.onOutboundMeshPacketForBridge != nil)
+        lora.setEnabled(false)
+        #expect(transport.onOutboundMeshPacketForBridge == nil)
     }
 }

@@ -3,6 +3,7 @@ import BitFoundation
 import Foundation
 @preconcurrency import CoreBluetooth
 import Combine
+import os
 #if os(iOS)
 import UIKit
 #endif
@@ -116,10 +117,16 @@ final class BLEService: NSObject, @unchecked Sendable {
     // for every announce. `directedToUs` distinguishes an uplink deposit
     // addressed to this device from a downlink broadcast.
     var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
+    private let outboundBridgeSinkLock = OSAllocatedUnfairLock<(@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?>(initialState: nil)
     /// Tri-Band Radio bridge hook: called on the main actor when an eligible
     /// local or relayed packet leaves the mesh so an attached LoRa radio can
-    /// relay it long-range.
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    /// relay it long-range. Guarded by `outboundBridgeSinkLock` because
+    /// `TriBandRadioCoordinator` updates it on `@MainActor` while
+    /// `BLEService` reads it on `bleEngineQueue`.
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? {
+        get { outboundBridgeSinkLock.withLock { $0 } }
+        set { outboundBridgeSinkLock.withLock { $0 = newValue } }
+    }
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
