@@ -269,6 +269,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        nostrPeerRouteStore.clearPersistedStorage()
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
         if !TestEnvironment.isRunningTests {

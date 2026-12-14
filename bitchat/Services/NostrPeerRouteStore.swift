@@ -39,6 +39,13 @@ final class NostrPeerRouteStore: ObservableObject {
     private var routeByShortPeerID: [PeerID: Route] = [:]
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
+    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    /// True when a RAM-only key scrub failed while protected data was locked.
+    private var keyScrubPending = false
+    private var lastPersistenceEnabled: Bool
     private var cachedKey: SymmetricKey?
     private var loadUnavailable = false
     private var isInitialLoadPending = false
@@ -50,13 +57,22 @@ final class NostrPeerRouteStore: ObservableObject {
         !isInitialLoadPending
     }
 
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
+
     init(
         keychain: KeychainManagerProtocol,
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default,
         loadSynchronously: Bool = TestEnvironment.isRunningTests
     ) {
         self.keychain = keychain
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        self.lastPersistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -65,11 +81,28 @@ final class NostrPeerRouteStore: ObservableObject {
             protection: .untilFirstUserAuthentication
         )
         if persistsToDisk {
-            if loadSynchronously {
+            privacyModeObserver = observeOnMain(PrivacyModeSettings.didChangeNotification) { store in
+                store.handlePrivacyModeChanged()
+            }
+            protectedDataObserver = observeOnMain(EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification) { store in
+                store.retryKeyScrubIfPending()
+            }
+            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+                clearPersistedStorage(synchronous: false)
+            } else if loadSynchronously {
                 loadFromDisk()
             } else {
                 loadFromDiskAsync()
             }
+        }
+    }
+
+    deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
+        if let protectedDataObserver {
+            notificationCenter.removeObserver(protectedDataObserver)
         }
     }
 
@@ -115,7 +148,7 @@ final class NostrPeerRouteStore: ObservableObject {
               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else {
             return false
         }
-        if loadUnavailable {
+        if loadUnavailable && shouldPersistToDisk {
             loadFromDisk()
         }
         // Prevent hijacking a Nostr pubkey already bound to another Noise key.
@@ -163,6 +196,25 @@ final class NostrPeerRouteStore: ObservableObject {
         persist()
     }
 
+    /// Removes sealed disk routes and the keychain encryption key while
+    /// preserving live in-memory routes for the active session.
+    func clearPersistedStorage(synchronous: Bool = true) {
+        guard fileStore.fileURL != nil else { return }
+        lifecycleGeneration &+= 1
+        isInitialLoadPending = false
+        needsPersistAfterLoad = false
+        removedFingerprintsDuringLoad.removeAll()
+        loadUnavailable = false
+        lastPersistenceEnabled = false
+        cachedKey = nil
+        scrubDurableKey()
+        if synchronous {
+            fileStore.removeIgnoringErrors()
+        } else {
+            fileStore.removeOffMain()
+        }
+    }
+
     func wipe() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false
@@ -171,7 +223,7 @@ final class NostrPeerRouteStore: ObservableObject {
         loadUnavailable = false
         routes.removeAll()
         cachedKey = nil
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        scrubDurableKey()
         fileStore.removeIgnoringErrors()
     }
 
@@ -219,8 +271,61 @@ final class NostrPeerRouteStore: ObservableObject {
         }
     }
 
+    private func observeOnMain(
+        _ name: Notification.Name,
+        handler: @escaping @MainActor @Sendable (NostrPeerRouteStore) -> Void
+    ) -> NSObjectProtocol {
+        notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    handler(self)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    handler(self)
+                }
+            }
+        }
+    }
+
+    private func handlePrivacyModeChanged() {
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        guard persistenceEnabled != lastPersistenceEnabled else {
+            if !persistenceEnabled {
+                retryKeyScrubIfPending()
+            }
+            return
+        }
+        lastPersistenceEnabled = persistenceEnabled
+        if !persistenceEnabled {
+            clearPersistedStorage(synchronous: false)
+        } else {
+            keyScrubPending = false
+            if !routes.isEmpty {
+                persist()
+            }
+        }
+    }
+
+    private func scrubDurableKey() {
+        keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+    }
+
+    private func retryKeyScrubIfPending() {
+        guard keyScrubPending,
+              fileStore.fileURL != nil,
+              !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+        scrubDurableKey()
+    }
+
     private func loadFromDisk() {
         AppSupportFileStore.drainPendingWrites()
+        guard shouldPersistToDisk else {
+            loadUnavailable = false
+            return
+        }
         guard let fileURL = fileStore.fileURL else {
             loadUnavailable = false
             return
@@ -264,6 +369,12 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     private func loadFromDiskAsync() {
+        guard shouldPersistToDisk else {
+            isInitialLoadPending = false
+            loadUnavailable = false
+            fileStore.removeOffMain()
+            return
+        }
         let generation = lifecycleGeneration
         isInitialLoadPending = true
         let keychainRef = keychain
@@ -304,6 +415,11 @@ final class NostrPeerRouteStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycleGeneration == generation else { return }
                 self.isInitialLoadPending = false
+                guard self.shouldPersistToDisk else {
+                    self.lastPersistenceEnabled = false
+                    self.clearPersistedStorage(synchronous: false)
+                    return
+                }
                 let removedFingerprints = self.removedFingerprintsDuringLoad
                 self.removedFingerprintsDuringLoad.removeAll()
                 let shouldFlush = self.needsPersistAfterLoad
@@ -341,7 +457,19 @@ final class NostrPeerRouteStore: ObservableObject {
     }
 
     private func persist() {
-        guard fileStore.fileURL != nil, !loadUnavailable else { return }
+        guard fileStore.fileURL != nil else { return }
+        retryKeyScrubIfPending()
+        guard shouldPersistToDisk else {
+            if lastPersistenceEnabled {
+                lastPersistenceEnabled = false
+                clearPersistedStorage(synchronous: false)
+            } else {
+                fileStore.removeOffMain()
+            }
+            return
+        }
+        lastPersistenceEnabled = true
+        guard !loadUnavailable else { return }
         if isInitialLoadPending {
             needsPersistAfterLoad = true
             return
