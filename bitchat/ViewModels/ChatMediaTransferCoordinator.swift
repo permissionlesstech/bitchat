@@ -85,6 +85,7 @@ final class ChatMediaTransferCoordinator {
     private(set) weak var context: (any ChatMediaTransferContext)?
     private let prepareImagePacket: @Sendable (URL) throws -> ChatPreparedImage
     private let imagePreparationBarrier = ImagePreparationBarrier()
+    private let pendingImageWriteBarrier = ImagePreparationBarrier()
     private let prepareVoiceNotePacket: @Sendable (URL) throws -> BitchatFilePacket
     private let purgeImageCache: @Sendable (URL) -> Void
     private let blossomMediaService: BlossomMediaService
@@ -317,21 +318,26 @@ final class ChatMediaTransferCoordinator {
         }
         let generation = imagePreparationBarrier.currentGeneration
         let barrier = imagePreparationBarrier
+        let imageWriteGeneration = pendingImageWriteBarrier.currentGeneration
+        let imageBarrier = pendingImageWriteBarrier
         let purgeImageCache = self.purgeImageCache
-        Task.detached(priority: .userInitiated) { [weak self, barrier, purgeImageCache] in
+        Task.detached(priority: .userInitiated) { [weak self, barrier, imageBarrier, purgeImageCache] in
             defer { cleanup?() }
             do {
                 let prepared = try await runBlockingMediaPreparation {
-                    try barrier.performIfCurrent(
-                        generation: generation,
-                        operation: work
-                    )
+                    try barrier.performIfCurrent(generation: generation) {
+                        try imageBarrier.performIfCurrent(
+                            generation: imageWriteGeneration,
+                            operation: work
+                        )
+                    } ?? nil
                 }
                 guard let prepared else { return }
-                await MainActor.run { [weak self, barrier, purgeImageCache] in
+                await MainActor.run { [weak self, barrier, imageBarrier, purgeImageCache] in
                     guard let self,
                           self.context != nil,
-                          barrier.isCurrent(generation) else {
+                          barrier.isCurrent(generation),
+                          imageBarrier.isCurrent(imageWriteGeneration) else {
                         purgeImageCache(prepared.outputURL)
                         try? FileManager.default.removeItem(at: prepared.outputURL)
                         purgeImageCache(prepared.outputURL)
@@ -341,14 +347,20 @@ final class ChatMediaTransferCoordinator {
                 }
             } catch ChatMediaPreparationError.imageTooLarge(let size) {
                 SecureLogger.warning("Processed image exceeds size limit (\(size) bytes)", category: .media)
-                await MainActor.run { [weak self, barrier] in
-                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                await MainActor.run { [weak self, barrier, imageBarrier] in
+                    guard let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          imageBarrier.isCurrent(imageWriteGeneration) else { return }
                     context.addSystemMessage("Image is too large to send.")
                 }
             } catch {
                 SecureLogger.error("\(logContext) failed: \(error)", category: .media)
-                await MainActor.run { [weak self, barrier] in
-                    guard let self, let context = self.context, barrier.isCurrent(generation) else { return }
+                await MainActor.run { [weak self, barrier, imageBarrier] in
+                    guard let self,
+                          let context = self.context,
+                          barrier.isCurrent(generation),
+                          imageBarrier.isCurrent(imageWriteGeneration) else { return }
                     context.addSystemMessage("Failed to prepare image for sending.")
                 }
             }
@@ -1145,12 +1157,19 @@ final class ChatMediaTransferCoordinator {
         pruneExpiredReconnectRetries()
     }
 
+    /// Invalidates in-flight unqueued image preparation and waits for detached
+    /// writers so local media wipes cannot race with outgoing image writes.
+    func cancelPendingImagePreparation() {
+        pendingImageWriteBarrier.invalidateAndWait()
+    }
+
     /// Invalidates detached preparation work and cancels every transfer that
     /// reached the transport. Closing image-preparation admission and joining
     /// active synchronous writers ensures the following panic media deletion
     /// is the last filesystem mutation before the transaction can complete.
     func resetForPanic() {
         imagePreparationBarrier.invalidateAndWait()
+        pendingImageWriteBarrier.invalidateAndWait()
         deletionGeneration &+= 1
         peersResolvingReconnectRetry.removeAll(keepingCapacity: false)
         for task in reconnectRetryExpiryTasks.values {

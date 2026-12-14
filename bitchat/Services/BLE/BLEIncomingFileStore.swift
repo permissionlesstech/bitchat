@@ -93,11 +93,28 @@ struct PanicRecoveryOperations {
     }
 }
 
+/// Task-scoped store override so parallel tests exercising local media wipe or
+/// receipt flush never touch `Application Support/files/`.
+nonisolated enum LocalBLEMediaTestScope {
+    @TaskLocal static var storeOverride: BLEIncomingFileStore?
+}
+
 struct BLEIncomingFileStore: @unchecked Sendable {
     /// Shared production store so `BLEService`, `PanicRecoveryOperations`,
     /// `ChatLiveVoiceCoordinator`, and startup maintenance operate on a single
     /// receipt cache and directory cache.
     static let shared = BLEIncomingFileStore()
+
+    static var activeForLifecycle: BLEIncomingFileStore? {
+        if TestEnvironment.isRunningTests {
+            guard let override = LocalBLEMediaTestScope.storeOverride,
+                  override.baseDirectory != nil else {
+                return nil
+            }
+            return override
+        }
+        return .shared
+    }
 
     enum PanicRecoveryError: Error {
         case externalMarkerCommitFailed
@@ -110,6 +127,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
 
     private final class StorageLock: @unchecked Sendable {
         let lock = NSLock()
+        var wipeGeneration: UInt64 = 0
     }
 
     private final class PendingDeliveryTracker: @unchecked Sendable {
@@ -265,7 +283,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         panicMarkerWriter: @escaping (Data, URL) throws -> Void = {
             try $0.write(to: $1, options: Self.mediaWriteOptions)
         },
-        quotaBytes: Int64 = Self.defaultQuotaBytes
+        quotaBytes: Int64 = Self.defaultQuotaBytes,
+        persistenceEnabledProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.fileManager = fileManager
         self.baseDirectory = baseDirectory
@@ -276,7 +295,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         self.privateMediaReceipts = BLEPrivateMediaReceiptStore(
             fileManager: fileManager,
             baseDirectory: baseDirectory,
-            now: dateProvider
+            now: dateProvider,
+            persistenceEnabledProvider: persistenceEnabledProvider
         )
         self.pendingDeliveryTracker = PendingDeliveryTracker()
     }
@@ -287,7 +307,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     func panicWipe(hasDurablePendingMarker: Bool = false) throws {
         try storageLock.lock.withLock {
             defer {
-                privateMediaReceipts.resetForPanic()
+                storageLock.wipeGeneration &+= 1
+                privateMediaReceipts.reset()
                 pendingDeliveryTracker.removeAll()
             }
 
@@ -304,22 +325,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             }
 
             do {
-                let filesDirectory = try rootDirectory()
-                    .appendingPathComponent("files", isDirectory: true)
-                if fileManager.fileExists(atPath: filesDirectory.path) {
-                    try fileManager.removeItem(at: filesDirectory)
-                }
-                _ = try Self.createMediaDirectoryTree(
-                    in: baseDirectory,
-                    fileManager: fileManager
-                )
-                for subdirectory in Self.mediaSubdirectories {
-                    _ = try Self.createMediaDirectoryTree(
-                        in: baseDirectory,
-                        subdirectory: subdirectory,
-                        fileManager: fileManager
-                    )
-                }
+                try resetFilesDirectoryUnlocked()
             } catch {
                 if let markerError {
                     throw PanicRecoveryError.markerWriteAndMediaWipeFailed(
@@ -333,6 +339,101 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             if let markerError, !hasDurablePendingMarker {
                 throw PanicRecoveryError.markerWriteFailed(markerError)
             }
+        }
+    }
+
+    /// Wipes every managed local media file and private-media receipt without
+    /// writing panic recovery markers. Used when leaving disk persistence
+    /// (Stealth / RAM-only transition) and on ephemeral app lifecycle bounds.
+    func clearAllMedia() {
+        let urlsToPurge: [URL] = storageLock.lock.withLock {
+            defer {
+                storageLock.wipeGeneration &+= 1
+                privateMediaReceipts.reset()
+                pendingDeliveryTracker.removeAll()
+            }
+            guard let filesDirectory = try? rootDirectory()
+                .appendingPathComponent("files", isDirectory: true),
+                  fileManager.fileExists(atPath: filesDirectory.path) else {
+                return []
+            }
+            let collectedURLs = collectFileURLsUnlocked(in: filesDirectory)
+            removeManagedFilesDirectoryUnlocked(at: filesDirectory)
+            return collectedURLs
+        }
+
+        for url in urlsToPurge {
+            ImageDownsampler.purge(url: url)
+            WaveformCache.shared.purge(url: url)
+        }
+    }
+
+    func flushPersistedReceiptsIfNeeded() {
+        storageLock.lock.withLock {
+            privateMediaReceipts.flushPersistedSnapshotIfNeeded()
+        }
+    }
+
+    private func resetFilesDirectoryUnlocked() throws {
+        let filesDirectory = try rootDirectory()
+            .appendingPathComponent("files", isDirectory: true)
+        if fileManager.fileExists(atPath: filesDirectory.path) {
+            try fileManager.removeItem(at: filesDirectory)
+        }
+        try recreateEmptyMediaSubdirectoriesUnlocked()
+    }
+
+    private func recreateEmptyMediaSubdirectoriesUnlocked() throws {
+        _ = try Self.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
+        )
+        for subdirectory in Self.mediaSubdirectories {
+            _ = try Self.createMediaDirectoryTree(
+                in: baseDirectory,
+                subdirectory: subdirectory,
+                fileManager: fileManager
+            )
+        }
+    }
+
+    private func collectFileURLsUnlocked(in filesDirectory: URL) -> [URL] {
+        guard let enumerator = fileManager.enumerator(
+            at: filesDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return []
+        }
+        var urls: [URL] = []
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if values?.isRegularFile == true, values?.isSymbolicLink != true {
+                urls.append(ImageDownsampler.canonicalFileURL(for: url))
+            }
+        }
+        return urls
+    }
+
+    private func removeManagedFilesDirectoryUnlocked(at filesDirectory: URL) {
+        do {
+            try resetFilesDirectoryUnlocked()
+        } catch {
+            SecureLogger.warning(
+                "⚠️ Failed to reset managed media directory cleanly; falling back to per-item wipe: \(error)",
+                category: .media
+            )
+            if let enumerator = fileManager.enumerator(
+                at: filesDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ) {
+                let items = enumerator.compactMap { $0 as? URL }
+                for item in items.reversed() {
+                    try? fileManager.removeItem(at: item)
+                }
+            }
+            try? recreateEmptyMediaSubdirectoriesUnlocked()
         }
     }
 
@@ -414,7 +515,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
 
     func resetPrivateMediaReceiptsForPanic() {
         storageLock.lock.withLock {
-            privateMediaReceipts.resetForPanic()
+            privateMediaReceipts.reset()
             pendingDeliveryTracker.removeAll()
         }
     }
@@ -430,15 +531,30 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         pendingDeliveryTracker.finishPendingDelivery(path: url.standardizedFileURL.path)
     }
 
+    var currentWipeGeneration: UInt64 {
+        storageLock.lock.withLock { storageLock.wipeGeneration }
+    }
+
     func privateMediaReceiptState(messageID: String) -> BLEPrivateMediaReceiptState {
         storageLock.lock.withLock {
             privateMediaReceipts.state(for: messageID)
         }
     }
 
-    func commitPrivateMediaFile(messageID: String, storedURL: URL) -> Bool {
+    func commitPrivateMediaFile(
+        messageID: String,
+        storedURL: URL,
+        expectedWipeGeneration: UInt64? = nil
+    ) -> Bool {
         storageLock.lock.withLock {
-            privateMediaReceipts.commitAccepted(messageID: messageID, storedURL: storedURL)
+            if let expectedWipeGeneration,
+               storageLock.wipeGeneration != expectedWipeGeneration {
+                return false
+            }
+            return privateMediaReceipts.commitAccepted(
+                messageID: messageID,
+                storedURL: storedURL
+            )
         }
     }
 
@@ -488,6 +604,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             guard isURLInsideFilesDirectory(storedURL) else { return }
             do {
                 try fileManager.removeItem(at: storedURL)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return
             } catch {
                 SecureLogger.warning(
                     "⚠️ Failed to roll back uncommitted incoming media: \(error)",
