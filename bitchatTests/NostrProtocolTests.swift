@@ -5,6 +5,7 @@
 // Tests for BitChat's proprietary private-envelope transport over Nostr.
 //
 
+import CryptoKit
 import Testing
 import Foundation
 import BitFoundation
@@ -509,6 +510,75 @@ struct NostrProtocolTests {
         let event = try NostrEvent(from: eventDict)
 
         #expect(event.tags.count == 2)
+    }
+
+    @Test func directValidatedInitEnforcesTagLimitsAndPreservesFields() throws {
+        let valid = try NostrEvent(
+            id: String(repeating: "a", count: 64),
+            pubkey: String(repeating: "b", count: 64),
+            createdAt: 1_700_000_000,
+            kind: NostrProtocol.EventKind.dm.rawValue,
+            tags: [["p", String(repeating: "c", count: 64)]],
+            content: "hello",
+            sig: nil
+        )
+        #expect(valid.id == String(repeating: "a", count: 64))
+        #expect(valid.pubkey == String(repeating: "b", count: 64))
+        #expect(valid.created_at == 1_700_000_000)
+        #expect(valid.kind == NostrProtocol.EventKind.dm.rawValue)
+        #expect(valid.tags == [["p", String(repeating: "c", count: 64)]])
+        #expect(valid.content == "hello")
+        #expect(valid.sig == nil)
+
+        #expect(throws: NostrError.invalidEvent) {
+            _ = try NostrEvent(
+                pubkey: String(repeating: "b", count: 64),
+                createdAt: 1_700_000_000,
+                kind: NostrProtocol.EventKind.dm.rawValue,
+                tags: Array(repeating: ["g", "u4pruyd"], count: TransportConfig.nostrMaxEventTags + 1),
+                content: "hello"
+            )
+        }
+    }
+
+    @Test func nip44DecryptRejectsInvalidUTF8OuterPayload() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let wrapKey = try sender.schnorrSigningKey()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: wrapKey.dataRepresentation,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+        let nonce = Data(repeating: 0x11, count: 32)
+        let invalidUTF8 = Data([0xFF, 0xFE, 0xFD])
+        let keys = try NIP44v2.messageKeys(conversationKey: convKey, nonce: nonce)
+        let padded = try NIP44v2.pad(invalidUTF8)
+        let ciphertext = NIP44v2.chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
+        var hmac = HMAC<CryptoKit.SHA256>(key: SymmetricKey(data: keys.hmacKey))
+        hmac.update(data: nonce)
+        hmac.update(data: ciphertext)
+        let mac = Data(hmac.finalize())
+
+        var raw = Data([NIP44v2.version])
+        raw.append(nonce)
+        raw.append(ciphertext)
+        raw.append(mac)
+
+        #expect(throws: NIP44v2.Error.invalidUTF8) {
+            _ = try NIP44v2.decrypt(payload: raw.base64EncodedString(), conversationKey: convKey)
+        }
+
+        let giftWrap = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: Date(),
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: raw.base64EncodedString()
+        ).sign(with: wrapKey)
+
+        expectInvalidCiphertext {
+            _ = try NostrProtocol.decryptPrivateMessageDetailed(giftWrap: giftWrap, recipientIdentity: recipient)
+        }
     }
 
     // MARK: - Helpers

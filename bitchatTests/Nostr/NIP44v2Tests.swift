@@ -288,4 +288,30 @@ struct NIP44v2Tests {
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
     }
+
+    @Test func padUnpadAndDecryptDataAcrossBoundaries() throws {
+        let convKey = Data((0..<32).map { UInt8($0 &+ 1) })
+        for length in [1, 32, 33, 256, 257] {
+            let text = String(repeating: "x", count: length)
+            let padded = try NIP44v2.pad(Data(text.utf8))
+            let expectedPaddedLen = try NIP44v2.calcPaddedLength(length)
+            #expect(padded.count == 2 + expectedPaddedLen)
+            #expect(try NIP44v2.unpad(padded) == Data(text.utf8))
+
+            let encrypted = try NIP44v2.encrypt(plaintext: text, conversationKey: convKey)
+            let raw = try NIP44v2.decryptData(payload: encrypted, conversationKey: convKey)
+            #expect(raw == Data(text.utf8))
+            #expect(try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey) == text)
+        }
+
+        // HKDF-Expand handles single-block, multi-block, and partial-tail lengths.
+        let prk = Data(repeating: 0x0b, count: 32)
+        let info = Data("nip44-hkdf-test".utf8)
+        let expanded76 = NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 76)
+        let expanded32 = NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 32)
+        let expanded1 = NIP44v2.hkdfExpandSHA256(prk: prk, info: info, outputByteCount: 1)
+        #expect(expanded76.count == 76)
+        #expect(expanded32 == Data(expanded76.prefix(32)))
+        #expect(expanded1 == Data(expanded76.prefix(1)))
+    }
 }
