@@ -388,6 +388,10 @@ final class GossipSyncManager: @unchecked Sendable {
                 expireStalePresence(for: sender)
                 return
             }
+            if let existing = latestAnnouncementByPeer[sender],
+               existing.packet.timestamp >= packet.timestamp {
+                return
+            }
             let maxAnnouncements = max(1, config.seenCapacity)
             if latestAnnouncementByPeer[sender] == nil,
                latestAnnouncementByPeer.count >= maxAnnouncements,
