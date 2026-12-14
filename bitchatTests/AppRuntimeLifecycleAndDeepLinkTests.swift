@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
 import Tor
@@ -157,6 +158,146 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].0 == inviterNoise)
         #expect(recorded[0].1 == inviter.npub)
         #expect(recorded[0].2 == "Alice")
+    }
+
+    @Test("handleOpenURL ignores share, friend invite, crew invite, and geohash deep links while panic recovery is blocked")
+    func handleOpenURLBlockedDuringPanicRecovery() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let locSuite = "runtime-dl-panic-\(UUID().uuidString)"
+            let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+            locDefaults.removePersistentDomain(forName: locSuite)
+            defer { locDefaults.removePersistentDomain(forName: locSuite) }
+            let locationManager = LocationChannelManager(storage: locDefaults)
+
+            let shareSuite = "runtime-dl-share-\(UUID().uuidString)"
+            let shareDefaults = try #require(UserDefaults(suiteName: shareSuite))
+            shareDefaults.removePersistentDomain(forName: shareSuite)
+            defer { shareDefaults.removePersistentDomain(forName: shareSuite) }
+            let sharedStore = SharedContentStore(
+                defaults: shareDefaults,
+                keyStore: InMemorySharedContentKeyStore(scope: "runtime-dl-\(UUID().uuidString)")
+            )
+            let stagedPayload = SharedContentPayload.text("pending share")
+            try sharedStore.stage(stagedPayload)
+
+            let runtimeSuite = "runtime-dl-ud-\(UUID().uuidString)"
+            let runtimeDefaults = try #require(UserDefaults(suiteName: runtimeSuite))
+            runtimeDefaults.removePersistentDomain(forName: runtimeSuite)
+            defer { runtimeDefaults.removePersistentDomain(forName: runtimeSuite) }
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let transport = MockTransport()
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: sharedStore,
+                dependencies: makeDeps(
+                    locationManager: locationManager,
+                    clearedThreads: clearedThreads,
+                    crewInvites: crewInvites
+                ),
+                transport: transport,
+                userDefaults: runtimeDefaults
+            )
+
+            let friendNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let friendSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let friendNostr = try NostrIdentity.generate()
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: friendNoise)
+            }
+            let friendInvite = try #require(FriendInvite.makeSigned(
+                nickname: "RemoteBob",
+                noisePublicKey: friendNoise,
+                signingPublicKey: friendSigning,
+                nostrIdentity: friendNostr
+            ))
+            let friendURL = try #require(friendInvite.deepLinkURL)
+
+            let crewNostr = try NostrIdentity.generate()
+            let crewNoise = Data((1...32).map(UInt8.init))
+            let crewSigning = Data((33...64).map(UInt8.init))
+            let crewMember = GroupMember(
+                fingerprint: crewNoise.sha256Fingerprint(),
+                signingKey: crewSigning,
+                nickname: "Alice",
+                nostrPubkeyHex: crewNostr.publicKeyHex
+            )
+            let crewGroup = BitchatGroup(
+                groupID: Data(repeating: 0x43, count: 16),
+                name: "Ridge",
+                epoch: 1,
+                members: [crewMember],
+                creatorFingerprint: crewMember.fingerprint,
+                crewModeEnabled: true
+            )
+            let crewInvite = try #require(CrewInvite.makeSigned(
+                group: crewGroup,
+                inviterNickname: "Alice",
+                inviterNoisePublicKey: crewNoise,
+                inviterSigningPublicKey: crewSigning,
+                inviterNostrIdentity: crewNostr
+            ))
+            let crewURL = try #require(crewInvite.universalURL)
+
+            let initialPeer = PeerID(str: "0123456789abcdef")
+            runtime.chatViewModel.selectedPrivateChatPeer = initialPeer
+            let initialDismissToken = runtime.appChromeModel.dismissWalkieTalkieToken
+            let initialPlaceModeToken = runtime.appChromeModel.requestPlaceChatModeToken
+
+            runtime.chatViewModel.setPanicRecoveryBlocked(true)
+            #expect(!runtime.chatViewModel.networkActivationAllowed)
+
+            // Every deep-link / universal-link route must fail closed while panic recovery is blocked.
+            runtime.handleOpenURL(URL(string: "bitchat://share")!)
+            #expect(runtime.environmentModels.sharedContentImportModel.offer == nil)
+
+            runtime.handleOpenURL(friendURL)
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) == nil)
+            #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == nil)
+            #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == nil)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == initialPeer)
+
+            runtime.handleOpenURL(crewURL)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            #expect(runtime.conversations.conversationsByID[.mesh]?.messages.isEmpty ?? true)
+
+            let clearedCountBefore = clearedThreads.withLock { $0.count }
+            runtime.handleOpenURL(URL(string: "bitchat://geohash/U4PRU")!)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == initialPeer)
+            #expect(locationManager.selectedChannel == .mesh)
+            #expect(clearedThreads.withLock { $0.count } == clearedCountBefore)
+            #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialDismissToken)
+            #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken)
+
+            // Once unblocked, deep links resume normal handling.
+            runtime.chatViewModel.setPanicRecoveryBlocked(false)
+            #expect(runtime.chatViewModel.networkActivationAllowed)
+
+            runtime.handleOpenURL(URL(string: "bitchat://share")!)
+            #expect(runtime.environmentModels.sharedContentImportModel.offer?.payload == stagedPayload)
+
+            runtime.handleOpenURL(crewURL)
+            #expect(crewInvites.withLock { $0 }.count == 1)
+
+            runtime.handleOpenURL(friendURL)
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) != nil)
+            #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == friendNostr.publicKeyHex)
+            #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == friendNostr.publicKeyHex)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == friendInvite.stablePeerID)
+
+            runtime.handleOpenURL(URL(string: "bitchat://geohash/U4PRU")!)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+            let expectedChannel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pru"))
+            let teleported = await TestHelpers.waitUntil(
+                { locationManager.selectedChannel == expectedChannel },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(teleported)
+            #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u4pru")]))
+        }
     }
 
     @Test("AppRuntime start wires Tor status announcement, relay reconnect handling, and foreground Cashu/push refresh")
