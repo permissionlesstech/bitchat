@@ -1200,6 +1200,24 @@ struct NotificationServiceProcessorTests {
                 lockFileURL: lockFileURL
             ) > initialGen
         )
+
+        // The extension still runs quiet-card cleanup after process() rejects
+        // the request. It must neither recreate wiped state nor drain a new card.
+        func finishStaleRequest(suppressed: Bool) -> [String] {
+            NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+                currentRequestID: "pre-wipe",
+                isCurrentSuppressed: suppressed,
+                in: defaults,
+                expectedPanicGeneration: initialGen,
+                lockFileURL: lockFileURL
+            )
+        }
+        let key = NotificationServiceProcessor.suppressedRequestIDsKey
+        #expect(finishStaleRequest(suppressed: true).isEmpty)
+        #expect(defaults.object(forKey: key) == nil)
+        defaults.set(["post-wipe"], forKey: key)
+        #expect(finishStaleRequest(suppressed: false).isEmpty)
+        #expect(defaults.stringArray(forKey: key) == ["post-wipe"])
     }
 
     @Test func panicClearAllBetweenKeyLoadAndProcessFencesCommit() throws {

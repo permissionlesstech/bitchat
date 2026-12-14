@@ -46,7 +46,6 @@ enum NotificationServiceProcessor {
     static let pendingHandoffsKey = "pushExt.pendingHandoffs"
     static let sealedMetadataKey = "pushExt.sealedMetadata"
     static let panicGenerationKey = "pushExt.panicGeneration"
-    static let maxSuppressedRequestIDs = 64
 
     struct SealedExtensionMetadata: Codable, Equatable, Sendable {
         var peerNames: [String: String]
@@ -576,11 +575,7 @@ enum NotificationServiceProcessor {
             let existing = sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? []
             let stale = existing.filter { !$0.isEmpty && $0 != trimmedID }
             if isCurrentSuppressed && !trimmedID.isEmpty {
-                var next = [trimmedID]
-                if next.count > maxSuppressedRequestIDs {
-                    next = Array(next.suffix(maxSuppressedRequestIDs))
-                }
-                sharedDefaults.set(next, forKey: suppressedRequestIDsKey)
+                sharedDefaults.set([trimmedID], forKey: suppressedRequestIDsKey)
             } else if !existing.isEmpty {
                 sharedDefaults.removeObject(forKey: suppressedRequestIDsKey)
             }
