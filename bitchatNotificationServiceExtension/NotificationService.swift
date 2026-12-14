@@ -93,6 +93,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let staleSuppressedIDs = NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
             currentRequestID: request.identifier,
             isCurrentSuppressed: isSuppressed && !supportsFiltering,
+            initialPanicGeneration: initialPanicGeneration,
             in: sharedDefaults,
             lockFileURL: lockFileURL
         )

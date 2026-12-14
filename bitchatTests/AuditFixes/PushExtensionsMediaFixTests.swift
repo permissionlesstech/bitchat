@@ -576,12 +576,14 @@ struct PushExtensionsMediaFixTests {
         #expect(quiet.threadIdentifier == NotificationServiceProcessor.suppressedThreadID)
         #expect((quiet.userInfo["bitchat_silent_control"] as? Bool) == true)
 
+        let generation = NotificationServiceProcessor.currentPanicGeneration(in: defaults)
         // Burst of suppressed silent controls followed by a real DM removes each prior
         // suppressed request ID so Notification Center never accumulates duplicate cards.
         #expect(
             NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
                 currentRequestID: "req-ack-1",
                 isCurrentSuppressed: true,
+                initialPanicGeneration: generation,
                 in: defaults
             ).isEmpty
         )
@@ -589,6 +591,7 @@ struct PushExtensionsMediaFixTests {
             NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
                 currentRequestID: "req-ack-2",
                 isCurrentSuppressed: true,
+                initialPanicGeneration: generation,
                 in: defaults
             ) == ["req-ack-1"]
         )
@@ -596,6 +599,7 @@ struct PushExtensionsMediaFixTests {
             NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
                 currentRequestID: "req-real-dm",
                 isCurrentSuppressed: false,
+                initialPanicGeneration: generation,
                 in: defaults
             ) == ["req-ack-2"]
         )
@@ -605,6 +609,7 @@ struct PushExtensionsMediaFixTests {
         _ = NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
             currentRequestID: "req-ack-trailing",
             isCurrentSuppressed: true,
+            initialPanicGeneration: generation,
             in: defaults
         )
         #expect(NotificationServiceProcessor.drainSuppressedRequestIDs(in: defaults) == ["req-ack-trailing"])
