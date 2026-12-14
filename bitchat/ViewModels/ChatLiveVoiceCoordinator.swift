@@ -614,10 +614,10 @@ final class ChatLiveVoiceCoordinator {
         drainingPlayers.removeAll(keepingCapacity: false)
     }
 
-    /// Stop every live file handle/player before the panic media directory is
-    /// removed. This prevents an in-flight assembly from continuing to write
-    /// through an unlinked file after the wipe returns.
-    func resetForPanic() {
+    /// Cancels active live-voice bursts, closes capture file handles, and
+    /// joins background file/quota queues before wiping local media directories
+    /// without leaving an active Everyday Mode system PTT channel.
+    func cancelActiveBurstsForMediaWipe() {
         panicGeneration &+= 1
         for task in pendingRemoteUpgradeTasks.values {
             task.cancel()
@@ -637,8 +637,15 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        SystemPTTChannelManager.shared.leaveCurrentChannel()
         updatePublicTalkerIndicator()
+    }
+
+    /// Stop every live file handle/player before the panic media directory is
+    /// removed. This prevents an in-flight assembly from continuing to write
+    /// through an unlinked file after the wipe returns.
+    func resetForPanic() {
+        cancelActiveBurstsForMediaWipe()
+        SystemPTTChannelManager.shared.leaveCurrentChannel()
     }
 
     /// Called for every inbound private or group message: when it is the

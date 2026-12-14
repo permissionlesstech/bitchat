@@ -73,9 +73,11 @@ final class AppRuntime {
             }
             ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
         }
-        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
-           !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
+        if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
+            BLEIncomingFileStore.activeForLifecycle?.clearAllMedia()
         }
         let dependencies = dependencies ?? .live()
         self.dependencies = dependencies
@@ -602,9 +604,14 @@ final class AppRuntime {
             backgroundWakeOwnsTorForeground = false
             hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
+            let shouldPersistPrivateHistory =
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
             if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
-               !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+               !shouldPersistPrivateHistory {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
+            if shouldPersistPrivateHistory {
+                BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
             }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
@@ -669,14 +676,28 @@ final class AppRuntime {
     func applicationWillTerminate() {
         cancelForegroundTorReconnectTask()
         chatViewModel.flushPersistedPrivateHistorySynchronously()
+        let shouldPersistPrivateHistory =
+            PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
-            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            if !shouldPersistPrivateHistory {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
             } else {
                 chatViewModel.invalidateUnpersistedEncryptedRemoteMedia()
             }
         }
         chatViewModel.applicationWillTerminate()
+        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
+            if !shouldPersistPrivateHistory {
+                (chatViewModel.meshService as? PanicResettingTransport)?
+                    .suspendForPanicReset()
+                chatViewModel.mediaTransferCoordinator.resetForPanic()
+                chatViewModel.liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+                VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+                localMediaStore.clearAllMedia()
+            } else {
+                localMediaStore.flushPersistedReceiptsIfNeeded()
+            }
+        }
     }
 }
 

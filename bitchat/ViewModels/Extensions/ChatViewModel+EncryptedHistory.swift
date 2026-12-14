@@ -185,6 +185,12 @@ extension ChatViewModel {
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
         BlossomMediaService.clearEncryptedRemoteMediaCache()
+        mediaTransferCoordinator.cancelPendingImagePreparation()
+        liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
+            VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+            localMediaStore.clearAllMedia()
+        }
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")

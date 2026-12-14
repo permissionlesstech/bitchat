@@ -1440,6 +1440,329 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             }
         }
     }
+
+    @Test("AppRuntime preserves BLE media across restarts in Everyday mode and wipes it on Stealth transition, terminate, and cold launch")
+    func localBLEMediaPersistenceFollowsPrivacyModeAcrossLifecycle() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-ble-media-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            nonisolated(unsafe) let isolatedDefaults = defaults
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-ble-media-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+            }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: {
+                    PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                }
+            )
+            let ledgerURL = mediaRoot
+                .appendingPathComponent("files", isDirectory: true)
+                .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+            let messageID = "media-00112233445566778899aabbccddeeff"
+
+            try await MainActor.run {
+                try LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                    // 1. Everyday Mode preserves saved BLE media and receipt ledger across terminate & cold launch.
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                    let everydayImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "everyday.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    let everydayVoice = try #require(fileStore.save(
+                        data: Data([0x01, 0x02, 0x03]),
+                        preferredName: "everyday.m4a",
+                        subdirectory: "voicenotes/incoming",
+                        fallbackExtension: "m4a",
+                        defaultPrefix: "voice"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: everydayImage))
+                    #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    let everydayRuntime = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    #expect(FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(FileManager.default.fileExists(atPath: everydayVoice.path))
+
+                    everydayRuntime.applicationWillTerminate()
+                    #expect(FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(FileManager.default.fileExists(atPath: everydayVoice.path))
+                    let relaunchedEverydayStore = BLEIncomingFileStore(
+                        baseDirectory: mediaRoot,
+                        persistenceEnabledProvider: {
+                            PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                        }
+                    )
+                    #expect(relaunchedEverydayStore.privateMediaReceiptState(messageID: messageID) == .accepted(everydayImage))
+
+                    // 2. Switching Everyday -> Stealth clears existing BLE media and receipts immediately.
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    everydayRuntime.chatViewModel.clearPersistedPrivateHistory()
+                    #expect(!FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: everydayVoice.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+
+                    // 3. New Stealth BLE media works in RAM for the session without writing a ledger, then wipes on terminate.
+                    let stealthImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "stealth.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: stealthImage))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .accepted(stealthImage))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    everydayRuntime.applicationWillTerminate()
+                    #expect(!FileManager.default.fileExists(atPath: stealthImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+
+                    // 3b. Switching Stealth -> Everyday and backgrounding/terminating flushes RAM receipts before restart.
+                    let stealthToEverydayImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "promoted.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: stealthToEverydayImage))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                    #if os(iOS)
+                    everydayRuntime.handleScenePhaseChange(.background)
+                    #else
+                    everydayRuntime.applicationWillTerminate()
+                    #endif
+                    #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+                    let flushedStore = BLEIncomingFileStore(
+                        baseDirectory: mediaRoot,
+                        persistenceEnabledProvider: {
+                            PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                        }
+                    )
+                    #expect(flushedStore.privateMediaReceiptState(messageID: messageID) == .accepted(stealthToEverydayImage))
+
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    everydayRuntime.chatViewModel.clearPersistedPrivateHistory()
+
+                    // 4. Cold launch after ungraceful kill in Stealth or RAM-only Everyday mode sweeps leftover BLE media.
+                    let orphanStealthVoice = try #require(fileStore.save(
+                        data: Data([0x04, 0x05]),
+                        preferredName: "crash_orphan.m4a",
+                        subdirectory: "voicenotes/incoming",
+                        fallbackExtension: "m4a",
+                        defaultPrefix: "voice"
+                    ))
+                    #expect(FileManager.default.fileExists(atPath: orphanStealthVoice.path))
+
+                    _ = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    #expect(!FileManager.default.fileExists(atPath: orphanStealthVoice.path))
+
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+                    let ramOnlyRuntime = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    let ramOnlyImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 2, height: 2),
+                        preferredName: "ram_only.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #if os(iOS)
+                    let everydayPTTChannel = SystemPTTChannelInfo(
+                        channelKey: "mesh.public",
+                        displayName: "Nearby (#mesh)",
+                        target: .publicMesh
+                    )
+                    SystemPTTChannelManager.shared.joinChannel(everydayPTTChannel)
+                    defer { SystemPTTChannelManager.shared.leaveCurrentChannel() }
+                    #expect(SystemPTTChannelManager.shared.isActive)
+                    #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                    #endif
+                    ramOnlyRuntime.applicationWillTerminate()
+                    #expect(!FileManager.default.fileExists(atPath: ramOnlyImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #if os(iOS)
+                    #expect(SystemPTTChannelManager.shared.isActive)
+                    #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                    SystemPTTChannelManager.shared.leaveCurrentChannel()
+                    #endif
+
+                    // 5. Real BLEService transport suspends and drains its messageQueue before wipe on terminate.
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    let bleKeychain = MockKeychain()
+                    let bleBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+                    let bleService = BLEService(
+                        keychain: bleKeychain,
+                        idBridge: bleBridge,
+                        identityManager: MockIdentityManager(bleKeychain),
+                        initializeBluetoothManagers: false,
+                        incomingFileStore: fileStore
+                    )
+                    let bleRuntime = AppRuntime(
+                        keychain: bleKeychain,
+                        idBridge: bleBridge,
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: bleService,
+                        userDefaults: defaults
+                    )
+                    let bleStealthImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 2, height: 2),
+                        preferredName: "ble_stealth.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(!bleService.isPanicSuspended)
+                    bleRuntime.applicationWillTerminate()
+                    #expect(bleService.isPanicSuspended)
+                    #expect(!FileManager.default.fileExists(atPath: bleStealthImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    @Test("AppRuntime stops active live-voice captures and joins off-main image writers before Stealth terminate wipe")
+    func applicationWillTerminateJoinsImagePrepAndLiveVoiceBeforeWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-ble-term-fence-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-ble-term-fence-\(UUID().uuidString)", isDirectory: true)
+            let terminateSourceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-term-src-\(UUID().uuidString).jpg")
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+                try? FileManager.default.removeItem(at: terminateSourceURL)
+            }
+            try TestImageFixtures.makeJPEG(width: 2, height: 2).write(to: terminateSourceURL, options: .atomic)
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { false }
+            )
+            PrivacyModeSettings.setMode(.stealth, in: defaults)
+            let voiceBurstID = Data(repeating: 0x5A, count: VoiceBurstPacket.burstIDSize)
+            let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "images/outgoing"
+            )
+            let delayedOutgoingURL = outgoingDir.appendingPathComponent("image_term_inflight.jpg")
+
+            final class TerminatePrepGate: @unchecked Sendable {
+                private let lock = NSLock()
+                let started = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                private var finished = false
+                let outputURL: URL
+                init(outputURL: URL) { self.outputURL = outputURL }
+                var hasFinished: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return finished
+                }
+                func run() throws -> ChatPreparedImage {
+                    started.signal()
+                    release.wait()
+                    let data = TestImageFixtures.makeJPEG(width: 2, height: 2)
+                    try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: outputURL, options: .atomic)
+                    lock.lock()
+                    finished = true
+                    lock.unlock()
+                    let packet = BitchatFilePacket(fileName: outputURL.lastPathComponent, fileSize: UInt64(data.count), mimeType: "image/jpeg", content: data)
+                    return ChatPreparedImage(outputURL: outputURL, packet: packet)
+                }
+            }
+            let termGate = TerminatePrepGate(outputURL: delayedOutgoingURL)
+            let termRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager()),
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let termVoice = ChatLiveVoiceCoordinator(
+                context: termRuntime.chatViewModel,
+                fileStore: fileStore,
+                sweepsOnInit: false,
+                asyncStartupSweep: false
+            )
+            termVoice.liveVoiceEnabled = { true }
+            termRuntime.chatViewModel.liveVoiceCoordinator = termVoice
+            termRuntime.chatViewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: termRuntime.chatViewModel,
+                prepareImagePacket: { _ in try termGate.run() }
+            )
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let liveStart = try #require(VoiceBurstPacket(burstID: voiceBurstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+                let liveFrame = try #require(VoiceBurstPacket(burstID: voiceBurstID, seq: 1, kind: .frames([Data(repeating: 0x22, count: 16)])))
+                let peer = PeerID(str: "2233445566778899")
+                termVoice.handlePublicVoiceFramePayload(from: peer, nickname: "Peer", payload: liveStart.encode(), timestamp: Date())
+                termVoice.handlePublicVoiceFramePayload(from: peer, nickname: "Peer", payload: liveFrame.encode(), timestamp: Date())
+
+                let voiceDir = try fileStore.incomingDirectory(subdirectory: "voicenotes/incoming")
+                #expect(await TestHelpers.waitUntil({
+                    let files = (try? FileManager.default.contentsOfDirectory(at: voiceDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                    return files.contains { $0.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) }
+                }))
+
+                termRuntime.chatViewModel.mediaTransferCoordinator.sendImage(from: terminateSourceURL)
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        termGate.started.wait()
+                        continuation.resume()
+                    }
+                }
+                Thread.detachNewThread {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    termGate.release.signal()
+                }
+
+                termRuntime.applicationWillTerminate()
+                #expect(termGate.hasFinished)
+                #expect(!FileManager.default.fileExists(atPath: delayedOutgoingURL.path))
+                let remainingVoice = (try? FileManager.default.contentsOfDirectory(at: voiceDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                #expect(remainingVoice.isEmpty)
+                #expect(termRuntime.chatViewModel.activePublicVoiceTalker == nil)
+            }
+        }
+    }
 }
 
 private actor WakeAsyncGate {

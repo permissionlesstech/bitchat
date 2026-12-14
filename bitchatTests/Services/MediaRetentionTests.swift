@@ -551,4 +551,114 @@ struct MediaRetentionTests {
         #expect(fileProtection == .completeUntilFirstUserAuthentication)
         #endif
     }
+
+    @Test
+    func clearAllMediaWipesManagedDirectoriesReceiptsAndDecodedCachesWithoutPanicMarker() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let root = makeRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let store = BLEIncomingFileStore(
+                baseDirectory: root,
+                persistenceEnabledProvider: { true }
+            )
+            let filesRoot = root.appendingPathComponent("files", isDirectory: true)
+            let incomingImage = try #require(store.save(
+                data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                preferredName: "incoming.jpg",
+                subdirectory: "images/incoming",
+                fallbackExtension: "jpg",
+                defaultPrefix: "img"
+            ))
+            let outgoingImage = try write(
+                "outgoing.jpg",
+                in: filesRoot.appendingPathComponent("images/outgoing", isDirectory: true),
+                modified: Date()
+            )
+            let outgoingVoice = try write(
+                "outgoing.m4a",
+                in: filesRoot.appendingPathComponent("voicenotes/outgoing", isDirectory: true),
+                modified: Date()
+            )
+            let incomingFile = try #require(store.save(
+                data: Data("attachment".utf8),
+                preferredName: "doc.bin",
+                subdirectory: "files/incoming",
+                fallbackExtension: "bin",
+                defaultPrefix: "file"
+            ))
+
+            var wav = Data()
+            let sampleCount: UInt32 = 800
+            let dataSize = sampleCount * 2
+            wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
+            withUnsafeBytes(of: (36 + dataSize).littleEndian) { wav.append(contentsOf: $0) }
+            wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20])
+            withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(16_000).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(32_000).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(2).littleEndian) { wav.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(16).littleEndian) { wav.append(contentsOf: $0) }
+            wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61])
+            withUnsafeBytes(of: dataSize.littleEndian) { wav.append(contentsOf: $0) }
+            for i in 0..<Int(sampleCount) {
+                let sample = Int16(sin(Double(i) * 0.2) * 16_000)
+                withUnsafeBytes(of: sample.littleEndian) { wav.append(contentsOf: $0) }
+            }
+            let incomingVoice = try #require(store.save(
+                data: wav,
+                preferredName: "incoming.wav",
+                subdirectory: "voicenotes/incoming",
+                fallbackExtension: "wav",
+                defaultPrefix: "voice"
+            ))
+
+            defer {
+                ImageDownsampler.purge(url: incomingImage)
+                WaveformCache.shared.purge(url: incomingVoice)
+            }
+
+            let messageID = "media-00112233445566778899aabbccddeeff"
+            #expect(store.commitPrivateMediaFile(messageID: messageID, storedURL: incomingImage))
+            #expect(store.privateMediaReceiptState(messageID: messageID) == .accepted(incomingImage))
+            let ledgerURL = filesRoot.appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+            #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+            _ = try #require(
+                ImageDownsampler.loadDownsampledImage(
+                    from: incomingImage,
+                    maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                )
+            )
+
+            let waveformLoaded = await withCheckedContinuation { continuation in
+                WaveformCache.shared.waveformAndDuration(for: incomingVoice, bins: 16) { samples, duration in
+                    continuation.resume(returning: !samples.isEmpty && duration > 0)
+                }
+            }
+            #expect(waveformLoaded)
+
+            store.clearAllMedia()
+
+            for removedURL in [incomingImage, outgoingImage, outgoingVoice, incomingFile, incomingVoice, ledgerURL] {
+                #expect(!FileManager.default.fileExists(atPath: removedURL.path))
+            }
+            for subdir in ["images/incoming", "images/outgoing", "voicenotes/incoming", "voicenotes/outgoing", "files/incoming", "files/outgoing"] {
+                let dirURL = filesRoot.appendingPathComponent(subdir, isDirectory: true)
+                var isDir: ObjCBool = false
+                #expect(FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir) && isDir.boolValue)
+            }
+            #expect(try !store.isPanicRecoveryPending())
+            #expect(store.privateMediaReceiptState(messageID: messageID) == .absent)
+            #expect(
+                ImageDownsampler.cachedImage(
+                    for: incomingImage,
+                    maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                ) == nil
+            )
+            #expect(WaveformCache.shared.cachedWaveform(for: incomingVoice) == nil)
+        }
+    }
 }

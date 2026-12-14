@@ -1606,6 +1606,213 @@ struct ChatViewModelEncryptedHistoryTests {
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
     }
+
+    @Test("clearPersistedPrivateHistory wipes local BLE images, voice notes, receipts, and decoded cache without arming panic recovery")
+    func clearPersistedPrivateHistoryWipesLocalBLEMediaAndReceipts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-ble-media-wipe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: mediaRoot) }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            try LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let incomingImage = try #require(fileStore.save(
+                    data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                    preferredName: "ble_in.jpg",
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                ))
+                let incomingVoice = try #require(fileStore.save(
+                    data: Data([0x01, 0x02, 0x03]),
+                    preferredName: "voice_in.m4a",
+                    subdirectory: "voicenotes/incoming",
+                    fallbackExtension: "m4a",
+                    defaultPrefix: "voice"
+                ))
+                let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                    in: mediaRoot,
+                    subdirectory: "images/outgoing"
+                )
+                let outgoingImage = outgoingDir.appendingPathComponent("ble_out.jpg")
+                try TestImageFixtures.makeJPEG(width: 2, height: 2).write(to: outgoingImage, options: .atomic)
+                let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                    in: mediaRoot,
+                    subdirectory: "voicenotes/outgoing"
+                )
+                let outgoingVoice = outgoingVoiceDir.appendingPathComponent("voice_out.m4a")
+                try Data([0x04, 0x05]).write(to: outgoingVoice, options: .atomic)
+
+                defer { ImageDownsampler.purge(url: incomingImage) }
+
+                let messageID = "media-00112233445566778899aabbccddeeff"
+                #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: incomingImage))
+                #expect(
+                    ImageDownsampler.loadDownsampledImage(
+                        from: incomingImage,
+                        maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                    ) != nil
+                )
+                let ledgerURL = mediaRoot
+                    .appendingPathComponent("files", isDirectory: true)
+                    .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+                #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                vm.clearPersistedPrivateHistory()
+
+                for removedURL in [incomingImage, incomingVoice, outgoingImage, outgoingVoice, ledgerURL] {
+                    #expect(!FileManager.default.fileExists(atPath: removedURL.path))
+                }
+                #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+                #expect(
+                    ImageDownsampler.cachedImage(
+                        for: incomingImage,
+                        maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                    ) == nil
+                )
+                #expect(try !fileStore.isPanicRecoveryPending())
+            }
+        }
+    }
+
+    @Test("clearPersistedPrivateHistory joins in-flight outgoing image prep and stops active live voice bursts")
+    func clearPersistedPrivateHistoryFencesImagePrepAndLiveVoice() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-fence-media-\(UUID().uuidString)", isDirectory: true)
+            let sourceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-source-\(UUID().uuidString).jpg")
+            defer {
+                try? FileManager.default.removeItem(at: mediaRoot)
+                try? FileManager.default.removeItem(at: sourceURL)
+            }
+            try TestImageFixtures.makeJPEG(width: 4, height: 4).write(to: sourceURL, options: .atomic)
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            final class PrepGate: @unchecked Sendable {
+                private let lock = NSLock()
+                let started = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                var finished = false
+                let outputURL: URL
+
+                init(outputURL: URL) {
+                    self.outputURL = outputURL
+                }
+
+                var hasFinished: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return finished
+                }
+
+                func run() throws -> ChatPreparedImage {
+                    started.signal()
+                    release.wait()
+                    let dir = outputURL.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let data = TestImageFixtures.makeJPEG(width: 2, height: 2)
+                    try data.write(to: outputURL, options: .atomic)
+                    lock.lock()
+                    finished = true
+                    lock.unlock()
+                    let packet = BitchatFilePacket(
+                        fileName: outputURL.lastPathComponent,
+                        fileSize: UInt64(data.count),
+                        mimeType: "image/jpeg",
+                        content: data
+                    )
+                    return ChatPreparedImage(outputURL: outputURL, packet: packet)
+                }
+            }
+
+            let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "images/outgoing"
+            )
+            let preparedOutputURL = outgoingDir.appendingPathComponent("image_inflight.jpg")
+            let gate = PrepGate(outputURL: preparedOutputURL)
+
+            vm.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: vm,
+                prepareImagePacket: { _ in try gate.run() }
+            )
+            let voiceCoordinator = ChatLiveVoiceCoordinator(
+                context: vm,
+                fileStore: fileStore,
+                sweepsOnInit: false,
+                asyncStartupSweep: false
+            )
+            voiceCoordinator.liveVoiceEnabled = { true }
+            vm.liveVoiceCoordinator = voiceCoordinator
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let burstID = Data(repeating: 0x33, count: VoiceBurstPacket.burstIDSize)
+                let peer = PeerID(str: "1122334455667788")
+                let startPacket = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+                let dataPacket = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0xAA, count: 16)])))
+                voiceCoordinator.handleVoiceFramePayload(from: peer, payload: startPacket.encode(), timestamp: Date())
+                voiceCoordinator.handleVoiceFramePayload(from: peer, payload: dataPacket.encode(), timestamp: Date())
+
+                let incomingVoiceDir = try fileStore.incomingDirectory(subdirectory: "voicenotes/incoming")
+                #expect(await TestHelpers.waitUntil({
+                    let files = (try? FileManager.default.contentsOfDirectory(
+                        at: incomingVoiceDir,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    )) ?? []
+                    return files.contains { $0.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) }
+                }))
+
+                vm.mediaTransferCoordinator.sendImage(from: sourceURL)
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        gate.started.wait()
+                        continuation.resume()
+                    }
+                }
+                Thread.detachNewThread {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    gate.release.signal()
+                }
+
+                vm.clearPersistedPrivateHistory()
+
+                #expect(gate.hasFinished)
+                #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
+                let remainingLiveFiles = (try? FileManager.default.contentsOfDirectory(
+                    at: incomingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(remainingLiveFiles.isEmpty)
+                #expect(vm.activePublicVoiceTalker == nil)
+                #expect(vm.privateMessages(for: peer).isEmpty)
+
+                await Task.yield()
+                #expect(!vm.messages.contains { $0.content.contains("image_inflight.jpg") })
+                #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
+            }
+        }
+    }
 }
 
 private actor AsyncSignalGate {
