@@ -2342,6 +2342,11 @@ struct AppArchitectureTests {
         #expect(runtime.conversations.selectedPrivatePeerID == stablePeer)
         #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialDismissToken + 1)
         #expect(clearedThreadBatches.contains { $0.contains(NotificationService.directThreadID(for: stablePeer.id)) })
+        // A second hidden-preview DM may still exist only in Notification
+        // Center (no history or relay catch-up yet). Its thread is shared.
+        #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+        #expect(clearedThreadBatches.contains { $0.contains(NotificationServiceProcessor.suppressedThreadID) })
+        #expect(!clearedThreadBatches.contains { $0.contains(NotificationServiceProcessor.genericPrivateThreadID) })
 
         // Foreground DM suppression suppresses when actively viewing that peer.
         let dmOptsWhileViewing = await runtime.presentationOptions(

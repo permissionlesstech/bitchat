@@ -22,7 +22,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var privateChats: [PeerID: [BitchatMessage]] = [:]
     var sentReadReceipts: Set<String> = []
     var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
-    var pendingPushHandoffAckIDs: Set<String> = []
+    var pendingPushHandoffAcks: Set<PendingPushHandoffAck> = []
     var unreadPrivateMessages: Set<PeerID> = []
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
@@ -71,13 +71,13 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         ).inserted
     }
 
-    func recordPendingPushHandoffAck(_ messageID: String) {
-        pendingPushHandoffAckIDs.insert(messageID)
+    func recordPendingPushHandoffAck(_ ack: PendingPushHandoffAck) {
+        pendingPushHandoffAcks.insert(ack)
     }
 
     @discardableResult
-    func consumePendingPushHandoffAck(_ messageID: String) -> Bool {
-        pendingPushHandoffAckIDs.remove(messageID) != nil
+    func consumePendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool {
+        pendingPushHandoffAcks.remove(ack) != nil
     }
 
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID) {
@@ -2506,12 +2506,13 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "You smell",
             senderPubkey: senderHex,
             convKey: convKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: timestamp
         )
         #expect(inserted.didInsert)
         #expect(inserted.conversationPeerID == convKey)
         #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
-        #expect(context.pendingPushHandoffAckIDs == ["push-bitchat-1"])
+        #expect(context.pendingPushHandoffAcks.map(\.messageID) == ["push-bitchat-1"])
         #expect(context.geoDeliveryAcks.isEmpty)
         #expect(context.geoReadReceipts.isEmpty)
 
@@ -2528,7 +2529,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.privateChats[convKey]?.map(\.id) == ["push-bitchat-1"])
-        #expect(context.pendingPushHandoffAckIDs.isEmpty)
+        #expect(context.pendingPushHandoffAcks.isEmpty)
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["push-bitchat-1"])
         #expect(context.geoReadReceipts.map(\.messageID) == ["push-bitchat-1"])
 
@@ -2540,6 +2541,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
             content: "No read receipt",
             senderPubkey: senderHex,
             convKey: convKey,
+            recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex,
             messageTimestamp: timestamp.addingTimeInterval(5)
         )
         #expect(inserted2.didInsert)

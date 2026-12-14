@@ -175,7 +175,7 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            pendingPushHandoffAcks: pendingPushHandoffAcks,
             synchronous: true
         )
     }
@@ -508,6 +508,7 @@ extension ChatViewModel {
         content: String,
         senderPubkeyHex: String,
         peerID: PeerID,
+        recipientPubkeyHex: String,
         timestamp: Date,
         isLegacyV2: Bool,
         markAsRead: Bool = true
@@ -523,6 +524,7 @@ extension ChatViewModel {
             content: content,
             senderPubkey: normalizedPubkey,
             convKey: peerID,
+            recipientPubkeyHex: recipientPubkeyHex,
             messageTimestamp: timestamp
         )
         let conversationPeerID = result.conversationPeerID
@@ -728,10 +730,7 @@ extension ChatViewModel {
                 }
             }
         }
-        restorePendingPushHandoffAcks(
-            snapshot.pendingPushHandoffAckIDs,
-            validMessageIDs: conversations.allDirectMessageIDs()
-        )
+        restorePendingPushHandoffAcks(snapshot.pendingPushHandoffAcks)
         let activeViewedPeer = isAppActive ? selectedPrivateChatPeer : nil
         conversations.mergeRestoredUnreadPeers(
             restoredUnreadPeers,
@@ -774,7 +773,7 @@ extension ChatViewModel {
             withheldReadReceipts: withheldReadReceipts,
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
-            pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
+            pendingPushHandoffAcks: pendingPushHandoffAcks
         )
     }
 
@@ -795,7 +794,7 @@ extension ChatViewModel {
                 withheldReadReceipts: self.withheldReadReceipts,
                 scopedReadReceipts: self.scopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
-                pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
+                pendingPushHandoffAcks: self.pendingPushHandoffAcks
             )
             self.historyPersistTask = nil
         }
