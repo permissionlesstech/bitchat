@@ -753,7 +753,9 @@ final class ChatPrivateConversationCoordinator {
             // NSE push handoff (which could not send wire ACKs before relays
             // reconnected); skip redundant ACKs for already-persisted history or
             // BLE-delivered duplicates so reconnects never cause ACK push storms.
-            if context.consumePendingPushHandoffAck(messageId) {
+            if !isGeohashDM, context.consumePendingPushHandoffAck(PendingPushHandoffAck(
+                threadID: conversationPeerID.id, messageID: messageId, recipientPubkeyHex: id.publicKeyHex.lowercased()
+            )) {
                 sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
             }
             // If this message was already inserted ahead of relay replay (e.g.
@@ -850,6 +852,7 @@ final class ChatPrivateConversationCoordinator {
         content: String,
         senderPubkey: String,
         convKey: PeerID,
+        recipientPubkeyHex: String,
         messageTimestamp: Date
     ) -> (conversationPeerID: PeerID, didInsert: Bool) {
         guard let context else { return (convKey, false) }
@@ -902,7 +905,9 @@ final class ChatPrivateConversationCoordinator {
         guard context.appendPrivateMessage(message, to: conversationPeerID) else {
             return (conversationPeerID, false)
         }
-        context.recordPendingPushHandoffAck(messageID)
+        context.recordPendingPushHandoffAck(PendingPushHandoffAck(
+            threadID: conversationPeerID.id, messageID: messageID, recipientPubkeyHex: recipientPubkeyHex.lowercased()
+        ))
         PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
         return (conversationPeerID, true)
     }

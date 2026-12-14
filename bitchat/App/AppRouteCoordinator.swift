@@ -303,6 +303,7 @@ final class AppRouteCoordinator {
                 content: content,
                 senderPubkeyHex: senderHex,
                 peerID: targetPeerID,
+                recipientPubkeyHex: currentIdentity.publicKeyHex,
                 timestamp: createdAt,
                 isLegacyV2: handoff.isLegacyV2 ?? true,
                 markAsRead: markAsRead
