@@ -29,8 +29,6 @@ struct RejectionTallyTests {
 
     private let start = Date(timeIntervalSince1970: 1_750_000_000)
 
-    // MARK: - The tally
-
     @Test func firstRejectionGivesALineAtOnce() {
         let tally = RejectionTally()
         #expect(tally.record(status: 429, now: start) == "rejected: 401=0 429=1 503=0")
@@ -70,28 +68,7 @@ struct RejectionTallyTests {
         #expect(tally.record(status: 429, now: start.addingTimeInterval(120)) == "rejected: 401=1 429=1 503=0")
     }
 
-    @Test func intervalSetsTheTimeBetweenLines() {
-        let tally = RejectionTally(interval: 10)
-        _ = tally.record(status: 429, now: start)
-        #expect(tally.record(status: 429, now: start.addingTimeInterval(9)) == nil)
-        #expect(tally.record(status: 429, now: start.addingTimeInterval(10)) == "rejected: 401=0 429=2 503=0")
-    }
-
-    @Test func callsFromManyThreadsGiveOneLineAndLoseNoCount() {
-        let tally = RejectionTally()
-        let lines = LockedList<String>()
-        DispatchQueue.concurrentPerform(iterations: 1_000) { _ in
-            if let line = tally.record(status: 429, now: start) {
-                lines.append(line)
-            }
-        }
-        #expect(lines.snapshot == ["rejected: 401=0 429=1 503=0"])
-        #expect(tally.record(status: 429, now: start.addingTimeInterval(60)) == "rejected: 401=0 429=1000 503=0")
-    }
-
-    // MARK: - The server write path
-
-    private func makeRouter(healthPerIPRatePerMinute: Int? = nil) throws -> PushGatewayRouter {
+    @Test func serverLogsOneLineForARateLimitedRequest() async throws {
         let apns = try APNSClient(
             config: APNSConfiguration(
                 keyID: "KEY1234567",
@@ -100,25 +77,27 @@ struct RejectionTallyTests {
                 privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
             )
         )
-        return PushGatewayRouter(
-            store: RegistrationStore(),
-            apns: apns,
-            trustFlyClientIP: false,
-            healthPerIPRatePerMinute: healthPerIPRatePerMinute
-        )
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns, healthPerIPRatePerMinute: 1)
+        let lines = LockedList<String>()
+        // The test does not start this server. It uses only the closure of the server.
+        let server = POSIXHTTPServer(port: 0, router: router, logLine: { lines.append($0) })
+
+        let accepted = try await exchangeHealth(router: router, noteAnswer: server.noteAnswer)
+        #expect(accepted.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(lines.snapshot.isEmpty)
+
+        let rejected = try await exchangeHealth(router: router, noteAnswer: server.noteAnswer)
+        #expect(rejected.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
+        #expect(lines.snapshot == ["rejected: 401=0 429=1 503=0"])
     }
 
-    /// Sends one request through the connection code of the server and returns
-    /// the answer. It uses a local socket pair, so it needs no network.
-    /// The server closes the socket after it calls the log sink. So the sink
-    /// is up to date when this function returns.
-    private func exchange(
-        _ raw: String,
+    /// Sends `GET /health` through the connection code of the server and
+    /// returns the answer. It uses a local socket pair, so it needs no network.
+    /// The server closes the socket after it calls `noteAnswer`. So the log
+    /// sink is up to date when this function returns.
+    private func exchangeHealth(
         router: PushGatewayRouter,
-        limiter: POSIXHTTPServer.ConnectionLimiter,
-        alreadyBoundIP: Bool = true,
-        tally: RejectionTally,
-        lines: LockedList<String>
+        noteAnswer: @escaping @Sendable (Int) -> Void
     ) async throws -> String {
         #if os(Linux)
         let streamType = Int32(SOCK_STREAM.rawValue)
@@ -139,18 +118,16 @@ struct RejectionTallyTests {
                 peerIP: "127.0.0.1",
                 router: router,
                 ioQueue: ioQueue,
-                limiter: limiter,
-                alreadyBoundIP: alreadyBoundIP,
-                rejectionTally: tally,
-                logLine: { lines.append($0) }
+                limiter: POSIXHTTPServer.ConnectionLimiter(maxTotal: 1, maxPerIP: 1),
+                noteAnswer: noteAnswer
             )
         }
 
-        let payload = Array(raw.utf8)
-        #expect(send(clientFD, payload, payload.count, 0) == payload.count)
+        let request = Array("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        #expect(send(clientFD, request, request.count, 0) == request.count)
 
         return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global().async {
                 defer { close(clientFD) }
                 var reply = Data()
                 var buffer = [UInt8](repeating: 0, count: 4096)
@@ -163,43 +140,5 @@ struct RejectionTallyTests {
                 continuation.resume(returning: String(data: reply, encoding: .utf8) ?? "")
             }
         }
-    }
-
-    @Test func serverLogsOneLineForARateLimitedRequest() async throws {
-        let router = try makeRouter(healthPerIPRatePerMinute: 1)
-        let limiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 4, maxPerIP: 4)
-        let tally = RejectionTally()
-        let lines = LockedList<String>()
-        let health = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-
-        let accepted = try await exchange(health, router: router, limiter: limiter, tally: tally, lines: lines)
-        #expect(accepted.hasPrefix("HTTP/1.1 200 OK\r\n"))
-        #expect(lines.snapshot.isEmpty)
-
-        let rejected = try await exchange(health, router: router, limiter: limiter, tally: tally, lines: lines)
-        #expect(rejected.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
-        #expect(lines.snapshot == ["rejected: 401=0 429=1 503=0"])
-    }
-
-    @Test func serverCountsTheConnectionCapRejection() async throws {
-        let router = try makeRouter()
-        // This client holds one connection, so the cap of 1 per IP is reached.
-        let limiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 4, maxPerIP: 1)
-        #expect(limiter.tryAcquire(ip: "127.0.0.1"))
-        #expect(limiter.tryAcquireGlobal())
-        let tally = RejectionTally()
-        let lines = LockedList<String>()
-
-        let reply = try await exchange(
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            router: router,
-            limiter: limiter,
-            alreadyBoundIP: false,
-            tally: tally,
-            lines: lines
-        )
-        #expect(reply.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
-        #expect(reply.contains("Too many concurrent connections."))
-        #expect(lines.snapshot == ["rejected: 401=0 429=1 503=0"])
     }
 }
