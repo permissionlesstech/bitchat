@@ -90,6 +90,85 @@ struct IdentityRestoreGeohashAckAndDMTests {
         return (decrypted.senderPubkey.lowercased(), payload.type, messageID)
     }
 
+    /// Relay manager whose `.nostrDM` sockets open at once while every
+    /// `.nostrGeo` socket waits for `completeAllPendingPings(for:)`.
+    private func makeGeoRotationRelayManager(
+        sessionRegistry: GeoRotationRelaySessionRegistry
+    ) -> NostrRelayManager {
+        NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { sessionRegistry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    sessionRegistry.session(for: context)
+                }
+            )
+        )
+    }
+
+    /// `NostrTransport` wired to `relayManager` the way `Dependencies.live`
+    /// wires it to `NostrRelayManager.shared`.
+    private func makeRelayBackedTransport(
+        keychain: KeychainManagerProtocol,
+        idBridge: NostrIdentityBridge,
+        relayManager: NostrRelayManager,
+        geohash: String
+    ) -> NostrTransport {
+        NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                sendEventImmediately: { event, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
+                },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                ackPacer: NostrTransport.sharedAckPacer,
+                sendEventIsolated: { event, ctx in
+                    relayManager.sendEvent(event, isolationContext: ctx)
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                },
+                cancelDeferredGeohashSends: {
+                    relayManager.cancelDeferredGeohashSends()
+                },
+                geohashForIdentity: { identity in
+                    let hex = identity.publicKeyHex.lowercased()
+                    if (try? idBridge.deriveIdentity(forGeohash: geohash))?.publicKeyHex.lowercased() == hex {
+                        return geohash
+                    }
+                    return relayManager.geohash(forDerivedPubkeyHex: hex)
+                }
+            )
+        )
+    }
+
     @Test("Device-seed rotation drops and fences derived geohash ACKs while preserving account direct and inbound account-DM ACKs")
     func seedRotationDropsDerivedGeohashAcksWhilePreservingAccountAcks() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
@@ -648,31 +727,7 @@ struct IdentityRestoreGeohashAckAndDMTests {
 
             let relayURL = try #require(NostrRelayManager.builtInRelays.first)
             let sessionRegistry = GeoRotationRelaySessionRegistry()
-            let relayManager = NostrRelayManager(
-                dependencies: NostrRelayManagerDependencies(
-                    activationAllowed: { true },
-                    userTorEnabled: { true },
-                    hasMutualFavorites: { true },
-                    hasLocationPermission: { false },
-                    mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
-                    locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
-                    torEnforced: { true },
-                    torIsReady: { true },
-                    torIsForeground: { true },
-                    awaitTorReady: { $0(true) },
-                    makeSession: { sessionRegistry.session(for: .nostrDM) },
-                    scheduleAfter: { delay, action in
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
-                    },
-                    now: { Date() },
-                    jitterUnit: { 0.5 },
-                    notificationCenter: NotificationCenter(),
-                    customRelays: { [] },
-                    makeSessionForContext: { context in
-                        sessionRegistry.session(for: context)
-                    }
-                )
-            )
+            let relayManager = makeGeoRotationRelayManager(sessionRegistry: sessionRegistry)
             defer { relayManager.resetForPanicWipe() }
 
             relayManager.connect()
@@ -682,48 +737,18 @@ struct IdentityRestoreGeohashAckAndDMTests {
             )
             try #require(dmConnected)
 
-            let makeRelayBackedTransport: () -> NostrTransport = {
-                NostrTransport(
-                    keychain: keychain,
-                    idBridge: idBridge,
-                    dependencies: NostrTransport.Dependencies(
-                        notificationCenter: NotificationCenter(),
-                        loadFavorites: { [:] },
-                        favoriteStatusForNoiseKey: { _ in nil },
-                        favoriteStatusForPeerID: { _ in nil },
-                        currentIdentity: { try idBridge.getCurrentNostrIdentity() },
-                        registerPendingGiftWrap: { _ in },
-                        sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
-                        sendEventImmediately: { event, completion in
-                            relayManager.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
-                        },
-                        scheduleAfter: { delay, action in
-                            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
-                        },
-                        relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
-                        ackPacer: NostrTransport.sharedAckPacer,
-                        sendEventIsolated: { event, ctx in
-                            relayManager.sendEvent(event, isolationContext: ctx)
-                        },
-                        sendEventImmediatelyIsolated: { event, ctx, completion in
-                            relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
-                        },
-                        cancelDeferredGeohashSends: {
-                            relayManager.cancelDeferredGeohashSends()
-                        },
-                        geohashForIdentity: { identity in
-                            let hex = identity.publicKeyHex.lowercased()
-                            if (try? idBridge.deriveIdentity(forGeohash: "9q8yyk"))?.publicKeyHex.lowercased() == hex {
-                                return "9q8yyk"
-                            }
-                            return relayManager.geohash(forDerivedPubkeyHex: hex)
-                        }
-                    )
-                )
-            }
-
-            let accountTransport = makeRelayBackedTransport()
-            let geoTransport = makeRelayBackedTransport()
+            let accountTransport = makeRelayBackedTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                relayManager: relayManager,
+                geohash: "9q8yyk"
+            )
+            let geoTransport = makeRelayBackedTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                relayManager: relayManager,
+                geohash: "9q8yyk"
+            )
 
             let conversations = ConversationStore()
             let suite = "geo-deferred-cancel-\(UUID().uuidString)"
@@ -828,6 +853,145 @@ struct IdentityRestoreGeohashAckAndDMTests {
                 timeout: TestConstants.settleTimeout
             )
             #expect(reconciled)
+        }
+    }
+
+    @Test("Device-seed rotation drops own queued geohash wraps but keeps peer events the gateway queued for the same geo relay")
+    func seedRotationKeepsGatewayCarriedPeerEventsQueuedForGeoRelay() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            defer {
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let accountIdentity = try NostrIdentity.generate()
+            let recipient = try NostrIdentity.generate()
+            let seedA = Data(repeating: 0x4D, count: 32)
+            let seedB = Data(repeating: 0x5E, count: 32)
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedA)
+
+            let geohash = "9q8yyk"
+            let relayURL = try #require(NostrRelayManager.builtInRelays.first)
+            let geoContext = TorURLSession.IsolationContext.nostrGeo(geohash)
+            let geoPoolKey = RelayPoolKey(url: relayURL, context: geoContext)
+            let sessionRegistry = GeoRotationRelaySessionRegistry()
+            let relayManager = makeGeoRotationRelayManager(sessionRegistry: sessionRegistry)
+            defer { relayManager.resetForPanicWipe() }
+
+            relayManager.connect()
+            let dmConnected = await TestHelpers.waitUntil(
+                { relayManager.isDMRelayConnected },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(dmConnected)
+
+            let accountTransport = makeRelayBackedTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                relayManager: relayManager,
+                geohash: geohash
+            )
+            let geoTransport = makeRelayBackedTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                relayManager: relayManager,
+                geohash: geohash
+            )
+
+            let conversations = ConversationStore()
+            let suite = "geo-gateway-keep-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                nostrTransport: accountTransport,
+                nostrActivationAllowed: { true },
+                panicMediaWipe: {}
+            )
+            vm.nostrRelayManager = relayManager
+            vm.geohashNostrTransportStorage = geoTransport
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            // (a) Own GeoDM wrap under `seedA`: the `.nostrGeo` socket is still opening, so it waits in `messageQueue`.
+            let geoIdentityA = try vm.deriveNostrIdentity(forGeohash: geohash)
+            geoTransport.sendPrivateMessageGeohash(
+                content: "own-under-seed-a",
+                toRecipientHex: recipient.publicKeyHex,
+                from: geoIdentityA,
+                messageID: "own-geo-dm-a"
+            )
+            let ownQueued = await TestHelpers.waitUntil(
+                {
+                    relayManager.messageQueue.contains {
+                        $0.event.kind == NostrProtocol.EventKind.giftWrap.rawValue && $0.pendingPools.contains(geoPoolKey)
+                    }
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(ownQueued)
+            let ownWrapID = try #require(
+                relayManager.messageQueue.first { $0.event.kind == NostrProtocol.EventKind.giftWrap.rawValue }?.event.id
+            )
+
+            // (b) A mesh peer's event deposited with this device as gateway, published like `publishToGeoRelays`.
+            let gatewaySuite = "geo-gateway-keep-gw-\(UUID().uuidString)"
+            let gatewayDefaults = try #require(UserDefaults(suiteName: gatewaySuite))
+            defer { gatewayDefaults.removePersistentDomain(forName: gatewaySuite) }
+            let gateway = GatewayService(defaults: gatewayDefaults)
+            gateway.publishToRelays = { event, _ in
+                relayManager.sendEvent(event, to: [relayURL])
+            }
+            gateway.relaysConnected = { relayManager.isConnected }
+            gateway.setEnabled(true)
+            let peerEvent = try NostrProtocol.createEphemeralGeohashEvent(
+                content: "carried for a mesh peer",
+                geohash: geohash,
+                senderIdentity: try NostrIdentity.generate(),
+                nickname: "peer"
+            )
+            let carrier = try #require(NostrCarrierPacket(direction: .toGateway, geohash: geohash, event: peerEvent))
+            gateway.handleMeshCarrier(
+                try #require(carrier.encode()),
+                from: PeerID(str: "1122334455667788"),
+                directedToUs: true
+            )
+            #expect(relayManager.messageQueue.contains {
+                $0.event.id == peerEvent.id && $0.pendingPools.contains(geoPoolKey)
+            })
+
+            // Rotate `seedA -> seedB` before the `.nostrGeo` socket opens.
+            _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: accountIdentity)
+
+            #expect(!relayManager.messageQueue.contains { $0.event.id == ownWrapID })
+            #expect(relayManager.messageQueue.contains {
+                $0.event.id == peerEvent.id && $0.pendingPools.contains(geoPoolKey)
+            })
+
+            // The gateway already marked the peer event as published, so only this queue can still deliver it.
+            sessionRegistry.setCompletePingImmediately(true, for: geoContext)
+            sessionRegistry.completeAllPendingPings(for: geoContext)
+            let peerEventPublished = await TestHelpers.waitUntil(
+                { sessionRegistry.allSentEvents(for: geoContext).contains { $0.id == peerEvent.id } },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(peerEventPublished)
+            #expect(!sessionRegistry.allSentEvents(for: geoContext).contains { $0.id == ownWrapID })
         }
     }
 }

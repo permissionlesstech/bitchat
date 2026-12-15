@@ -1133,14 +1133,22 @@ final class NostrRelayManager: ObservableObject {
         state.completion(false)
     }
 
-    /// Cancels `.nostrGeo` confirmed sends that have not yet been written to any
-    /// connected socket (still waiting in `awaitingConnectPools`), strips unopened
-    /// `.nostrGeo` fan-out pools from already-transmitted sends so no additional
-    /// sockets publish a retired geohash persona, and drops queued unconfirmed
-    /// `.nostrGeo` events from `messageQueue`.
+    /// Cancels `.nostrGeo` confirmed gift wraps that have not yet been written to
+    /// any connected socket (still waiting in `awaitingConnectPools`), strips
+    /// unopened `.nostrGeo` fan-out pools from already-transmitted wraps so no
+    /// additional sockets publish a retired geohash persona, and drops queued
+    /// unconfirmed `.nostrGeo` wraps from `messageQueue`.
+    ///
+    /// Only gift wraps are cancelled. On a `.nostrGeo` pool, every gift wrap is
+    /// a geohash DM or ACK of this device: `NostrTransport` sends account-key
+    /// wraps on `.nostrDM`, and the gateway and bridge carry only public kinds
+    /// (`GatewayService.supportedCarriedKinds`). A peer event that they queued
+    /// must stay queued. The carrier already marked it as published, so it
+    /// rejects a new deposit of the same event.
     func cancelDeferredGeohashSends() {
+        let giftWrapKind = NostrProtocol.EventKind.giftWrap.rawValue
         var cancelledCompletions: [(Bool) -> Void] = []
-        for (eventID, var state) in Array(confirmedSends) {
+        for (eventID, var state) in Array(confirmedSends) where state.event.kind == giftWrapKind {
             let hasGeoAwaiting = state.awaitingPools.contains(where: { $0.context.isDynamicGeohash })
             let hasGeoConnecting = state.awaitingConnectPools.contains(where: { $0.context.isDynamicGeohash })
             let hasGeoDeferred = state.deferredPools.contains(where: { $0.context.isDynamicGeohash })
@@ -1159,6 +1167,10 @@ final class NostrRelayManager: ObservableObject {
             var remaining: [PendingSend] = []
             remaining.reserveCapacity(messageQueue.count)
             for var item in messageQueue {
+                guard item.event.kind == giftWrapKind else {
+                    remaining.append(item)
+                    continue
+                }
                 item.pendingPools = item.pendingPools.filter { !$0.context.isDynamicGeohash }
                 if !item.pendingPools.isEmpty {
                     remaining.append(item)
