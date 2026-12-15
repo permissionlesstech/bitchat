@@ -235,17 +235,109 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         }
     }
 
+    static func resolvedAppIdentifierPrefix(
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?
+    ) -> String? {
+        if let rawPrefix = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPrefix.isEmpty,
+           !rawPrefix.contains("$(") {
+            return rawPrefix.hasSuffix(".") ? rawPrefix : "\(rawPrefix)."
+        }
+        if let rawTeam = developmentTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTeam.isEmpty,
+           !rawTeam.contains("$("),
+           rawTeam.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return "\(rawTeam)."
+        }
+        return nil
+    }
+
+    static func normalizedPushKeychainGroupSuffix(
+        pushKeychainGroup: String?,
+        primaryService: String
+    ) -> String {
+        if let rawGroup = pushKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return rawGroup
+        }
+        return "\(primaryService).push"
+    }
+
     static func pushKeychainAccessGroup(
         primaryService: String,
-        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+        appIdentifierPrefix: String?
     ) -> String? {
-        guard let prefix = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !prefix.isEmpty,
-              !prefix.contains("$(") else {
+        pushKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: nil,
+            pushKeychainGroup: nil
+        )
+    }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?,
+        pushKeychainGroup: String? = nil
+    ) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: developmentTeamID
+        ) else {
             return nil
         }
-        return "\(prefix)\(primaryService).push"
+        let suffix = normalizedPushKeychainGroupSuffix(
+            pushKeychainGroup: pushKeychainGroup,
+            primaryService: primaryService
+        )
+        return "\(prefix)\(suffix)"
     }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        pushKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+            pushKeychainGroup: bundle.object(forInfoDictionaryKey: "PushKeychainGroup") as? String
+        )
+    }
+
+    #if os(iOS)
+    /// Extracts the signed `<AppIdentifierPrefix>.` from an existing generic-password
+    /// item's `kSecAttrAccessGroup` attribute when an Apple Developer account uses a
+    /// legacy App ID prefix that differs from `DEVELOPMENT_TEAM`.
+    static func discoverRuntimeAppIdentifierPrefix(bundleID: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return nil
+        }
+        let bundleSuffix = ".\(bundleID)"
+        let pushSuffix = ".\(bundleID).push"
+        for item in items {
+            guard let group = item[kSecAttrAccessGroup as String] as? String,
+                  !group.isEmpty else { continue }
+            for suffix in [pushSuffix, bundleSuffix] where group.hasSuffix(suffix) {
+                let prefix = String(group.dropLast(suffix.count - 1)) // includes trailing "."
+                if prefix.count >= 2, !prefix.contains("$(") {
+                    return prefix
+                }
+            }
+        }
+        return nil
+    }
+    #endif
 
     /// Runs every eligible service update even after one failure. Successful
     /// updates are idempotent, while returning false keeps the one-time flag

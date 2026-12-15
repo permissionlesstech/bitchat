@@ -102,6 +102,9 @@ jobs:
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
           swift test --parallel --quiet --package-path localPackages/Arti
 
+      - name: Check three-phone worksheet validation with synthetic data
+        run: swift scripts/DeviceDeliveryCheck.swift --self-test
+
       - name: Run Arti Rust unit tests
         run: |
           set -euo pipefail
@@ -389,6 +392,7 @@ jobs:
             # (scripts/tests/test_ios_pr_suite_list.py checks this), plus
             # iOS framework suites (AVFoundation, CoreLocation,
             # UserNotifications, CoreBluetooth, Share Extension).
+            # LocalizationCoverageTests also checks resources in the host app.
             # Cross-platform tests already ran in parallel in Run Swift Tests;
             # pushes to main run the full suite.
             for suite in \
@@ -396,6 +400,7 @@ jobs:
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \
+              LocalizationCoverageTests \
               PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \

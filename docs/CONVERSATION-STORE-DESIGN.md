@@ -1,7 +1,7 @@
 # Conversation Store: Single Source of Truth
 
-**Status: migration complete (steps 1–5).** `ConversationStore` is the sole
-holder of message state; the feature models (`PublicChatModel`,
+**The migration is complete.** `ConversationStore` owns the in-memory
+conversation timelines. The feature models (`PublicChatModel`,
 `PrivateInboxModel`, `PrivateConversationModel`, `PeerListModel`,
 `ConversationUIModel`) observe it directly — `PublicChatModel` observes the
 active `Conversation` object, so background appends never invalidate it.
@@ -11,7 +11,7 @@ active `Conversation` object, so background appends never invalidate it.
 (`pipeline.privateIngest`, `pipeline.publicIngest`, `store.append`,
 `delivery.incrementalUpdate`, `delivery.storeUpdate`).
 
-Deviations from the plan below, chosen at cutover:
+## Decisions at cutover
 
 - **No `IdentityResolver` canonicalization layer.** Direct conversations stay
   keyed by raw routing `PeerID` (`ConversationID.directPeer`). The
@@ -35,7 +35,19 @@ Deviations from the plan below, chosen at cutover:
   resolution). Simple per-peer reads dispatch through the store-direct
   `privateMessages(for:)` context witness instead.
 
+The store keeps timelines in memory. When persistence is enabled,
+`EncryptedHistoryStore` saves private history and read receipts. The
+bootstrapper removes the retired `sentReadReceipts` defaults entry.
+`MessageRouter` owns the outbox and retry queues. See the
+[current app architecture](ARCHITECTURE_V2.md) for the complete flow.
+
 ---
+
+## Original migration proposal
+
+The following sections preserve the original problem, design and sequence
+of changes. Their file names, line numbers and descriptions of the old
+stores refer to the code before the migration.
 
 ## 1. Problem
 
@@ -159,11 +171,3 @@ numbers (no pipeline throughput regression at any step).
    `setDeliveryStatus(for:in:)`; `messageLocationIndex` is deleted.
 5. **View cutover.** Views and feature models observe `Conversation` objects directly;
    delete all shims, mirrors, and the replace-based store API.
-
-## 5. Non-goals
-
-- **No message persistence.** bitchat is ephemeral by design; the store stays in-memory.
-- **`sentReadReceipts` UserDefaults persistence stays put** (`ChatViewModel.swift:394-406`);
-  it is receipt-protocol state, not conversation state.
-- **`MessageRouter`'s outbox remains the SSOT for unsent messages**; the store records
-  delivery status but never owns retry/resend queues.

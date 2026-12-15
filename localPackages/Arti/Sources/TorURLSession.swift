@@ -364,22 +364,37 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
+    private static let normalizedHTTPHeaders: [String: String] = [
+        "User-Agent": "bitchat",
+        "Accept-Language": "en-US,en;q=0.9"
+    ]
+
+    private static func makeEphemeralConfiguration(
+        waitsForConnectivity: Bool
+    ) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = waitsForConnectivity
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        // Pin fixed User-Agent and Accept-Language headers so CFNetwork does not
+        // emit app build, Darwin kernel, or OS locale fingerprints across circuits.
+        cfg.httpAdditionalHeaders = normalizedHTTPHeaders
+        return cfg
+    }
+
     private static func makeTorSession(
         host: String,
         port: UInt16,
         context: IsolationContext,
         epochNonce: String
     ) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
         // Tor sessions talk exclusively to the local loopback Arti SOCKS5 proxy;
         // `waitsForConnectivity = true` can park WebSocket tasks silently after a
         // SOCKS5 refusal (status 5) instead of failing fast so callers can rotate
         // circuits and retry with backoff.
-        cfg.waitsForConnectivity = false
-        cfg.urlCache = nil
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
+        let cfg = makeEphemeralConfiguration(waitsForConnectivity: false)
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: UInt16(TorProxyDefaults.port))
@@ -392,12 +407,6 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     private static func makeDefaultSession() -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.waitsForConnectivity = true
-        cfg.urlCache = nil
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
-        return URLSession(configuration: cfg)
+        URLSession(configuration: makeEphemeralConfiguration(waitsForConnectivity: true))
     }
 }
