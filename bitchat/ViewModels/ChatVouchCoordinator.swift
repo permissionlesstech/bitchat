@@ -71,7 +71,7 @@ extension ChatViewModel: ChatVouchContext {
     }
 
     func bindVouchedSigningKey(_ signingKey: Data, forFingerprint fingerprint: String) {
-        identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: fingerprint)
+        identityManager.bindVouchedSigningPublicKey(signingKey, fingerprint: fingerprint)
     }
 
     func recentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String] {

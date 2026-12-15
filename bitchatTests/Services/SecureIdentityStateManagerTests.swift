@@ -981,6 +981,121 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertTrue(session.isVouched(fingerprint: voucheeFingerprint))
     }
 
+    /// A locked session cannot see persisted bindings or verifications, so it
+    /// accepts vouched signing keys that the live vouch path refuses. Replay
+    /// must refuse them again: a vouch never replaces a bound key and never
+    /// binds a key for a peer I verified.
+    @MainActor
+    func test_lockedLaunch_replayedVouchKeepsPersistedSigningKeyBindings() async throws {
+        let keychain = LockableIdentityKeychain()
+        let newNoiseKey = { Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation }
+        let newSigningKey = { Curve25519.Signing.PrivateKey().publicKey.rawRepresentation }
+
+        let voucherNoiseKey = newNoiseKey()
+        let voucherSigningPrivate = Curve25519.Signing.PrivateKey()
+        let voucherFingerprint = voucherNoiseKey.sha256Fingerprint()
+        let voucherShortID = PeerID(publicKey: voucherNoiseKey)
+
+        // Verified contact with a Noise-authenticated binding.
+        let verifiedNoiseKey = newNoiseKey()
+        let verifiedFingerprint = verifiedNoiseKey.sha256Fingerprint()
+        let verifiedKey = newSigningKey()
+        // Unverified peer with a Noise-authenticated binding.
+        let boundNoiseKey = newNoiseKey()
+        let boundFingerprint = boundNoiseKey.sha256Fingerprint()
+        let boundKey = newSigningKey()
+        // Verified contact without a binding (a cache from before bindings).
+        let verifiedUnboundFingerprint = newNoiseKey().sha256Fingerprint()
+        // Unknown peer: the live vouch path binds the vouched key.
+        let unknownFingerprint = newNoiseKey().sha256Fingerprint()
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: verifiedFingerprint,
+            noisePublicKey: verifiedNoiseKey,
+            signingPublicKey: verifiedKey,
+            markPrivateMediaCapable: false
+        )
+        earlier.setVerified(fingerprint: verifiedFingerprint, verified: true)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: boundFingerprint,
+            noisePublicKey: boundNoiseKey,
+            signingPublicKey: boundKey,
+            markPrivateMediaCapable: false
+        )
+        earlier.setVerified(fingerprint: verifiedUnboundFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        let transport = MockTransport()
+        transport.connectedPeers.insert(voucherShortID)
+        transport.peerFingerprints[voucherShortID] = voucherFingerprint
+        transport.peerNoiseStates[voucherShortID] = .established
+
+        let locSuite = "locked-vouch-replay-loc-\(UUID().uuidString)"
+        let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let vmSuite = "locked-vouch-replay-vm-\(UUID().uuidString)"
+        let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
+        defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: session,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: vmDefaults,
+            panicMediaWipe: {}
+        )
+
+        // The user meets and verifies the voucher during the locked session.
+        session.applyAuthenticatedPeerState(
+            fingerprint: voucherFingerprint,
+            noisePublicKey: voucherNoiseKey,
+            signingPublicKey: voucherSigningPrivate.publicKey.rawRepresentation,
+            markPrivateMediaCapable: false
+        )
+        viewModel.verifyFingerprint(for: voucherShortID)
+
+        let now = Date()
+        var vouchedKeys: [String: Data] = [:]
+        var attestations: [VouchAttestation] = []
+        for fingerprint in [verifiedFingerprint, boundFingerprint, verifiedUnboundFingerprint, unknownFingerprint] {
+            let vouchedKey = newSigningKey()
+            vouchedKeys[fingerprint] = vouchedKey
+            attestations.append(try XCTUnwrap(VouchAttestation.build(
+                voucheeFingerprint: try XCTUnwrap(Data(hexString: fingerprint)),
+                voucheeSigningKey: vouchedKey,
+                timestampMs: UInt64(now.timeIntervalSince1970 * 1000),
+                sign: { try? voucherSigningPrivate.signature(for: $0) }
+            )))
+        }
+        let payload = try XCTUnwrap(VouchAttestation.encodeList(attestations))
+        viewModel.vouchCoordinator.handleVouchPayload(from: voucherShortID, payload: payload, now: now)
+        // The session cannot see the persisted state, so it binds every vouched key for now.
+        for (fingerprint, vouchedKey) in vouchedKeys {
+            XCTAssertEqual(session.authenticatedSigningPublicKey(forFingerprint: fingerprint), vouchedKey)
+        }
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        for manager in [session, nextLaunch] {
+            XCTAssertEqual(manager.authenticatedSigningPublicKey(forFingerprint: verifiedFingerprint), verifiedKey)
+            XCTAssertEqual(manager.signingPublicKey(forFingerprint: verifiedFingerprint), verifiedKey)
+            XCTAssertEqual(manager.authenticatedSigningPublicKey(forFingerprint: boundFingerprint), boundKey)
+            XCTAssertEqual(manager.signingPublicKey(forFingerprint: boundFingerprint), boundKey)
+            XCTAssertNil(manager.authenticatedSigningPublicKey(forFingerprint: verifiedUnboundFingerprint))
+            XCTAssertEqual(
+                manager.authenticatedSigningPublicKey(forFingerprint: unknownFingerprint),
+                vouchedKeys[unknownFingerprint]
+            )
+        }
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool

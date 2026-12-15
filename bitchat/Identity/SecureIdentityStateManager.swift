@@ -57,6 +57,7 @@ protocol SecureIdentityStateManagerProtocol {
 
     // MARK: Noise-authenticated announcement identity
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
+    func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data?
 
     // MARK: Private-media downgrade protection
@@ -144,6 +145,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
         case applyAuthenticatedPeerState(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data, markPrivateMediaCapable: Bool)
         case markPrivateMediaCapable(fingerprint: String)
         case bindAuthenticatedSigningPublicKey(Data, fingerprint: String)
+        case bindVouchedSigningPublicKey(Data, fingerprint: String)
         /// Keeps the value it replaced, so replay writes only the changed fields.
         case updateSocialIdentity(previous: SocialIdentity?, updated: SocialIdentity)
         case setBlocked(fingerprint: String, isBlocked: Bool)
@@ -423,6 +425,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             markPrivateMediaCapable(fingerprint: fingerprint)
         case let .bindAuthenticatedSigningPublicKey(signingPublicKey, fingerprint):
             bindAuthenticatedSigningPublicKey(signingPublicKey, fingerprint: fingerprint)
+        case let .bindVouchedSigningPublicKey(signingPublicKey, fingerprint):
+            bindVouchedSigningPublicKey(signingPublicKey, fingerprint: fingerprint)
         case let .updateSocialIdentity(previous, updated):
             updateSocialIdentity(Self.merging(
                 updated,
@@ -813,6 +817,34 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             bindAndPersist()
         } else {
             queue.sync(flags: .barrier, execute: bindAndPersist)
+        }
+    }
+
+    /// Binds the signing key that a verified voucher attested for
+    /// `fingerprint`. Unlike a Noise-authenticated binding, a vouch only
+    /// fills a gap: it never replaces a bound key and never binds a key for
+    /// a peer I verified. These are the live vouch path's own conditions.
+    /// A replay after a locked launch checks them again against the
+    /// persisted cache, which the locked session could not read.
+    func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
+        guard signingPublicKey.count == AuthenticatedPeerStatePacket.signingPublicKeyLength,
+              !fingerprint.isEmpty else { return }
+        withExclusiveAccess {
+            guard self.cache.authenticatedSigningKeysByFingerprint?[fingerprint] == nil,
+                  !self.cache.verifiedFingerprints.contains(fingerprint) else {
+                if self.pendingSave {
+                    self.saveIdentityCache()
+                }
+                return
+            }
+            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            bindings[fingerprint] = signingPublicKey
+            self.cache.authenticatedSigningKeysByFingerprint = bindings
+            if var cryptoIdentity = self.cache.cryptographicIdentities[fingerprint] {
+                cryptoIdentity.signingPublicKey = signingPublicKey
+                self.cache.cryptographicIdentities[fingerprint] = cryptoIdentity
+            }
+            self.saveIdentityCache(recording: .bindVouchedSigningPublicKey(signingPublicKey, fingerprint: fingerprint))
         }
     }
 
