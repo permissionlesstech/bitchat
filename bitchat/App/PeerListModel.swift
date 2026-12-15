@@ -1451,18 +1451,17 @@ private struct ContactBlockLookup {
            key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             return key
         }
-        if peerID.isGeoDM {
-            if let accountKey = chatViewModel.accountDMNoiseKey(for: peerID),
-               accountKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                return accountKey
-            }
-            if chatViewModel.geoDMGeohashByPeerID[peerID] == nil,
-               let mapped = chatViewModel.fullNostrHex(forSenderPeerID: peerID),
-               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
-               NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: hex, geohash: nil) != nil,
-               let verifiedNoiseKey = noiseKeyByVerifiedNostrHex[hex] {
-                return verifiedNoiseKey
-            }
+        // An account DM resolves only through the table that `init` builds
+        // once per refresh from favorites, routes and verified group bindings.
+        // Do not call `accountDMNoiseKey(for:)` here: on a miss it scans
+        // every member of every group, once for each row.
+        if peerID.isGeoDM,
+           chatViewModel.geoDMGeohashByPeerID[peerID] == nil,
+           let mapped = chatViewModel.fullNostrHex(forSenderPeerID: peerID),
+           let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
+           NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: hex, geohash: nil) != nil,
+           let verifiedNoiseKey = noiseKeyByVerifiedNostrHex[hex] {
+            return verifiedNoiseKey
         }
         return nil
     }
