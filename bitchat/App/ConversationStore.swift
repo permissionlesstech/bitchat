@@ -605,6 +605,11 @@ final class ConversationStore: ObservableObject {
     private var mirroredRepublishLogCount = 0
 
     let changes = PassthroughSubject<ConversationChange, Never>()
+    /// Emits whenever a private chat is explicitly opened or re-selected via
+    /// `setSelectedPrivatePeer(_:)`. Automatic `migrateConversation(from:to:)`
+    /// handoffs update `selectedPrivatePeerID` without emitting here so
+    /// inactive unread conversations preserve their delivered notifications.
+    let privatePeerSelections = PassthroughSubject<PeerID, Never>()
 
     // MARK: Intent API
 
@@ -884,6 +889,9 @@ final class ConversationStore: ObservableObject {
             activeSessionUnreadAnchor = nil
         }
         refreshDerivedSelection()
+        if let peerID {
+            privatePeerSelections.send(peerID)
+        }
     }
 
     private func mergeSessionUnreadAnchor(_ candidateID: String, for id: ConversationID) {

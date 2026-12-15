@@ -1951,6 +1951,743 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
         }
     }
+
+    @Test("Push burst preserves the generic private thread when an already-selected unread nostr_ alias migrates during ingestion or drain")
+    func pushBurstPreservesGenericPrivateThreadWhenSelectedNostrAliasMigrates() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-push-burst-alias-migrate-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let recipient = try #require(try idBridge.getCurrentNostrIdentity())
+            let aliceNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let aliceFullID = PeerID(hexData: aliceNoiseKey)
+            let aliceShortID = aliceFullID.toShort()
+            let aliceFingerprint = aliceNoiseKey.sha256Fingerprint()
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceNostrPeer = PeerID(nostr_: aliceNostr.publicKeyHex)
+            let bobNostr = try NostrIdentity.generate()
+            let bobPeer = PeerID(nostr_: bobNostr.publicKeyHex)
+            let now = Int(Date().timeIntervalSince1970)
+
+            let aliceHandoff = PushAuthenticatedHandoff(
+                id: "handoff-alice-alias",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: aliceNostr.publicKeyHex,
+                peerID: aliceNostrPeer.id,
+                rumorID: "rumor-alice-1",
+                rumorTimestamp: now,
+                decryptedContent: "hi from alice",
+                storedAt: now,
+                embeddedMessageID: "msg-alice-1",
+                isBitChatEmbedded: true,
+                isLegacyV2: false
+            )
+            let bobHandoff = PushAuthenticatedHandoff(
+                id: "handoff-bob-burst",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: bobNostr.publicKeyHex,
+                peerID: bobPeer.id,
+                rumorID: "rumor-bob-1",
+                rumorTimestamp: now + 1,
+                decryptedContent: "hi from bob",
+                storedAt: now + 1,
+                isBitChatEmbedded: false
+            )
+
+            let pendingBurst = Box<[PushAuthenticatedHandoff]>([bobHandoff])
+            let consumedHandoff = Box<PushAuthenticatedHandoff?>(aliceHandoff)
+            let clearedThreads = Box<[Set<String>]>([])
+            var deps = makeDeps(
+                locationManager: makeLocationManager(),
+                clearedThreads: clearedThreads
+            )
+            deps.consumePushAuthenticatedHandoff = { id, _, _ in
+                consumedHandoff.withLock { current in
+                    guard let current, current.id == id else { return nil }
+                    return current
+                }
+            }
+            deps.drainPushAuthenticatedHandoffs = { _, _ in
+                pendingBurst.withLock { items in
+                    let drained = items
+                    items.removeAll()
+                    return drained
+                }
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: idBridge,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+
+            // Seed an already-selected, unread nostr_<16hex> thread before binding Alice to her Noise key.
+            runtime.chatViewModel.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceNostrPeer)
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: aliceNostr.publicKeyHex)
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "prior-alice",
+                    sender: "alice",
+                    content: "earlier message",
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(now - 60)),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: aliceNostrPeer
+                ),
+                to: .directPeer(aliceNostrPeer)
+            )
+            runtime.chatViewModel.startPrivateChat(with: aliceNostrPeer)
+            runtime.chatViewModel.setAppActive(false)
+            runtime.conversations.markUnread(.directPeer(aliceNostrPeer), firstUnreadMessageID: "prior-alice")
+
+            // Bind Alice as a mutual favorite so openPush resolves her target to aliceFullID and migrates aliceNostrPeer.
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: aliceNoiseKey,
+                peerNostrPublicKey: aliceNostr.npub,
+                peerNickname: "alice"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoiseKey) }
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "push-alice-alias",
+                userInfo: ["bitchat_handoff_id": aliceHandoff.id],
+                isRemote: true
+            )
+
+            let tapClears = clearedThreads.withLock { $0 }
+            #expect(tapClears.count == 1)
+            let aliceCleared = try #require(tapClears.first)
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceFullID.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceShortID.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(!aliceCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.conversations.selectedPrivatePeerID == aliceFullID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [bobPeer])
+
+            // Opening Bob clears the remaining unread conversation and the generic thread.
+            runtime.chatViewModel.startPrivateChat(with: bobPeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // Also verify drainPendingHandoffs() outside openPush when an already-selected nostr_ alias migrates mid-burst.
+            runtime.chatViewModel.endPrivateChat()
+            let carolNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let carolFullID = PeerID(hexData: carolNoiseKey)
+            let carolShortID = carolFullID.toShort()
+            let carolNostr = try NostrIdentity.generate()
+            let carolNostrPeer = PeerID(nostr_: carolNostr.publicKeyHex)
+            let daveNostr = try NostrIdentity.generate()
+            let davePeer = PeerID(nostr_: daveNostr.publicKeyHex)
+
+            runtime.chatViewModel.registerNostrKeyMapping(carolNostr.publicKeyHex, for: carolNostrPeer)
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: carolNostr.publicKeyHex)
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "prior-carol",
+                    sender: "carol",
+                    content: "earlier carol",
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(now - 30)),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: carolNostrPeer
+                ),
+                to: .directPeer(carolNostrPeer)
+            )
+            runtime.chatViewModel.setAppActive(true)
+            runtime.chatViewModel.startPrivateChat(with: carolNostrPeer)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: carolNoiseKey,
+                peerNostrPublicKey: carolNostr.npub,
+                peerNickname: "carol"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: carolNoiseKey) }
+
+            let carolHandoff = PushAuthenticatedHandoff(
+                id: "handoff-carol-drain",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: carolNostr.publicKeyHex,
+                peerID: carolNostrPeer.id,
+                rumorID: "rumor-carol-1",
+                rumorTimestamp: now + 2,
+                decryptedContent: "hi from carol",
+                storedAt: now + 2,
+                embeddedMessageID: "msg-carol-1",
+                isBitChatEmbedded: true,
+                isLegacyV2: false
+            )
+            let daveHandoff = PushAuthenticatedHandoff(
+                id: "handoff-dave-drain",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: daveNostr.publicKeyHex,
+                peerID: davePeer.id,
+                rumorID: "rumor-dave-1",
+                rumorTimestamp: now + 3,
+                decryptedContent: "hi from dave",
+                storedAt: now + 3,
+                isBitChatEmbedded: false
+            )
+            pendingBurst.withLock { $0 = [carolHandoff, daveHandoff] }
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+
+            let drainClears = clearedThreads.withLock { $0 }.filter { !$0.isEmpty && $0 != [NotificationServiceProcessor.suppressedThreadID] }
+            #expect(drainClears.count == 1)
+            let carolCleared = try #require(drainClears.first)
+            #expect(carolCleared.contains(NotificationService.directThreadID(for: carolFullID.id)))
+            #expect(carolCleared.contains(NotificationService.directThreadID(for: carolShortID.id)))
+            #expect(carolCleared.contains(NotificationService.directThreadID(for: carolNostrPeer.id)))
+            #expect(!carolCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.conversations.selectedPrivatePeerID == carolFullID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [davePeer])
+
+            // Also verify openPush(handoffID: nil) landing on an already-open non-migrating nostr_ DM
+            // clears that thread while preserving genericPrivateThreadID when another sender is in the burst.
+            runtime.chatViewModel.startPrivateChat(with: davePeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+            let eveNostr = try NostrIdentity.generate()
+            let evePeer = PeerID(nostr_: eveNostr.publicKeyHex)
+            let frankNostr = try NostrIdentity.generate()
+            let frankPeer = PeerID(nostr_: frankNostr.publicKeyHex)
+            runtime.chatViewModel.registerNostrKeyMapping(eveNostr.publicKeyHex, for: evePeer)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: eveNostr.publicKeyHex)
+            runtime.chatViewModel.setAppActive(true)
+            runtime.chatViewModel.startPrivateChat(with: evePeer)
+
+            let eveHandoff = PushAuthenticatedHandoff(
+                id: "handoff-eve-wakeup",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: eveNostr.publicKeyHex,
+                peerID: evePeer.id,
+                rumorID: "rumor-eve-1",
+                rumorTimestamp: now + 4,
+                decryptedContent: "hi eve",
+                storedAt: now + 4,
+                isBitChatEmbedded: false
+            )
+            let frankHandoff = PushAuthenticatedHandoff(
+                id: "handoff-frank-wakeup",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: frankNostr.publicKeyHex,
+                peerID: frankPeer.id,
+                rumorID: "rumor-frank-1",
+                rumorTimestamp: now + 5,
+                decryptedContent: "hi frank",
+                storedAt: now + 5,
+                isBitChatEmbedded: false
+            )
+            pendingBurst.withLock { $0 = [eveHandoff, frankHandoff] }
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "push-wakeup-nil-handoff",
+                userInfo: ["bitchat_wakeup": true],
+                isRemote: true
+            )
+            let wakeupClears = clearedThreads.withLock { $0 }
+            #expect(wakeupClears.count == 1)
+            let eveCleared = try #require(wakeupClears.first)
+            #expect(eveCleared.contains(NotificationService.directThreadID(for: evePeer.id)))
+            #expect(eveCleared.contains(NotificationService.verificationThreadID(for: evePeer)))
+            #expect(!eveCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [frankPeer])
+
+            runtime.chatViewModel.startPrivateChat(with: frankPeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // When only the already-open non-migrating nostr_ DM arrives via openPush(handoffID: nil),
+            // genericPrivateThreadID also clears.
+            runtime.chatViewModel.startPrivateChat(with: evePeer)
+            pendingBurst.withLock { $0 = [
+                PushAuthenticatedHandoff(
+                    id: "handoff-eve-wakeup-solo",
+                    recipientPubkeyHex: recipient.publicKeyHex,
+                    senderPubkeyHex: eveNostr.publicKeyHex,
+                    peerID: evePeer.id,
+                    rumorID: "rumor-eve-2",
+                    rumorTimestamp: now + 6,
+                    decryptedContent: "solo eve",
+                    storedAt: now + 6,
+                    isBitChatEmbedded: false
+                )
+            ] }
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "push-wakeup-nil-handoff-solo",
+                userInfo: ["bitchat_wakeup": true],
+                isRemote: true
+            )
+            let soloWakeupClears = clearedThreads.withLock { $0 }
+            #expect(soloWakeupClears.count == 1)
+            let soloEveCleared = try #require(soloWakeupClears.first)
+            #expect(soloEveCleared.contains(NotificationService.directThreadID(for: evePeer.id)))
+            #expect(soloEveCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+        }
+    }
+
+    @Test("Unread background BLE disconnect migration preserves delivered notifications and generic thread until explicitly opened")
+    func unreadBackgroundDisconnectMigrationPreservesDeliveredNotifications() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-bg-disconnect-migration-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(
+                    locationManager: makeLocationManager(),
+                    clearedThreads: clearedThreads
+                ),
+                transport: transport,
+                userDefaults: defaults
+            )
+
+            let noiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let fullID = PeerID(hexData: noiseKey)
+            let shortID = fullID.toShort()
+            let fingerprint = noiseKey.sha256Fingerprint()
+
+            transport.connectedPeers.insert(shortID)
+            transport.peerNicknames[shortID] = "alice"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: shortID,
+                    nickname: "alice",
+                    isConnected: true,
+                    noisePublicKey: noiseKey,
+                    lastSeen: Date()
+                )
+            ])
+            let synced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.unifiedPeerService.getPeer(by: shortID)?.noisePublicKey == noiseKey },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(synced)
+
+            // Open the BLE short-ID chat, then background the app.
+            runtime.chatViewModel.startPrivateChat(with: shortID)
+            runtime.chatViewModel.setAppActive(false)
+
+            // Receive an unread BLE DM while inactive.
+            let incoming = BitchatMessage(
+                id: "ble-unread-1",
+                sender: "alice",
+                content: "missed while backgrounded",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: runtime.chatViewModel.nickname,
+                senderPeerID: shortID
+            )
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(incoming))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [shortID])
+
+            // BLE disconnect migrates selection to fullID while preserving unread state and delivered alerts.
+            clearedThreads.withLock { $0.removeAll() }
+            transport.connectedPeers.remove(shortID)
+            runtime.chatViewModel.didReceiveTransportEvent(.peerDisconnected(shortID))
+
+            #expect(runtime.conversations.selectedPrivatePeerID == fullID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [fullID])
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            // Opening the chat via alias consolidation in foreground still clears all aliases and generic thread.
+            runtime.chatViewModel.setAppActive(true)
+            runtime.chatViewModel.startPrivateChat(with: shortID)
+            let reopenedCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(reopenedCleared.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(reopenedCleared.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(reopenedCleared.contains(NotificationService.directThreadID(for: fingerprint)))
+            #expect(reopenedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // Also verify startPrivateChat(with: fullID) when shortID was already selected and unread:
+            // migrateConversation updates selectedPrivatePeerID before beginPrivateChatSession, yet clearing still fires.
+            transport.connectedPeers.insert(shortID)
+            runtime.chatViewModel.setAppActive(false)
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "ble-unread-2",
+                    sender: "alice",
+                    content: "second unread",
+                    timestamp: Date().addingTimeInterval(1),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: shortID
+                )
+            ))
+            #expect(runtime.conversations.selectedPrivatePeerID == shortID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [shortID])
+
+            runtime.chatViewModel.setAppActive(true)
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: fullID)
+            let consolidatedCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(consolidatedCleared.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(consolidatedCleared.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(consolidatedCleared.contains(NotificationService.directThreadID(for: fingerprint)))
+            #expect(consolidatedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // Returning to active foreground via app activation (without explicit tap) on an unread
+            // background-migrated DM clears its aliases and generic thread, while preserving generic
+            // when another unread conversation exists.
+            runtime.chatViewModel.startPrivateChat(with: shortID)
+            runtime.chatViewModel.setAppActive(false)
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "ble-unread-3",
+                    sender: "alice",
+                    content: "third unread",
+                    timestamp: Date().addingTimeInterval(2),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: shortID
+                )
+            ))
+            transport.connectedPeers.remove(shortID)
+            runtime.chatViewModel.didReceiveTransportEvent(.peerDisconnected(shortID))
+            #expect(runtime.conversations.selectedPrivatePeerID == fullID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [fullID])
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+            let foregroundResumeClears = clearedThreads.withLock { $0 }
+                .filter { $0 != [NotificationServiceProcessor.suppressedThreadID] }
+            #expect(foregroundResumeClears.count == 1)
+            let resumedCleared = try #require(foregroundResumeClears.first)
+            #expect(resumedCleared.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(resumedCleared.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(resumedCleared.contains(NotificationService.directThreadID(for: fingerprint)))
+            #expect(resumedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // Repeat with another unread peer present: foreground activation clears fullID/shortID
+            // and preserves genericPrivateThreadID for the other unread peer.
+            let otherPeer = PeerID(str: "1122334455667788")
+            runtime.chatViewModel.setAppActive(false)
+            runtime.conversations.markUnread(.directPeer(otherPeer))
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "ble-unread-4",
+                    sender: "alice",
+                    content: "fourth unread",
+                    timestamp: Date().addingTimeInterval(3),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: fullID
+                )
+            ))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [fullID, otherPeer])
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+            let partialResumeClears = clearedThreads.withLock { $0 }
+                .filter { $0 != [NotificationServiceProcessor.suppressedThreadID] }
+            #expect(partialResumeClears.count == 1)
+            let partialResumed = try #require(partialResumeClears.first)
+            #expect(partialResumed.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(partialResumed.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(partialResumed.contains(NotificationService.directThreadID(for: fingerprint)))
+            #expect(!partialResumed.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [otherPeer])
+
+            // Background peer reconnect + updatePrivateChatPeerIfNeeded() while inactive must migrate
+            // without wiping unread state or clearing notifications; foreground activation clears them.
+            runtime.chatViewModel.startPrivateChat(with: otherPeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+            runtime.chatViewModel.startPrivateChat(with: fullID)
+            runtime.chatViewModel.setAppActive(false)
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "ble-unread-5",
+                    sender: "alice",
+                    content: "unread before reconnect",
+                    timestamp: Date().addingTimeInterval(4),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: fullID
+                )
+            ))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [fullID])
+
+            clearedThreads.withLock { $0.removeAll() }
+            transport.connectedPeers.insert(shortID)
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: shortID,
+                    nickname: "alice",
+                    isConnected: true,
+                    noisePublicKey: noiseKey,
+                    lastSeen: Date()
+                )
+            ])
+            let reconnected = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.connectedPeers.contains(shortID) },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(reconnected)
+            runtime.chatViewModel.updatePrivateChatPeerIfNeeded()
+            #expect(runtime.conversations.selectedPrivatePeerID == shortID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [shortID])
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            // Duplicate BLE delivery while inactive also preserves unread state across handOffSelectedPrivateChat.
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "ble-unread-5",
+                    sender: "alice",
+                    content: "unread before reconnect",
+                    timestamp: Date().addingTimeInterval(4),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: shortID
+                )
+            ))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [shortID])
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            runtime.handleDidBecomeActiveNotification()
+            let reconnectResumeClears = clearedThreads.withLock { $0 }
+                .filter { $0 != [NotificationServiceProcessor.suppressedThreadID] }
+            #expect(reconnectResumeClears.count == 1)
+            let reconnectResumed = try #require(reconnectResumeClears.first)
+            #expect(reconnectResumed.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(reconnectResumed.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(reconnectResumed.contains(NotificationService.directThreadID(for: fingerprint)))
+            #expect(reconnectResumed.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // Steady-state incoming messages and delivery receipts in an already-open Noise DM
+            // must not emit selection clears or wipe genericPrivateThreadID when unreadPeerIDs is empty.
+            let aliceNostr = try NostrIdentity.generate()
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: aliceNostr.npub,
+                peerNickname: "alice"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
+
+            runtime.chatViewModel.startPrivateChat(with: shortID)
+            #expect(runtime.conversations.selectedPrivatePeerID == shortID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            let outgoingMessage = BitchatMessage(
+                id: "steady-out-1",
+                sender: runtime.chatViewModel.nickname,
+                content: "ping",
+                timestamp: Date().addingTimeInterval(5),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "alice",
+                senderPeerID: runtime.chatViewModel.myPeerID,
+                deliveryStatus: .sending
+            )
+            runtime.conversations.append(outgoingMessage, to: .directPeer(shortID))
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.didReceiveTransportEvent(.messageReceived(
+                BitchatMessage(
+                    id: "steady-in-1",
+                    sender: "alice",
+                    content: "live reply in open chat",
+                    timestamp: Date().addingTimeInterval(6),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: shortID
+                )
+            ))
+            runtime.chatViewModel.privateConversationCoordinator.handleDelivered(
+                NoisePayload(type: .delivered, data: Data("steady-out-1".utf8)),
+                senderPubkey: aliceNostr.publicKeyHex,
+                convKey: fullID
+            )
+            runtime.chatViewModel.privateConversationCoordinator.handleReadReceipt(
+                NoisePayload(type: .readReceipt, data: Data("steady-out-1".utf8)),
+                senderPubkey: aliceNostr.publicKeyHex,
+                convKey: fullID
+            )
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            // Folding an unread nostr_<16hex> alias into an already-open active BLE chat via
+            // storeNostrPeerRoute clears dm-nostr_<16hex> and its unread state.
+            let routeBindNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let routeBindFullID = PeerID(hexData: routeBindNoiseKey)
+            let routeBindShortID = routeBindFullID.toShort()
+            let routeBindNostr = try NostrIdentity.generate()
+            let routeBindNostrPeer = PeerID(nostr_: routeBindNostr.publicKeyHex)
+
+            transport.connectedPeers.insert(routeBindShortID)
+            transport.peerNicknames[routeBindShortID] = "carol"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: routeBindShortID,
+                    nickname: "carol",
+                    isConnected: true,
+                    noisePublicKey: routeBindNoiseKey,
+                    lastSeen: Date()
+                )
+            ])
+            let routeBindSynced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.unifiedPeerService.getPeer(by: routeBindShortID)?.noisePublicKey == routeBindNoiseKey },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(routeBindSynced)
+
+            runtime.chatViewModel.registerNostrKeyMapping(routeBindNostr.publicKeyHex, for: routeBindNostrPeer)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: routeBindNostr.publicKeyHex)
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "nostr-fold-unread-1",
+                    sender: "carol",
+                    content: "unread on nostr alias",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: routeBindNostrPeer
+                ),
+                to: .directPeer(routeBindNostrPeer)
+            )
+            runtime.conversations.markUnread(.directPeer(routeBindNostrPeer), firstUnreadMessageID: "nostr-fold-unread-1")
+            runtime.chatViewModel.startPrivateChat(with: routeBindShortID)
+            #expect(runtime.conversations.selectedPrivatePeerID == routeBindShortID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [routeBindNostrPeer])
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.storeNostrPeerRoute(
+                noiseKey: routeBindNoiseKey,
+                nostrPubkey: routeBindNostr.npub,
+                nickname: "carol"
+            )
+            let foldedClears = clearedThreads.withLock { $0 }
+            #expect(foldedClears.count == 1)
+            let foldedCleared = try #require(foldedClears.first)
+            #expect(foldedCleared.contains(NotificationService.directThreadID(for: routeBindNostrPeer.id)))
+            #expect(foldedCleared.contains(NotificationService.directThreadID(for: routeBindShortID.id)))
+            #expect(foldedCleared.contains(NotificationService.directThreadID(for: routeBindFullID.id)))
+            #expect(foldedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // migratePrivateChatsIfNeeded while foreground-active on a different chat preserves
+            // unread state and firstUnreadMessageID for the migrated unselected chat.
+            let oldUnselectedPeer = PeerID(str: "aa11bb22cc33dd44")
+            let daveNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let newUnselectedPeer = PeerID(hexData: daveNoiseKey).toShort()
+            let sharedFingerprint = daveNoiseKey.sha256Fingerprint()
+            runtime.chatViewModel.setStoredFingerprint(sharedFingerprint, for: oldUnselectedPeer)
+            transport.connectedPeers.insert(newUnselectedPeer)
+            transport.peerNicknames[newUnselectedPeer] = "dave"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: newUnselectedPeer,
+                    nickname: "dave",
+                    isConnected: true,
+                    noisePublicKey: daveNoiseKey,
+                    lastSeen: Date()
+                )
+            ])
+            let daveSynced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.getFingerprint(for: newUnselectedPeer) == sharedFingerprint },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(daveSynced)
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "unselected-unread-1",
+                    sender: "dave",
+                    content: "keep me unread",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: oldUnselectedPeer
+                ),
+                to: .directPeer(oldUnselectedPeer)
+            )
+            runtime.conversations.markUnread(.directPeer(oldUnselectedPeer), firstUnreadMessageID: "unselected-unread-1")
+            #expect(runtime.conversations.selectedPrivatePeerID == routeBindShortID)
+
+            runtime.chatViewModel.migratePrivateChatsIfNeeded(for: newUnselectedPeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [newUnselectedPeer])
+            #expect(runtime.conversations.conversationsByID[.directPeer(newUnselectedPeer)]?.firstUnreadMessageID == "unselected-unread-1")
+
+            // When an unread fingerprint-matched old peer folds into an already-open empty
+            // foreground chat, unread state and delivered notifications clear immediately.
+            let rotatedOldPeer = PeerID(str: "1234567890abcdef")
+            let rotatedNewKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let rotatedNewPeer = PeerID(hexData: rotatedNewKey).toShort()
+            let rotatedFingerprint = rotatedNewKey.sha256Fingerprint()
+            runtime.chatViewModel.setStoredFingerprint(rotatedFingerprint, for: rotatedOldPeer)
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "rotated-unread-1",
+                    sender: "eve",
+                    content: "unread before rotation",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: rotatedOldPeer
+                ),
+                to: .directPeer(rotatedOldPeer)
+            )
+            runtime.conversations.markUnread(.directPeer(rotatedOldPeer), firstUnreadMessageID: "rotated-unread-1")
+            transport.connectedPeers.insert(rotatedNewPeer)
+            transport.peerNicknames[rotatedNewPeer] = "eve"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: rotatedNewPeer,
+                    nickname: "eve",
+                    isConnected: true,
+                    noisePublicKey: rotatedNewKey,
+                    lastSeen: Date()
+                )
+            ])
+            let eveSynced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.getFingerprint(for: rotatedNewPeer) == rotatedFingerprint },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(eveSynced)
+
+            runtime.chatViewModel.startPrivateChat(with: newUnselectedPeer)
+            runtime.chatViewModel.startPrivateChat(with: rotatedNewPeer)
+            #expect(runtime.conversations.selectedPrivatePeerID == rotatedNewPeer)
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [rotatedOldPeer])
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.migratePrivateChatsIfNeeded(for: rotatedNewPeer)
+            let rotatedClears = clearedThreads.withLock { $0 }
+            #expect(rotatedClears.count == 1)
+            let rotatedCleared = try #require(rotatedClears.first)
+            #expect(rotatedCleared.contains(NotificationService.directThreadID(for: rotatedNewPeer.id)))
+            #expect(rotatedCleared.contains(NotificationService.directThreadID(for: rotatedFingerprint)))
+            #expect(rotatedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+        }
+    }
 }
 
 private actor WakeAsyncGate {

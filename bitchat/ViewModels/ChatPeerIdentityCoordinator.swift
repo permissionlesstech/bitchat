@@ -30,6 +30,7 @@ protocol ChatPeerIdentityContext: AnyObject {
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
     var selectedPrivateChatPeer: PeerID? { get set }
     var selectedPrivateChatFingerprint: String? { get set }
+    var isAppActive: Bool { get }
     var myPeerID: PeerID { get }
     var activeChannel: ChannelID { get }
     func addSystemMessage(_ content: String)
@@ -336,13 +337,15 @@ final class ChatPeerIdentityCoordinator {
 
         if let oldPeerID = context.selectedPrivateChatPeer, oldPeerID != currentPeerID {
             migrateChatState(from: oldPeerID, to: currentPeerID)
+            guard context.isAppActive else { return }
             context.selectedPrivateChatPeer = currentPeerID
             context.markPrivateChatRead(currentPeerID)
             context.markPrivateMessagesAsRead(from: currentPeerID)
         } else if context.selectedPrivateChatPeer == nil {
+            guard context.isAppActive else { return }
             context.selectedPrivateChatPeer = currentPeerID
             context.markPrivateChatRead(currentPeerID)
-        } else {
+        } else if context.isAppActive {
             context.markPrivateChatRead(currentPeerID)
         }
     }

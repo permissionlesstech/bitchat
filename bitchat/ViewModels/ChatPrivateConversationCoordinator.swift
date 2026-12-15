@@ -120,6 +120,8 @@ final class ChatPrivateConversationCoordinator {
         let targetPeerID = context.isPeerConnected(shortPeerID) ? shortPeerID : stablePeerID
         let sourcePeerIDs = aliases.filter { $0 != targetPeerID }
 
+        let selectedBefore = context.selectedPrivateChatPeer
+        let foldedUnreadAlias = sourcePeerIDs.contains { context.unreadPrivateMessages.contains($0) }
         for sourcePeerID in sourcePeerIDs {
             context.migrateAccountConversation(
                 from: sourcePeerID,
@@ -127,7 +129,11 @@ final class ChatPrivateConversationCoordinator {
                 rewritingSenderPeerIDs: rewritingSenderPeerIDs
             )
         }
-        context.handOffSelectedPrivateChat(from: sourcePeerIDs, to: targetPeerID)
+        if let selectedBefore, sourcePeerIDs.contains(selectedBefore) {
+            context.handOffSelectedPrivateChat(from: sourcePeerIDs, to: targetPeerID)
+        } else if selectedBefore == targetPeerID, context.isAppActive, foldedUnreadAlias {
+            context.handOffSelectedPrivateChat(from: sourcePeerIDs, to: targetPeerID)
+        }
         return targetPeerID
     }
 
@@ -1463,16 +1469,23 @@ final class ChatPrivateConversationCoordinator {
         }
 
         if !oldPeerIDsToRemove.isEmpty {
+            let selectedBefore = context.selectedPrivateChatPeer
+            let foldedUnreadAlias = oldPeerIDsToRemove.contains { context.unreadPrivateMessages.contains($0) }
             for oldID in oldPeerIDsToRemove {
-                // The old behavior dropped the unread flag of removed
-                // chats instead of transferring it; clear it before the
-                // migration so the store doesn't carry it over.
-                context.markPrivateChatRead(oldID)
+                // Only clear old unread state when actively viewing that specific
+                // source chat in the foreground; unselected or inactive chats keep unread.
+                if context.isAppActive, selectedBefore == oldID {
+                    context.markPrivateChatRead(oldID)
+                }
                 context.migratePrivateChat(from: oldID, to: peerID)
                 context.clearStoredFingerprint(for: oldID)
             }
 
-            context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+            if let selectedBefore, oldPeerIDsToRemove.contains(selectedBefore) {
+                context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+            } else if selectedBefore == peerID, context.isAppActive, foldedUnreadAlias {
+                context.handOffSelectedPrivateChat(from: oldPeerIDsToRemove, to: peerID)
+            }
         }
 
         for message in partiallyMigratedMessages {
