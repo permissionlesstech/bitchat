@@ -90,4 +90,82 @@ struct CompressionDecisionTests {
         let ciphertextLike = Data((0..<size).map { _ in rng.next() })
         #expect(try !Self.encodedIsCompressed(ciphertextLike, type: .message))
     }
+
+    // MARK: - Announces use the pre-2.1 rule at every size
+
+    /// Same layout as `AnnouncementPacket.encode()`: nickname, two 32-byte keys, 8-byte neighbour IDs.
+    private static func announcePayload(nickname: String, neighbours: Int, seed: UInt64) -> Data {
+        var rng = SeededBytes(state: seed)
+        var payload = Data()
+        func append(_ type: UInt8, _ value: Data) {
+            payload.append(type)
+            payload.append(UInt8(value.count))
+            payload.append(value)
+        }
+        append(0x01, Data(nickname.utf8))
+        append(0x02, Data((0..<32).map { _ in rng.next() }))
+        append(0x03, Data((0..<32).map { _ in rng.next() }))
+        if neighbours > 0 {
+            append(0x04, Data((0..<(8 * neighbours)).map { _ in rng.next() }))
+        }
+        return payload
+    }
+
+    @Test(arguments: [99, 100, 101, 128, 255, 256, 257, 400, 511, 512, 600])
+    func wholePayloadRuleMatchesPre21RuleAtEveryUniqueCount(size: Int) {
+        for unique in 1...min(size, 256) {
+            let payload = Data((0..<size).map { UInt8($0 % unique) })
+            #expect(
+                CompressionUtil.shouldCompress(payload, wholePayloadRule: true) == Self.pre21Rule(payload),
+                "size \(size), \(unique) unique bytes"
+            )
+        }
+    }
+
+    @Test(arguments: ["alice", "satoshi_nakamoto", "aaaaaaaaaaaa", "JohnJohnJohnJohn", "🔥🔥🔥🔥"])
+    func announceIsEncodedAsPre21PeersEncodeIt(nickname: String) throws {
+        for neighbours in [0, 2, 6, 10] {
+            for seed in 1...25 {
+                let payload = Self.announcePayload(
+                    nickname: nickname,
+                    neighbours: neighbours,
+                    seed: UInt64(seed) &* 0x9E37_79B9
+                )
+                let pre21Compresses = Self.pre21Rule(payload) && CompressionUtil.compress(payload) != nil
+                #expect(
+                    try Self.encodedIsCompressed(payload, type: .announce) == pre21Compresses,
+                    "\(neighbours) neighbours, seed \(seed)"
+                )
+            }
+        }
+    }
+
+    @Test func repeatingNicknameAnnounceIsCompressedWhereThe21ProbeSaysNo() throws {
+        var checked = 0
+        for seed in 1...25 {
+            let payload = Self.announcePayload(
+                nickname: "JohnJohnJohnJohn",
+                neighbours: 6,
+                seed: UInt64(seed) &* 0x9E37_79B9
+            )
+            guard !CompressionUtil.shouldCompress(payload), CompressionUtil.compress(payload) != nil else { continue }
+            let packet = BitchatPacket(
+                type: MessageType.announce.rawValue,
+                senderID: Data(repeating: 0x5A, count: 8),
+                recipientID: nil,
+                timestamp: 1_764_460_800_000,
+                payload: payload,
+                signature: nil,
+                ttl: 7,
+                version: 2
+            )
+            let encoded = try #require(BinaryProtocol.encode(packet, padding: false))
+            #expect(encoded[BinaryProtocol.Offsets.flags] & BinaryProtocol.Flags.isCompressed != 0)
+            #expect(BinaryProtocol.decode(encoded)?.payload == payload)
+            // Other types keep the 2.1 probe, so small ciphertext still skips zlib.
+            #expect(try !Self.encodedIsCompressed(payload, type: .message))
+            checked += 1
+        }
+        #expect(checked > 0)
+    }
 }
