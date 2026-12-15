@@ -1164,8 +1164,9 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     private func load() {
-        guard let url = persistenceURL,
-              let data = try? Data(contentsOf: url) else {
+        guard let url = persistenceURL else { return }
+        Self.removeLeftoverTemporarySnapshots(for: url)
+        guard let data = try? Data(contentsOf: url) else {
             return
         }
         let current = clock()
@@ -1240,6 +1241,22 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// A kill during a write skips the `defer` in `writeSnapshot`. The temporary
+    /// file that stays holds plain device tokens, and no later write uses its
+    /// name again. Remove such files at the next start.
+    private static func removeLeftoverTemporarySnapshots(for url: URL) {
+        let dir = url.deletingLastPathComponent()
+        let prefix = temporarySnapshotPrefix(for: url)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where name.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    private static func temporarySnapshotPrefix(for url: URL) -> String {
+        ".\(url.lastPathComponent).tmp."
+    }
+
     private static func writeSnapshot(_ snapshot: RegistrationSnapshot, to url: URL) -> Bool {
         do {
             let dir = url.deletingLastPathComponent()
@@ -1248,7 +1265,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 withIntermediateDirectories: true
             )
             let data = try JSONEncoder().encode(snapshot)
-            let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+            let tmpURL = dir.appendingPathComponent(temporarySnapshotPrefix(for: url) + UUID().uuidString)
             defer {
                 if FileManager.default.fileExists(atPath: tmpURL.path) {
                     try? FileManager.default.removeItem(at: tmpURL)

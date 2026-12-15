@@ -944,6 +944,49 @@ struct PushGatewayTests {
         #expect(FileManager.default.fileExists(atPath: url.path))
     }
 
+    @Test func startRemovesTemporarySnapshotsLeftByAKilledWrite() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-leftover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("registrations.json")
+
+        // A first run writes the real file.
+        let first = RegistrationStore(persistenceURL: url)
+        _ = first.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
+        first.flush()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // A kill between the temporary write and the rename leaves a file like this one.
+        let leftover = tempDir.appendingPathComponent(".registrations.json.tmp.\(UUID().uuidString)")
+        try Data("{\"devicesByPubkey\":{}}".utf8).write(to: leftover)
+        // Files that only look similar must stay.
+        let otherStore = tempDir.appendingPathComponent(".other.json.tmp.\(UUID().uuidString)")
+        let backup = tempDir.appendingPathComponent("registrations.json.tmp.backup")
+        try Data().write(to: otherStore)
+        try Data().write(to: backup)
+
+        let second = RegistrationStore(persistenceURL: url)
+        #expect(!FileManager.default.fileExists(atPath: leftover.path))
+        #expect(FileManager.default.fileExists(atPath: otherStore.path))
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+        #expect(second.allRegisteredPubkeys == [Self.hashPubkey])
+    }
+
+    @Test func startRemovesTemporarySnapshotsWhenNoSnapshotExistsYet() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-leftover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("registrations.json")
+        let leftover = tempDir.appendingPathComponent(".registrations.json.tmp.\(UUID().uuidString)")
+        try Data("{}".utf8).write(to: leftover)
+
+        let store = RegistrationStore(persistenceURL: url)
+        #expect(!FileManager.default.fileExists(atPath: leftover.path))
+        #expect(store.allRegisteredPubkeys.isEmpty)
+    }
+
     @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
         let flyToml = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
