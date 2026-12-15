@@ -232,8 +232,8 @@ final class PeerListModel {
         let wasMuted = row.isMuted || chatViewModel.isConversationMuted(for: row.peerID)
         if wasMuted {
             InboxMutedChats.unmute(row.pinKey)
-            InboxMutedChats.unmute(row.peerID.id)
-            InboxMutedChats.unmute(chatViewModel.canonicalMuteKey(for: row.peerID))
+            // The same keys the contact sheet clears, legacy aliases included.
+            chatViewModel.unmuteConversation(for: row.peerID)
         } else {
             // Store only the contact sheet's key: it still holds when a 64-hex
             // chat moves to the short mesh ID, and no raw alias is left behind.
@@ -862,7 +862,8 @@ final class PeerListModel {
                 lastActivity: lastMsg?.timestamp ?? fallbackDate,
                 hasUnread: chatViewModel.hasUnreadMessages(for: targetPeerID, unreadPeerIDs: unreadPeerIDs),
                 isPinned: pinnedKeys.contains(fingerprint),
-                isMuted: mutedKeys.contains(fingerprint),
+                // A legacy alias key can mute this chat too.
+                isMuted: mutedKeys.contains(fingerprint) || chatViewModel.isConversationMuted(for: targetPeerID),
                 isGroup: false,
                 memberCount: 0,
                 isFavorite: isFavorite,

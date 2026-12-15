@@ -215,14 +215,21 @@ extension ChatViewModel {
         let wasMuted = muted.contains(keys.canonicalKey)
             || keys.legacyAliasKeys.contains { muted.contains($0) }
         if wasMuted {
-            InboxMutedChats.unmute(keys.canonicalKey, in: defaults)
-            for alias in keys.legacyAliasKeys {
-                InboxMutedChats.unmute(alias, in: defaults)
-            }
+            unmuteConversation(for: peerID, in: defaults)
             return false
         }
         InboxMutedChats.toggle(keys.canonicalKey, in: defaults)
         return true
+    }
+
+    /// Removes every key that `isConversationMuted(for:in:)` reads: the
+    /// canonical key and all legacy alias keys.
+    func unmuteConversation(for peerID: PeerID, in defaults: UserDefaults = .standard) {
+        let keys = peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
+        InboxMutedChats.unmute(keys.canonicalKey, in: defaults)
+        for alias in keys.legacyAliasKeys {
+            InboxMutedChats.unmute(alias, in: defaults)
+        }
     }
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {

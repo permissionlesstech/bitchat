@@ -619,6 +619,112 @@ struct PeerListModelTests {
         }
     }
 
+    /// `isConversationMuted` also reads legacy alias keys (`noise:<64-hex>`
+    /// and the 16-hex short ID). An unmute from the inbox row must clear
+    /// them, as an unmute from the contact sheet does.
+    @Test func inboxUnmuteClearsLegacyMuteAliases() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let viewModel = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peerID = PeerID(hexData: noiseKey)
+            let legacyAliases = ["noise:\(peerID.id)", PeerID(publicKey: noiseKey).id]
+            defer {
+                for key in legacyAliases + [peerID.id, noiseKey.sha256Fingerprint()] {
+                    InboxMutedChats.unmute(key)
+                }
+            }
+            _ = viewModel.conversations.append(
+                BitchatMessage(
+                    id: "mute-legacy-alias-1",
+                    sender: "Erin",
+                    content: "hello",
+                    timestamp: Date(),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peerID
+                ),
+                to: .directPeer(peerID)
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager())
+            )
+            let hasRow = await TestHelpers.waitUntil({
+                model.inboxRows.contains(where: { $0.peerID == peerID })
+            }, timeout: TestConstants.settleTimeout)
+            try #require(hasRow)
+
+            for alias in legacyAliases {
+                InboxMutedChats.toggle(alias)
+                model.refreshNow()
+                let mutedRow = try #require(model.inboxRows.first(where: { $0.peerID == peerID }))
+                #expect(mutedRow.isMuted, "muted under \(alias)")
+
+                model.toggleMute(for: mutedRow)
+                #expect(!InboxMutedChats.isMuted(alias), "muted under \(alias)")
+                #expect(!viewModel.isConversationMuted(for: peerID), "muted under \(alias)")
+                model.refreshNow()
+                #expect(
+                    model.inboxRows.first(where: { $0.peerID == peerID })?.isMuted == false,
+                    "muted under \(alias)"
+                )
+            }
+        }
+    }
+
+    /// A favorite row is keyed by the fingerprint, but a legacy alias key
+    /// still mutes the chat. The row must show that mute, and its toggle
+    /// must unmute, not leave the alias in place.
+    @Test func favoriteInboxRowShowsAndClearsLegacyAliasMute() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let viewModel = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let stableID = PeerID(hexData: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let legacyAlias = "noise:\(stableID.id)"
+            defer {
+                for key in [legacyAlias, stableID.id, fingerprint] {
+                    InboxMutedChats.unmute(key)
+                }
+            }
+            let now = Date()
+            let relationship = FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "Frank",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: makeLocationManager()),
+                favoritesProvider: { [noiseKey: relationship] }
+            )
+
+            InboxMutedChats.toggle(legacyAlias)
+            model.refreshNow()
+            let mutedRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            #expect(viewModel.isConversationMuted(for: mutedRow.peerID))
+            #expect(mutedRow.isMuted)
+
+            model.toggleMute(for: mutedRow)
+            #expect(!InboxMutedChats.isMuted(legacyAlias))
+            #expect(!viewModel.isConversationMuted(for: mutedRow.peerID))
+            model.refreshNow()
+            let unmutedRow = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            #expect(!unmutedRow.isMuted)
+
+            // A mute from the row still stores the fingerprint.
+            model.toggleMute(for: unmutedRow)
+            #expect(InboxMutedChats.isMuted(fingerprint))
+            #expect(viewModel.isConversationMuted(for: unmutedRow.peerID))
+        }
+    }
+
     /// Unread BLE DM badges survive when the peer disconnects (and UnifiedPeerService
     /// switches their row to the 64-hex Noise key), and unread Nostr DMs keyed by
     /// `PeerID(nostr_: pubkeyHex)` match a favorited peer's Bech32 `npub1...`.
