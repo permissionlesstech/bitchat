@@ -110,6 +110,22 @@ struct BLEDirectedRelaySpool {
         return true
     }
 
+    /// Whether a spooled packet is still worth sending.
+    ///
+    /// Every packet expires after the spool `window`. Noise XX message 1
+    /// expires sooner: it is dead once its initiator times out. A late copy
+    /// that reaches a responder already answering a newer message 1 replaces
+    /// that responder, so the handshake fails at message 3 and the first DM
+    /// after it is lost (#2273). `age` counts from this device's enqueue,
+    /// which is never earlier than the moment the initiator's timer started,
+    /// so a live handshake is never dropped.
+    private static func isLive(_ packet: BitchatPacket, age: Duration, window: Duration) -> Bool {
+        guard age <= window else { return false }
+        let isNoiseMessageOne = packet.type == MessageType.noiseHandshake.rawValue
+            && packet.payload.count == NoiseSecurityConstants.xxInitialMessageSize
+        return !isNoiseMessageOne || age < .seconds(NoiseSecurityConstants.ordinaryHandshakeTimeout)
+    }
+
     mutating func drainUnexpired(now: ContinuousClock.Instant, window: TimeInterval) -> [BLEDirectedRelaySpoolEntry] {
         let window = Duration.seconds(window)
         var entries: [BLEDirectedRelaySpoolEntry] = []
@@ -117,7 +133,7 @@ struct BLEDirectedRelaySpool {
 
         for key in order[orderHead...] {
             guard let stored = packets[key],
-                  stored.enqueuedAt.duration(to: now) <= window else { continue }
+                  Self.isLive(stored.packet, age: stored.enqueuedAt.duration(to: now), window: window) else { continue }
             entries.append(BLEDirectedRelaySpoolEntry(
                 recipient: key.recipient,
                 packet: stored.packet,
@@ -138,7 +154,7 @@ struct BLEDirectedRelaySpool {
         freshOrder.reserveCapacity(activeOrderCount)
         for key in order[orderHead...] {
             guard let stored = packets[key] else { continue }
-            if stored.enqueuedAt.duration(to: now) <= window {
+            if Self.isLive(stored.packet, age: stored.enqueuedAt.duration(to: now), window: window) {
                 freshOrder.append(key)
             } else {
                 packets.removeValue(forKey: key)

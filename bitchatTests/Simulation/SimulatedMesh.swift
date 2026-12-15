@@ -163,10 +163,7 @@ final class SimulatedMesh: @unchecked Sendable {
     /// until `advanceTime`.
     func pump(maxRounds: Int = 64) {
         for _ in 0..<maxRounds {
-            lock.lock()
-            let batch = pendingDeliveries
-            pendingDeliveries.removeAll()
-            lock.unlock()
+            let batch = takePendingDeliveries()
 
             if batch.isEmpty {
                 // Engines may still be running slots that will emit more.
@@ -178,19 +175,38 @@ final class SimulatedMesh: @unchecked Sendable {
                 continue
             }
 
-            for (from, packet) in batch {
-                guard let packet = packetTransform(packet) else { continue }
-                for receiver in neighbors[from] {
-                    for link in links(from: from, at: receiver) {
-                        deliveredFrameCount += 1
-                        deliveredFrameCountsByType[packet.type, default: 0] += 1
-                        nodes[receiver].service._test_ingestFrame(packet, link: link)
-                    }
-                }
-            }
-            nodes.forEach { $0.service._test_fenceEngine() }
+            deliver(batch)
         }
         fatalError("SimulatedMesh.pump did not quiesce in \(maxRounds) rounds — relay storm?")
+    }
+
+    /// Delivers only the frames buffered now, then fences every engine.
+    /// Frames sent during this round stay buffered, so a test can act
+    /// between two protocol steps.
+    func pumpOneRound() {
+        deliver(takePendingDeliveries())
+    }
+
+    private func takePendingDeliveries() -> [(from: Int, packet: BitchatPacket)] {
+        lock.lock()
+        defer { lock.unlock() }
+        let batch = pendingDeliveries
+        pendingDeliveries.removeAll()
+        return batch
+    }
+
+    private func deliver(_ batch: [(from: Int, packet: BitchatPacket)]) {
+        for (from, packet) in batch {
+            guard let packet = packetTransform(packet) else { continue }
+            for receiver in neighbors[from] {
+                for link in links(from: from, at: receiver) {
+                    deliveredFrameCount += 1
+                    deliveredFrameCountsByType[packet.type, default: 0] += 1
+                    nodes[receiver].service._test_ingestFrame(packet, link: link)
+                }
+            }
+        }
+        nodes.forEach { $0.service._test_fenceEngine() }
     }
 
     /// Advances every node's engine clock (releasing relay jitter, retries,
