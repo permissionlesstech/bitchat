@@ -65,7 +65,7 @@ struct CashuWalletSheetView: View {
             controller.onDisappear()
         }
         .onChange(of: onSendTokenToActiveChat != nil) { _, _ in
-            controller.cancelPendingSend()
+            controller.invalidatePendingSend()
         }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 540)
@@ -384,7 +384,6 @@ struct CashuWalletSheetView: View {
 
         var copyToClipboard: (String) -> Void = { ClipboardHelper.copy($0) }
 
-        private var sendTask: Task<Void, Never>?
         private var activeActionID: UUID?
         private var activeSendActionID: UUID?
 
@@ -402,7 +401,7 @@ struct CashuWalletSheetView: View {
 
         func onDisappear() {
             isPresented = false
-            cancelPendingSend()
+            invalidatePendingSend()
         }
 
         func dismissSheet(_ dismissAction: () -> Void) {
@@ -410,9 +409,10 @@ struct CashuWalletSheetView: View {
             dismissAction()
         }
 
-        func cancelPendingSend() {
-            sendTask?.cancel()
-            sendTask = nil
+        /// Fences any in-flight send from updating sheet UI or delivering to chat/clipboard
+        /// without cancelling the underlying mint swap, so submitted `/v1/swap` requests
+        /// still settle into stored proofs and a reclaimable pending send.
+        func invalidatePendingSend() {
             guard let sendID = activeSendActionID else { return }
             activeSendActionID = nil
             if activeActionID == sendID {
@@ -472,12 +472,10 @@ struct CashuWalletSheetView: View {
             guard let amount = Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)), amount > 0 else { return }
             let memo = sendMemoInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let actionID = beginAction(isSend: true)
-            sendTask = Task { @MainActor [weak self] in
+            Task { @MainActor [weak self] in
                 defer { self?.finishAction(actionID) }
-                guard let self,
-                      !Task.isCancelled,
-                      self.isPresented,
-                      self.activeSendActionID == actionID else { return }
+                guard self?.isPresented == true,
+                      self?.activeSendActionID == actionID else { return }
                 do {
                     let token = try await wallet.prepareSendToken(
                         amount: amount,
@@ -488,7 +486,7 @@ struct CashuWalletSheetView: View {
                             ? PrivateMessagePacket.maxContentUTF8Bytes
                             : nil
                     )
-                    guard !Task.isCancelled,
+                    guard let self,
                           self.isPresented,
                           self.activeSendActionID == actionID else { return }
                     self.generatedToken = token
@@ -503,7 +501,7 @@ struct CashuWalletSheetView: View {
                         self.statusBanner = Self.copiedBannerText
                     }
                 } catch {
-                    guard !Task.isCancelled,
+                    guard let self,
                           self.isPresented,
                           self.activeSendActionID == actionID else { return }
                     self.errorBanner = error.localizedDescription
@@ -542,7 +540,6 @@ struct CashuWalletSheetView: View {
         private func finishAction(_ actionID: UUID) {
             if activeSendActionID == actionID {
                 activeSendActionID = nil
-                sendTask = nil
             }
             if activeActionID == actionID {
                 activeActionID = nil

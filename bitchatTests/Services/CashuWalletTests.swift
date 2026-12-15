@@ -30,7 +30,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     var forceCheckStatesUnspent = false
     var omittedFetchKeyAmounts: Set<Int> = []
     var onFetchKeysets: (@Sendable () async -> Void)?
-    var onSwapAfterSigning: (@Sendable () async -> Void)?
+    var onSwapAfterSigning: (@Sendable () async throws -> Void)?
     var onCheckStates: (@Sendable () async -> Void)?
     private var _fetchKeysCallCount = 0
     private var _checkStatesCallCount = 0
@@ -121,6 +121,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     }
 
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature] {
+        try Task.checkCancellation()
         if isOffline { throw CashuMintError.torUnavailable }
         if let override = lock.withLock({ swapOverrideError }) {
             throw override
@@ -175,8 +176,9 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
         }
         let afterSignHook = lock.withLock { onSwapAfterSigning }
         if let afterSignHook {
-            await afterSignHook()
+            try await afterSignHook()
         }
+        try Task.checkCancellation()
         let droppedError = lock.withLock { () -> CashuMintError? in
             if let custom = dropNextSwapResponseError {
                 dropNextSwapResponseError = nil
@@ -2597,8 +2599,9 @@ struct CashuWalletTests {
         _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
 
         let swapGate = CashuAsyncGate()
+        mint.restoreOverrideError = .httpError(501)
         mint.onSwapAfterSigning = {
-            await swapGate.wait()
+            try await swapGate.waitCancellable()
         }
 
         let coordinator = CashuWalletSheetView.ActionCoordinator()
@@ -2626,18 +2629,26 @@ struct CashuWalletTests {
         )
         #expect(coordinator.isBusy)
 
-        // Dismissing mid-split cancels and fences chat delivery before the swap resolves.
+        // Dismissing mid-split fences chat delivery while shielding the live mint swap.
         coordinator.onDisappear()
         #expect(!coordinator.isPresented)
         #expect(!coordinator.isBusy)
+        #expect(store.spendableBalance(unit: "sat") == 0)
 
         await swapGate.open()
         let recorded = await TestHelpers.waitUntil {
             store.transactions.contains { $0.direction == .sent && $0.amount == 4 }
         }
         #expect(recorded)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(sentTokens.isEmpty)
+        #expect(copiedTokens.isEmpty)
+        #expect(dismissCount == 0)
+        #expect(coordinator.generatedToken == nil)
+        #expect(coordinator.errorBanner == nil)
+        #expect(store.spendableBalance(unit: "sat") == 12)
 
-        // Re-appear and complete a fresh send to confirm the cancelled task has exited
+        // Re-appear and complete a fresh send to confirm the fenced task has exited
         // and cannot clobber subsequent coordinator state or deliver the old token.
         mint.onSwapAfterSigning = nil
         coordinator.onAppear()
@@ -2665,6 +2676,139 @@ struct CashuWalletTests {
         #expect(store.spendableBalance(unit: "sat") == 4)
     }
 
+    @Test @MainActor func walletSheetReopenedSendWhileDismissedSplitInFlightCannotDoubleSpend() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof16 = try mint.mintProof(amount: 16, secret: "sheet-reopen-split-16")
+        let proof2 = try mint.mintProof(amount: 2, secret: "sheet-reopen-exact-2")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16, proof2])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let swapGate = CashuAsyncGate()
+        mint.restoreOverrideError = .httpError(501)
+        mint.onSwapAfterSigning = {
+            try await swapGate.waitCancellable()
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var oldChatTokens: [String] = []
+        var newChatTokens: [String] = []
+        var dismissCount = 0
+        coordinator.sendAmountInput = "4"
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { oldChatTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+        await swapGate.waitUntilWaiting()
+        #expect(store.spendableBalance(unit: "sat") == 2)
+
+        // Dismiss and immediately reopen while the first shielded split is still awaiting the mint.
+        coordinator.onDisappear()
+        coordinator.onAppear()
+
+        // Attempting to spend the reserved 16-sat proof must fail without double-spending.
+        coordinator.sendAmountInput = "16"
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { newChatTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+        let blockedDoubleSpend = await TestHelpers.waitUntil {
+            coordinator.errorBanner != nil && !coordinator.isBusy
+        }
+        #expect(blockedDoubleSpend)
+        #expect(newChatTokens.isEmpty)
+
+        // An independent 2-sat exact send succeeds while the first split is still in flight.
+        coordinator.sendAmountInput = "2"
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { newChatTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+        let secondSent = await TestHelpers.waitUntil {
+            newChatTokens.count == 1 && !coordinator.isBusy
+        }
+        #expect(secondSent)
+        #expect(oldChatTokens.isEmpty)
+        #expect(dismissCount == 1)
+
+        // Let the first shielded split settle; it must store change + reclaimable history without touching UI callbacks.
+        await swapGate.open()
+        let firstRecorded = await TestHelpers.waitUntil {
+            store.transactions.contains { $0.direction == .sent && $0.amount == 4 }
+        }
+        #expect(firstRecorded)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(oldChatTokens.isEmpty)
+        #expect(newChatTokens.count == 1)
+        #expect(dismissCount == 1)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+        let firstTx = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 4 })
+        #expect(firstTx.isReclaimablePendingSend)
+    }
+
+    @Test @MainActor func walletSheetSendModeChangeMidSplitShieldsSwapAndFencesDelivery() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof16 = try mint.mintProof(amount: 16, secret: "sheet-mode-change-16")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let swapGate = CashuAsyncGate()
+        mint.restoreOverrideError = .httpError(501)
+        mint.onSwapAfterSigning = {
+            try await swapGate.waitCancellable()
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var sentTokens: [String] = []
+        var copiedTokens: [String] = []
+        var dismissCount = 0
+        coordinator.copyToClipboard = { copiedTokens.append($0) }
+        coordinator.sendAmountInput = "4"
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+        await swapGate.waitUntilWaiting()
+        #expect(coordinator.isBusy)
+
+        coordinator.invalidatePendingSend()
+        #expect(coordinator.isPresented)
+        #expect(!coordinator.isBusy)
+
+        await swapGate.open()
+        let recorded = await TestHelpers.waitUntil {
+            store.transactions.contains { $0.direction == .sent && $0.amount == 4 }
+        }
+        #expect(recorded)
+        #expect(store.pendingSwaps.isEmpty)
+        #expect(sentTokens.isEmpty)
+        #expect(copiedTokens.isEmpty)
+        #expect(dismissCount == 0)
+        #expect(coordinator.generatedToken == nil)
+        #expect(coordinator.statusBanner == nil)
+        #expect(coordinator.errorBanner == nil)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+        let fencedTx = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 4 })
+        #expect(fencedTx.isReclaimablePendingSend)
+    }
+
     @Test @MainActor func walletSheetCloseButtonMidFetchFencesClipboardAndErrors() async throws {
         let mint = try MockCashuMint()
         let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
@@ -2681,7 +2825,7 @@ struct CashuWalletTests {
         let swapGate = CashuAsyncGate()
         mint.dropNextSwapResponseError = .httpError(502)
         mint.onSwapAfterSigning = {
-            await swapGate.wait()
+            try await swapGate.waitCancellable()
         }
 
         let coordinator = CashuWalletSheetView.ActionCoordinator()
@@ -2993,6 +3137,7 @@ private actor CashuAsyncGate {
     private var isOpen = false
     private var waitingCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var cancellableWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var observers: [CheckedContinuation<Void, Never>] = []
 
     func wait() async {
@@ -3003,6 +3148,37 @@ private actor CashuAsyncGate {
         for o in obs { o.resume() }
         await withCheckedContinuation { cont in
             waiters.append(cont)
+        }
+    }
+
+    func waitCancellable() async throws {
+        try Task.checkCancellation()
+        if isOpen { return }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if isOpen {
+                    cont.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                waitingCount += 1
+                let obs = observers
+                observers.removeAll()
+                for o in obs { o.resume() }
+                cancellableWaiters[id] = cont
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let cont = cancellableWaiters.removeValue(forKey: id) {
+            cont.resume(throwing: CancellationError())
         }
     }
 
@@ -3018,6 +3194,9 @@ private actor CashuAsyncGate {
         let w = waiters
         waiters.removeAll()
         for cont in w { cont.resume() }
+        let cw = Array(cancellableWaiters.values)
+        cancellableWaiters.removeAll()
+        for cont in cw { cont.resume() }
         let obs = observers
         observers.removeAll()
         for o in obs { o.resume() }
