@@ -111,7 +111,8 @@ struct CompressionUtil {
     }
 
     // Helper to check if compression is worth it
-    static func shouldCompress(_ data: Data) -> Bool {
+    /// - Parameter wholePayloadRule: use the pre-2.1 rule for every size, not only from 512 bytes.
+    static func shouldCompress(_ data: Data, wholePayloadRule: Bool = false) -> Bool {
         // Don't compress if:
         // 1. Data is too small
         // 2. Data appears to be already compressed / encrypted (high entropy)
@@ -120,10 +121,12 @@ struct CompressionUtil {
 
         return data.withUnsafeBytes { raw in
             guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-            if count >= 512 {
-                // Media and files: count the whole payload, as iOS before 2.1 and Android do. The flag
-                // is signed, and those peers re-encode with this rule to verify (< 90% of 256 = 231).
-                return uniqueByteCount(src, count: count, stopAt: 231) < 231
+            if count >= 512 || wholePayloadRule {
+                // Pre-2.1 rule, as iOS before 2.1 and Android use it: unique bytes over the whole
+                // payload < 90% of min(count, 256). The flag is signed, and those peers re-encode
+                // with this rule to verify. From 256 bytes the limit is 231.
+                let limit = (min(count, 256) &* 9 &+ 9) / 10
+                return uniqueByteCount(src, count: count, stopAt: limit) < limit
             }
             // Small payloads: probe up to 256 bytes. The limit sits ~3σ under the random-byte
             // expectation (72 at n=100, 146 at n=256), so small ciphertext skips zlib.
