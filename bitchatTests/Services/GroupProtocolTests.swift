@@ -301,6 +301,121 @@ struct GroupProtocolTests {
         #expect(GroupStatePayload.decode(Data([0xFF, 0x00, 0x01])) == nil)
     }
 
+    // MARK: - Legacy v1 field boundaries
+
+    // Inner TLV types of a sealed group message.
+    private let messageIDField: UInt8 = 0x01
+    private let timestampField: UInt8 = 0x04
+    private let contentField: UInt8 = 0x05
+    private let signatureV2Field: UInt8 = 0x0D
+
+    private func sealFromMember(content: String, messageID: String, timestampMs: UInt64) throws -> Data {
+        try GroupCrypto.sealMessage(
+            content: content,
+            messageID: messageID,
+            senderNickname: "alice",
+            senderSigningKey: member.member.signingKey,
+            timestampMs: timestampMs,
+            groupID: groupID,
+            epoch: 1,
+            key: key,
+            sign: member.sign
+        )
+    }
+
+    /// Opens a sealed message with the epoch key, lets `change` edit the inner
+    /// fields, and seals the result again. Every member of the group can do this.
+    private func reseal(
+        _ sealed: Data,
+        change: (inout [(type: UInt8, value: Data)]) -> Void
+    ) throws -> GroupMessageEnvelope {
+        let envelope = try #require(GroupMessageEnvelope.decode(sealed))
+        var aad = envelope.groupID
+        aad.append(GroupTLV.epochData(envelope.epoch))
+        let symmetricKey = SymmetricKey(data: key)
+        let box = try ChaChaPoly.SealedBox(
+            nonce: ChaChaPoly.Nonce(data: envelope.nonce),
+            ciphertext: envelope.ciphertext.dropLast(16),
+            tag: envelope.ciphertext.suffix(16)
+        )
+        let opened = try ChaChaPoly.open(box, using: symmetricKey, authenticating: aad)
+        var fields = try #require(GroupTLV.parse(opened))
+        change(&fields)
+        var inner = Data()
+        for field in fields {
+            try GroupTLV.put(field.type, Data(field.value), into: &inner)
+        }
+        let again = try ChaChaPoly.seal(inner, using: symmetricKey, authenticating: aad)
+        return GroupMessageEnvelope(
+            groupID: envelope.groupID,
+            epoch: envelope.epoch,
+            nonce: Data(again.nonce),
+            ciphertext: again.ciphertext + again.tag
+        )
+    }
+
+    @Test func messageWithoutTheV2SignatureStillOpens() throws {
+        // v2.0.0 and v2.1.0 senders add only the v1 signature.
+        let sealed = try sealFromMember(content: "summit at noon", messageID: UUID().uuidString, timestampMs: 1_797_000_000_000)
+        let legacy = try reseal(sealed) { fields in
+            fields.removeAll { $0.type == signatureV2Field }
+        }
+        #expect(try GroupCrypto.openMessage(legacy, key: key).content == "summit at noon")
+    }
+
+    /// The v1 signed bytes are `messageID || time || content` with no lengths.
+    /// Every other split of the same bytes keeps the v1 signature valid, so
+    /// the receiver must refuse it. The second time value has zero bytes where
+    /// only the message ID rule can refuse a split, and ASCII bytes where only
+    /// the time rule can.
+    @Test(arguments: [UInt64(0x0000_01A2_658B_F241), 0x0000_0200_0000_4142])
+    func everyMovedFieldBoundaryIsRefused(timestampMs: UInt64) throws {
+        let messageID = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+        let content = "not ready"
+        let sealed = try sealFromMember(content: content, messageID: messageID, timestampMs: timestampMs)
+        let signed = Data(messageID.utf8) + GroupTLV.timestampData(timestampMs) + Data(content.utf8)
+
+        for idLength in 1...(signed.count - 8) where idLength != messageID.utf8.count {
+            let moved = try reseal(sealed) { fields in
+                fields.removeAll { $0.type == signatureV2Field }
+                for index in fields.indices {
+                    switch fields[index].type {
+                    case messageIDField: fields[index].value = Data(signed.prefix(idLength))
+                    case timestampField: fields[index].value = Data(signed.dropFirst(idLength).prefix(8))
+                    case contentField: fields[index].value = Data(signed.dropFirst(idLength + 8))
+                    default: break
+                    }
+                }
+            }
+            #expect(throws: GroupCryptoError.malformedPayload, "message ID of \(idLength) bytes") {
+                _ = try GroupCrypto.openMessage(moved, key: key)
+            }
+        }
+    }
+
+    @Test func zeroByteInMessageIDIsRefused() throws {
+        let sealed = try sealFromMember(content: "hi", messageID: "msg\u{0}1", timestampMs: 1_797_000_000_000)
+        let envelope = try #require(GroupMessageEnvelope.decode(sealed))
+        #expect(throws: GroupCryptoError.malformedPayload) {
+            _ = try GroupCrypto.openMessage(envelope, key: key)
+        }
+    }
+
+    @Test func timeMustFitIn48Bits() throws {
+        let largest: UInt64 = (1 << 48) - 1
+        let fits = try #require(GroupMessageEnvelope.decode(
+            try sealFromMember(content: "hi", messageID: "msg-1", timestampMs: largest)
+        ))
+        #expect(try GroupCrypto.openMessage(fits, key: key).timestampMs == largest)
+
+        let tooLarge = try #require(GroupMessageEnvelope.decode(
+            try sealFromMember(content: "hi", messageID: "msg-1", timestampMs: largest + 1)
+        ))
+        #expect(throws: GroupCryptoError.malformedPayload) {
+            _ = try GroupCrypto.openMessage(tooLarge, key: key)
+        }
+    }
+
     // MARK: - Oversize / UTF-8 safety (Codex findings)
 
     @Test func oversizeMessageContentFailsToSealInsteadOfTruncating() {

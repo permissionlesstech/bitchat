@@ -381,6 +381,17 @@ enum GroupCrypto {
               let content,
               let signature else { throw GroupCryptoError.malformedPayload }
 
+        // After a fixed-length prefix, the v1 signature covers
+        // `messageID || time || content` with no lengths, and `signatureV2` is
+        // optional. So another member with the epoch key could move a field
+        // boundary and keep the v1 signature valid. Senders use UUID strings
+        // and the wall clock in milliseconds: no zero byte in the ID, and a
+        // time below 2^48. Every other split of such a message puts a zero
+        // byte into the ID or an ID byte into the top of the time.
+        guard !messageID.utf8.contains(0), timestampMs >> 48 == 0 else {
+            throw GroupCryptoError.malformedPayload
+        }
+
         let signingContentV1 = messageSigningContent(
             groupID: envelope.groupID,
             epoch: envelope.epoch,
