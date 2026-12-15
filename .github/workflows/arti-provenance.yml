@@ -97,7 +97,10 @@ jobs:
           echo "Changed files:"
           echo "$changed"
 
-          if ! echo "$changed" | grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/'; then
+          # A here-string, not `echo "$changed" | grep -q`. Under pipefail the
+          # pipe form reports "no match" for a list larger than the pipe
+          # buffer: grep stops at the first match, and echo then fails.
+          if ! grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/' <<< "$changed"; then
             echo "No binary artifact changes; nothing to verify."
             exit 0
           fi
@@ -107,7 +110,7 @@ jobs:
             exit 1
           fi
 
-          if echo "$changed" | grep -Eq '^localPackages/Arti/(Cargo\.(toml|lock)|build-ios\.sh|arti-bitchat/)'; then
+          if grep -Eq '^localPackages/Arti/(Cargo\.(toml|lock)|build-ios\.sh|arti-bitchat/)' <<< "$changed"; then
             echo "Binary change is accompanied by build provenance inputs."
             exit 0
           fi

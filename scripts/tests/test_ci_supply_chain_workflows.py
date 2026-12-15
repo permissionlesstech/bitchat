@@ -246,6 +246,45 @@ class ArtiProvenanceWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(0, merge_group_ok.returncode, merge_group_ok.stderr)
 
+    def test_long_changed_file_list_does_not_hide_a_binary_change(self) -> None:
+        # `echo "$changed" | grep -q` under pipefail reports "no match" when the
+        # list is larger than a pipe buffer: grep stops at the first match, and
+        # echo then fails. The gate must still see the binary in such a list.
+        import os
+        import subprocess
+
+        lines = next(
+            block
+            for block in extract_run_blocks(self.directives)
+            if "MERGE_GROUP_BASE_SHA" in block
+        ).splitlines()
+        changed_idx = next(
+            idx for idx, line in enumerate(lines) if "changed=$(" in line
+        )
+        # The list goes in on stdin. Linux limits one environment string to 128 KB.
+        policy_script = "set -euo pipefail\nchanged=$(cat)\n" + "\n".join(
+            lines[changed_idx + 1 :]
+        )
+        changed_files = [
+            "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a",
+            *(f"zz/generated/file-{index}.txt" for index in range(10000)),
+        ]
+        result = subprocess.run(
+            ["/bin/bash", "-c", policy_script],
+            input="\n".join(changed_files),
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "EVENT_NAME": "pull_request",
+                "HEAD_REPO": "contributor/bitchat",
+                "BASE_REPO": "permissionlesstech/bitchat",
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Fork pull requests must not modify", result.stdout + result.stderr)
+
     def test_verify_hashes_checks_exported_include_header_matches_xcframework(self) -> None:
         self.assertIn(
             "localPackages/Arti/Frameworks/include/arti.h",
