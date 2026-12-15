@@ -1387,6 +1387,244 @@ struct PeerListModelTests {
         }
     }
 
+    /// A `nostr_` account DM finds its Noise identity in the lookup table that
+    /// each refresh builds once. A favorite, a learned route and a verified
+    /// group binding must each still hide the row when that Noise fingerprint
+    /// is blocked and the Nostr key itself is not.
+    @Test func blockedAccountDMAliasesResolveThroughRefreshTableForEachBindingSource() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: MockTransport(),
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+            let now = Date()
+            let myFP = viewModel.myNoiseFingerprint()
+
+            @MainActor func appendAccountDM(from nostr: NostrIdentity, id: String) -> PeerID {
+                let peerID = PeerID(nostr_: nostr.publicKeyHex)
+                NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: nostr.publicKeyHex)
+                viewModel.registerNostrKeyMapping(nostr.publicKeyHex, for: peerID)
+                _ = viewModel.conversations.append(
+                    BitchatMessage(
+                        id: id,
+                        sender: id,
+                        content: "account dm",
+                        timestamp: now,
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: peerID
+                    ),
+                    to: .directPeer(peerID)
+                )
+                return peerID
+            }
+
+            // 1. Favorite: only the favorite record (an npub) binds the Nostr key.
+            let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let favNostr = try NostrIdentity.generate()
+            let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+                favNoiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                    peerNoisePublicKey: favNoiseKey,
+                    peerNostrPublicKey: favNostr.npub,
+                    peerNickname: "FavAccount",
+                    isFavorite: true,
+                    theyFavoritedUs: true,
+                    favoritedAt: now,
+                    lastUpdated: now
+                )
+            ]
+            let favAccountPeerID = appendAccountDM(from: favNostr, id: "fav-account-dm")
+
+            // 2. Route: only a learned 1:1 route binds the Nostr key.
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routeNostr = try NostrIdentity.generate()
+            #expect(viewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeNostr.publicKeyHex,
+                nickname: "RouteAccount"
+            ))
+            let routeAccountPeerID = appendAccountDM(from: routeNostr, id: "route-account-dm")
+
+            // 3. Group: only a verified group binding binds the Nostr key.
+            let groupNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let groupSigningKey = TestHelpers.generateRandomData(length: 32)
+            let groupFP = groupNoiseKey.sha256Fingerprint()
+            let groupNostr = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: groupFP,
+                noisePublicKey: groupNoiseKey,
+                signingPublicKey: groupSigningKey,
+                claimedNickname: "GroupAccount"
+            )
+            let groupID = Data(repeating: 0x6A, count: 16)
+            #expect(viewModel.groupStore.upsert(
+                BitchatGroup(
+                    groupID: groupID,
+                    name: "Crew",
+                    epoch: 1,
+                    members: [
+                        GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                        GroupMember(fingerprint: groupFP, signingKey: groupSigningKey, nickname: "GroupAccount")
+                    ],
+                    creatorFingerprint: myFP
+                ),
+                key: Data(repeating: 0xAC, count: BitchatGroup.keyLength)
+            ))
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: groupFP,
+                signingKey: groupSigningKey,
+                nostrPubkeyHex: groupNostr.publicKeyHex
+            ))
+            let groupAccountPeerID = appendAccountDM(from: groupNostr, id: "group-account-dm")
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { favorites }
+            )
+            let accountPeerIDs = [favAccountPeerID, routeAccountPeerID, groupAccountPeerID]
+
+            // No block yet: each account DM has its own row.
+            model.refreshNow()
+            for peerID in accountPeerIDs {
+                #expect(model.recentChatRows.contains { $0.peerID == peerID })
+                #expect(model.inboxRows.contains { $0.peerID == peerID })
+            }
+
+            // Block the three Noise fingerprints only. No Nostr key is blocked.
+            identityManager.setBlocked(favNoiseKey.sha256Fingerprint(), isBlocked: true)
+            identityManager.setBlocked(routeNoiseKey.sha256Fingerprint(), isBlocked: true)
+            identityManager.setBlocked(groupFP, isBlocked: true)
+            #expect(identityManager.getBlockedNostrPubkeys().isEmpty)
+
+            model.refreshNow()
+            for peerID in accountPeerIDs {
+                #expect(!model.recentChatRows.contains { $0.peerID == peerID })
+                #expect(!model.inboxRows.contains { $0.peerID == peerID })
+            }
+        }
+    }
+
+    /// Ordinary external NIP-17 chats are `nostr_` account DMs with no
+    /// favorite, route or group binding. Their block check must use the
+    /// lookup table that each refresh builds once. It must not scan every
+    /// group member again for each row.
+    @Test func unboundAccountDMRowsDoNotScanGroupMembersPerRow() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = CryptoLookupCountingIdentityManager(SecureIdentityStateManager(keychain))
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: MockTransport(),
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+            let now = Date()
+            let myFP = viewModel.myNoiseFingerprint()
+
+            // One group member with a verified Nostr binding. Each check of
+            // that binding looks up the member's crypto identity once.
+            let memberNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let memberSigningKey = TestHelpers.generateRandomData(length: 32)
+            let memberFP = memberNoiseKey.sha256Fingerprint()
+            let memberShortID = PeerID(str: String(memberFP.prefix(16)))
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: memberFP,
+                noisePublicKey: memberNoiseKey,
+                signingPublicKey: memberSigningKey,
+                claimedNickname: "Member"
+            )
+            let groupID = Data(repeating: 0x6B, count: 16)
+            #expect(viewModel.groupStore.upsert(
+                BitchatGroup(
+                    groupID: groupID,
+                    name: "Crew",
+                    epoch: 1,
+                    members: [
+                        GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                        GroupMember(fingerprint: memberFP, signingKey: memberSigningKey, nickname: "Member")
+                    ],
+                    creatorFingerprint: myFP
+                ),
+                key: Data(repeating: 0xAD, count: BitchatGroup.keyLength)
+            ))
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: memberFP,
+                signingKey: memberSigningKey,
+                nostrPubkeyHex: try NostrIdentity.generate().publicKeyHex
+            ))
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { [:] }
+            )
+
+            var externalPeerIDs: [PeerID] = []
+            @MainActor func appendExternalChat() throws {
+                let external = try NostrIdentity.generate()
+                let peerID = PeerID(nostr_: external.publicKeyHex)
+                NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: external.publicKeyHex)
+                viewModel.registerNostrKeyMapping(external.publicKeyHex, for: peerID)
+                _ = viewModel.conversations.append(
+                    BitchatMessage(
+                        id: "external-nip17-\(externalPeerIDs.count)",
+                        sender: "External",
+                        content: "hello",
+                        timestamp: now,
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: peerID
+                    ),
+                    to: .directPeer(peerID)
+                )
+                // Read rows only: the unread badge check resolves aliases on its own.
+                viewModel.conversations.markRead(.directPeer(peerID))
+                externalPeerIDs.append(peerID)
+            }
+            @MainActor func memberLookupsDuringRefresh() -> Int {
+                identityManager.resetCryptoPrefixLookups()
+                model.refreshNow()
+                return identityManager.cryptoPrefixLookups(for: memberShortID)
+            }
+
+            try appendExternalChat()
+            let lookupsWithOneChat = memberLookupsDuringRefresh()
+            for _ in 1..<8 {
+                try appendExternalChat()
+            }
+            let lookupsWithEightChats = memberLookupsDuringRefresh()
+
+            // Every chat has a row, so every chat went through the block check.
+            #expect(viewModel.conversations.unreadDirectRoutingPeerIDs().isEmpty)
+            for peerID in externalPeerIDs {
+                #expect(model.recentChatRows.contains { $0.peerID == peerID })
+                #expect(model.inboxRows.contains { $0.peerID == peerID })
+            }
+            // The table build looks up the member. More rows add no lookups.
+            #expect(lookupsWithOneChat > 0)
+            #expect(lookupsWithEightChats == lookupsWithOneChat)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {
@@ -1422,5 +1660,94 @@ struct PeerListModelTests {
                 DispatchQueue.main.async { continuation.resume() }
             }
         }
+    }
+}
+
+/// Forwards every call to a real `SecureIdentityStateManager` and counts
+/// crypto identity lookups per peer ID. Each check of a group member's
+/// Nostr binding makes one lookup for that member's short ID, so the count
+/// shows how often a refresh scans the group members.
+private final class CryptoLookupCountingIdentityManager: SecureIdentityStateManagerProtocol, @unchecked Sendable {
+    private let base: SecureIdentityStateManager
+    private let lock = NSLock()
+    private var cryptoPrefixLookupsByPeerID: [PeerID: Int] = [:]
+
+    init(_ base: SecureIdentityStateManager) {
+        self.base = base
+    }
+
+    func resetCryptoPrefixLookups() {
+        lock.withLock { cryptoPrefixLookupsByPeerID.removeAll() }
+    }
+
+    func cryptoPrefixLookups(for peerID: PeerID) -> Int {
+        lock.withLock { cryptoPrefixLookupsByPeerID[peerID] ?? 0 }
+    }
+
+    func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
+        lock.withLock { cryptoPrefixLookupsByPeerID[peerID, default: 0] += 1 }
+        return base.getCryptoIdentitiesByPeerIDPrefix(peerID)
+    }
+
+    func forceSave() { base.forceSave() }
+    func getSocialIdentity(for fingerprint: String) -> SocialIdentity? { base.getSocialIdentity(for: fingerprint) }
+    func getBlockedSocialIdentities() -> [SocialIdentity] { base.getBlockedSocialIdentities() }
+    func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {
+        base.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noisePublicKey,
+            signingPublicKey: signingPublicKey,
+            claimedNickname: claimedNickname
+        )
+    }
+    func updateSocialIdentity(_ identity: SocialIdentity) { base.updateSocialIdentity(identity) }
+    func isBlocked(fingerprint: String) -> Bool { base.isBlocked(fingerprint: fingerprint) }
+    func setBlocked(_ fingerprint: String, isBlocked: Bool) { base.setBlocked(fingerprint, isBlocked: isBlocked) }
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool { base.isNostrBlocked(pubkeyHexLowercased: pubkeyHexLowercased) }
+    func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
+        base.setNostrBlocked(pubkeyHexLowercased, isBlocked: isBlocked)
+    }
+    func setAssociatedNostrBlock(forFingerprint fingerprint: String, nostrPubkeyHex: String) {
+        base.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrPubkeyHex)
+    }
+    func getBlockedNostrPubkeys() -> Set<String> { base.getBlockedNostrPubkeys() }
+    func clearAllIdentityData() { base.clearAllIdentityData() }
+    func setVerified(fingerprint: String, verified: Bool) { base.setVerified(fingerprint: fingerprint, verified: verified) }
+    func isVerified(fingerprint: String) -> Bool { base.isVerified(fingerprint: fingerprint) }
+    func getVerifiedFingerprints() -> Set<String> { base.getVerifiedFingerprints() }
+    @discardableResult
+    func recordVouch(voucheeFingerprint: String, voucherFingerprint: String, timestamp: Date) -> Bool {
+        base.recordVouch(voucheeFingerprint: voucheeFingerprint, voucherFingerprint: voucherFingerprint, timestamp: timestamp)
+    }
+    func validVouchers(for fingerprint: String) -> [VouchRecord] { base.validVouchers(for: fingerprint) }
+    func isVouched(fingerprint: String) -> Bool { base.isVouched(fingerprint: fingerprint) }
+    func lastVouchBatchSent(to fingerprint: String) -> Date? { base.lastVouchBatchSent(to: fingerprint) }
+    func markVouchBatchSent(to fingerprint: String, at date: Date) { base.markVouchBatchSent(to: fingerprint, at: date) }
+    func signingPublicKey(forFingerprint fingerprint: String) -> Data? { base.signingPublicKey(forFingerprint: fingerprint) }
+    func mostRecentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String] {
+        base.mostRecentlyVerifiedFingerprints(limit: limit, excluding: fingerprint)
+    }
+    func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
+        base.bindAuthenticatedSigningPublicKey(signingPublicKey, fingerprint: fingerprint)
+    }
+    func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
+        base.authenticatedSigningPublicKey(forFingerprint: fingerprint)
+    }
+    func markPrivateMediaCapable(fingerprint: String) { base.markPrivateMediaCapable(fingerprint: fingerprint) }
+    func hasObservedPrivateMediaCapability(fingerprint: String) -> Bool {
+        base.hasObservedPrivateMediaCapability(fingerprint: fingerprint)
+    }
+    func applyAuthenticatedPeerState(
+        fingerprint: String,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        markPrivateMediaCapable: Bool
+    ) {
+        base.applyAuthenticatedPeerState(
+            fingerprint: fingerprint,
+            noisePublicKey: noisePublicKey,
+            signingPublicKey: signingPublicKey,
+            markPrivateMediaCapable: markPrivateMediaCapable
+        )
     }
 }
