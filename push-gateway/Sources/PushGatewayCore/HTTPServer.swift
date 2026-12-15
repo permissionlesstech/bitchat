@@ -1075,7 +1075,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             _ conn: QueuedReadConnection,
             router: PushGatewayRouter,
             limiter: ConnectionLimiter,
-            writeDispatcher: BoundedWorkDispatcher
+            writeDispatcher: BoundedWorkDispatcher,
+            noteAnswer: @escaping @Sendable (Int) -> Void
         ) {
             let action: (rejected: Bool, spawn: Bool) = lock.withLock {
                 if isDrainingForStop {
@@ -1094,7 +1095,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                 return
             }
             if action.spawn {
-                spawnWorker(router: router, limiter: limiter, writeDispatcher: writeDispatcher)
+                spawnWorker(router: router, limiter: limiter, writeDispatcher: writeDispatcher, noteAnswer: noteAnswer)
             }
         }
 
@@ -1114,7 +1115,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         private func spawnWorker(
             router: PushGatewayRouter,
             limiter: ConnectionLimiter,
-            writeDispatcher: BoundedWorkDispatcher
+            writeDispatcher: BoundedWorkDispatcher,
+            noteAnswer: @escaping @Sendable (Int) -> Void
         ) {
             queue.async { [self] in
                 while true {
@@ -1141,7 +1143,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                         writeDispatcher: { work in writeDispatcher.submit(work) },
                         limiter: limiter,
                         alreadyBoundIP: nextConn.alreadyBoundIP,
-                        readDeadlineSeconds: remaining
+                        readDeadlineSeconds: remaining,
+                        noteAnswer: noteAnswer
                     )
                 }
             }
@@ -1166,6 +1169,9 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     private let connectionLimiter: ConnectionLimiter
     private let readPool: BoundedSocketReadPool
     private let writeDispatcher: BoundedWorkDispatcher
+    /// Counts one answer by its status and logs the summary line when one is due.
+    /// It is internal, so a test can drive the write path with it.
+    let noteAnswer: @Sendable (Int) -> Void
 
     private static let maxPublicBodyBytes = 64 * 1024
     private static let maxInternalSyncBodyBytes = 4 * 1024 * 1024
@@ -1188,7 +1194,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         maxConnectionsPerIP: Int = POSIXHTTPServer.defaultMaxConnectionsPerIP,
         maxConcurrentReads: Int = POSIXHTTPServer.defaultMaxConcurrentReads,
         maxConcurrentWrites: Int = POSIXHTTPServer.defaultMaxConcurrentWrites,
-        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.defaultReadDeadlineSeconds
+        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.defaultReadDeadlineSeconds,
+        logLine: @escaping @Sendable (String) -> Void = { print($0) }
     ) {
         self.port = port
         self.bindHost = bindHost?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -1208,6 +1215,12 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             queue: writeQueue,
             maxConcurrency: min(max(1, maxConcurrentWrites), 16)
         )
+        let rejectionTally = RejectionTally()
+        self.noteAnswer = { status in
+            if let line = rejectionTally.record(status: status, now: Date()) {
+                logLine(line)
+            }
+        }
     }
 
     public var boundPort: UInt16 {
@@ -1308,7 +1321,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                 ),
                 router: router,
                 limiter: connectionLimiter,
-                writeDispatcher: writeDispatcher
+                writeDispatcher: writeDispatcher,
+                noteAnswer: noteAnswer
             )
         }
     }
@@ -1524,7 +1538,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         writeDispatcher: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil,
         limiter: ConnectionLimiter,
         alreadyBoundIP: Bool = true,
-        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.totalReadDeadlineSeconds
+        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.totalReadDeadlineSeconds,
+        noteAnswer: @escaping @Sendable (Int) -> Void = { _ in }
     ) {
         _ = ioQueue
         Self.configureNoSigPipe(fd: fd)
@@ -1553,19 +1568,19 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         case .perIPLimitExceeded:
             let response = HTTPResponse(statusCode: 429, json: ["error": "Too many concurrent connections."])
             enqueueWrite {
-                Self.writeResponseAndClose(fd: fd, response: response)
+                Self.writeResponseAndClose(fd: fd, response: response, noteAnswer: noteAnswer)
                 limiter.release(ip: nil)
             }
         case .payloadTooLarge(let boundIP):
             let response = HTTPResponse(statusCode: 413, json: ["error": "Payload too large"])
             enqueueWrite {
-                Self.writeResponseAndClose(fd: fd, response: response)
+                Self.writeResponseAndClose(fd: fd, response: response, noteAnswer: noteAnswer)
                 limiter.release(ip: boundIP)
             }
         case .malformed(let boundIP):
             let response = HTTPResponse(statusCode: 400, json: ["error": "Malformed HTTP request"])
             enqueueWrite {
-                Self.writeResponseAndClose(fd: fd, response: response)
+                Self.writeResponseAndClose(fd: fd, response: response, noteAnswer: noteAnswer)
                 limiter.release(ip: boundIP)
             }
         case .timedOut(let boundIP):
@@ -1575,7 +1590,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             Task {
                 let response = await router.handle(req)
                 enqueueWrite {
-                    Self.writeResponseAndClose(fd: fd, response: response)
+                    Self.writeResponseAndClose(fd: fd, response: response, noteAnswer: noteAnswer)
                     limiter.release(ip: boundIP)
                 }
             }
@@ -1706,8 +1721,11 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         return wire
     }
 
-    private static func writeResponseAndClose(fd: Int32, response: HTTPResponse) {
+    private static func writeResponseAndClose(fd: Int32, response: HTTPResponse, noteAnswer: @Sendable (Int) -> Void) {
         defer { close(fd) }
+        // Every answer of this server goes through this write, so one call here
+        // counts all rejections. The closure gets only the status code.
+        noteAnswer(response.statusCode)
         let wire = formatWireResponse(response)
         sendAll(fd: fd, data: wire, deadlineSeconds: totalWriteDeadlineSeconds)
     }
