@@ -1522,6 +1522,435 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(transport.backgroundRestorationLaunches.first?.peripherals == [BLEService.peripheralRestorationID])
     }
     #endif
+
+    @Test("Opening a DM clears delivered notifications across short ID, 64-hex Noise key, bound account Nostr alias, and canonical mute key")
+    func openingPrivateChatClearsDeliveredNotificationsAcrossAllPeerAliases() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-clear-dm-aliases-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(
+                    locationManager: makeLocationManager(),
+                    clearedThreads: clearedThreads
+                ),
+                transport: transport,
+                userDefaults: defaults
+            )
+
+            // 1. Online favorite opened by 16-hex short ID clears NSE's 64-hex Noise key,
+            //    bound account nostr_<16hex>, 16-hex short ID, and canonical SHA-256 fingerprint.
+            let favNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let favFullID = PeerID(hexData: favNoiseKey)
+            let favShortID = favFullID.toShort()
+            let favFingerprint = favNoiseKey.sha256Fingerprint()
+            let favNostr = try NostrIdentity.generate()
+            let favNostrPeerID = PeerID(nostr_: favNostr.publicKeyHex)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: favNoiseKey,
+                peerNostrPublicKey: favNostr.npub,
+                peerNickname: "alice"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: favNoiseKey) }
+
+            transport.connectedPeers.insert(favShortID)
+            transport.peerNicknames[favShortID] = "alice"
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: favShortID,
+                    nickname: "alice",
+                    isConnected: true,
+                    noisePublicKey: favNoiseKey,
+                    lastSeen: Date()
+                )
+            ])
+            let favSynced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.unifiedPeerService.getPeer(by: favShortID)?.noisePublicKey == favNoiseKey },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(favSynced)
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: favShortID)
+            let favCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(favCleared.contains(NotificationService.directThreadID(for: favShortID.id)))
+            #expect(favCleared.contains(NotificationService.verificationThreadID(for: favShortID)))
+            #expect(favCleared.contains(NotificationService.directThreadID(for: favFullID.id)))
+            #expect(favCleared.contains(NotificationService.verificationThreadID(for: favFullID)))
+            #expect(favCleared.contains(NotificationService.directThreadID(for: favNostrPeerID.id)))
+            #expect(favCleared.contains(NotificationService.verificationThreadID(for: favNostrPeerID)))
+            #expect(favCleared.contains(NotificationService.directThreadID(for: favFingerprint)))
+
+            // 2. Non-favorite Nostr-route contact opened by 64-hex Noise key clears NSE's
+            //    dm-nostr_<16hex>, 16-hex short ID, 64-hex Noise key, and canonical fingerprint.
+            let routeNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let routeFullID = PeerID(hexData: routeNoiseKey)
+            let routeShortID = routeFullID.toShort()
+            let routeFingerprint = routeNoiseKey.sha256Fingerprint()
+            let routeNostr = try NostrIdentity.generate()
+            let routeNostrPeerID = PeerID(nostr_: routeNostr.publicKeyHex)
+
+            runtime.chatViewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routeNostr.npub,
+                nickname: "bob"
+            )
+            runtime.chatViewModel.unifiedPeerService.refreshPeers()
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: routeFullID)
+            let routeCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(routeCleared.contains(NotificationService.directThreadID(for: routeNostrPeerID.id)))
+            #expect(routeCleared.contains(NotificationService.verificationThreadID(for: routeNostrPeerID)))
+            #expect(routeCleared.contains(NotificationService.directThreadID(for: routeFullID.id)))
+            #expect(routeCleared.contains(NotificationService.verificationThreadID(for: routeFullID)))
+            #expect(routeCleared.contains(NotificationService.directThreadID(for: routeShortID.id)))
+            #expect(routeCleared.contains(NotificationService.verificationThreadID(for: routeShortID)))
+            #expect(routeCleared.contains(NotificationService.directThreadID(for: routeFingerprint)))
+
+            // 3. Bound account-DM nostr_<16hex> tapped directly while the upgraded 64-hex chat
+            //    is already selected still clears all bound Noise, short, and fingerprint aliases.
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: routeNostr.publicKeyHex)
+            runtime.chatViewModel.registerNostrKeyMapping(routeNostr.publicKeyHex, for: routeNostrPeerID)
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-bound-account-dm",
+                userInfo: ["peerID": routeNostrPeerID.id]
+            )
+            let accountDMCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(accountDMCleared.contains(NotificationService.directThreadID(for: routeNostrPeerID.id)))
+            #expect(accountDMCleared.contains(NotificationService.verificationThreadID(for: routeNostrPeerID)))
+            #expect(accountDMCleared.contains(NotificationService.directThreadID(for: routeFullID.id)))
+            #expect(accountDMCleared.contains(NotificationService.verificationThreadID(for: routeFullID)))
+            #expect(accountDMCleared.contains(NotificationService.directThreadID(for: routeShortID.id)))
+            #expect(accountDMCleared.contains(NotificationService.verificationThreadID(for: routeShortID)))
+            #expect(accountDMCleared.contains(NotificationService.directThreadID(for: routeFingerprint)))
+
+            // 4. Disconnected peer (no favorite or Nostr route) opened by 64-hex Noise key
+            //    still clears dm-<16-hex> and verify-<16-hex> left from an earlier BLE session.
+            let offlineNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let offlineFullID = PeerID(hexData: offlineNoiseKey)
+            let offlineShortID = offlineFullID.toShort()
+            let offlineFingerprint = offlineNoiseKey.sha256Fingerprint()
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: offlineFullID)
+            let offlineCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(offlineCleared.contains(NotificationService.directThreadID(for: offlineFullID.id)))
+            #expect(offlineCleared.contains(NotificationService.verificationThreadID(for: offlineFullID)))
+            #expect(offlineCleared.contains(NotificationService.directThreadID(for: offlineShortID.id)))
+            #expect(offlineCleared.contains(NotificationService.verificationThreadID(for: offlineShortID)))
+            #expect(offlineCleared.contains(NotificationService.directThreadID(for: offlineFingerprint)))
+
+            // 5. noise:<64-hex> prefixed notification response also clears unprefixed 64-hex, 16-hex, and Nostr aliases.
+            let noisePrefixedID = PeerID(str: "noise:\(routeFullID.id)")
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-noise-prefixed",
+                userInfo: ["peerID": noisePrefixedID.id]
+            )
+            let prefixedCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(prefixedCleared.contains(NotificationService.directThreadID(for: noisePrefixedID.id)))
+            #expect(prefixedCleared.contains(NotificationService.verificationThreadID(for: noisePrefixedID)))
+            #expect(prefixedCleared.contains(NotificationService.directThreadID(for: routeFullID.id)))
+            #expect(prefixedCleared.contains(NotificationService.directThreadID(for: routeShortID.id)))
+            #expect(prefixedCleared.contains(NotificationService.directThreadID(for: routeNostrPeerID.id)))
+            #expect(prefixedCleared.contains(NotificationService.directThreadID(for: routeFingerprint)))
+
+            // 6. Opening the only unread DM (even when unread state sits on its 64-hex and Nostr aliases)
+            //    clears the generic private wakeup thread on the synchronous selection change.
+            runtime.chatViewModel.endPrivateChat()
+            runtime.conversations.markUnread(.directPeer(favFullID))
+            runtime.conversations.markUnread(.directPeer(favNostrPeerID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [favFullID, favNostrPeerID])
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: favShortID)
+            let onlyUnreadCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(onlyUnreadCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+
+            // 7. When another unrelated peer is still unread, opening this DM preserves the generic private thread.
+            runtime.chatViewModel.endPrivateChat()
+            runtime.conversations.markUnread(.directPeer(favFullID))
+            runtime.conversations.markUnread(.directPeer(offlineFullID))
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: favShortID)
+            let partialUnreadCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(!partialUnreadCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [offlineFullID])
+        }
+    }
+
+    @Test("GeoDM, group, and unauthenticated BLE peers stay isolated when clearing delivered notifications")
+    func openingGeoDMAndUnauthenticatedPeerKeepsNotificationClearingIsolated() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-clear-dm-isolated-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let transport = MockTransport()
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(
+                    locationManager: makeLocationManager(),
+                    clearedThreads: clearedThreads
+                ),
+                transport: transport,
+                userDefaults: defaults
+            )
+
+            let noiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let fullID = PeerID(hexData: noiseKey)
+            let shortID = fullID.toShort()
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let nostr = try NostrIdentity.generate()
+            let geoPeer = PeerID(nostr_: nostr.publicKeyHex)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: nostr.npub,
+                peerNickname: "carol"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
+
+            // Mark nostr_<16hex> as a location GeoDM.
+            runtime.chatViewModel.registerGeoDMGeohash("u4pru", for: geoPeer)
+
+            // Opening the location GeoDM clears only its own thread IDs, never the Noise contact's.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: geoPeer)
+            let geoCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(geoCleared == [
+                NotificationService.directThreadID(for: geoPeer.id),
+                NotificationService.verificationThreadID(for: geoPeer),
+                NotificationServiceProcessor.suppressedThreadID,
+                NotificationServiceProcessor.genericPrivateThreadID
+            ])
+
+            // Opening the Noise contact does not clear the location GeoDM's notifications.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: fullID)
+            let noiseCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(!noiseCleared.contains(NotificationService.directThreadID(for: geoPeer.id)))
+            #expect(!noiseCleared.contains(NotificationService.verificationThreadID(for: geoPeer)))
+            #expect(noiseCleared.contains(NotificationService.directThreadID(for: fullID.id)))
+            #expect(noiseCleared.contains(NotificationService.directThreadID(for: shortID.id)))
+            #expect(noiseCleared.contains(NotificationService.directThreadID(for: fingerprint)))
+
+            // An unauthenticated online BLE peer sharing a favorite's 16-hex short ID fails closed.
+            let victimNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let victimFullID = PeerID(hexData: victimNoiseKey)
+            let victimShortID = victimFullID.toShort()
+            let victimFingerprint = victimNoiseKey.sha256Fingerprint()
+            let victimNostr = try NostrIdentity.generate()
+            let victimNostrPeerID = PeerID(nostr_: victimNostr.publicKeyHex)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: victimNoiseKey,
+                peerNostrPublicKey: victimNostr.npub,
+                peerNickname: "victim"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: victimNoiseKey) }
+
+            transport.connectedPeers.insert(victimShortID)
+            transport.updatePeerSnapshots([
+                TransportPeerSnapshot(
+                    peerID: victimShortID,
+                    nickname: "spoof",
+                    isConnected: true,
+                    noisePublicKey: nil,
+                    lastSeen: Date()
+                )
+            ])
+            let spoofSynced = await TestHelpers.waitUntil(
+                { runtime.chatViewModel.unifiedPeerService.getPeer(by: victimShortID)?.noisePublicKey.isEmpty == true },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(spoofSynced)
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: victimShortID)
+            let spoofCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(spoofCleared == [
+                NotificationService.directThreadID(for: victimShortID.id),
+                NotificationService.verificationThreadID(for: victimShortID),
+                NotificationServiceProcessor.suppressedThreadID,
+                NotificationServiceProcessor.genericPrivateThreadID
+            ])
+            #expect(!spoofCleared.contains(NotificationService.directThreadID(for: victimFullID.id)))
+            #expect(!spoofCleared.contains(NotificationService.directThreadID(for: victimFingerprint)))
+            #expect(!spoofCleared.contains(NotificationService.directThreadID(for: victimNostrPeerID.id)))
+
+            // Mismatched nostr_<16hex> route pointing at a Noise contact whose favorite binds
+            // a different Nostr pubkey must not clear the favorite's Nostr or Noise threads.
+            let mismatchedNoiseKey = Data((0..<32).map { _ in UInt8.random(in: 1...254) })
+            let mismatchedFullID = PeerID(hexData: mismatchedNoiseKey)
+            let canonicalFavNostr = try NostrIdentity.generate()
+            let canonicalFavNostrPeer = PeerID(nostr_: canonicalFavNostr.publicKeyHex)
+            let staleRouteNostr = try NostrIdentity.generate()
+            let staleRouteNostrPeer = PeerID(nostr_: staleRouteNostr.publicKeyHex)
+
+            FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: mismatchedNoiseKey,
+                peerNostrPublicKey: canonicalFavNostr.npub,
+                peerNickname: "dave"
+            )
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: mismatchedNoiseKey) }
+            runtime.chatViewModel.nostrPeerRouteStore.upsert(
+                noisePublicKey: mismatchedNoiseKey,
+                nostrPubkey: staleRouteNostr.npub,
+                nickname: "dave"
+            )
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: staleRouteNostr.publicKeyHex)
+            runtime.chatViewModel.registerNostrKeyMapping(staleRouteNostr.publicKeyHex, for: staleRouteNostrPeer)
+            let mismatchedAliases = runtime.chatViewModel.peerUnreadAliases(for: staleRouteNostrPeer)
+            #expect(mismatchedAliases.noiseKeyPeerID == mismatchedFullID)
+            #expect(mismatchedAliases.nostrPeerID == canonicalFavNostrPeer)
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-mismatched-nostr-alias",
+                userInfo: ["peerID": staleRouteNostrPeer.id]
+            )
+            let mismatchedCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(mismatchedCleared.contains(NotificationService.directThreadID(for: staleRouteNostrPeer.id)))
+            #expect(mismatchedCleared.contains(NotificationService.verificationThreadID(for: staleRouteNostrPeer)))
+            #expect(!mismatchedCleared.contains(NotificationService.directThreadID(for: canonicalFavNostrPeer.id)))
+            #expect(!mismatchedCleared.contains(NotificationService.verificationThreadID(for: canonicalFavNostrPeer)))
+            #expect(!mismatchedCleared.contains(NotificationService.directThreadID(for: mismatchedFullID.id)))
+
+            // Group chats stay scoped to group/direct/verify for the group ID only,
+            // clearing the generic private thread only when no other unread conversation remains.
+            let groupPeer = PeerID(groupID: Data((0..<16).map(UInt8.init)))
+            runtime.conversations.markUnread(.directPeer(groupPeer))
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: groupPeer)
+            let groupCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(groupCleared == [
+                NotificationService.directThreadID(for: groupPeer.id),
+                NotificationService.verificationThreadID(for: groupPeer),
+                NotificationService.groupThreadID(for: groupPeer),
+                NotificationServiceProcessor.suppressedThreadID,
+                NotificationServiceProcessor.genericPrivateThreadID
+            ])
+
+            runtime.chatViewModel.endPrivateChat()
+            runtime.conversations.markUnread(.directPeer(groupPeer))
+            runtime.conversations.markUnread(.directPeer(fullID))
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: groupPeer)
+            let groupPartialCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(groupPartialCleared == [
+                NotificationService.directThreadID(for: groupPeer.id),
+                NotificationService.verificationThreadID(for: groupPeer),
+                NotificationService.groupThreadID(for: groupPeer),
+                NotificationServiceProcessor.suppressedThreadID
+            ])
+        }
+    }
+
+    @Test("Tapping a push handoff during a two-sender burst preserves the generic private thread until the second sender is read")
+    func tappingPushHandoffDuringTwoSenderBurstPreservesGenericPrivateThread() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-push-burst-generic-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let recipient = try #require(try idBridge.getCurrentNostrIdentity())
+            let aliceNostr = try NostrIdentity.generate()
+            let bobNostr = try NostrIdentity.generate()
+            let alicePeer = PeerID(nostr_: aliceNostr.publicKeyHex)
+            let bobPeer = PeerID(nostr_: bobNostr.publicKeyHex)
+            let now = Int(Date().timeIntervalSince1970)
+
+            let aliceHandoff = PushAuthenticatedHandoff(
+                id: "handoff-alice",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: aliceNostr.publicKeyHex,
+                peerID: alicePeer.id,
+                rumorID: "rumor-alice",
+                rumorTimestamp: now,
+                decryptedContent: "hi from alice",
+                storedAt: now,
+                isBitChatEmbedded: false
+            )
+            let bobHandoff = PushAuthenticatedHandoff(
+                id: "handoff-bob",
+                recipientPubkeyHex: recipient.publicKeyHex,
+                senderPubkeyHex: bobNostr.publicKeyHex,
+                peerID: bobPeer.id,
+                rumorID: "rumor-bob",
+                rumorTimestamp: now + 1,
+                decryptedContent: "hi from bob",
+                storedAt: now + 1,
+                isBitChatEmbedded: false
+            )
+
+            let pendingBurst = Box<[PushAuthenticatedHandoff]>([bobHandoff])
+            let clearedThreads = Box<[Set<String>]>([])
+            var deps = makeDeps(
+                locationManager: makeLocationManager(),
+                clearedThreads: clearedThreads
+            )
+            deps.consumePushAuthenticatedHandoff = { id, _, _ in
+                id == aliceHandoff.id ? aliceHandoff : nil
+            }
+            deps.drainPushAuthenticatedHandoffs = { _, _ in
+                pendingBurst.withLock { items in
+                    let drained = items
+                    items.removeAll()
+                    return drained
+                }
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: idBridge,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "push-alice",
+                userInfo: ["bitchat_handoff_id": aliceHandoff.id],
+                isRemote: true
+            )
+
+            let tapClears = clearedThreads.withLock { $0 }
+            #expect(tapClears.count == 1)
+            let aliceCleared = try #require(tapClears.first)
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: alicePeer.id)))
+            #expect(aliceCleared.contains(NotificationService.verificationThreadID(for: alicePeer)))
+            #expect(aliceCleared.contains(NotificationServiceProcessor.suppressedThreadID))
+            #expect(!aliceCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [bobPeer])
+
+            // Opening Bob's chat clears the last unread conversation and removes the generic private thread.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.chatViewModel.startPrivateChat(with: bobPeer)
+            let bobCleared = try #require(clearedThreads.withLock { $0.last })
+            #expect(bobCleared.contains(NotificationService.directThreadID(for: bobPeer.id)))
+            #expect(bobCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+        }
+    }
 }
 
 private actor WakeAsyncGate {

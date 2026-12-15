@@ -25,6 +25,7 @@ final class AppRouteCoordinator {
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
     private var cancellables = Set<AnyCancellable>()
+    private var suppressSelectionNotificationClear = false
 
     private var conversations: ConversationStore { chatViewModel.conversations }
 
@@ -40,7 +41,7 @@ final class AppRouteCoordinator {
             .dropFirst()
             .removeDuplicates()
             .sink { [weak self] peerID in
-                guard let self, let peerID else { return }
+                guard let self, let peerID, !self.suppressSelectionNotificationClear else { return }
                 self.clearDeliveredNotifications(forPrivatePeer: peerID)
             }
             .store(in: &cancellables)
@@ -160,7 +161,11 @@ final class AppRouteCoordinator {
                 targetPeerID: targetPeerID,
                 markAsRead: false
             ) ?? targetPeerID
-            chatViewModel.startPrivateChat(with: resolvedPeerID)
+            do {
+                suppressSelectionNotificationClear = true
+                defer { suppressSelectionNotificationClear = false }
+                chatViewModel.startPrivateChat(with: resolvedPeerID)
+            }
             let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
             let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
             if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
@@ -262,12 +267,35 @@ final class AppRouteCoordinator {
             NotificationService.verificationThreadID(for: peerID),
             NotificationServiceProcessor.suppressedThreadID
         ]
+        var clearedUnreadPeers: Set<PeerID> = [peerID]
         if peerID.isGroup {
             threads.insert(NotificationService.groupThreadID(for: peerID))
         } else {
-            threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
+            var aliasPeerIDs: Set<PeerID> = [peerID]
+            if peerID.prefix == .empty {
+                aliasPeerIDs.insert(peerID.toShort())
+            }
+            let resolvedAliases = chatViewModel.peerUnreadAliases(for: peerID)
+            if let noiseKeyPeerID = resolvedAliases.noiseKeyPeerID,
+               !peerID.isGeoDM || resolvedAliases.nostrPeerID == peerID {
+                aliasPeerIDs.insert(noiseKeyPeerID)
+                if noiseKeyPeerID.prefix == .empty {
+                    aliasPeerIDs.insert(noiseKeyPeerID.toShort())
+                }
+            }
+            if !peerID.isGeoDM, let nostrPeerID = resolvedAliases.nostrPeerID {
+                aliasPeerIDs.insert(nostrPeerID)
+            }
+            clearedUnreadPeers = aliasPeerIDs
+            for alias in aliasPeerIDs {
+                threads.insert(NotificationService.directThreadID(for: alias.id))
+                threads.insert(NotificationService.verificationThreadID(for: alias))
+                if !alias.isGeoDM {
+                    threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: alias)))
+                }
+            }
         }
-        if models.privateInboxModel.unreadPeerIDs.isEmpty {
+        if models.privateInboxModel.unreadPeerIDs.subtracting(clearedUnreadPeers).isEmpty {
             threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
         }
         clearDeliveredNotifications(threads: threads)
