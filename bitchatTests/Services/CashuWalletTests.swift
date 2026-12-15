@@ -36,6 +36,7 @@ private final class MockCashuMint: CashuMintClientProtocol, @unchecked Sendable 
     private var _checkStatesCallCount = 0
     var fetchKeysCallCount: Int { lock.withLock { _fetchKeysCallCount } }
     var checkStatesCallCount: Int { lock.withLock { _checkStatesCallCount } }
+    var hasPendingDropError: Bool { lock.withLock { dropNextSwapResponseError != nil } }
     private var _restoreCallCount = 0
     var restoreCallCount: Int { lock.withLock { _restoreCallCount } }
     private let lock = NSLock()
@@ -2581,6 +2582,251 @@ struct CashuWalletTests {
         #expect(PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: false))
         #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: true, isAlreadyClaimed: false))
         #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: true))
+    }
+
+    @Test @MainActor func walletSheetDismissMidSplitFencesChatSendAndKeepsTokenInHistory() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof16 = try mint.mintProof(amount: 16, secret: "sheet-dismiss-split-16")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let swapGate = CashuAsyncGate()
+        mint.onSwapAfterSigning = {
+            await swapGate.wait()
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var sentTokens: [String] = []
+        var copiedTokens: [String] = []
+        var dismissCount = 0
+        coordinator.copyToClipboard = { copiedTokens.append($0) }
+        coordinator.sendAmountInput = "4"
+        coordinator.sendMemoInput = "coffee"
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+
+        await swapGate.waitUntilWaiting()
+        #expect(coordinator.isBusy)
+
+        // Rapid re-entry while busy must not start a second split.
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+        #expect(coordinator.isBusy)
+
+        // Dismissing mid-split cancels and fences chat delivery before the swap resolves.
+        coordinator.onDisappear()
+        #expect(!coordinator.isPresented)
+        #expect(!coordinator.isBusy)
+
+        await swapGate.open()
+        let recorded = await TestHelpers.waitUntil {
+            store.transactions.contains { $0.direction == .sent && $0.amount == 4 }
+        }
+        #expect(recorded)
+
+        // Re-appear and complete a fresh send to confirm the cancelled task has exited
+        // and cannot clobber subsequent coordinator state or deliver the old token.
+        mint.onSwapAfterSigning = nil
+        coordinator.onAppear()
+        coordinator.sendAmountInput = "8"
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+
+        let secondDelivered = await TestHelpers.waitUntil {
+            sentTokens.count == 1 && !coordinator.isBusy
+        }
+        #expect(secondDelivered)
+        #expect(copiedTokens.isEmpty)
+        #expect(dismissCount == 1)
+        #expect(coordinator.errorBanner == nil)
+
+        let decodedDelivered = try #require(CashuProtocol.decodeTokens(from: sentTokens[0]).first)
+        #expect(decodedDelivered.proofs.reduce(0) { $0 + $1.amount } == 8)
+
+        // The 4-sat token from the dismissed split stays safely reclaimable in wallet history.
+        let fencedSendTx = try #require(store.transactions.first { $0.direction == .sent && $0.amount == 4 })
+        #expect(fencedSendTx.isReclaimablePendingSend)
+        #expect(store.spendableBalance(unit: "sat") == 4)
+    }
+
+    @Test @MainActor func walletSheetCloseButtonMidFetchFencesClipboardAndErrors() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof16 = try mint.mintProof(amount: 16, secret: "sheet-close-fetch-16")
+        let proof2 = try mint.mintProof(amount: 2, secret: "sheet-close-exact-2")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16, proof2])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let swapGate = CashuAsyncGate()
+        mint.dropNextSwapResponseError = .httpError(502)
+        mint.onSwapAfterSigning = {
+            await swapGate.wait()
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var copiedTokens: [String] = []
+        var dismissCount = 0
+        coordinator.copyToClipboard = { copiedTokens.append($0) }
+        coordinator.sendAmountInput = "5"
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: nil,
+            onDismiss: { dismissCount += 1 }
+        )
+
+        await swapGate.waitUntilWaiting()
+        #expect(coordinator.isBusy)
+
+        coordinator.dismissSheet { dismissCount += 1 }
+        #expect(!coordinator.isPresented)
+        #expect(!coordinator.isBusy)
+        #expect(dismissCount == 1)
+
+        await swapGate.open()
+        let swapThrew = await TestHelpers.waitUntil { !mint.hasPendingDropError }
+        #expect(swapThrew)
+
+        // Confirm error banner and clipboard stayed untouched even after the in-flight call failed,
+        // and that a subsequent offline exact send still succeeds cleanly once re-presented.
+        mint.onSwapAfterSigning = nil
+        coordinator.onAppear()
+        coordinator.sendAmountInput = "2"
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: nil,
+            onDismiss: { dismissCount += 1 }
+        )
+        let copiedOfflineExact = await TestHelpers.waitUntil {
+            copiedTokens.count == 1 && !coordinator.isBusy
+        }
+        #expect(copiedOfflineExact)
+        #expect(dismissCount == 1)
+        #expect(coordinator.errorBanner == nil)
+        #expect(coordinator.statusBanner != nil)
+        #expect(store.transactions.filter { $0.direction == .sent }.count == 1)
+    }
+
+    @Test @MainActor func walletSheetSendCompletesWhenPresented() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof8 = try mint.mintProof(amount: 8, secret: "sheet-happy-8")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof8])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var sentTokens: [String] = []
+        var copiedTokens: [String] = []
+        var dismissCount = 0
+        coordinator.copyToClipboard = { copiedTokens.append($0) }
+        coordinator.sendAmountInput = "8"
+        coordinator.sendMemoInput = "lunch"
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: { dismissCount += 1 }
+        )
+
+        let finished = await TestHelpers.waitUntil {
+            sentTokens.count == 1 && !coordinator.isBusy
+        }
+        #expect(finished)
+        #expect(copiedTokens.isEmpty)
+        #expect(dismissCount == 1)
+        #expect(!coordinator.isPresented)
+        #expect(coordinator.generatedToken == sentTokens.first)
+        #expect(coordinator.sendAmountInput.isEmpty)
+        #expect(coordinator.sendMemoInput.isEmpty)
+    }
+
+    @Test @MainActor func walletSheetReEntryGuardBlocksConcurrentClaimAndReclaim() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+
+        let mintURL = "https://mint.example.com"
+        let proof16 = try mint.mintProof(amount: 16, secret: "sheet-reentry-16")
+        let seededToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16])
+        )
+        _ = try await store.claimToken(seededToken, attemptOnlineSwap: true)
+
+        let incomingProof = try mint.mintProof(amount: 4, secret: "sheet-reentry-incoming-4")
+        let incomingToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [incomingProof])
+        )
+
+        let fetchGate = CashuAsyncGate()
+        mint.onFetchKeysets = {
+            await fetchGate.wait()
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        var sentTokens: [String] = []
+        coordinator.sendAmountInput = "4"
+        coordinator.receiveTokenInput = incomingToken
+
+        coordinator.createSendToken(
+            wallet: store,
+            onSendTokenToActiveChat: { sentTokens.append($0) },
+            onDismiss: {}
+        )
+        await fetchGate.waitUntilWaiting()
+        #expect(coordinator.isBusy)
+
+        coordinator.claimInputToken(wallet: store)
+        coordinator.reclaimTransaction("missing-tx-id", wallet: store)
+        #expect(coordinator.isBusy)
+        #expect(coordinator.receiveTokenInput == incomingToken)
+        #expect(coordinator.errorBanner == nil)
+
+        await fetchGate.open()
+        let sent = await TestHelpers.waitUntil {
+            sentTokens.count == 1 && !coordinator.isBusy
+        }
+        #expect(sent)
+        #expect(store.spendableBalance(unit: "sat") == 12)
+        #expect(!store.isTokenClaimed(incomingToken))
+    }
+
+    @MainActor
+    private static func makeSheetTestStore(mint: MockCashuMint) -> (CashuWalletStore, () -> Void) {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-sheet-tests-\(UUID().uuidString)")
+        let fileStore = AppSupportFileStore(
+            fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        )
+        let store = CashuWalletStore(keychain: PreviewKeychainManager(), fileStore: fileStore, mintClient: mint)
+        return (store, { try? FileManager.default.removeItem(at: tempDir) })
     }
 
     private static func historyEntry(

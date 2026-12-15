@@ -17,16 +17,9 @@ struct CashuWalletSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
     @ObservedObject private var wallet = CashuWalletStore.shared
+    @StateObject private var controller = ActionCoordinator()
 
     let onSendTokenToActiveChat: ((String) -> Void)?
-
-    @State private var receiveTokenInput = ""
-    @State private var sendAmountInput = ""
-    @State private var sendMemoInput = ""
-    @State private var generatedToken: String?
-    @State private var statusBanner: String?
-    @State private var errorBanner: String?
-    @State private var isBusy = false
 
     init(onSendTokenToActiveChat: ((String) -> Void)? = nil) {
         self.onSendTokenToActiveChat = onSendTokenToActiveChat
@@ -37,16 +30,18 @@ struct CashuWalletSheetView: View {
             ThemedSheetHeader(
                 title: String(localized: "cashu.wallet.title", defaultValue: "Pocket Wallet", comment: "Title of the built-in offline Cashu ecash wallet sheet"),
                 subtitle: String(localized: "cashu.wallet.subtitle", defaultValue: "Offline-capable Cashu ecash over Bluetooth and Tor.", comment: "Subtitle of the built-in Cashu wallet sheet"),
-                onClose: { dismiss() }
+                onClose: {
+                    controller.dismissSheet { dismiss() }
+                }
             )
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     balanceCard
-                    if let statusBanner {
+                    if let statusBanner = controller.statusBanner {
                         bannerRow(text: statusBanner, tint: palette.accent)
                     }
-                    if let errorBanner {
+                    if let errorBanner = controller.errorBanner {
                         bannerRow(text: errorBanner, tint: .orange)
                     }
                     receiveCard
@@ -63,6 +58,15 @@ struct CashuWalletSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .onAppear {
+            controller.onAppear()
+        }
+        .onDisappear {
+            controller.onDisappear()
+        }
+        .onChange(of: onSendTokenToActiveChat != nil) { _, _ in
+            controller.cancelPendingSend()
+        }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 540)
         #endif
@@ -219,7 +223,7 @@ struct CashuWalletSheetView: View {
 
                 TextField(
                     String(localized: "cashu.wallet.receive_placeholder", defaultValue: "Paste cashuA… or cashuB… token", comment: "Placeholder for pasting a Cashu token"),
-                    text: $receiveTokenInput
+                    text: $controller.receiveTokenInput
                 )
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled(true)
@@ -228,7 +232,7 @@ struct CashuWalletSheetView: View {
                 #endif
 
                 Button {
-                    claimInputToken()
+                    controller.claimInputToken(wallet: wallet)
                 } label: {
                     Text(String(localized: "cashu.wallet.claim_button", defaultValue: "Claim to Wallet", comment: "Button to claim a pasted Cashu token"))
                         .bitchatFont(size: 13, weight: .semibold)
@@ -239,7 +243,7 @@ struct CashuWalletSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled(receiveTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                .disabled(controller.receiveTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.isBusy)
             }
         }
     }
@@ -253,7 +257,7 @@ struct CashuWalletSheetView: View {
                 HStack(spacing: 8) {
                     TextField(
                         String(localized: "cashu.wallet.amount_placeholder", defaultValue: "Amount (sat)", comment: "Placeholder for satoshi amount"),
-                        text: $sendAmountInput
+                        text: $controller.sendAmountInput
                     )
                     .textFieldStyle(.roundedBorder)
                     #if os(iOS)
@@ -262,13 +266,17 @@ struct CashuWalletSheetView: View {
 
                     TextField(
                         String(localized: "cashu.wallet.memo_placeholder", defaultValue: "Memo (optional)", comment: "Placeholder for optional payment memo"),
-                        text: $sendMemoInput
+                        text: $controller.sendMemoInput
                     )
                     .textFieldStyle(.roundedBorder)
                 }
 
                 Button {
-                    createSendToken()
+                    controller.createSendToken(
+                        wallet: wallet,
+                        onSendTokenToActiveChat: onSendTokenToActiveChat,
+                        onDismiss: { dismiss() }
+                    )
                 } label: {
                     Text(
                         onSendTokenToActiveChat != nil
@@ -283,17 +291,16 @@ struct CashuWalletSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .disabled((Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) <= 0 || isBusy)
+                .disabled((Int(controller.sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) <= 0 || controller.isBusy)
 
-                if let generatedToken {
+                if let generatedToken = controller.generatedToken {
                     HStack {
                         Text(verbatim: String(generatedToken.prefix(28)) + "…")
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
                         Spacer()
                         Button {
-                            ClipboardHelper.copy(generatedToken)
-                            statusBanner = String(localized: "cashu.wallet.copied", defaultValue: "Token copied to clipboard", comment: "Status banner after copying a generated Cashu token")
+                            controller.copyGeneratedToken()
                         } label: {
                             Text(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard"))
                                 .bitchatFont(size: 12, weight: .semibold)
@@ -328,13 +335,14 @@ struct CashuWalletSheetView: View {
                         Spacer()
                         if tx.isReclaimablePendingSend {
                             Button {
-                                reclaimTransaction(tx.id)
+                                controller.reclaimTransaction(tx.id, wallet: wallet)
                             } label: {
                                 Text(String(localized: "cashu.wallet.reclaim", defaultValue: "Reclaim", comment: "Button to reclaim an unclaimed outbound Cashu token"))
                                     .bitchatFont(size: 11, weight: .semibold)
                                     .foregroundColor(.orange)
                             }
                             .buttonStyle(.plain)
+                            .disabled(controller.isBusy)
                         }
                     }
                 }
@@ -362,85 +370,183 @@ struct CashuWalletSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    private func claimInputToken() {
-        let raw = receiveTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        isBusy = true
-        errorBanner = nil
-        statusBanner = nil
-        Task {
-            defer { isBusy = false }
-            do {
-                let outcome = try await wallet.claimToken(raw, attemptOnlineSwap: true)
-                receiveTokenInput = ""
-                switch outcome {
-                case .claimedOnline(let amount, let unit, let host):
-                    statusBanner = "+\(amount) \(unit) (\(host))"
-                case .savedOfflinePendingSwap(let amount, let unit, let host, _):
-                    statusBanner = String(
-                        format: String(
-                            localized: "cashu.wallet.claimed_offline_status",
-                            defaultValue: "+%1$lld %2$@ (%3$@, offline)",
-                            comment: "Status banner shown after saving an ecash token offline pending online swap (amount, unit, mint host)"
-                        ),
-                        locale: .current,
-                        Int64(amount),
-                        unit,
-                        host
+    /// Owns wallet sheet action state and fences in-flight sends against dismissal and re-entry.
+    @MainActor
+    final class ActionCoordinator: ObservableObject {
+        @Published var receiveTokenInput = ""
+        @Published var sendAmountInput = ""
+        @Published var sendMemoInput = ""
+        @Published private(set) var generatedToken: String?
+        @Published private(set) var statusBanner: String?
+        @Published private(set) var errorBanner: String?
+        @Published private(set) var isBusy = false
+        private(set) var isPresented = true
+
+        var copyToClipboard: (String) -> Void = { ClipboardHelper.copy($0) }
+
+        private var sendTask: Task<Void, Never>?
+        private var activeActionID: UUID?
+        private var activeSendActionID: UUID?
+
+        private static var copiedBannerText: String {
+            String(
+                localized: "cashu.wallet.copied",
+                defaultValue: "Token copied to clipboard",
+                comment: "Status banner after copying a generated Cashu token"
+            )
+        }
+
+        func onAppear() {
+            isPresented = true
+        }
+
+        func onDisappear() {
+            isPresented = false
+            cancelPendingSend()
+        }
+
+        func dismissSheet(_ dismissAction: () -> Void) {
+            onDisappear()
+            dismissAction()
+        }
+
+        func cancelPendingSend() {
+            sendTask?.cancel()
+            sendTask = nil
+            guard let sendID = activeSendActionID else { return }
+            activeSendActionID = nil
+            if activeActionID == sendID {
+                activeActionID = nil
+                isBusy = false
+            }
+        }
+
+        func copyGeneratedToken() {
+            guard let generatedToken else { return }
+            copyToClipboard(generatedToken)
+            statusBanner = Self.copiedBannerText
+        }
+
+        func claimInputToken(wallet: CashuWalletStore) {
+            guard isPresented, !isBusy else { return }
+            let raw = receiveTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return }
+            let actionID = beginAction(isSend: false)
+            Task { @MainActor [weak self] in
+                defer { self?.finishAction(actionID) }
+                do {
+                    let outcome = try await wallet.claimToken(raw, attemptOnlineSwap: true)
+                    guard let self, self.isPresented, self.activeActionID == actionID else { return }
+                    self.receiveTokenInput = ""
+                    switch outcome {
+                    case .claimedOnline(let amount, let unit, let host):
+                        self.statusBanner = "+\(amount) \(unit) (\(host))"
+                    case .savedOfflinePendingSwap(let amount, let unit, let host, _):
+                        self.statusBanner = String(
+                            format: String(
+                                localized: "cashu.wallet.claimed_offline_status",
+                                defaultValue: "+%1$lld %2$@ (%3$@, offline)",
+                                comment: "Status banner shown after saving an ecash token offline pending online swap (amount, unit, mint host)"
+                            ),
+                            locale: .current,
+                            Int64(amount),
+                            unit,
+                            host
+                        )
+                    case .alreadyClaimed:
+                        self.statusBanner = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+                    }
+                } catch {
+                    guard let self, self.isPresented, self.activeActionID == actionID else { return }
+                    self.errorBanner = error.localizedDescription
+                }
+            }
+        }
+
+        func createSendToken(
+            wallet: CashuWalletStore,
+            onSendTokenToActiveChat: ((String) -> Void)?,
+            onDismiss: @escaping () -> Void
+        ) {
+            guard isPresented, !isBusy else { return }
+            guard let amount = Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)), amount > 0 else { return }
+            let memo = sendMemoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actionID = beginAction(isSend: true)
+            sendTask = Task { @MainActor [weak self] in
+                defer { self?.finishAction(actionID) }
+                guard let self,
+                      !Task.isCancelled,
+                      self.isPresented,
+                      self.activeSendActionID == actionID else { return }
+                do {
+                    let token = try await wallet.prepareSendToken(
+                        amount: amount,
+                        unit: "sat",
+                        memo: memo.isEmpty ? nil : memo,
+                        allowOnlineSplit: true,
+                        maxEncodedUTF8Bytes: onSendTokenToActiveChat != nil
+                            ? PrivateMessagePacket.maxContentUTF8Bytes
+                            : nil
                     )
-                case .alreadyClaimed:
-                    statusBanner = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+                    guard !Task.isCancelled,
+                          self.isPresented,
+                          self.activeSendActionID == actionID else { return }
+                    self.generatedToken = token
+                    self.sendAmountInput = ""
+                    self.sendMemoInput = ""
+                    if let onSendTokenToActiveChat {
+                        self.isPresented = false
+                        onSendTokenToActiveChat(token)
+                        onDismiss()
+                    } else {
+                        self.copyToClipboard(token)
+                        self.statusBanner = Self.copiedBannerText
+                    }
+                } catch {
+                    guard !Task.isCancelled,
+                          self.isPresented,
+                          self.activeSendActionID == actionID else { return }
+                    self.errorBanner = error.localizedDescription
                 }
-            } catch {
-                errorBanner = error.localizedDescription
             }
         }
-    }
 
-    private func createSendToken() {
-        guard let amount = Int(sendAmountInput.trimmingCharacters(in: .whitespacesAndNewlines)), amount > 0 else { return }
-        let memo = sendMemoInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        isBusy = true
-        errorBanner = nil
-        statusBanner = nil
-        Task {
-            defer { isBusy = false }
-            do {
-                let token = try await wallet.prepareSendToken(
-                    amount: amount,
-                    unit: "sat",
-                    memo: memo.isEmpty ? nil : memo,
-                    allowOnlineSplit: true,
-                    maxEncodedUTF8Bytes: onSendTokenToActiveChat != nil
-                        ? PrivateMessagePacket.maxContentUTF8Bytes
-                        : nil
-                )
-                generatedToken = token
-                sendAmountInput = ""
-                sendMemoInput = ""
-                if let onSendTokenToActiveChat {
-                    onSendTokenToActiveChat(token)
-                    dismiss()
-                } else {
-                    ClipboardHelper.copy(token)
-                    statusBanner = String(localized: "cashu.wallet.copied", defaultValue: "Token copied to clipboard", comment: "Status banner after copying a generated Cashu token")
+        func reclaimTransaction(_ txID: String, wallet: CashuWalletStore) {
+            guard isPresented, !isBusy else { return }
+            let actionID = beginAction(isSend: false)
+            Task { @MainActor [weak self] in
+                defer { self?.finishAction(actionID) }
+                do {
+                    let amount = try await wallet.reclaimSentTransaction(id: txID)
+                    guard let self, self.isPresented, self.activeActionID == actionID else { return }
+                    self.statusBanner = "+\(amount) sat"
+                } catch {
+                    guard let self, self.isPresented, self.activeActionID == actionID else { return }
+                    self.errorBanner = error.localizedDescription
                 }
-            } catch {
-                errorBanner = error.localizedDescription
             }
         }
-    }
 
-    private func reclaimTransaction(_ txID: String) {
-        isBusy = true
-        errorBanner = nil
-        Task {
-            defer { isBusy = false }
-            do {
-                let amount = try await wallet.reclaimSentTransaction(id: txID)
-                statusBanner = "+\(amount) sat"
-            } catch {
-                errorBanner = error.localizedDescription
+        private func beginAction(isSend: Bool) -> UUID {
+            let actionID = UUID()
+            isBusy = true
+            activeActionID = actionID
+            if isSend {
+                activeSendActionID = actionID
+            }
+            errorBanner = nil
+            statusBanner = nil
+            return actionID
+        }
+
+        private func finishAction(_ actionID: UUID) {
+            if activeSendActionID == actionID {
+                activeSendActionID = nil
+                sendTask = nil
+            }
+            if activeActionID == actionID {
+                activeActionID = nil
+                isBusy = false
             }
         }
     }
