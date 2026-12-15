@@ -20,10 +20,16 @@ enum RepetitionDetector {
     /// are dropped, whitespace runs become one space and the result is
     /// lowercased and capped to `maxLength` scalars.
     static func normalize(_ text: String, maxLength: Int) -> [Int] {
+        guard maxLength > 0 else { return [] }
+        let maxPrefixScalars = maxLength <= Int.max / 4 ? maxLength * 4 : Int.max
+        if let asciiNormalized = normalizeASCIIPrefix(text, maxLength: maxLength, maxPrefixBytes: maxPrefixScalars) {
+            return asciiNormalized
+        }
+
         // Disguises add at most a few scalars per visible character; bound the work up front.
         let scalars = text.unicodeScalars
-        let head = scalars.count > maxLength * 4
-            ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
+        let head = scalars.count > maxPrefixScalars
+            ? String(String.UnicodeScalarView(scalars.prefix(maxPrefixScalars)))
             : text
         var out: [Int] = []
         out.reserveCapacity(min(maxLength, head.unicodeScalars.count))
@@ -40,6 +46,51 @@ enum RepetitionDetector {
             out.append(lowercase(scalar))
         }
         return out
+    }
+
+    /// Fast path for pure-ASCII prefixes: NFKD decomposition is an identity
+    /// operation on ASCII, no combining marks exist, and case folding,
+    /// whitespace collapsing, and control filtering operate directly on UTF-8
+    /// bytes without Foundation bridging or scalar-property lookups.
+    private static func normalizeASCIIPrefix(
+        _ text: String,
+        maxLength: Int,
+        maxPrefixBytes: Int
+    ) -> [Int]? {
+        var copy = text
+        return copy.withUTF8 { raw -> [Int]? in
+            guard let base = raw.baseAddress else { return [] }
+            let prefixCount = min(raw.count, maxPrefixBytes)
+            var i = 0
+            while i < prefixCount {
+                if base[i] >= 0x80 { return nil }
+                i &+= 1
+            }
+
+            var out: [Int] = []
+            out.reserveCapacity(min(maxLength, prefixCount))
+            var pendingSpace = false
+            i = 0
+            while i < prefixCount {
+                if out.count >= maxLength { break }
+                let b = base[i]
+                i &+= 1
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                    pendingSpace = !out.isEmpty
+                    continue
+                }
+                if b < 0x20 || b == 0x7F {
+                    continue
+                }
+                if pendingSpace && out.count < maxLength &- 1 {
+                    out.append(0x20)
+                }
+                pendingSpace = false
+                let lowered = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                out.append(Int(lowered))
+            }
+            return out
+        }
     }
 
     private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
@@ -92,23 +143,32 @@ enum RepetitionDetector {
     static func selfSimilarity(_ text: [Int], reaches threshold: Double) -> Bool {
         let n = text.count
         guard n >= 2 else { return threshold <= 0 }
+        if threshold <= 0 { return true }
+        guard threshold <= 1.0 else { return false }
         // Runs for every incoming message, so it reads the buffer directly.
         return text.withUnsafeBufferPointer { text in
             for lag in 1...(n / 2) {
                 let overlap = n - lag
+                var maxMismatches = Int(Double(overlap) * (1.0 - threshold))
+                while maxMismatches > 0 && Double(overlap - maxMismatches) / Double(overlap) < threshold {
+                    maxMismatches &-= 1
+                }
+                while maxMismatches < overlap && Double(overlap - (maxMismatches &+ 1)) / Double(overlap) >= threshold {
+                    maxMismatches &+= 1
+                }
+
                 var mismatches = 0
                 var possible = true
                 var i = 0
                 while i < overlap {
-                    if text[i] != text[i + lag] {
-                        mismatches += 1
-                        // The best this shift can still score, compared as the score itself is.
-                        if Double(overlap - mismatches) / Double(overlap) < threshold {
+                    if text[i] != text[i &+ lag] {
+                        mismatches &+= 1
+                        if mismatches > maxMismatches {
                             possible = false
                             break
                         }
                     }
-                    i += 1
+                    i &+= 1
                 }
                 if possible { return true }
             }
@@ -128,8 +188,14 @@ enum RepetitionDetector {
         let score: Double
     }
 
-    static func crossSimilarity(_ a: [Int], _ b: [Int], maxPeaks: Int = 3, minRun: Int = 3) -> Double {
-        align(a, b, maxPeaks: maxPeaks, minRun: minRun).score
+    static func crossSimilarity(
+        _ a: [Int],
+        _ b: [Int],
+        maxPeaks: Int = 3,
+        minRun: Int = 3,
+        positionsInB: [Int: [Int]]? = nil
+    ) -> Double {
+        align(a, b, maxPeaks: maxPeaks, minRun: minRun, positionsInB: positionsInB).score
     }
 
     /// Cross-correlation of two texts that tolerates small edits.
@@ -142,8 +208,17 @@ enum RepetitionDetector {
     /// add up, and no character of either text is used twice. The score is the
     /// matched characters over the longer length: 1.0 for identical texts, and
     /// a short text never matches a long one.
-    static func align(_ a: [Int], _ b: [Int], maxPeaks: Int = 3, minRun: Int = 3) -> Alignment {
-        guard !a.isEmpty, !b.isEmpty else { return Alignment(peaks: [], matches: 0, score: 0) }
+    static func align(
+        _ a: [Int],
+        _ b: [Int],
+        maxPeaks: Int = 3,
+        minRun: Int = 3,
+        positionsInB: [Int: [Int]]? = nil
+    ) -> Alignment {
+        guard !a.isEmpty, !b.isEmpty, maxPeaks > 0 else { return Alignment(peaks: [], matches: 0, score: 0) }
+        let posB = positionsInB ?? positions(b)
+        let diagonals = diagonalMatchCounts(a, b, positionsInB: posB)
+        let offset = b.count - 1
         var usedA = [Bool](repeating: false, count: a.count)
         var usedB = [Bool](repeating: false, count: b.count)
         var peaks: [Peak] = []
@@ -152,15 +227,33 @@ enum RepetitionDetector {
             let run = peaks.isEmpty ? 1 : minRun
             var bestGain = 0
             var bestShift = 0
-            for shift in -(b.count - 1)..<a.count {
-                let from = max(0, -shift)
-                let to = min(b.count, a.count - shift)
-                if to - from <= bestGain { continue }
-                let gain = runMatches(a, b, shift: shift, from: from, to: to,
-                                      usedA: &usedA, usedB: &usedB, minRun: run, mark: false)
-                if gain > bestGain {
-                    bestGain = gain
-                    bestShift = shift
+            if peaks.isEmpty {
+                // On peak 0 (minRun == 1, no characters marked yet), every diagonal's
+                // exact match count is already in `diagonals`.
+                diagonals.withUnsafeBufferPointer { counts in
+                    for d in 0..<counts.count {
+                        let gain = counts[d]
+                        if gain > bestGain {
+                            bestGain = gain
+                            bestShift = d - offset
+                        }
+                    }
+                }
+            } else {
+                diagonals.withUnsafeBufferPointer { counts in
+                    for shift in -(b.count - 1)..<a.count {
+                        let upperBound = counts[shift + offset]
+                        if upperBound < run || upperBound <= bestGain { continue }
+                        let from = max(0, -shift)
+                        let to = min(b.count, a.count - shift)
+                        if to - from <= bestGain { continue }
+                        let gain = runMatches(a, b, shift: shift, from: from, to: to,
+                                              usedA: &usedA, usedB: &usedB, minRun: run, mark: false)
+                        if gain > bestGain {
+                            bestGain = gain
+                            bestShift = shift
+                        }
+                    }
                 }
             }
             if bestGain < run { break }
@@ -216,6 +309,23 @@ enum RepetitionDetector {
         return positions
     }
 
+    private static func diagonalMatchCounts(
+        _ a: [Int],
+        _ b: [Int],
+        positionsInB: [Int: [Int]]
+    ) -> [Int] {
+        // Diagonal `shift` (a[j + shift] == b[j]) is stored at shift + b.count - 1.
+        var diagonals = [Int](repeating: 0, count: a.count + b.count - 1)
+        let offset = b.count - 1
+        diagonals.withUnsafeMutableBufferPointer { counts in
+            for (i, point) in a.enumerated() {
+                guard let matches = positionsInB[point] else { continue }
+                for j in matches { counts[i &- j &+ offset] &+= 1 }
+            }
+        }
+        return diagonals
+    }
+
     /// An upper bound on `align(a, b, maxPeaks:).matches`, at a fraction of its cost.
     ///
     /// Every peak sits on a different shift (a claimed shift has nothing left
@@ -226,15 +336,7 @@ enum RepetitionDetector {
     /// the near-copy threshold can skip `align` without changing its verdict.
     static func alignmentUpperBound(_ a: [Int], _ b: [Int], positionsInB: [Int: [Int]], maxPeaks: Int) -> Int {
         guard !a.isEmpty, !b.isEmpty else { return 0 }
-        // Diagonal `shift` (a[j + shift] == b[j]) is stored at shift + b.count - 1.
-        var diagonals = [Int](repeating: 0, count: a.count + b.count - 1)
-        let offset = b.count - 1
-        diagonals.withUnsafeMutableBufferPointer { counts in
-            for (i, point) in a.enumerated() {
-                guard let matches = positionsInB[point] else { continue }
-                for j in matches { counts[i - j + offset] += 1 }
-            }
-        }
+        let diagonals = diagonalMatchCounts(a, b, positionsInB: positionsInB)
         var top = [Int](repeating: 0, count: max(1, maxPeaks))
         for count in diagonals where count > top[top.count - 1] {
             var k = top.count - 1

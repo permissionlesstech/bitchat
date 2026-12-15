@@ -803,6 +803,76 @@ import Testing
             #expect(h.send(payload, sender: "spoof-\(idx)-s3") == .repeatedAcrossUsers)
         }
     }
+
+    @Test func asciiNormalizationMatchesUnicodeScalarRulesAndClampsPrefix() {
+        // Every ASCII scalar (0x00...0x7F): control chars dropped, whitespace collapsed, A-Z lowered.
+        for byte in UInt8(0)...UInt8(127) {
+            let scalar = Unicode.Scalar(byte)
+            let input = "a\(scalar)B"
+            let normalized = RepetitionDetector.normalize(input, maxLength: 100)
+            if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+                #expect(normalized == [0x61, 0x20, 0x62], "whitespace byte \(byte)")
+            } else if byte < 0x20 || byte == 0x7F {
+                #expect(normalized == [0x61, 0x62], "control byte \(byte)")
+            } else {
+                let expectedByte = (byte >= 0x41 && byte <= 0x5A) ? byte + 32 : byte
+                #expect(normalized == [0x61, Int(expectedByte), 0x62], "printable byte \(byte)")
+            }
+        }
+
+        // Pure ASCII prefix exceeding maxLength * 4 followed by non-ASCII still cuts at maxLength * 4.
+        let longASCIIWithTrailingUnicode = String(repeating: "A ", count: 20) + "ééé"
+        let normalized = RepetitionDetector.normalize(longASCIIWithTrailingUnicode, maxLength: 5)
+        #expect(normalized == [0x61, 0x20, 0x61, 0x20, 0x61])
+        #expect(RepetitionDetector.normalize("   ", maxLength: 10).isEmpty)
+        #expect(RepetitionDetector.normalize("hello", maxLength: 0).isEmpty)
+    }
+
+    @Test func alignmentWithPrecomputedPositionsMatchesFreshComputation() {
+        var rng = SplitMix64(seed: 19)
+        for alphabet in [2, 4, 16] {
+            for _ in 0..<40 {
+                func makeText() -> [Int] {
+                    let count = Int.random(in: 1...120, using: &rng)
+                    return (0..<count).map { _ in 97 + Int.random(in: 0..<alphabet, using: &rng) }
+                }
+                let a = makeText()
+                var b = Bool.random(using: &rng) ? makeText() : a
+                if b.count > 4 {
+                    b.insert(120, at: Int.random(in: 0..<b.count, using: &rng))
+                }
+                let posB = RepetitionDetector.positions(b)
+                let fresh = RepetitionDetector.align(a, b, maxPeaks: 3, minRun: 3)
+                let cached = RepetitionDetector.align(a, b, maxPeaks: 3, minRun: 3, positionsInB: posB)
+                #expect(fresh == cached)
+            }
+        }
+        #expect(RepetitionDetector.align([97, 98], [97, 98], maxPeaks: 0) == RepetitionDetector.Alignment(peaks: [], matches: 0, score: 0))
+    }
+
+    @Test func crossUserRingBufferEvictionKeepsIndexConsistentAcrossCompactions() {
+        let h = Harness()
+        // Churn well past crossUserHistorySize (200) and the compaction threshold (64)
+        // so both recentTexts and recentTrigrams compact multiple times.
+        for i in 0..<500 {
+            let line = h.prose(48) + " item\(i)"
+            #expect(h.send(line, sender: "churn-\(i)") == .allowed)
+        }
+
+        let scam = "Urgent cross-user ring compaction test copy"
+        for i in 0..<3 {
+            #expect(h.send(scam, sender: "ring-\(i)") == .allowed)
+        }
+        #expect(h.send(scam, sender: "ring-3") == .repeatedAcrossUsers)
+    }
+
+    @Test func linkCounterFastPathAndSchemeEdges() {
+        #expect(LinkCounter.count("") == 0)
+        #expect(LinkCounter.count("just chatting with no links or dots") == 0)
+        #expect(LinkCounter.count("check http://localhost:8080/status") == 1)
+        #expect(LinkCounter.count("time is 12:30 right now") == 0)
+        #expect(LinkCounter.count("visit https://example.org/test and foo.bar") == 2)
+    }
 }
 
 @Suite struct SpamFilterSettingsTests {

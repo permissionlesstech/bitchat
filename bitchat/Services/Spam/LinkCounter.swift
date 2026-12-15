@@ -18,6 +18,9 @@ enum LinkCounter {
     )
 
     static func count(_ text: String) -> Int {
+        // Every regex alternative requires either '.' (host/www) or ':' (http/https scheme).
+        let utf8 = text.utf8
+        guard utf8.contains(0x2E) || utf8.contains(0x3A) else { return 0 }
         guard let link else { return 0 }
         return link.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
     }
