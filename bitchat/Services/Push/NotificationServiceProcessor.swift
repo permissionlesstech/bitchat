@@ -601,8 +601,18 @@ enum NotificationServiceProcessor {
         case committed(
             hidePreviews: Bool,
             metadata: SealedExtensionMetadata,
-            handoffID: String?
+            handoffID: String?,
+            isRepeat: Bool
         )
+    }
+
+    enum DeliveryDecision: Equatable {
+        case deliver
+        case suppress
+        /// The extension already showed an alert for this gift-wrap event, and
+        /// the app has not recorded it. The gateway sends the event ID as
+        /// `apns-collapse-id`, so this push replaces that alert.
+        case repeatOfDeliveredEvent
     }
 
     private static func applySuppressedContent(
@@ -621,19 +631,30 @@ enum NotificationServiceProcessor {
         mutable.userInfo = updatedInfo
     }
 
-    private static func shouldSuppressDelivery(
+    /// A second push for the same gift-wrap event replaces the first alert,
+    /// because both carry the same `apns-collapse-id`. It must show the same
+    /// message again, or the quiet card takes the place of the real alert.
+    /// A new wrap of a delivered rumor has its own alert, so it stays suppressed.
+    static func deliveryDecision(
         senderHex: String,
+        incomingEventID: String?,
         candidateIDs: [String],
         metadata: SealedExtensionMetadata,
         deliveredSet: Set<String>,
         seenSet: Set<String>
-    ) -> Bool {
+    ) -> DeliveryDecision {
         let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
         let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
         if blockedPubkeys.contains(senderHex) || mutedPubkeys.contains(senderHex) {
-            return true
+            return .suppress
         }
-        return candidateIDs.contains { deliveredSet.contains($0) || seenSet.contains($0) }
+        if candidateIDs.contains(where: seenSet.contains) {
+            return .suppress
+        }
+        if let incomingEventID, !incomingEventID.isEmpty, deliveredSet.contains(incomingEventID) {
+            return .repeatOfDeliveredEvent
+        }
+        return candidateIDs.contains(where: deliveredSet.contains) ? .suppress : .deliver
     }
 
     /// Processes an incoming APNs notification content in-place.
@@ -741,13 +762,14 @@ enum NotificationServiceProcessor {
         let candidateIDs = [incomingEventID, decrypted.rumorID, decrypted.embeddedMessageID]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
-        if decrypted.isSilentControl || shouldSuppressDelivery(
+        if decrypted.isSilentControl || deliveryDecision(
             senderHex: senderHex,
+            incomingEventID: incomingEventID,
             candidateIDs: candidateIDs,
             metadata: initialMetadata,
             deliveredSet: initialDeliveredSet,
             seenSet: initialSeenSet
-        ) {
+        ) == .suppress {
             applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
             return decrypted
         }
@@ -776,13 +798,15 @@ enum NotificationServiceProcessor {
                 var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
                 let liveSeen = sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? []
 
-                if shouldSuppressDelivery(
+                let decision = deliveryDecision(
                     senderHex: senderHex,
+                    incomingEventID: incomingEventID,
                     candidateIDs: candidateIDs,
                     metadata: liveMetadata,
                     deliveredSet: Set(delivered),
                     seenSet: Set(liveSeen)
-                ) {
+                )
+                if decision == .suppress {
                     return .suppressed
                 }
 
@@ -804,7 +828,7 @@ enum NotificationServiceProcessor {
                     isLegacyV2: decrypted.isBitChatEmbedded ? decrypted.isLegacyV2 : nil,
                     isGroupMessage: decrypted.isGroupMessage ? true : nil
                 )
-                let storedHandoff = storeAuthenticatedHandoffLocked(
+                let storedHandoffID = storeAuthenticatedHandoffLocked(
                     handoff,
                     in: sharedDefaults,
                     nostrPrivateKey: recipientPrivateKey
@@ -822,7 +846,8 @@ enum NotificationServiceProcessor {
                 return .committed(
                     hidePreviews: liveHidePreviews,
                     metadata: liveMetadata,
-                    handoffID: storedHandoff ? handoffID : nil
+                    handoffID: storedHandoffID,
+                    isRepeat: decision == .repeatOfDeliveredEvent
                 )
             }
 
@@ -841,10 +866,15 @@ enum NotificationServiceProcessor {
             case .suppressed:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
                 return decrypted
-            case .committed(let liveHidePreviews, let liveMetadata, let handoffID):
+            case .committed(let liveHidePreviews, let liveMetadata, let handoffID, let isRepeat):
                 hidePreviews = liveHidePreviews
                 commitMetadata = liveMetadata
                 handoffIDToAttach = handoffID
+                if isRepeat {
+                    // The first push already alerted the user. Replace it without a second sound.
+                    mutable.sound = nil
+                    mutable.interruptionLevel = .passive
+                }
             }
         } else {
             hidePreviews = true
@@ -1471,12 +1501,15 @@ enum NotificationServiceProcessor {
         )
     }
 
+    /// Returns the ID of the stored handoff, or nil when it cannot be stored.
+    /// A handoff for the same rumor, sender and recipient is kept as it is, so
+    /// a repeated push gets the same ID and does not take a second slot.
     private static func storeAuthenticatedHandoffLocked(
         _ handoff: PendingAuthenticatedHandoff,
         in sharedDefaults: UserDefaults,
         nostrPrivateKey: Data
-    ) -> Bool {
-        guard nostrPrivateKey.count == 32 else { return false }
+    ) -> String? {
+        guard nostrPrivateKey.count == 32 else { return nil }
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
@@ -1492,19 +1525,27 @@ enum NotificationServiceProcessor {
             let age = nowSeconds - entry.storedAt
             return age > handoffTTLSeconds || age < -maxRumorClockSkewSeconds
         }
+        if let rumorID = handoff.rumorID,
+           let existing = handoffs.first(where: {
+               $0.rumorID == rumorID
+                   && $0.senderPubkeyHex == handoff.senderPubkeyHex
+                   && $0.recipientPubkeyHex == handoff.recipientPubkeyHex
+           }) {
+            return existing.id
+        }
         handoffs.append(handoff)
         if handoffs.count > maxPendingHandoffs {
             handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
         }
         guard var encoded = try? JSONEncoder().encode(handoffs) else {
-            return false
+            return nil
         }
         defer { zeroize(&encoded) }
         guard let sealed = try? ChaChaPoly.seal(encoded, using: sealingKey) else {
-            return false
+            return nil
         }
         sharedDefaults.set(sealed.combined, forKey: pendingHandoffsKey)
-        return true
+        return handoff.id
     }
 
     private static func classifyEmbeddedBitChat(

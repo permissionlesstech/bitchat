@@ -2132,6 +2132,174 @@ struct NotificationServiceProcessorTests {
         }
     }
 
+    @Test func deliveryDecisionKeepsARepeatedEventAndSuppressesTheOtherCases() {
+        typealias Metadata = NotificationServiceProcessor.SealedExtensionMetadata
+        let sender = String(repeating: "a", count: 64)
+        let eventID = String(repeating: "1", count: 64)
+        let rumorID = String(repeating: "2", count: 64)
+        func decide(
+            _ incomingEventID: String?,
+            _ metadata: Metadata,
+            delivered: Set<String>,
+            seen: Set<String>
+        ) -> NotificationServiceProcessor.DeliveryDecision {
+            NotificationServiceProcessor.deliveryDecision(
+                senderHex: sender,
+                incomingEventID: incomingEventID,
+                candidateIDs: [incomingEventID, rumorID].compactMap { $0 }.filter { !$0.isEmpty },
+                metadata: metadata,
+                deliveredSet: delivered,
+                seenSet: seen
+            )
+        }
+
+        #expect(decide(eventID, Metadata(), delivered: [], seen: []) == .deliver)
+        // The same gift-wrap event again: it replaces the first alert.
+        #expect(decide(eventID, Metadata(), delivered: [eventID, rumorID], seen: []) == .repeatOfDeliveredEvent)
+        // A new wrap of a delivered rumor has its own alert.
+        #expect(decide(eventID, Metadata(), delivered: [rumorID], seen: []) == .suppress)
+        // Without an event ID, the rumor ID alone does not prove a repeat.
+        #expect(decide(nil, Metadata(), delivered: [rumorID], seen: []) == .suppress)
+        #expect(decide("", Metadata(), delivered: ["", rumorID], seen: []) == .suppress)
+        // The app already has the message.
+        #expect(decide(eventID, Metadata(), delivered: [eventID, rumorID], seen: [rumorID]) == .suppress)
+        #expect(decide(eventID, Metadata(), delivered: [eventID, rumorID], seen: [eventID]) == .suppress)
+        // Blocked and muted senders stay quiet, also for a repeat.
+        let blocked = Metadata(blockedPubkeys: [sender.uppercased()])
+        let muted = Metadata(mutedPubkeys: [sender])
+        #expect(decide(eventID, blocked, delivered: [eventID], seen: []) == .suppress)
+        #expect(decide(eventID, muted, delivered: [eventID], seen: []) == .suppress)
+        #expect(decide(eventID, muted, delivered: [], seen: []) == .suppress)
+    }
+
+    @Test func repeatedPushForADeliveredEventShowsTheMessageAgainWithoutSound() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "see you at nine",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        let suiteName = "nse-repeat-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+
+        func makePush() -> UNMutableNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = [
+                "event_id": giftWrap.id,
+                "gw": ["p": giftWrap.pubkey, "c": giftWrap.content]
+            ]
+            return content
+        }
+
+        let first = makePush()
+        NotificationServiceProcessor.process(
+            content: first,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(first))
+        #expect(first.body == "see you at nine")
+        #expect(first.sound != nil)
+        #expect(first.interruptionLevel == .timeSensitive)
+        let handoffID = try #require(first.userInfo["bitchat_handoff_id"] as? String)
+        let deliveredAfterFirst = defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+
+        // A second gateway machine pushes the same event. APNs replaces the first alert with it.
+        let second = makePush()
+        NotificationServiceProcessor.process(
+            content: second,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now
+        )
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(second))
+        #expect(second.title == first.title)
+        #expect(second.body == first.body)
+        #expect(second.threadIdentifier == first.threadIdentifier)
+        #expect(second.userInfo["bitchat_handoff_id"] as? String == handoffID)
+        #expect(second.sound == nil)
+        #expect(second.interruptionLevel == .passive)
+        #expect(
+            defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == deliveredAfterFirst
+        )
+        let shown = NotificationServiceProcessor.deliveryContent(for: second, supportsNotificationFiltering: false)
+        #expect(shown.body == "see you at nine")
+
+        // The repeat did not add a second handoff.
+        let consumed = PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
+            id: handoffID,
+            expectedRecipientPubkeyHex: recipient.publicKeyHex,
+            nostrPrivateKey: recipient.privateKey,
+            now: now,
+            in: defaults
+        )
+        #expect(consumed?.senderPubkeyHex == sender.publicKeyHex.lowercased())
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+    }
+
+    @Test func aNewWrapOfADeliveredRumorAndAnAppSeenRepeatStayQuiet() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+        let rumor: [String: Any] = [
+            "id": "not-64-hex",
+            "pubkey": sender.publicKeyHex,
+            "created_at": Int(now.timeIntervalSince1970),
+            "kind": 14,
+            "tags": [["p", recipient.publicKeyHex]],
+            "content": "one rumor, two wraps"
+        ]
+        let firstWrap = try makeCustomNIP17GiftWrap(rumorDict: rumor, sender: sender, recipient: recipient)
+        let secondWrap = try makeCustomNIP17GiftWrap(rumorDict: rumor, sender: sender, recipient: recipient)
+        #expect(firstWrap.id != secondWrap.id)
+
+        let suiteName = "nse-rewrap-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+
+        func push(_ wrap: NostrEvent) -> UNMutableNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            )
+            return content
+        }
+
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(push(firstWrap)))
+        // Another wrap of the same rumor has another collapse ID, so it would be a second alert.
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(push(secondWrap)))
+        // The same wrap again replaces its own alert.
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(push(firstWrap)))
+        // After the app has the message, a repeat must not bring the alert back.
+        PushNotificationExtensionBridge.recordSeenEventIDs([firstWrap.id], in: defaults)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(push(firstWrap)))
+    }
+
     @Test func decryptGiftWrapComputesCanonicalRumorIDForMalformedOrForgedIDsAndSuppressesRewrapDuplicates() throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
