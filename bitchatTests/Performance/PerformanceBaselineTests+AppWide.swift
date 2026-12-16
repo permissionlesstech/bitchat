@@ -365,4 +365,56 @@ extension PerformanceBaselineTests {
 
         reportThroughput("media.quotaUnderCap", samples: samples, operations: passes, unit: "checks")
     }
+
+    // MARK: - Phase 7: MessageTimelineDisplayCache steady-state & tail append
+
+    func testMessageTimelineDisplayCacheSteadyState() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let meID = PeerID(str: "aaaaaaaaaaaaaaaa")
+        let aliceID = PeerID(str: "1111111111111111")
+        let identity = MessageTimelineDisplayCache.SelfIdentity(meshPeerID: meID)
+        let isSelf: (BitchatMessage) -> Bool = { $0.senderPeerID == meID }
+
+        let messages: [BitchatMessage] = (0..<300).map { idx in
+            let fromMe = (idx % 3 == 0)
+            return BitchatMessage(
+                id: "msg-\(idx)",
+                sender: fromMe ? "me" : "alice",
+                content: "Regular chat line #\(idx) with realistic length",
+                timestamp: baseDate.addingTimeInterval(Double(idx * 5)),
+                isRelay: false,
+                senderPeerID: fromMe ? meID : aliceID
+            )
+        }
+
+        let passes = 200
+        let cache = MessageTimelineDisplayCache()
+        _ = cache.items(
+            contextKey: "mesh",
+            messages: messages,
+            renderedWindowCount: 300,
+            consumedControlMessageIDs: [],
+            selfIdentity: identity,
+            isSelf: isSelf
+        )
+
+        var cachedSamples: [TimeInterval] = []
+        measure {
+            var count = 0
+            let start = Date()
+            for _ in 0..<passes {
+                count += cache.items(
+                    contextKey: "mesh",
+                    messages: messages,
+                    renderedWindowCount: 300,
+                    consumedControlMessageIDs: [],
+                    selfIdentity: identity,
+                    isSelf: isSelf
+                ).count
+            }
+            cachedSamples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(count, passes * 300)
+        }
+        reportThroughput("ui.timelineDisplayCacheHit", samples: cachedSamples, operations: passes, unit: "renders")
+    }
 }
