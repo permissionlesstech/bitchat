@@ -34,6 +34,7 @@ final class GroupMessageInbox {
         buffer = GroupMessageBuffer()
         lastKeySyncRequestAt.removeAll()
         isDrainingBufferedMessages = false
+        GroupCrypto.clearVerifiedBindingCacheForPanic()
     }
 
     func removeGroup(_ groupID: Data) {
@@ -128,7 +129,8 @@ final class GroupMessageInbox {
         // the encrypted group envelope (`SignedNostrBinding`) so BLE-formed
         // groups seamlessly gain Nostr delivery and verified member provenance
         // without allowing another member or admin `TLV 0x08` assertion to hijack routes.
-        if let learnedNostrHex = plaintext.senderNostrPubkeyHex {
+        if let learnedNostrHex = plaintext.senderNostrPubkeyHex,
+           context.groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != learnedNostrHex {
             let claimedByAnotherKnownContact = group.members.contains { other in
                 guard other.fingerprint != member.fingerprint else { return false }
                 return context.nostrPubkeyHex(forFingerprint: other.fingerprint) == learnedNostrHex
@@ -144,10 +146,19 @@ final class GroupMessageInbox {
             }
         }
 
+        // Reject far-future authenticated timestamps rather than clamping arbitrary UInt64 values.
+        let currentTime = now()
+        let currentMs = UInt64(max(0, currentTime.timeIntervalSince1970 * 1000))
+        if plaintext.timestampMs > currentMs,
+           plaintext.timestampMs - currentMs > TransportConfig.bleMaxTimestampSkewMs {
+            SecureLogger.warning("Dropping group message with excessive future timestamp skew", category: .security)
+            return true
+        }
+
         // Record sender-signed Crew Radar location beacons and check-ins.
         if plaintext.crewLocation != nil || plaintext.crewCheckIn != nil {
             let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
-            let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
+            let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), currentTime)
             CrewRadarStore.shared.recordTelemetry(
                 groupID: group.groupID,
                 memberFingerprint: member.fingerprint,
@@ -164,9 +175,7 @@ final class GroupMessageInbox {
         }
 
         let groupPeerID = group.peerID
-        // Trust the authenticated inner timestamp (clamped so a future-dated
-        // message cannot pin itself to the bottom of the timeline).
-        let messageDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
+        let messageDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), currentTime)
         let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
         let senderPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
         let message = BitchatMessage(

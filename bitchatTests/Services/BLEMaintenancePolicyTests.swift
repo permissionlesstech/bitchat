@@ -42,7 +42,7 @@ struct BLEMaintenancePolicyTests {
 
         #expect(!beforeTarget.shouldSendAnnounce)
         #expect(atTarget.shouldSendAnnounce)
-        #expect(!beforeTarget.shouldEnsureAdvertising)
+        #expect(beforeTarget.shouldEnsureAdvertising)
     }
 
     @Test("dense meshes use dense announce cadence")

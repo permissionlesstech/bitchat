@@ -799,7 +799,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-outgoing-claim-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let suite = "blossom-outgoing-claim-\(UUID().uuidString)"
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {

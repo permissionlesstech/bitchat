@@ -14,6 +14,7 @@ import BitFoundation
 import BitLogger
 import CryptoKit
 import Foundation
+import os
 import Security
 
 @MainActor
@@ -191,7 +192,7 @@ final class GroupOutboxStore {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.retryKeyScrubIfPending()
+                    self?.handleProtectedDataAvailable()
                 }
             }
             if !persistenceEnabled {
@@ -487,13 +488,12 @@ final class GroupOutboxStore {
             fileStore.removeIgnoringErrors()
             return
         }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return
-        }
         let sealedData: Data
         do {
             sealedData = try Data(contentsOf: fileURL)
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            loadUnavailable = false
+            return
         } catch {
             loadUnavailable = true
             SecureLogger.warning("⚠️ Group outbox disk read unavailable at launch; deferring writes", category: .security)
@@ -527,6 +527,13 @@ final class GroupOutboxStore {
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
             loadUnavailable = true
             SecureLogger.warning("⚠️ Group outbox key unavailable at launch; deferring writes", category: .security)
+        }
+    }
+
+    private func handleProtectedDataAvailable() {
+        retryKeyScrubIfPending()
+        if loadUnavailable && !isInitialLoadPending && shouldPersistToDisk {
+            loadFromDiskAsync()
         }
     }
 
@@ -620,6 +627,8 @@ final class GroupOutboxStore {
         }
     }
 
+    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
     private func persist() {
         guard fileStore.fileURL != nil else { return }
         retryKeyScrubIfPending()
@@ -629,22 +638,33 @@ final class GroupOutboxStore {
             }
             return
         }
-        guard !loadUnavailable else { return }
+        guard !loadUnavailable else {
+            needsPersistAfterLoad = true
+            return
+        }
         if isInitialLoadPending {
             needsPersistAfterLoad = true
             return
         }
+        let expectedWrite = writeGate.withLock { state -> UInt64 in
+            state &+= 1
+            return state
+        }
+        let gate = writeGate
         if entries.isEmpty {
-            fileStore.removeOffMain()
+            fileStore.removeOffMain(shouldExecute: { gate.withLock { $0 == expectedWrite } })
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
         let snapshot = entries
         let store = fileStore
         AppSupportFileStore.performOffMain {
+            guard gate.withLock({ $0 == expectedWrite }) else { return }
             do {
                 let plaintext = try JSONEncoder().encode(snapshot)
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 try store.writeRaw(sealed)
             } catch {
                 SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)

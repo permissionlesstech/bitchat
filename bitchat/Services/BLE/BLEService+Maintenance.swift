@@ -33,10 +33,11 @@ extension BLEService {
 
         if plan.shouldEnsureAdvertising {
             // Ensure we're advertising as peripheral
-            if let pm = peripheralManager, pm.state == .poweredOn && !pm.isAdvertising {
-                pm.startAdvertising(BLERadioController.advertisementData())
-            }
+            ensurePeripheralAdvertisingIfPoweredOn()
         }
+
+        // Prune expired background pending connects before scanning/queueing.
+        radio.pruneExpiredPendingConnects(now: now)
         
         // Update scanning duty-cycle based on connectivity
         radio.updateScanningDutyCycle(connectedCount: connectedCount)

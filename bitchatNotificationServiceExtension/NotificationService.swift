@@ -94,6 +94,7 @@ final class NotificationService: UNNotificationServiceExtension {
             currentRequestID: request.identifier,
             isCurrentSuppressed: isSuppressed && !supportsFiltering,
             in: sharedDefaults,
+            expectedPanicGeneration: initialPanicGeneration,
             lockFileURL: lockFileURL
         )
         if !staleSuppressedIDs.isEmpty {

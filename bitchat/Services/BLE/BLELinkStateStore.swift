@@ -8,6 +8,14 @@ struct BLEPeripheralLinkState {
     var isConnecting: Bool
     var isConnected: Bool
     var lastConnectionAttempt: Date?
+    /// True when this pending connect is a speculative wake-on-proximity
+    /// background connect (armed on backgrounding/disconnect or restored from
+    /// a prior process) rather than an active foreground connect attempt.
+    var isBackgroundPendingConnect: Bool = false
+    /// Wall-clock time when a speculative background pending connect was armed.
+    /// `nil` for connects restored from a prior process whose original arming
+    /// time is unknown (treated as oldest for preemption/capping).
+    var pendingArmedAt: Date? = nil
     /// When didConnect last fired for this link. Nil for links restored
     /// already-connected (their connect predates this process), which is
     /// exactly the signal redundant-link consolidation needs: a restored
@@ -94,6 +102,56 @@ final class BLELinkStateStore {
         return count
     }
 
+    var connectedPeripheralCount: Int {
+        assertOwned()
+        var count = 0
+        for state in peripherals.values where state.isConnected {
+            count += 1
+        }
+        return count
+    }
+
+    var backgroundPendingConnectStates: [BLEPeripheralLinkState] {
+        assertOwned()
+        return peripherals.values.filter {
+            $0.isConnecting && !$0.isConnected && $0.isBackgroundPendingConnect
+        }
+    }
+
+    /// Picks the oldest non-connected pending connect that can be safely
+    /// cancelled to make room for a live discovery (or a fresher wake-on-proximity
+    /// target). Prefers speculative/restored background pending connects over
+    /// fresh live connect attempts, with restored (`pendingArmedAt == nil`)
+    /// entries treated as oldest.
+    func oldestEvictablePendingConnect(
+        excluding excludedPeripheralID: String? = nil,
+        backgroundPendingOnly: Bool = false
+    ) -> BLEPeripheralLinkState? {
+        assertOwned()
+        let candidates = peripherals.values.filter { state in
+            guard state.isConnecting && !state.isConnected else { return false }
+            if let excludedPeripheralID,
+               state.peripheral.identifier.uuidString == excludedPeripheralID {
+                return false
+            }
+            if backgroundPendingOnly {
+                return state.isBackgroundPendingConnect
+            }
+            return true
+        }
+        return candidates.min { lhs, rhs in
+            if lhs.isBackgroundPendingConnect != rhs.isBackgroundPendingConnect {
+                return lhs.isBackgroundPendingConnect
+            }
+            let lhsDate = lhs.pendingArmedAt ?? lhs.lastConnectionAttempt ?? .distantPast
+            let rhsDate = rhs.pendingArmedAt ?? rhs.lastConnectionAttempt ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate < rhsDate
+            }
+            return lhs.peripheral.identifier.uuidString < rhs.peripheral.identifier.uuidString
+        }
+    }
+
     func state(forPeripheralID peripheralID: String) -> BLEPeripheralLinkState? {
         assertOwned()
         return peripherals[peripheralID]
@@ -137,6 +195,24 @@ final class BLELinkStateStore {
                 isConnecting: true,
                 isConnected: false,
                 lastConnectionAttempt: date,
+                isBackgroundPendingConnect: false,
+                pendingArmedAt: nil,
+                assembler: NotificationStreamAssembler()
+            ),
+            for: peripheral.identifier.uuidString
+        )
+    }
+
+    func beginBackgroundPendingConnect(to peripheral: CBPeripheral, armedAt: Date?) {
+        setPeripheralState(
+            BLEPeripheralLinkState(
+                peripheral: peripheral,
+                characteristic: nil,
+                isConnecting: true,
+                isConnected: false,
+                lastConnectionAttempt: nil,
+                isBackgroundPendingConnect: true,
+                pendingArmedAt: armedAt,
                 assembler: NotificationStreamAssembler()
             ),
             for: peripheral.identifier.uuidString
@@ -148,6 +224,8 @@ final class BLELinkStateStore {
         if updatePeripheral(peripheralID, {
             $0.isConnecting = false
             $0.isConnected = true
+            $0.isBackgroundPendingConnect = false
+            $0.pendingArmedAt = nil
             $0.lastConnectedAt = now
         }) == nil {
             setPeripheralState(
@@ -157,6 +235,8 @@ final class BLELinkStateStore {
                     isConnecting: false,
                     isConnected: true,
                     lastConnectionAttempt: nil,
+                    isBackgroundPendingConnect: false,
+                    pendingArmedAt: nil,
                     lastConnectedAt: now,
                     assembler: NotificationStreamAssembler()
                 ),

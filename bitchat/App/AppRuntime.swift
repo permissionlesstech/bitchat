@@ -76,6 +76,9 @@ final class AppRuntime {
         if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
            !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
             BlossomMediaService.clearEncryptedRemoteMediaCache()
+            if !TestEnvironment.isRunningTests {
+                BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
+            }
         }
         let dependencies = dependencies ?? .live()
         self.dependencies = dependencies
@@ -128,10 +131,21 @@ final class AppRuntime {
             self.isTemporarilyInactiveFromForeground = false
         }
         let chatVMForPush = self.chatViewModel
+        dependencies.configurePushEphemeralPeerIDsProvider? { [weak chatVMForPush] in
+            guard let timers = chatVMForPush?.encryptedHistoryStore.timers else { return [] }
+            var result = Set<PeerID>()
+            for (peerID, timer) in timers where timer == .ephemeral {
+                result.insert(peerID)
+            }
+            return result
+        }
         dependencies.configurePushExtensionSyncProviders(
             { identityManager.getBlockedNostrPubkeys() },
             { identityManager.isBlocked(fingerprint: $0) },
-            { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] }
+            { [weak chatVMForPush] in chatVMForPush?.nostrKeyMapping ?? [:] },
+            { [weak chatVMForPush] peerID in
+                chatVMForPush?.encryptedHistoryStore.timer(for: peerID) == .ephemeral
+            }
         )
         let chatVMForPublicModel = self.chatViewModel
         self.publicChatModel = PublicChatModel(
@@ -263,6 +277,9 @@ final class AppRuntime {
         dependencies.performMediaMaintenance()
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
         Task { await refreshPush() }
+        #if os(iOS)
+        scheduleBackgroundRefreshIfNeeded()
+        #endif
     }
 
     func handleOpenURL(_ url: URL) {
@@ -452,13 +469,47 @@ final class AppRuntime {
         }
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
-        chatViewModel.flushPersistedPrivateHistorySynchronously()
         guard !Task.isCancelled else { return nil }
         let afterMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
+        if chatViewModel.hasUnsavedPrivateHistoryChanges || afterMessageCount != beforeMessageCount {
+            chatViewModel.flushPersistedPrivateHistorySynchronously()
+        }
         return max(0, afterMessageCount - beforeMessageCount)
     }
 
+    /// Executes periodic background refresh work: always refreshes local BLE
+    /// mesh discovery/advertising health (with zero internet/Tor/Nostr traffic
+    /// when Push Wakeup is disabled or Stealth Mode is active), and runs the
+    /// silent push Nostr relay sync when enabled.
+    func performBackgroundRefreshWork() async -> PushWakeupFetchOutcome {
+        guard chatViewModel.networkActivationAllowed else { return .noData }
+        (chatViewModel.meshService as? MeshBackgroundLifecycleControlling)?
+            .performBackgroundMeshHealthRefresh()
+
+        if dependencies.isPushWakeupEnabled() {
+            return await handleSilentPushWakeup(userInfo: [:])
+        }
+
+        await dependencies.sleepForBackgroundMeshRefresh(
+            dependencies.backgroundMeshRefreshSettleSeconds
+        )
+        return Task.isCancelled ? .failed : .noData
+    }
+
     #if os(iOS)
+    func handleBluetoothBackgroundRestorationLaunch(
+        centralIdentifiers: [String],
+        peripheralIdentifiers: [String]
+    ) {
+        guard chatViewModel.networkActivationAllowed else { return }
+        (chatViewModel.meshService as? MeshBackgroundLifecycleControlling)?
+            .noteBackgroundRestorationLaunch(
+                centralIdentifiers: centralIdentifiers,
+                peripheralIdentifiers: peripheralIdentifiers
+            )
+        scheduleBackgroundRefreshIfNeeded()
+    }
+
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
         let stateLock = OSAllocatedUnfairLock(initialState: (completed: false, expired: false))
@@ -474,7 +525,7 @@ final class AppRuntime {
         }
         let workTask = Task { @MainActor [weak self] in
             guard let self else { return PushWakeupFetchOutcome.failed }
-            return await self.handleSilentPushWakeup(userInfo: [:])
+            return await self.performBackgroundRefreshWork()
         }
         let expirationFallbackLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let expirationHandler: @Sendable () -> Void = {
@@ -500,10 +551,14 @@ final class AppRuntime {
     }
 
     func scheduleBackgroundRefreshIfNeeded() {
-        guard PushWakeupSettings.isEnabled(),
-              PrivacyModeSettings.currentMode(in: userDefaults) != .stealth else {
+        guard !TestEnvironment.isRunningTests,
+              chatViewModel.networkActivationAllowed else {
             return
         }
+        // Always schedule local background refresh so long-idle iOS devices
+        // periodically heal BLE scanning/advertising/pending-connect state
+        // (even offline or with Push Wakeup off). Nostr/Tor sync inside the
+        // task remains strictly gated on Push Wakeup + non-Stealth posture.
         let request = BGAppRefreshTaskRequest(identifier: PushWakeupSettings.bgRefreshTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
@@ -602,9 +657,15 @@ final class AppRuntime {
             backgroundWakeOwnsTorForeground = false
             hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
-            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
-               !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
-                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
+                if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                    if !TestEnvironment.isRunningTests {
+                        BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
+                    }
+                } else {
+                    chatViewModel.cleanupUnpersistedEphemeralBLEMedia()
+                }
             }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
@@ -672,8 +733,12 @@ final class AppRuntime {
         if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
             if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
+                if !TestEnvironment.isRunningTests {
+                    BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
+                }
             } else {
                 chatViewModel.invalidateUnpersistedEncryptedRemoteMedia()
+                chatViewModel.cleanupUnpersistedEphemeralBLEMedia()
             }
         }
         chatViewModel.applicationWillTerminate()

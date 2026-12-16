@@ -17,7 +17,8 @@ import BitFoundation
 final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     MeshFileTransferring, MeshVerifying, MeshCourierTransporting,
     MeshDiagnosing, MeshPublicArchiving, MeshVoiceStreaming,
-    MeshGroupMessaging, MeshBoardBroadcasting, @unchecked Sendable {
+    MeshGroupMessaging, MeshBoardBroadcasting,
+    MeshBackgroundLifecycleControlling, @unchecked Sendable {
 
     // MARK: - Protocol Properties
 
@@ -49,6 +50,11 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     private(set) var sentCourierMessages: [(content: String, messageID: String, recipientNoiseKey: Data, couriers: [PeerID])] = []
     private(set) var startServicesCallCount = 0
     private(set) var stopServicesCallCount = 0
+    private(set) var prepareForSystemTerminationCallCount = 0
+    private(set) var backgroundRestorationLaunches: [(centrals: [String], peripherals: [String])] = []
+    private(set) var backgroundMeshHealthRefreshCallCount = 0
+    var lastAllPeersDisconnectedAt: Date?
+    var lastCompletedEmptyInterval: MeshEmptyInterval?
     private(set) var emergencyDisconnectCallCount = 0
     private(set) var broadcastAnnounceCallCount = 0
     private(set) var triggeredHandshakes: [PeerID] = []
@@ -388,6 +394,9 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
         sentVerifyResponses.removeAll()
         startServicesCallCount = 0
         stopServicesCallCount = 0
+        prepareForSystemTerminationCallCount = 0
+        backgroundRestorationLaunches.removeAll()
+        backgroundMeshHealthRefreshCallCount = 0
         emergencyDisconnectCallCount = 0
         broadcastAnnounceCallCount = 0
         triggeredHandshakes.removeAll()
@@ -403,6 +412,21 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
                 self?.eventDelegate?.didReceiveTransportEvent(event)
             }
         }
+    }
+
+    func prepareForSystemTerminationPreservingRestoration() {
+        prepareForSystemTerminationCallCount += 1
+    }
+
+    func noteBackgroundRestorationLaunch(
+        centralIdentifiers: [String],
+        peripheralIdentifiers: [String]
+    ) {
+        backgroundRestorationLaunches.append((centralIdentifiers, peripheralIdentifiers))
+    }
+
+    func performBackgroundMeshHealthRefresh() {
+        backgroundMeshHealthRefreshCallCount += 1
     }
 
     /// Simulates a peer connecting

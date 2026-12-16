@@ -7,3 +7,4 @@ PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat.$(DEVELOPMENT_TEAM)
 // App and extensions must use an App Group and push Keychain group registered to your team.
 APP_GROUP_ID = group.chat.bitchat.$(DEVELOPMENT_TEAM)
 PUSH_KEYCHAIN_GROUP = chat.bitchat.$(DEVELOPMENT_TEAM).push
+SHARE_KEYCHAIN_GROUP = chat.bitchat.$(DEVELOPMENT_TEAM).share

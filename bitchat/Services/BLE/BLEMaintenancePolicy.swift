@@ -26,7 +26,10 @@ enum BLEMaintenancePolicy {
                 connectedAnnounceJitterOffset: connectedAnnounceJitterOffset,
                 highDegreeThreshold: highDegreeThreshold
             ),
-            shouldEnsureAdvertising: peerRegistryIsEmpty,
+            // Always verify peripheral advertising is still active: a mesh node
+            // already connected to one peer must remain discoverable to new
+            // passersby and recover if CoreBluetooth ever paused advertising.
+            shouldEnsureAdvertising: true,
             shouldRunCleanup: cycle.isMultiple(of: 3),
             shouldFlushDirectedSpool: !cycle.isMultiple(of: 2),
             shouldResetCounter: cycle >= 6

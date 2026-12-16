@@ -442,6 +442,7 @@ extension BLEService {
     #if os(iOS)
     @objc func appDidBecomeActive() {
         isAppActive = true
+        backgroundWakeCoordinator.endWakeWindow()
         #if DEBUG
         refreshCachedBackgroundTimeRemaining()
         #endif
@@ -450,6 +451,7 @@ extension BLEService {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.radio.restartScanning()
+            self.ensurePeripheralAdvertisingIfPoweredOn()
             self.radio.cancelStalePendingConnects()
             self.updateMaintenanceCadence(isIdle: false)
         }
@@ -460,14 +462,26 @@ extension BLEService {
 
     @objc func appDidEnterBackground() {
         isAppActive = false
+        // Acquire a brief background task synchronously on main so iOS does
+        // not suspend the process before bleQueue finishes switching scanning,
+        // verifying peripheral advertising, and arming pending connects.
+        backgroundWakeCoordinator.extendWakeWindow(
+            reason: "enter-background",
+            duration: TransportConfig.bleBackgroundPrepLeaseSeconds
+        )
         #if DEBUG
         refreshCachedBackgroundTimeRemaining()
         #endif
-        // Stop foreground duty-cycle timer; background scanning uses OS coalescing.
+        // Stop foreground duty-cycle and any fragment scan pauses so background
+        // scanning is guaranteed active when iOS snapshots restoration state.
         bleQueue.async { [weak self] in
             guard let self else { return }
+            self.radio.cancelFragmentScanPauses()
             self.radio.stopDutyCycle()
+            self.radio.pruneExpiredPendingConnects()
             self.radio.restartScanning()
+            self.ensurePeripheralAdvertisingIfPoweredOn()
+            self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
             let hasNoPeers = self.peerRegistry.read(\.isEmpty)
             let isIdle = self.isCompletelyIdle(
                 hasActiveLinks: self.linkStateStore.hasActiveLinks,
@@ -475,7 +489,6 @@ extension BLEService {
             )
             self.updateMaintenanceCadence(isIdle: isIdle)
         }
-        radio.armPendingBackgroundConnects()
         // Backgrounding may precede a kill; flush the public-history archive
         // outside its 30s maintenance cadence.
         gossipSyncManager?.persistNow()
@@ -1335,10 +1348,15 @@ extension BLEService {
     }
     
     // NEW: Publish peer snapshots to subscribers and notify Transport delegates
-    func publishFullPeerData() {
+    func publishFullPeerData(includePeerListEvent: Bool = false) {
         let transportPeers = peerRegistry.transportSnapshots(selfNickname: myNickname)
+        let currentPeerIDs = includePeerListEvent ? peerRegistry.peerIDs : nil
         notifyUI { [weak self] in
-            self?.peerEventsDelegate?.didUpdatePeerSnapshots(transportPeers)
+            guard let self else { return }
+            self.peerEventsDelegate?.didUpdatePeerSnapshots(transportPeers)
+            if let currentPeerIDs {
+                self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
+            }
         }
     }
     

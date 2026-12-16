@@ -177,13 +177,73 @@ enum EncryptedRemoteMedia {
         return "\(markerPrefix)\(Base64URLCoding.encode(json))\(markerSuffix)"
     }
 
+    private static let markerPrefixUTF8 = Array(markerPrefix.utf8)
+
     /// Parses a standalone `[bitchat-media:v1:<base64url-json>]` marker.
     static func parseMarker(from content: String) -> EncryptedRemoteMediaDescriptor? {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Fast zero-allocation UTF-8 precheck: rejects 99.9%+ of plain chat
+        // messages before bridging to Foundation `trimmingCharacters(in:)`.
+        let utf8 = content.utf8
+        let minByteCount = markerPrefixUTF8.count + 2 // prefix + >=1 payload byte + ']'
+        guard utf8.count >= minByteCount else { return nil }
+
+        var start = utf8.startIndex
+        let end = utf8.endIndex
+        while start < end {
+            let b = utf8[start]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                utf8.formIndex(after: &start)
+            } else {
+                break
+            }
+        }
+        guard start < end else { return nil }
+        let firstByte = utf8[start]
+
+        let trimmed: String
+        if firstByte == 0x5B { // '['
+            // Verify prefix bytes directly before scanning tail.
+            var cursor = start
+            for expected in markerPrefixUTF8 {
+                guard cursor < end, utf8[cursor] == expected else { return nil }
+                utf8.formIndex(after: &cursor)
+            }
+            var tail = end
+            while tail > cursor {
+                let prev = utf8.index(before: tail)
+                let b = utf8[prev]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    tail = prev
+                } else {
+                    break
+                }
+            }
+            guard tail > cursor else { return nil }
+            let lastByte = utf8[utf8.index(before: tail)]
+            if lastByte == 0x5D { // ']'
+                let payloadEnd = utf8.index(before: tail)
+                guard payloadEnd > cursor else { return nil }
+                let payload = String(decoding: utf8[cursor..<payloadEnd], as: UTF8.self)
+                return decodeValidatedDescriptor(fromPayload: payload)
+            }
+            // Rare non-ASCII trailing whitespace fallback.
+            guard lastByte == 0x85 || lastByte == 0xA0 || lastByte >= 0x80 else { return nil }
+            trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if firstByte == 0xC2 || firstByte == 0xE1 || firstByte == 0xE2 || firstByte == 0xE3 {
+            // Rare leading Unicode whitespace fallback.
+            trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
         guard trimmed.hasPrefix(markerPrefix), trimmed.hasSuffix(markerSuffix) else {
             return nil
         }
         let payload = String(trimmed.dropFirst(markerPrefix.count).dropLast(markerSuffix.count))
+        return decodeValidatedDescriptor(fromPayload: payload)
+    }
+
+    private static func decodeValidatedDescriptor(fromPayload payload: String) -> EncryptedRemoteMediaDescriptor? {
         guard !payload.isEmpty,
               let data = Base64URLCoding.decode(payload),
               let descriptor = try? JSONDecoder().decode(EncryptedRemoteMediaDescriptor.self, from: data),

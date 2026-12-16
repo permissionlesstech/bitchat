@@ -2298,7 +2298,7 @@ struct PushWakeupServiceTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },
             hasLinkedDevices: { false },

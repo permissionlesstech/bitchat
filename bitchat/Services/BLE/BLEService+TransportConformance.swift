@@ -139,9 +139,7 @@ extension BLEService {
             // Restart peripheral advertising if Bluetooth is already powered on
             // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
             // without tearing down the CBPeripheralManager).
-            if let pm = self.peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
-                pm.startAdvertising(BLERadioController.advertisementData())
-            }
+            self.ensurePeripheralAdvertisingIfPoweredOn()
         }
         
         // Send initial announce after services are ready
@@ -214,10 +212,12 @@ extension BLEService {
     }
 
     func shutdownRadioAndDisconnectPeripherals() {
+        backgroundWakeCoordinator.endWakeWindow()
         // Clear pending notifications, stop timers/duty-cycle, and tear down
         // CoreBluetooth radio activity on bleQueue so shutdown cannot race
         // delegate callbacks or in-flight scan-resume work.
         bleQueue.sync {
+            postSubscribeAnnouncePendingPeripherals.removeAll()
             pendingNotifications.removeAll()
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
@@ -228,6 +228,77 @@ extension BLEService {
             for state in linkStateStore.peripheralStates {
                 centralManager?.cancelPeripheralConnection(state.peripheral)
             }
+        }
+    }
+
+    // MARK: - Background Lifecycle & State Restoration (MeshBackgroundLifecycleControlling)
+
+    var lastAllPeersDisconnectedAt: Date? {
+        peerRegistry.lastAllPeersDisconnectedAt
+    }
+
+    var lastCompletedEmptyInterval: MeshEmptyInterval? {
+        peerRegistry.lastCompletedEmptyInterval
+    }
+
+    /// Prepares for OS background termination on iOS WITHOUT cancelling
+    /// CoreBluetooth scans, advertising, or pending connections so iOS
+    /// preserves state restoration and relaunches the app when peers appear.
+    func prepareForSystemTerminationPreservingRestoration() {
+        gossipSyncManager?.persistNow()
+        backgroundWakeCoordinator.endWakeWindow()
+        bleQueue.sync {
+            maintenanceTimer?.cancel()
+            maintenanceTimer = nil
+            radio.stopDutyCycle()
+            radio.cancelFragmentScanPauses()
+            if !isPanicSuspended {
+                radio.startScanning()
+                ensurePeripheralAdvertisingIfPoweredOn()
+            }
+        }
+    }
+
+    func noteBackgroundRestorationLaunch(
+        centralIdentifiers: [String],
+        peripheralIdentifiers: [String]
+    ) {
+        SecureLogger.info(
+            "♻️ Background launch restoration: centrals=\(centralIdentifiers) peripherals=\(peripheralIdentifiers)",
+            category: .ble
+        )
+        guard !isPanicSuspended else { return }
+        initializeBluetoothManagersIfNeeded()
+        extendBackgroundWakeIfNeeded(reason: "launch-restore")
+    }
+
+    func performBackgroundMeshHealthRefresh() {
+        guard !isPanicSuspended else { return }
+        initializeBluetoothManagersIfNeeded()
+        extendBackgroundWakeIfNeeded(reason: "bg-refresh")
+        bleQueue.async { [weak self] in
+            guard let self, !self.isPanicSuspended else { return }
+            self.radio.cancelFragmentScanPauses()
+            self.radio.stopDutyCycle()
+            self.radio.pruneExpiredPendingConnects()
+            if let central = self.centralManager, central.state == .poweredOn {
+                self.radio.reconcileRestoredPendingConnects()
+                self.adoptOSConnectedPeripherals(using: central)
+                // Synchronously restart scanning to clear CoreBluetooth's
+                // background duplicate-suppression filter (`AllowDuplicates: false`)
+                // so stationary nearby peers are rediscovered.
+                self.radio.restartScanning()
+                #if os(iOS)
+                if !self.isAppActive {
+                    self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
+                }
+                #endif
+            }
+            self.ensurePeripheralAdvertisingIfPoweredOn()
+            self.radio.tryConnectFromQueue()
+            self.checkPeerConnectivity()
+            self.drainPendingNotificationsIfPossible()
+            self.drainAllPendingWrites()
         }
     }
     

@@ -44,7 +44,9 @@ final class BLEConnectionScheduler<Peripheral> {
 
     private var lastGlobalConnectAttempt: Date = .distantPast
     private var candidatesByID: [String: BLEConnectionCandidate<Peripheral>] = [:]
+    private static var maxTrackedFailureEntries: Int { 512 }
     private var failureCounts: [String: Int] = [:]
+    private var lastFailureAt: [String: Date] = [:]
     private var recentConnectTimeouts: [String: Date] = [:]
     // Tracked separately from connect timeouts: a peer we held a connection
     // with and lost (walked out of range) usually comes back, so it only gets
@@ -86,7 +88,8 @@ final class BLEConnectionScheduler<Peripheral> {
         connectedOrConnectingCount: Int,
         existingState: BLEExistingConnectionState?,
         peripheralState: BLEPeripheralConnectionState,
-        now: Date
+        now: Date,
+        isBackground: Bool = false
     ) -> BLEDiscoveryDecision {
         guard candidate.isConnectable else { return .ignore }
 
@@ -95,7 +98,12 @@ final class BLEConnectionScheduler<Peripheral> {
             return .ignore
         }
 
-        if candidate.rssi <= dynamicRSSIThreshold {
+        // In background, CoreBluetooth coalesces duplicates (`AllowDuplicates`
+        // is ignored by iOS) and delivers `didDiscover` at most once per
+        // peripheral RPA per scan session. Never park that single wake in a
+        // maintenance queue over RSSI — maintenance timers are suspended while
+        // at rest, so queuing would silently lose the encounter.
+        if !isBackground && candidate.rssi <= dynamicRSSIThreshold {
             enqueue(candidate)
             return .queued
         }
@@ -105,7 +113,10 @@ final class BLEConnectionScheduler<Peripheral> {
             return .queued
         }
 
-        if let retryDelay = rateLimitRetryDelay(now: now) {
+        // In background, connect immediately when slots are available rather
+        // than scheduling a 0.5s retry timer that could freeze if iOS suspends
+        // the wake window.
+        if !isBackground, let retryDelay = rateLimitRetryDelay(now: now) {
             enqueue(candidate)
             return .scheduleRetry(after: retryDelay)
         }
@@ -115,20 +126,37 @@ final class BLEConnectionScheduler<Peripheral> {
                 return .ignore
             }
 
-            if let lastAttempt = existingState.lastConnectionAttempt,
+            if !isBackground,
+               let lastAttempt = existingState.lastConnectionAttempt,
                now.timeIntervalSince(lastAttempt) < 2.0 {
                 return .ignore
             }
         }
 
-        if let lastTimeout = recentConnectTimeouts[candidate.peripheralID],
-           now.timeIntervalSince(lastTimeout) < TransportConfig.bleTimeoutDiscoveryIgnoreSeconds {
-            return .ignore
-        }
+        if !isBackground {
+            if let lastTimeout = recentConnectTimeouts[candidate.peripheralID],
+               now.timeIntervalSince(lastTimeout) < TransportConfig.bleTimeoutDiscoveryIgnoreSeconds {
+                return .ignore
+            }
 
-        if let lastDisconnect = recentDisconnects[candidate.peripheralID],
-           now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
-            return .ignore
+            if let lastDisconnect = recentDisconnects[candidate.peripheralID],
+               now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
+                return .ignore
+            }
+        } else {
+            if let lastTimeout = recentConnectTimeouts[candidate.peripheralID],
+               now.timeIntervalSince(lastTimeout) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
+                let remaining = max(0.1, TransportConfig.bleDisconnectDiscoveryIgnoreSeconds - now.timeIntervalSince(lastTimeout))
+                enqueue(candidate)
+                return .scheduleRetry(after: remaining)
+            }
+
+            if let lastDisconnect = recentDisconnects[candidate.peripheralID],
+               now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
+                let remaining = max(0.1, TransportConfig.bleDisconnectDiscoveryIgnoreSeconds - now.timeIntervalSince(lastDisconnect))
+                enqueue(candidate)
+                return .scheduleRetry(after: remaining)
+            }
         }
 
         switch peripheralState {
@@ -167,6 +195,7 @@ final class BLEConnectionScheduler<Peripheral> {
         // Sort once by descending score only when actually selecting a connection target.
         let ordered = candidatesByID.values.sorted { score($0, now: now) > score($1, now: now) }
 
+        var earliestRetryDelay: TimeInterval?
         for candidate in ordered {
             candidatesByID.removeValue(forKey: candidate.peripheralID)
             guard candidate.isConnectable else { continue }
@@ -178,12 +207,14 @@ final class BLEConnectionScheduler<Peripheral> {
 
             if let delay = weakLinkRetryDelay(for: candidate, now: now) {
                 enqueue(candidate)
-                return .retryAfter(delay)
+                earliestRetryDelay = earliestRetryDelay.map { min($0, delay) } ?? delay
+                continue
             }
 
             if let delay = disconnectSettleDelay(for: candidate, now: now) {
                 enqueue(candidate)
-                return .retryAfter(delay)
+                earliestRetryDelay = earliestRetryDelay.map { min($0, delay) } ?? delay
+                continue
             }
 
             if isAlreadyConnectingOrConnected(candidate.peripheralID) {
@@ -193,6 +224,9 @@ final class BLEConnectionScheduler<Peripheral> {
             return .connect(candidate)
         }
 
+        if let earliestRetryDelay {
+            return .retryAfter(earliestRetryDelay)
+        }
         return .none
     }
 
@@ -201,7 +235,8 @@ final class BLEConnectionScheduler<Peripheral> {
     }
 
     func recordConnectionSuccess(peripheralID: String) {
-        failureCounts[peripheralID] = 0
+        failureCounts.removeValue(forKey: peripheralID)
+        lastFailureAt.removeValue(forKey: peripheralID)
         recentConnectTimeouts.removeValue(forKey: peripheralID)
         recentDisconnects.removeValue(forKey: peripheralID)
         redundantLinkCooldownUntil.removeValue(forKey: peripheralID)
@@ -216,8 +251,19 @@ final class BLEConnectionScheduler<Peripheral> {
         redundantLinkCooldownUntil[peripheralID] = now.addingTimeInterval(cooldown)
     }
 
-    func recordConnectionFailure(peripheralID: String) {
+    func isInRedundantLinkCooldown(peripheralID: String, now: Date) -> Bool {
+        guard let cooldownUntil = redundantLinkCooldownUntil[peripheralID] else { return false }
+        return now < cooldownUntil
+    }
+
+    func recordConnectionFailure(peripheralID: String, at now: Date = Date()) {
         failureCounts[peripheralID, default: 0] += 1
+        lastFailureAt[peripheralID] = now
+        if failureCounts.count > Self.maxTrackedFailureEntries,
+           let oldestKey = lastFailureAt.min(by: { $0.value < $1.value })?.key {
+            failureCounts.removeValue(forKey: oldestKey)
+            lastFailureAt.removeValue(forKey: oldestKey)
+        }
     }
 
     func recordDisconnectError(peripheralID: String, at now: Date) {
@@ -226,12 +272,14 @@ final class BLEConnectionScheduler<Peripheral> {
 
     func recordConnectionTimeout(peripheralID: String, at now: Date) {
         recentConnectTimeouts[peripheralID] = now
-        recordConnectionFailure(peripheralID: peripheralID)
+        recordConnectionFailure(peripheralID: peripheralID, at: now)
     }
 
     func pruneConnectionTimeouts(before cutoff: Date) {
         recentConnectTimeouts = recentConnectTimeouts.filter { $0.value >= cutoff }
         recentDisconnects = recentDisconnects.filter { $0.value >= cutoff }
+        lastFailureAt = lastFailureAt.filter { $0.value >= cutoff }
+        failureCounts = failureCounts.filter { lastFailureAt[$0.key] != nil }
         redundantLinkCooldownUntil = redundantLinkCooldownUntil.filter { $0.value > Date() }
     }
 
@@ -239,6 +287,7 @@ final class BLEConnectionScheduler<Peripheral> {
         lastGlobalConnectAttempt = .distantPast
         candidatesByID.removeAll()
         failureCounts.removeAll()
+        lastFailureAt.removeAll()
         recentConnectTimeouts.removeAll()
         recentDisconnects.removeAll()
         redundantLinkCooldownUntil.removeAll()
@@ -278,7 +327,11 @@ final class BLEConnectionScheduler<Peripheral> {
         return threshold
     }
 
-    private func rateLimitRetryDelay(now: Date) -> TimeInterval? {
+    var queuedCandidateCount: Int {
+        candidatesByID.count
+    }
+
+    func rateLimitRetryDelay(now: Date) -> TimeInterval? {
         let elapsed = now.timeIntervalSince(lastGlobalConnectAttempt)
         guard elapsed < connectRateLimitInterval else { return nil }
         return connectRateLimitInterval - elapsed + 0.05

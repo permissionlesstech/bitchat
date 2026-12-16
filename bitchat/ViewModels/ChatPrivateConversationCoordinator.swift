@@ -1234,12 +1234,7 @@ final class ChatPrivateConversationCoordinator {
     /// another of our identities.
     private func boundNostrThreads(of peerID: PeerID) -> [PeerID] {
         guard let context, let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID) else { return [] }
-        return context.nostrKeyMapping.compactMap { thread, pubkey in
-            guard thread.isGeoDM,
-                  context.geohashForGeoDM(thread) == nil,
-                  context.favoriteNoiseKey(forNostrPubkey: pubkey) == noiseKey else { return nil }
-            return thread
-        }
+        return context.boundAccountNostrThreads(forNoiseKey: noiseKey)
     }
 
     /// Whether this peer's own threads (`conversationPeerID` and the

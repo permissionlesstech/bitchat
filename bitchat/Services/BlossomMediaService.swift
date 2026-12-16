@@ -1296,9 +1296,16 @@ final class BlossomMediaService {
         let effectiveAllowDiskCache = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
 
         if effectiveAllowDiskCache,
-           let cached = Self.cachedDecryptedFileURL(for: descriptor),
-           let data = try? Data(contentsOf: cached) {
-            return (data, cached)
+           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
+            let cachedData = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: cached)
+            }.value
+            guard isDownloadValid(panicGen: generation, token: downloadToken) else {
+                throw CancellationError()
+            }
+            if let data = cachedData {
+                return (data, cached)
+            }
         }
         if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
             if effectiveAllowDiskCache, mayWriteDisk?() ?? true {
@@ -1372,29 +1379,43 @@ final class BlossomMediaService {
             throw CancellationError()
         }
         // Re-evaluate persistence policy after async work so switching into Stealth
-        // Mode mid-download never writes decrypted plaintext to disk. There is no
-        // await between this check and the write.
+        // Mode mid-download never writes decrypted plaintext to disk.
         let canWriteDiskNow = allowDiskCache
             && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
             && (mayWriteDisk?() ?? true)
-        let stored: (wroteDisk: Bool, localURL: URL?)? = Self.cacheState.performStoreIfCurrent(token: downloadToken) {
-            if canWriteDiskNow {
-                let localURL = Self.precacheDecryptedFile(
-                    plaintext: plaintext,
-                    descriptor: descriptor,
-                    defaults: defaults,
-                    allowDiskCache: true
-                )
-                return (true, localURL)
-            } else {
-                _ = Self.precacheDecryptedFile(
-                    plaintext: plaintext,
-                    descriptor: descriptor,
-                    defaults: defaults,
-                    allowDiskCache: false
-                )
-                return (false, nil)
+        let testOverrideDir = BlossomMediaCacheTestScope.directoryOverride
+        let defaultsBox = SendableDefaultsRef(defaults)
+        let stored: (wroteDisk: Bool, localURL: URL?)? = await Task.detached(priority: .userInitiated) {
+            let runStore: () -> (wroteDisk: Bool, localURL: URL?)? = {
+                BlossomMediaService.cacheState.performStoreIfCurrent(token: downloadToken) {
+                    if canWriteDiskNow {
+                        let localURL = BlossomMediaService.precacheDecryptedFile(
+                            plaintext: plaintext,
+                            descriptor: descriptor,
+                            defaults: defaultsBox.defaults,
+                            allowDiskCache: true
+                        )
+                        return (true, localURL)
+                    } else {
+                        _ = BlossomMediaService.precacheDecryptedFile(
+                            plaintext: plaintext,
+                            descriptor: descriptor,
+                            defaults: defaultsBox.defaults,
+                            allowDiskCache: false
+                        )
+                        return (false, nil)
+                    }
+                }
             }
+            if let testOverrideDir {
+                return BlossomMediaCacheTestScope.$directoryOverride.withValue(testOverrideDir) {
+                    runStore()
+                }
+            }
+            return runStore()
+        }.value
+        guard panicGeneration == generation, !Task.isCancelled else {
+            throw CancellationError()
         }
         guard let stored else {
             throw CancellationError()
@@ -1423,6 +1444,12 @@ final class BlossomMediaService {
               PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
             throw BlossomMediaError.diskCacheDisabled
         }
+        // Short-circuit disk cache hits without reading multi-MB plaintext into RAM
+        // just to discard it and return the URL.
+        if (mayWriteDisk?() ?? true),
+           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
+            return cached
+        }
         let (_, localURL) = try await downloadAndDecryptData(
             descriptor,
             allowDiskCache: true,
@@ -1432,5 +1459,12 @@ final class BlossomMediaService {
             throw BlossomMediaError.diskCacheDisabled
         }
         return localURL
+    }
+}
+
+private final class SendableDefaultsRef: @unchecked Sendable {
+    let defaults: UserDefaults
+    init(_ defaults: UserDefaults) {
+        self.defaults = defaults
     }
 }

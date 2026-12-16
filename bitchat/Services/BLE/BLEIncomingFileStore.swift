@@ -108,8 +108,24 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         )
     }
 
+    private struct IncomingDirStamp: Equatable {
+        let exists: Bool
+        let ino: UInt64
+        let sec: Int
+        let nsec: Int
+    }
+
     private final class StorageLock: @unchecked Sendable {
         let lock = NSLock()
+        var cachedIncomingUsageBytes: Int64?
+        var cachedDirStamps: [IncomingDirStamp] = []
+        var cachedHadLiveCaptures = false
+
+        func invalidateQuotaCache() {
+            cachedIncomingUsageBytes = nil
+            cachedDirStamps = []
+            cachedHadLiveCaptures = false
+        }
     }
 
     private final class PendingDeliveryTracker: @unchecked Sendable {
@@ -289,6 +305,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             defer {
                 privateMediaReceipts.resetForPanic()
                 pendingDeliveryTracker.removeAll()
+                storageLock.invalidateQuotaCache()
             }
 
             let markerError: Error?
@@ -404,6 +421,19 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                 let destination = uniqueFileURL(in: base, sanitizedName: sanitized)
                 try data.write(to: destination, options: Self.mediaWriteOptions)
                 AppSupportFileStore.excludeFromBackup(destination)
+                if Self.incomingSubdirectories.contains(subdirectory) {
+                    if let cached = storageLock.cachedIncomingUsageBytes,
+                       !storageLock.cachedHadLiveCaptures,
+                       let filesBase = try? filesDirectory() {
+                        storageLock.cachedIncomingUsageBytes = cached + Int64(data.count)
+                        storageLock.cachedDirStamps = Self.incomingDirStamps(base: filesBase)
+                        if destination.lastPathComponent.hasPrefix(Self.liveCapturePrefix) {
+                            storageLock.cachedHadLiveCaptures = true
+                        }
+                    } else {
+                        storageLock.invalidateQuotaCache()
+                    }
+                }
                 return destination
             } catch {
                 SecureLogger.error("❌ Failed to persist incoming media: \(error)", category: .media)
@@ -470,6 +500,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             }
             do {
                 try fileManager.removeItem(at: payload)
+                storageLock.invalidateQuotaCache()
                 return !fileManager.fileExists(atPath: payload.path)
             } catch {
                 SecureLogger.warning(
@@ -488,6 +519,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             guard isURLInsideFilesDirectory(storedURL) else { return }
             do {
                 try fileManager.removeItem(at: storedURL)
+                storageLock.invalidateQuotaCache()
             } catch {
                 SecureLogger.warning(
                     "⚠️ Failed to roll back uncommitted incoming media: \(error)",
@@ -504,12 +536,42 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// Public arrivals (`isPrivate == false`) can never evict committed private
     /// media received from contacts; private arrivals evict public files first
     /// before touching older private files.
+    private static func incomingDirStamps(base: URL) -> [IncomingDirStamp] {
+        incomingSubdirectories.map { subdirectory in
+            let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+            var st = stat()
+            if stat(dir.path, &st) == 0 {
+                return IncomingDirStamp(
+                    exists: true,
+                    ino: UInt64(st.st_ino),
+                    sec: st.st_mtimespec.tv_sec,
+                    nsec: st.st_mtimespec.tv_nsec
+                )
+            }
+            return IncomingDirStamp(exists: false, ino: 0, sec: 0, nsec: 0)
+        }
+    }
+
     func enforceQuota(reservingBytes: Int, isPrivate: Bool = false) {
         storageLock.lock.withLock {
             do {
                 let base = try filesDirectory()
+                let targetUsage = quotaBytes - Int64(reservingBytes)
+                let currentStamps = Self.incomingDirStamps(base: base)
+                // Under-cap O(1) fast path: when none of the 3 incoming
+                // directories changed inode/mtime since our last scan and no
+                // in-flight `voice_live_*` capture is growing in place, skip
+                // enumerating all resident files completely.
+                if !storageLock.cachedHadLiveCaptures,
+                   let cachedUsage = storageLock.cachedIncomingUsageBytes,
+                   storageLock.cachedDirStamps == currentStamps,
+                   cachedUsage <= targetUsage {
+                    return
+                }
+
                 var rawFiles: [(url: URL, relativePath: String, size: Int64, modified: Date)] = []
                 var currentUsage: Int64 = 0
+                var hadLiveCaptures = false
 
                 for subdirectory in Self.incomingSubdirectories {
                     let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
@@ -526,12 +588,19 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                               let modified = attrs.contentModificationDate else { continue }
                         let size64 = Int64(size)
                         currentUsage += size64
-                        let relativePath = "\(subdirectory)/\(fileURL.lastPathComponent)"
+                        let fileName = fileURL.lastPathComponent
+                        if fileName.hasPrefix(Self.liveCapturePrefix) {
+                            hadLiveCaptures = true
+                        }
+                        let relativePath = "\(subdirectory)/\(fileName)"
                         rawFiles.append((url: fileURL, relativePath: relativePath, size: size64, modified: modified))
                     }
                 }
 
-                let targetUsage = quotaBytes - Int64(reservingBytes)
+                storageLock.cachedIncomingUsageBytes = currentUsage
+                storageLock.cachedDirStamps = currentStamps
+                storageLock.cachedHadLiveCaptures = hadLiveCaptures
+
                 // Fast path: when under quota, skip loading/scanning the receipt ledger completely.
                 guard currentUsage > targetUsage else { return }
 
@@ -571,6 +640,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                 }
 
                 if freedSpace > 0 {
+                    storageLock.cachedIncomingUsageBytes = max(0, currentUsage - freedSpace)
+                    storageLock.cachedDirStamps = Self.incomingDirStamps(base: base)
                     SecureLogger.info("📊 BCH-01-002: Freed \(ByteCountFormatter.string(fromByteCount: freedSpace, countStyle: .file)) to stay within incoming files quota", category: .security)
                 }
             } catch {
@@ -627,11 +698,46 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             }
 
             if removed > 0 {
+                storageLock.invalidateQuotaCache()
                 SecureLogger.info(
                     "🗑️ Expired \(removed) media file(s) older than the retention window",
                     category: .security
                 )
             }
+            return removed
+        }
+    }
+
+    /// Removes all resident managed local BLE media and the private-media receipt ledger
+    /// when switching to Stealth / RAM-only mode or leaving a RAM-only session, while
+    /// skipping active `voice_live_*` captures and paths currently awaiting UI delivery.
+    @discardableResult
+    func purgeManagedMediaForPrivacyMode() -> Int {
+        storageLock.lock.withLock {
+            let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
+            var removed = 0
+            if let base = try? filesDirectory() {
+                for subdirectory in Self.mediaSubdirectories {
+                    let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+                    guard fileManager.fileExists(atPath: dir.path),
+                          let contents = try? fileManager.contentsOfDirectory(
+                              at: dir,
+                              includingPropertiesForKeys: nil,
+                              options: [.skipsHiddenFiles]
+                          ) else { continue }
+                    for fileURL in contents {
+                        guard !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
+                              !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
+                            continue
+                        }
+                        if (try? fileManager.removeItem(at: fileURL)) != nil {
+                            removed += 1
+                        }
+                    }
+                }
+            }
+            privateMediaReceipts.resetForPanic()
+            storageLock.invalidateQuotaCache()
             return removed
         }
     }
