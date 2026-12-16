@@ -73,6 +73,10 @@ struct CrewRadarSheetView: View {
         return "\(title), North up, \(countText): \(pinSummaries.joined(separator: "; "))"
     }
 
+    /// How long Update Pin waits for a fresh fix. CoreLocation can stay
+    /// silent with location allowed: indoors, or on a Mac without Wi-Fi.
+    private static let pinFixWaitSeconds: TimeInterval = 30
+
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
     }
@@ -136,6 +140,19 @@ struct CrewRadarSheetView: View {
             pendingPinBroadcast = false
             onSendLocationBeacon(beacon)
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+        }
+        .task(id: pendingPinBroadcast) {
+            // Stop waiting for a fix after a bounded time. Otherwise the
+            // "Acquiring" banner stays forever, and a fix that comes much
+            // later still sends a pin the user asked for long ago.
+            guard pendingPinBroadcast else { return }
+            let waitingBanner = statusBanner
+            try? await Task.sleep(nanoseconds: UInt64(Self.pinFixWaitSeconds * 1_000_000_000))
+            guard !Task.isCancelled, pendingPinBroadcast else { return }
+            pendingPinBroadcast = false
+            if statusBanner == waitingBanner {
+                statusBanner = nil
+            }
         }
         .task(id: radarStore.nextExpiryDate(
             for: group.groupID,
