@@ -189463,7 +189463,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Präzisioun reduzéieren"
+            "value": "Prezisioun reduzéieren"
           }
         },
         "ml": {
@@ -189841,7 +189841,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Präzisioun erhéijen"
+            "value": "Prezisioun erhéijen"
           }
         },
         "ml": {
@@ -192485,7 +192485,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Zréckstufen"
+            "value": "Erofstufen"
           }
         },
         "ml": {
@@ -206835,7 +206835,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verschlësselte Backup fir d'Erëmhierstellen"
+            "value": "Verschlësselte Backup fir d'Restauréieren"
           }
         },
         "ml": {
@@ -207969,7 +207969,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identitéit erëmhierstellen"
+            "value": "Identitéit restauréieren"
           }
         },
         "ml": {
@@ -208347,7 +208347,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aus dem Backup erëmhierstellen"
+            "value": "Aus dem Backup restauréieren"
           }
         },
         "ml": {
@@ -208725,7 +208725,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identitéit, Kontakter a Gruppen erëmhiergestallt!"
+            "value": "Identitéit, Kontakter a Gruppen restauréiert!"
           }
         },
         "ml": {
@@ -209859,7 +209859,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verbindungscode kopéiert — leeft a 5 Minutten of"
+            "value": "Kopplungscode kopéiert — leeft a 5 Minutten of"
           }
         },
         "ml": {
@@ -210237,7 +210237,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verbindungscode kopéieren"
+            "value": "Kopplungscode kopéieren"
           }
         },
         "ml": {
@@ -211371,7 +211371,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "5-Minutte-Verbindungscode generéieren"
+            "value": "5-Minutte-Kopplungscode generéieren"
           }
         },
         "ml": {
@@ -212127,7 +212127,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apparat verbonnen! Gedeelt Schlësselen a Gruppen erëmhiergestallt."
+            "value": "Apparat verbonnen! Gedeelt Schlësselen a Gruppen restauréiert."
           }
         },
         "ml": {
@@ -318463,7 +318463,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tor nei gestart. Netzwierk-Routing erëmhiergestallt."
+            "value": "Tor nei gestart. Netzwierk-Routing restauréiert."
           }
         },
         "ml": {
@@ -318840,7 +318840,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tor gëtt nei gestart, fir d'Verbindung erëmhierzestellen..."
+            "value": "Tor gëtt nei gestart, fir d'Verbindung ze restauréieren..."
           }
         },
         "ml": {
