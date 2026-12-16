@@ -172,6 +172,13 @@ final class ConversationUIModel {
         chatViewModel.isSelfSender(peerID: peerID, displayName: displayName)
     }
 
+    var authorshipIdentity: MessageTimelineDisplayCache.SelfIdentity {
+        MessageTimelineDisplayCache.SelfIdentity(
+            meshPeerID: chatViewModel.meshService.myPeerID,
+            geoChatPeerID: ownGeoChatPeerID()
+        )
+    }
+
     /// Whether this device wrote the row, by the sender ID it carries (see
     /// `BitchatMessage.isOwn`), never by its display name: a namesake, an
     /// `anon#xxxx` stranger next to a reader named "anon", and my own rows

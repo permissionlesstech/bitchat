@@ -533,6 +533,34 @@ struct MessageListScrollPolicyTests {
     }
 
     @Test
+    func resolvedUnreadBoundaryMatch_returnsIndexForZeroRescanWindowSizing() {
+        var messages = timeline(0..<220)
+        messages.insert(message(999, sender: "alice", content: "   ", at: 19.5), at: 20)
+        let match = Policy.resolvedUnreadBoundaryMatch(
+            preferredMessageID: "m999",
+            in: messages,
+            consumedControlMessageIDs: [],
+            isSentByCurrentUser: { $0.sender == "me" }
+        )
+
+        #expect(match?.boundary == Policy.UnreadBoundary(firstUnreadMessageID: "m20", unreadCount: 200))
+        #expect(match?.firstUnreadIndex == 21)
+        #expect(
+            Policy.windowCountIncludingIndex(
+                current: 150,
+                index: match?.firstUnreadIndex,
+                contextAbove: 5,
+                totalCount: messages.count
+            ) == Policy.windowCountIncludingMessage(
+                current: 150,
+                messageID: match?.boundary.firstUnreadMessageID,
+                contextAbove: 5,
+                in: messages
+            )
+        )
+    }
+
+    @Test
     func appended_excludesConsumedReactionControlsFromRenderedAndUnseenWhilePreservingTotal() {
         let initial = timeline(0..<6)
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: initial, windowCount: 10)

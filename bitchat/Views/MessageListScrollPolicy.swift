@@ -169,6 +169,13 @@ enum MessageListScrollPolicy {
         return !isBottomSentinelVisible || newestRowID != bottomRowID
     }
 
+    /// Resolved unread boundary together with the index of `firstUnreadMessageID`
+    /// in `messages`, allowing callers to compute window bounds without a second scan.
+    struct UnreadBoundaryMatch: Equatable {
+        let boundary: UnreadBoundary
+        let firstUnreadIndex: Int
+    }
+
     /// Resolves the first rendered unread message and count starting from
     /// `preferredMessageID`. Skips consumed reaction controls, whitespace-only
     /// messages, and the current user's own messages.
@@ -178,13 +185,29 @@ enum MessageListScrollPolicy {
         consumedControlMessageIDs: Set<String>,
         isSentByCurrentUser: (BitchatMessage) -> Bool
     ) -> UnreadBoundary? {
+        resolvedUnreadBoundaryMatch(
+            preferredMessageID: preferredMessageID,
+            in: messages,
+            consumedControlMessageIDs: consumedControlMessageIDs,
+            isSentByCurrentUser: isSentByCurrentUser
+        )?.boundary
+    }
+
+    static func resolvedUnreadBoundaryMatch(
+        preferredMessageID: String?,
+        in messages: [BitchatMessage],
+        consumedControlMessageIDs: Set<String>,
+        isSentByCurrentUser: (BitchatMessage) -> Bool
+    ) -> UnreadBoundaryMatch? {
         guard let preferredMessageID,
               let startIndex = messages.firstIndex(where: { $0.id == preferredMessageID }) else {
             return nil
         }
         var firstRenderedID: String?
+        var firstRenderedIndex = startIndex
         var count = 0
-        for message in messages[startIndex...] {
+        for idx in startIndex..<messages.count {
+            let message = messages[idx]
             guard message.content.hasNonWhitespaceContent,
                   !consumedControlMessageIDs.contains(message.id) else {
                 continue
@@ -193,13 +216,17 @@ enum MessageListScrollPolicy {
             if firstRenderedID == nil {
                 guard !isOwn, isUnseenEligible(message) else { continue }
                 firstRenderedID = message.id
+                firstRenderedIndex = idx
             }
             if !isOwn && isUnseenEligible(message) {
                 count += 1
             }
         }
         guard let firstRenderedID, count > 0 else { return nil }
-        return UnreadBoundary(firstUnreadMessageID: firstRenderedID, unreadCount: count)
+        return UnreadBoundaryMatch(
+            boundary: UnreadBoundary(firstUnreadMessageID: firstRenderedID, unreadCount: count),
+            firstUnreadIndex: firstRenderedIndex
+        )
     }
 
     /// Landing target for a conversation: DMs and groups land on their first
@@ -211,6 +238,21 @@ enum MessageListScrollPolicy {
     ) -> LandingTarget {
         guard isPrivate, let unreadBoundary else { return .bottom }
         return .unreadDivider(messageID: unreadBoundary.firstUnreadMessageID)
+    }
+
+    /// Minimum suffix window count required so a pre-located `index` (plus
+    /// `contextAbove` earlier messages) is rendered in the viewport.
+    static func windowCountIncludingIndex(
+        current: Int,
+        index: Int?,
+        contextAbove: Int = 5,
+        totalCount: Int
+    ) -> Int {
+        guard let index, index >= 0, index < totalCount else {
+            return current
+        }
+        let needed = min(totalCount, totalCount - index + max(0, contextAbove))
+        return max(current, needed)
     }
 
     /// Minimum suffix window count required so `messageID` (plus `contextAbove`
@@ -225,8 +267,12 @@ enum MessageListScrollPolicy {
               let index = messages.firstIndex(where: { $0.id == messageID }) else {
             return current
         }
-        let needed = min(messages.count, messages.count - index + max(0, contextAbove))
-        return max(current, needed)
+        return windowCountIncludingIndex(
+            current: current,
+            index: index,
+            contextAbove: contextAbove,
+            totalCount: messages.count
+        )
     }
 
     /// The newest message that actually renders a row (excluding whitespace-only

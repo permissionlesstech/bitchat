@@ -11,12 +11,6 @@ import SwiftUI
 import UIKit
 #endif
 
-private struct MessageDisplayItem: Identifiable {
-    let id: String
-    let message: BitchatMessage
-    let groupPosition: MessageGroupPosition
-}
-
 /// What the list's change detection keys on. The count alone stops moving
 /// once the store's cap evicts the oldest message on every append, so the IDs
 /// at both ends ride along, and the context key makes a switch to another
@@ -236,33 +230,42 @@ private struct MessageListContentView: View {
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
     @State private var reactionCache = MessageReactionSummaryCache()
+    @State private var displayCache = MessageTimelineDisplayCache()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
     var body: some View {
         let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
+        let selfIdentity = conversationUIModel.authorshipIdentity
+        let isSentByCurrentUser: (BitchatMessage) -> Bool = { message in
+            message.isOwn(
+                myPeerID: selfIdentity.meshPeerID,
+                myGeoChatPeerID: selfIdentity.geoChatPeerID
+            )
+        }
         let reactionSummary = reactionCache.summary(
             contextKey: contextKey,
             messages: messages,
-            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+            isCurrentUser: isSentByCurrentUser
         )
         let activeHighlightID = highlightedMessageID ?? quoteHighlightMessageID
-        let unreadBoundary: MessageListScrollPolicy.UnreadBoundary? = privatePeer != nil
-            ? MessageListScrollPolicy.resolvedUnreadBoundary(
+        let unreadMatch: MessageListScrollPolicy.UnreadBoundaryMatch? = privatePeer != nil
+            ? MessageListScrollPolicy.resolvedUnreadBoundaryMatch(
                 preferredMessageID: unreadAnchorMessageID,
                 in: messages,
                 consumedControlMessageIDs: reactionSummary.consumedControlMessageIDs,
-                isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+                isSentByCurrentUser: isSentByCurrentUser
             )
             : nil
+        let unreadBoundary = unreadMatch?.boundary
 
         // Ensure any active unread boundary is included in the suffix window
         // even when a backlog exceeds the default initial window count.
-        let windowWithUnread = MessageListScrollPolicy.windowCountIncludingMessage(
+        let windowWithUnread = MessageListScrollPolicy.windowCountIncludingIndex(
             current: currentWindowCount,
-            messageID: unreadBoundary?.firstUnreadMessageID,
-            in: messages
+            index: unreadMatch?.firstUnreadIndex,
+            totalCount: messages.count
         )
 
         // While the reader is scrolled up, messages landing below the
@@ -277,24 +280,15 @@ private struct MessageListContentView: View {
                 appendedCount: 0,
                 in: messages
             )
-        let windowedSlice = messages.suffix(renderedWindowCount)
-
-        let filteredMessages: [BitchatMessage] = windowedSlice.filter { message in
-            message.content.hasNonWhitespaceContent
-                && !reactionSummary.consumedControlMessageIDs.contains(message.id)
-        }
-        let groupPositions = MessageGroupingPolicy.positions(
-            for: filteredMessages,
-            isSelf: { conversationUIModel.isSentByCurrentUser($0) }
+        let messageItems = displayCache.items(
+            contextKey: contextKey,
+            messages: messages,
+            renderedWindowCount: renderedWindowCount,
+            consumedControlMessageIDs: reactionSummary.consumedControlMessageIDs,
+            selfIdentity: selfIdentity,
+            isSelf: isSentByCurrentUser
         )
-        let messageItems: [MessageDisplayItem] = zip(filteredMessages, groupPositions).map { message, groupPosition in
-            MessageDisplayItem(
-                id: "\(contextKey)|\(message.id)",
-                message: message,
-                groupPosition: groupPosition
-            )
-        }
-        let hasEarlierMessages = messages.count > windowedSlice.count
+        let hasEarlierMessages = messages.count > max(0, renderedWindowCount)
         // Top edge of the rendered window (whitespace-only messages get no
         // row, so they could never report reaching it).
         let firstRowID = messageItems.first?.id
@@ -963,23 +957,31 @@ private extension MessageListContentView {
         }
     }
 
-    func currentUnreadBoundary(
+    func currentUnreadBoundaryMatch(
         for privatePeer: PeerID?,
         contextKey: String,
         messages: [BitchatMessage]
-    ) -> MessageListScrollPolicy.UnreadBoundary? {
+    ) -> MessageListScrollPolicy.UnreadBoundaryMatch? {
         guard privatePeer != nil else { return nil }
         let consumed = reactionCache.summary(
             contextKey: contextKey,
             messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         ).consumedControlMessageIDs
-        return MessageListScrollPolicy.resolvedUnreadBoundary(
+        return MessageListScrollPolicy.resolvedUnreadBoundaryMatch(
             preferredMessageID: liveUnreadAnchorMessageID(privatePeer),
             in: messages,
             consumedControlMessageIDs: consumed,
             isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
+    }
+
+    func currentUnreadBoundary(
+        for privatePeer: PeerID?,
+        contextKey: String,
+        messages: [BitchatMessage]
+    ) -> MessageListScrollPolicy.UnreadBoundary? {
+        currentUnreadBoundaryMatch(for: privatePeer, contextKey: contextKey, messages: messages)?.boundary
     }
 
     func performLandingScroll(
@@ -1190,22 +1192,22 @@ private extension MessageListContentView {
 
         let expectedContextKey = liveContextKey(privatePeer)
         let currentMessages = liveMessages(privatePeer)
-        let unreadBoundary = currentUnreadBoundary(
+        let unreadMatch = currentUnreadBoundaryMatch(
             for: privatePeer,
             contextKey: expectedContextKey,
             messages: currentMessages
         )
         let target = MessageListScrollPolicy.landingTarget(
             isPrivate: privatePeer != nil,
-            unreadBoundary: unreadBoundary
+            unreadBoundary: unreadMatch?.boundary
         )
 
-        if case .unreadDivider(let anchorMessageID) = target {
+        if case .unreadDivider = target, let unreadMatch {
             let currentWindow = liveWindowCount(privatePeer)
-            let neededWindow = MessageListScrollPolicy.windowCountIncludingMessage(
+            let neededWindow = MessageListScrollPolicy.windowCountIncludingIndex(
                 current: currentWindow,
-                messageID: anchorMessageID,
-                in: currentMessages
+                index: unreadMatch.firstUnreadIndex,
+                totalCount: currentMessages.count
             )
             if neededWindow > currentWindow {
                 setWindowCount(neededWindow, privatePeer)

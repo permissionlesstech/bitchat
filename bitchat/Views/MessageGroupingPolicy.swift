@@ -63,29 +63,45 @@ enum MessageGroupingPolicy {
             && previous.sender == current.sender
     }
 
-    /// Computes group positions for a visible, ordered slice of messages.
-    static func positions(
-        for messages: [BitchatMessage],
+    /// Computes group positions for a visible, ordered slice of messages in a single pass.
+    static func positions<C: RandomAccessCollection>(
+        for messages: C,
         isSelf: (BitchatMessage) -> Bool,
         maxInterval: TimeInterval = groupIntervalSeconds
-    ) -> [MessageGroupPosition] {
-        guard !messages.isEmpty else { return [] }
-        let selfFlags = messages.map(isSelf)
-        var linkedToPrevious = Array(repeating: false, count: messages.count)
-        for index in 1..<messages.count {
-            linkedToPrevious[index] = continuesGroup(
-                previous: messages[index - 1],
-                previousIsSelf: selfFlags[index - 1],
-                current: messages[index],
-                currentIsSelf: selfFlags[index],
+    ) -> [MessageGroupPosition] where C.Element == BitchatMessage {
+        let count = messages.count
+        guard count > 0 else { return [] }
+        if count == 1 {
+            return [.standalone]
+        }
+
+        var positions: [MessageGroupPosition] = []
+        positions.reserveCapacity(count)
+
+        var idx = messages.startIndex
+        var previous = messages[idx]
+        var previousIsSelf = isSelf(previous)
+        var previousIsFirst = true
+        messages.formIndex(after: &idx)
+
+        while idx < messages.endIndex {
+            let current = messages[idx]
+            let currentIsSelf = isSelf(current)
+            let linked = continuesGroup(
+                previous: previous,
+                previousIsSelf: previousIsSelf,
+                current: current,
+                currentIsSelf: currentIsSelf,
                 maxInterval: maxInterval
             )
+            positions.append(MessageGroupPosition(isFirstInGroup: previousIsFirst, isLastInGroup: !linked))
+            previous = current
+            previousIsSelf = currentIsSelf
+            previousIsFirst = !linked
+            messages.formIndex(after: &idx)
         }
-        return (0..<messages.count).map { index in
-            let isFirst = !linkedToPrevious[index]
-            let isLast = (index + 1 == messages.count) || !linkedToPrevious[index + 1]
-            return MessageGroupPosition(isFirstInGroup: isFirst, isLastInGroup: isLast)
-        }
+        positions.append(MessageGroupPosition(isFirstInGroup: previousIsFirst, isLastInGroup: true))
+        return positions
     }
 
     /// Delivery states that must stay visible on their own row even when the
