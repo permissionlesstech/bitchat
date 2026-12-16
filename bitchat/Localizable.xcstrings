@@ -13022,7 +13022,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kierperlech am Gebitt vun dësem Standuert-Kanal"
+            "value": "Physikalesch am Gebitt vun dësem Standuert-Kanal"
           }
         },
         "ml": {
@@ -80533,7 +80533,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Befeeler:\n/msg @name [Noriicht] — privaten Chat starten\n/who — weisen, wien hei ass\n/clear — dësen Chat eidel maachen\n/hug @name — e Knuddel schécken\n/slap @name — mat enger grousser Forell eng erofmoossen\n/block @name · /unblock @name\n/group create <Numm> — eng verschlësselt Grupp starten\n/group invite @name · /group remove @name — Membere geréieren (Ersteller)\n/group leave · /group list — Gruppe verloossen oder opzielen\n/ping @name — Ronntrip-Zäit moossen (nëmme Mesh)\n/trace @name — geschate Mesh-Wee (nëmme Mesh)\n/pay <token> — e Cashu-E-Cash-Token an dësem Chat schécken\n/help — dës Lëscht"
+            "value": "Befeeler:\n/msg @name [Noriicht] — privaten Chat starten\n/who — weisen, wien hei ass\n/clear — dësen Chat eidel maachen\n/hug @name — e Knuddel schécken\n/slap @name — mat enger grousser Forell eng erofmoossen\n/block @name · /unblock @name\n/group create <Numm> — eng verschlësselt Grupp starten\n/group invite @name · /group remove @name — Membere geréieren (Ersteller)\n/group leave · /group list — Gruppe verloossen oder opzielen\n/ping @name — Äntwertzäit moossen (nëmme Mesh)\n/trace @name — geschate Mesh-Wee (nëmme Mesh)\n/pay <token> — e Cashu-E-Cash-Token an dësem Chat schécken\n/help — dës Lëscht"
           }
         },
         "ml": {
@@ -128008,7 +128008,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "D'Ronntrip-Zäit bis bei e Mesh-Peer moossen"
+            "value": "D'Äntwertzäit bis bei e Mesh-Peer moossen"
           }
         },
         "ml": {
@@ -190597,7 +190597,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Zéie fir ze dréinen · knäipe fir ze zoomen · tippe fir ze fokusséieren"
+            "value": "Zéie fir ze dréinen · auserneenzéie fir ze zoomen · tippe fir ze fokusséieren"
           }
         },
         "ml": {
@@ -325261,7 +325261,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Geschat aus verbreete Noperlëschten (bis zu 10 pro Peer) — däin Apparat ass ervirgehuewen"
+            "value": "Geschat aus verbreet Noperlëschten (bis zu 10 pro Peer) — däin Apparat ass ervirgehuewen"
           }
         },
         "ml": {
