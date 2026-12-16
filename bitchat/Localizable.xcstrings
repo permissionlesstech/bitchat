@@ -157832,7 +157832,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Offline · Noriichte waarden op eng Verbindung oder e Kurier"
+            "value": "Offline · Noriichte waarden op eng Verbindung oder e Coursier"
           }
         },
         "ml": {
@@ -328658,7 +328658,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sendezäit-Budget (60s): %1$lld/%2$lld Frames"
+            "value": "Sendezäitbudget (60s): %1$lld/%2$lld Frames"
           }
         },
         "ml": {
@@ -330920,7 +330920,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": " · %lld an der Schlaang"
+            "value": " · %lld waarden"
           }
         },
         "ml": {
@@ -332805,7 +332805,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Koppel e BLE-Meshtastic- oder RNode-KISS-Funkapparat, fir SOS, Crew-Pins, Kurieren a kuerz Noriichten off-grid weiderzeleeden."
+            "value": "Koppel e BLE-Meshtastic- oder RNode-KISS-Funkapparat, fir SOS, Crew-Pins, Coursieren a kuerz Noriichten off-grid weiderzeleeden."
           }
         },
         "ml": {
@@ -347887,7 +347887,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Code passen · Verifizéieren"
+            "value": "Codë passen · Verifizéieren"
           }
         },
         "ml": {
@@ -353165,7 +353165,7 @@
         "lb": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kierperlech Nopeschaft bewisen (%lld cm)"
+            "value": "Physikalesch Proximitéit bewisen (%lld cm)"
           }
         },
         "ml": {
